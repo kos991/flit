@@ -1,0 +1,1056 @@
+mod api;
+mod arena;
+mod bpf_ffi;
+mod geodata;
+mod kernel7;
+mod outbound;
+mod projection;
+
+use std::ffi::CString;
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+use crate::arena::{
+    ArenaView, CORE7_OUT_DIRECT, CORE7_OUT_PROXY_BASE, SnapshotRecord, encode_dns_wire_qname,
+    fnv1a_64_lower,
+};
+use crate::bpf_ffi::{Core7Bpf, Core7Qdisc, run_uring_tcp_bench};
+
+fn build_eth_ipv4_udp_pkt(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(14 + 20 + 8 + payload.len());
+    pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    pkt.extend_from_slice(&0x0800u16.to_be_bytes());
+    let tot_len = (20 + 8 + payload.len()) as u16;
+    pkt.push(0x45);
+    pkt.push(0x00);
+    pkt.extend_from_slice(&tot_len.to_be_bytes());
+    pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+    pkt.extend_from_slice(&0x4000u16.to_be_bytes());
+    pkt.push(64);
+    pkt.push(17); // UDP
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&src_ip.octets());
+    pkt.extend_from_slice(&dst_ip.octets());
+    let udp_len = (8 + payload.len()) as u16;
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&udp_len.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+fn build_eth_ipv4_tcp_pkt(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(14 + 20 + 20 + payload.len());
+    pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    pkt.extend_from_slice(&0x0800u16.to_be_bytes());
+    let tot_len = (20 + 20 + payload.len()) as u16;
+    pkt.push(0x45);
+    pkt.push(0x00);
+    pkt.extend_from_slice(&tot_len.to_be_bytes());
+    pkt.extend_from_slice(&0x2345u16.to_be_bytes());
+    pkt.extend_from_slice(&0x4000u16.to_be_bytes());
+    pkt.push(64);
+    pkt.push(6); // TCP
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&src_ip.octets());
+    pkt.extend_from_slice(&dst_ip.octets());
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&1u32.to_be_bytes());
+    pkt.extend_from_slice(&1u32.to_be_bytes());
+    pkt.push(0x50);
+    pkt.push(0x18);
+    pkt.extend_from_slice(&65535u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+fn build_dns_a_query(domain: &str, txid: u16) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&txid.to_be_bytes());
+    msg.extend_from_slice(&[0x01, 0x00]);
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    msg.extend_from_slice(&encode_dns_wire_qname(domain).unwrap());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg
+}
+
+fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let sni_entry_len = 1 + 2 + sni_bytes.len();
+    let sni_ext_data_len = 2 + sni_entry_len;
+    let exts_len = 4 + sni_ext_data_len;
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0xAA; 32]);
+    body.push(0);
+    body.extend_from_slice(&2u16.to_be_bytes());
+    body.extend_from_slice(&[0x13, 0x01]);
+    body.push(1);
+    body.push(0);
+    body.extend_from_slice(&(exts_len as u16).to_be_bytes());
+    body.extend_from_slice(&0x0000u16.to_be_bytes());
+    body.extend_from_slice(&(sni_ext_data_len as u16).to_be_bytes());
+    body.extend_from_slice(&(sni_entry_len as u16).to_be_bytes());
+    body.push(0x00);
+    body.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    body.extend_from_slice(sni_bytes);
+
+    let hs_len = body.len();
+    let mut rec = Vec::with_capacity(5 + 4 + hs_len);
+    rec.push(0x16);
+    rec.extend_from_slice(&[0x03, 0x01]);
+    rec.extend_from_slice(&((4 + hs_len) as u16).to_be_bytes());
+    rec.push(0x01);
+    rec.push(((hs_len >> 16) & 0xff) as u8);
+    rec.push(((hs_len >> 8) & 0xff) as u8);
+    rec.push((hs_len & 0xff) as u8);
+    rec.extend_from_slice(&body);
+    rec
+}
+
+fn run_selftest() -> Result<()> {
+    println!("============================================================");
+    println!(" core7 M2 — Linux 7.x Native Gateway Kernel Verification");
+    println!("============================================================");
+
+    let caps = kernel7::probe();
+    println!(
+        "[0] Kernel: {} (7.x={}, BTF={}, arena={}, dynptr={}, crypto={}, sock_destroy={}, netkit={}, qdisc={}, uring_zcrx={}, uring_bpf_ops={}, sched_ext={})",
+        caps.release,
+        caps.is_linux_7,
+        caps.btf_vmlinux,
+        caps.bpf_arena,
+        caps.bpf_dynptr_from_skb,
+        caps.bpf_crypto,
+        caps.bpf_sock_destroy,
+        caps.netkit,
+        caps.bpf_qdisc,
+        caps.io_uring_zcrx,
+        caps.io_uring_bpf_ops,
+        caps.sched_ext
+    );
+
+    // 1. Load C-eBPF 7.x object & initialize BPF_MAP_TYPE_ARENA
+    let t0 = Instant::now();
+    let bpf = Core7Bpf::load(false)?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let hdr = bpf.arena.header();
+    println!(
+        "[1] eBPF load + BPF_MAP_TYPE_ARENA mmap: OK ({:.2} ms, obj={} bytes, magic={:#x}, exit_guard={})",
+        load_ms,
+        Core7Bpf::embedded_bpf_size(),
+        hdr.magic,
+        bpf.has_exit_guard()
+    );
+
+    // 2. Benchmark bpf_arena zero-copy bulk write
+    let t_arena = Instant::now();
+    for i in 0..8192u32 {
+        let ip = Ipv4Addr::new(10, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8, 1);
+        bpf.arena
+            .upsert_projection(ip, "hot.example.com", CORE7_OUT_PROXY_BASE, 0, 0);
+    }
+    for i in 0..1024u32 {
+        let ip = Ipv4Addr::new(180, 101, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+        let dom = format!("d{i}.cn-edge.test");
+        bpf.arena.upsert_dns_l1(&dom, ip, 300, 0);
+    }
+    for out_id in 0..256u16 {
+        bpf.arena
+            .set_health_quadrant(out_id, true, true, true, true, 1, 165_000);
+    }
+    let arena_us = t_arena.elapsed().as_micros();
+    println!(
+        "[2] bpf_arena zero-copy bulk populate (8,192 proj + 1,024 L1 DNS + 256 4Q-health): {} us ({:.3} ms, 0 syscalls!)",
+        arena_us,
+        arena_us as f64 / 1000.0
+    );
+
+    // 3. L1 In-Kernel UDP:53 DNS Fast-Cache Responder
+    let baidu_ip = Ipv4Addr::new(180, 101, 51, 73);
+    assert!(bpf.arena.upsert_dns_l1("www.baidu.com", baidu_ip, 600, 0));
+    let dns_query_pkt = build_eth_ipv4_udp_pkt(
+        Ipv4Addr::new(192, 168, 0, 100),
+        Ipv4Addr::new(192, 168, 0, 142),
+        54321,
+        53,
+        &build_dns_a_query("www.baidu.com", 0xBEEF),
+    );
+    let dns_out = bpf.test_ingress(&dns_query_pkt, 1)?;
+    let mut total_dns_ns = 0u64;
+    for _ in 0..200 {
+        total_dns_ns += bpf.test_ingress(&dns_query_pkt, 1)?.duration_ns as u64;
+    }
+    let avg_dns_ns = total_dns_ns / 200;
+    let hdr_dns = bpf.arena.header();
+    let ans_tail = if dns_out.out_pkt.len() >= 4 {
+        let n = dns_out.out_pkt.len();
+        Ipv4Addr::new(
+            dns_out.out_pkt[n - 4],
+            dns_out.out_pkt[n - 3],
+            dns_out.out_pkt[n - 2],
+            dns_out.out_pkt[n - 1],
+        )
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    anyhow::ensure!(
+        ans_tail == baidu_ip && hdr_dns.dns_l1_hits >= 201,
+        "L1 DNS kernel reply mismatch: got {ans_tail}, hits={}",
+        hdr_dns.dns_l1_hits
+    );
+    println!(
+        "[3] L1 In-Kernel UDP:53 DNS Fast-Reply: OK (answer={}, len {}->{}B, avg={} ns/pkt [{:.3} us], hits={})",
+        ans_tail,
+        dns_query_pkt.len(),
+        dns_out.out_pkt.len(),
+        avg_dns_ns,
+        avg_dns_ns as f64 / 1000.0,
+        hdr_dns.dns_l1_hits
+    );
+
+    // 4. bpf_dynptr_from_skb in-kernel TLS SNI & QUIC Initial (ZERO NFQUEUE)
+    let yt_ip = Ipv4Addr::new(142, 251, 150, 119);
+    bpf.arena
+        .upsert_projection(yt_ip, "www.youtube.com", CORE7_OUT_PROXY_BASE, 0, 0);
+    let tls_pkt = build_eth_ipv4_tcp_pkt(
+        Ipv4Addr::new(192, 168, 0, 100),
+        yt_ip,
+        49152,
+        443,
+        &build_tls_client_hello("www.youtube.com"),
+    );
+    let tls_res = bpf.test_ingress(&tls_pkt, 1000)?;
+
+    let mut quic_initial = vec![0u8; 64];
+    quic_initial[0] = 0xC3;
+    quic_initial[1..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    let quic_pkt = build_eth_ipv4_udp_pkt(
+        Ipv4Addr::new(192, 168, 0, 100),
+        yt_ip,
+        49153,
+        443,
+        &quic_initial,
+    );
+    let quic_res = bpf.test_ingress(&quic_pkt, 1000)?;
+    let hdr_sni = bpf.arena.header();
+    anyhow::ensure!(
+        hdr_sni.last_sni_hash == fnv1a_64_lower(b"www.youtube.com")
+            && hdr_sni.dynptr_tls_sni_hits >= 1000
+            && hdr_sni.dynptr_quic_hits >= 1000,
+        "bpf_dynptr SNI/QUIC check failed"
+    );
+    println!(
+        "[4] bpf_dynptr_from_skb In-Kernel SNI & QUIC (ZERO NFQUEUE): OK (TLS SNI avg={} ns, QUIC avg={} ns, proj_hits={})",
+        tls_res.duration_ns, quic_res.duration_ns, hdr_sni.proj_hits
+    );
+
+    // 5. Linux 7.x netkit (mode l2 scrub none)
+    let _ = Command::new("ip").args(["link", "del", "c7nk0"]).output();
+    let nk_add = Command::new("ip")
+        .args([
+            "link", "add", "c7nk0", "type", "netkit", "mode", "l2", "scrub", "none", "peer",
+            "name", "c7nk1",
+        ])
+        .output()
+        .context("ip link add netkit")?;
+    anyhow::ensure!(
+        nk_add.status.success(),
+        "netkit create failed: {}",
+        String::from_utf8_lossy(&nk_add.stderr)
+    );
+    let ifidx: i32 = std::fs::read_to_string("/sys/class/net/c7nk0/ifindex")?
+        .trim()
+        .parse()?;
+    let attach_res = bpf.attach_netkit(ifidx);
+    bpf.detach_netkit();
+    let _ = Command::new("ip").args(["link", "del", "c7nk0"]).output();
+    attach_res?;
+    println!("[5] Linux 7.x netkit (mode l2 scrub none) + BPF_NETKIT_PRIMARY attach: OK (ifindex={ifidx})");
+
+    // 6. SIGKILL sched_process_exit bypass failsafe
+    let mut child = Command::new("sleep").arg("30").spawn()?;
+    let child_pid = child.id();
+    bpf.arena.set_datapath_ready(true);
+    bpf.arena.arm_exit_guard(child_pid);
+    let t_kill = Instant::now();
+    unsafe {
+        libc::kill(child_pid as i32, libc::SIGKILL);
+    }
+    let _ = child.wait();
+    let mut triggered_us = 0u128;
+    for _ in 0..1000 {
+        let h = bpf.arena.header();
+        if h.datapath_ready == 0 && h.exit_guard_triggered_ns != 0 {
+            triggered_us = t_kill.elapsed().as_micros();
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let h_after = bpf.arena.header();
+    bpf.arena.disarm_exit_guard();
+    bpf.arena.set_datapath_ready(true);
+    anyhow::ensure!(h_after.datapath_ready == 0 && h_after.exit_guard_triggered_ns != 0);
+    println!(
+        "[6] SIGKILL sched_process_exit Bypass Failsafe: OK (datapath_ready=0 in {} us [{:.3} ms])",
+        triggered_us,
+        triggered_us as f64 / 1000.0
+    );
+
+    // 7. iter/tcp + bpf_sock_destroy
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let srv_port = listener.local_addr()?.port();
+    let mut cli = StdTcpStream::connect(("127.0.0.1", srv_port))?;
+    let (_srv_conn, cli_addr) = listener.accept()?;
+    cli.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let ip4_loopback_be = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let t_dest = Instant::now();
+    bpf.destroy_tcp_sockets(srv_port, ip4_loopback_be, cli_addr.port())?;
+    let mut tmp = [0u8; 8];
+    let read_res = std::io::Read::read(&mut cli, &mut tmp);
+    let dest_us = t_dest.elapsed().as_micros();
+    anyhow::ensure!(read_res.is_err());
+    println!(
+        "[7] iter/tcp + bpf_sock_destroy Surgical Reset: OK (peer err={:?} in {} us)",
+        read_res.unwrap_err().kind(),
+        dest_us
+    );
+
+    // 8. io_uring (DEFER_TASKRUN + SEND_ZC)
+    let ub = run_uring_tcp_bench(256, 64)?;
+    println!(
+        "[8] Linux 7.x io_uring (DEFER_TASKRUN + SEND_ZC) 256 MiB TCP Relay: OK ({:.1} ms, {:.1} Gbps, flags={:#x})",
+        ub.elapsed_us as f64 / 1000.0,
+        ub.throughput_mbps / 1000.0,
+        ub.flags_used
+    );
+
+    // 9. 168h DomainRegistry snapshot hydration
+    let snap_path = PathBuf::from("/tmp/core7-selftest-168h.snapshot");
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let recs: Vec<SnapshotRecord> = (0..2000u32)
+        .map(|i| SnapshotRecord {
+            domain: format!("hot{i}.example.com"),
+            ip4: format!("100.64.{}.{}", (i >> 8) & 0xff, i & 0xff),
+            outbound_id: if i % 2 == 0 {
+                CORE7_OUT_DIRECT
+            } else {
+                CORE7_OUT_PROXY_BASE
+            },
+            scope: if i % 5 == 0 {
+                "G_tw_media".to_string()
+            } else {
+                "global".to_string()
+            },
+            ttl_secs: 7200,
+            observed_unix_secs: now_unix,
+        })
+        .collect();
+    let t_save = Instant::now();
+    ArenaView::save_snapshot(&snap_path, &recs)?;
+    let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+    let t_hyd = Instant::now();
+    let hydrated = bpf.arena.hydrate_from_snapshot(&snap_path)?;
+    let hyd_ms = t_hyd.elapsed().as_secs_f64() * 1000.0;
+    let _ = std::fs::remove_file(&snap_path);
+    println!(
+        "[9] 168h Snapshot -> bpf_arena Hydration (2,000 domains): OK (save={:.2} ms, hydrate={} in {:.2} ms)",
+        save_ms, hydrated, hyd_ms
+    );
+
+    // 10. Linux 7.x BPF_CRYPTO In-Kernel AES-256-CBC (lskcipher) Encrypt + Decrypt Offload!
+    let key32 = [0x42u8; 32];
+    let iv16 = [0x11u8; 16];
+    bpf.init_crypto(&key32, &iv16)?;
+    let plain_payload = vec![0x6Au8; 1280]; // 1280B MTU-sized tunnel payload (80 * 16B)
+    let plain_pkt = build_eth_ipv4_udp_pkt(
+        Ipv4Addr::new(192, 168, 0, 100),
+        Ipv4Addr::new(8, 8, 8, 8),
+        50000,
+        443,
+        &plain_payload,
+    );
+    let enc_out = bpf.test_crypto(false, &plain_pkt, 1)?;
+    anyhow::ensure!(
+        enc_out.retval == 0 && &enc_out.out_pkt[42..] != plain_payload.as_slice(),
+        "bpf_crypto_encrypt did not encrypt payload (retval={})",
+        enc_out.retval
+    );
+    let dec_out = bpf.test_crypto(true, &enc_out.out_pkt, 1)?;
+    anyhow::ensure!(
+        dec_out.retval == 0 && &dec_out.out_pkt[42..] == plain_payload.as_slice(),
+        "bpf_crypto_decrypt round-trip mismatch! (retval={})",
+        dec_out.retval
+    );
+    let enc_bench = bpf.test_crypto(false, &plain_pkt, 1000)?;
+    let dec_bench = bpf.test_crypto(true, &enc_out.out_pkt, 1000)?;
+    let enc_gbps = (1280.0 * 8.0) / (enc_bench.duration_ns.max(1) as f64); // bits / ns = Gbps
+    let dec_gbps = (1280.0 * 8.0) / (dec_bench.duration_ns.max(1) as f64);
+    let hdr_c = bpf.arena.header();
+    println!(
+        "[10] Linux 7.x bpf_crypto In-Kernel AES-256-CBC (1280B payload): OK (round-trip verified, enc={} ns [{:.1} Gbps/core], dec={} ns [{:.1} Gbps/core], ops={}/{})",
+        enc_bench.duration_ns,
+        enc_gbps,
+        dec_bench.duration_ns,
+        dec_gbps,
+        hdr_c.crypto_enc_ops,
+        hdr_c.crypto_dec_ops
+    );
+
+    // 11. sk_lookup + BPF_MAP_TYPE_SOCKMAP transparent listener registration (isolated netns)
+    let _ = Command::new("ip").args(["netns", "del", "core7testns"]).output();
+    let ns_add = Command::new("ip")
+        .args(["netns", "add", "core7testns"])
+        .output()?;
+    anyhow::ensure!(ns_add.status.success(), "ip netns add core7testns failed");
+    let ns_file = std::fs::File::open("/var/run/netns/core7testns")?;
+    let tproxy_lis = StdTcpListener::bind("127.0.0.1:0")?;
+    bpf.register_listener(0, tproxy_lis.as_raw_fd())?;
+    let sk_res = bpf.attach_sk_lookup(ns_file.as_raw_fd());
+    bpf.detach_sk_lookup();
+    drop(ns_file);
+    let _ = Command::new("ip").args(["netns", "del", "core7testns"]).output();
+    sk_res?;
+    println!("[11] sk_lookup + BPF_MAP_TYPE_SOCKMAP + bpf_sk_assign (isolated netns): OK");
+
+    println!("============================================================");
+    println!(" ALL 11 LINUX 7.x NATIVE KERNEL CHECKS PASSED!");
+    println!("============================================================");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("probe");
+
+    match cmd {
+        "probe" => {
+            let caps = kernel7::probe();
+            println!("{}", serde_json::to_string_pretty(&caps)?);
+            Ok(())
+        }
+        "selftest" => run_selftest(),
+        "serve" => {
+            let listen: SocketAddr = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1:19526")
+                .parse()?;
+            let snap_path = PathBuf::from(
+                args.get(3)
+                    .map(String::as_str)
+                    .unwrap_or("/var/lib/honk/state/core7_domain_registry.snapshot"),
+            );
+            let bpf = Arc::new(Core7Bpf::load(false)?);
+            bpf.arena.arm_exit_guard(std::process::id());
+            let arena_arc = Arc::new(unsafe { ArenaView::from_raw(bpf.arena.raw_ptr())? });
+            let bridge = Arc::new(projection::ProjectionBridge::new(arena_arc, snap_path));
+            let hydrated = bridge.hydrate();
+            println!(
+                "core7 projection bridge listening on {listen} (hydrated={hydrated}, exit_guard_pid={})",
+                std::process::id()
+            );
+            let res = projection::serve(listen, bridge).await;
+            drop(bpf);
+            res
+        }
+        "proxy-socks" => {
+            let listen: SocketAddr = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1:19530")
+                .parse()?;
+            let cfg_path = PathBuf::from(
+                args.get(3)
+                    .map(String::as_str)
+                    .unwrap_or("/etc/honk/config.dae"),
+            );
+            let preferred_node = args.get(4).map(String::as_str);
+
+            let bpf = Arc::new(Core7Bpf::load(false)?);
+            bpf.arena.arm_exit_guard(std::process::id());
+            let arena_arc = Arc::new(unsafe { ArenaView::from_raw(bpf.arena.raw_ptr())? });
+            let ob = Arc::new(outbound::Core7Outbound::load_from_dae(
+                &cfg_path,
+                preferred_node,
+            )?);
+            let (_, aname, aproto) = ob.active_node();
+            println!(
+                "core7 proxy-socks listening on {listen} | node={} ({:?}) | mux_warm_carriers={} | total_nodes={} | bpf_arena=ACTIVE",
+                aname, aproto, ob.mux_warm_carriers, ob.total_nodes
+            );
+            let _ = ob.warm_carriers().await;
+            println!("core7 Mux.Cool warm carriers ready");
+            let _ = std::io::stdout().flush();
+            let res = outbound::serve_socks5(listen, arena_arc, ob).await;
+            drop(bpf);
+            res
+        }
+        "bench-relay" => {
+            let total_mb: u32 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1024);
+            let chunk_kb: u32 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(64);
+            let bpf = Core7Bpf::load(false)?;
+            bpf.arena.set_datapath_ready(true);
+
+            println!("============================================================");
+            println!(" core7 M3 — 3-Way {} MiB TCP Proxy Relay Head-to-Head", total_mb);
+            println!("   (client -> PROXY -> upstream, chunk={} KiB)", chunk_kb);
+            println!("============================================================");
+
+            // Warmup + Mode 0: Traditional epoll/poll + recv/send
+            let ep = bpf.bench_proxy_relay(0, total_mb, chunk_kb)?;
+            println!(
+                "[M3-1a] Baseline poll/epoll userspace copy : {:.2} Gbps | wall={:.1} ms | proxy_CPU={:.1} ms ({:.1}%)",
+                ep.throughput_gbps,
+                ep.elapsed_us as f64 / 1000.0,
+                ep.proxy_cpu_us as f64 / 1000.0,
+                ep.cpu_pct
+            );
+
+            // Mode 1: Linux 7.x io_uring (SINGLE_ISSUER + DEFER_TASKRUN + SEND_ZC)
+            let ur = bpf.bench_proxy_relay(1, total_mb, chunk_kb)?;
+            let ur_cpu_delta = if ep.proxy_cpu_us > 0 {
+                (1.0 - (ur.proxy_cpu_us as f64 / ep.proxy_cpu_us as f64)) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "[M3-1b] core7 io_uring (DEFER+SEND_ZC)     : {:.2} Gbps | wall={:.1} ms | proxy_CPU={:.1} ms ({:.1}%, CPU {:+.1}%)",
+                ur.throughput_gbps,
+                ur.elapsed_us as f64 / 1000.0,
+                ur.proxy_cpu_us as f64 / 1000.0,
+                ur.cpu_pct,
+                -ur_cpu_delta
+            );
+
+            // Mode 2: Linux 7.x BPF_MAP_TYPE_SOCKHASH (sk_skb/stream_verdict) zero-userspace splice
+            let sm = bpf.bench_proxy_relay(2, total_mb, chunk_kb)?;
+            let sm_cpu_save = if ep.proxy_cpu_us > 0 {
+                (1.0 - (sm.proxy_cpu_us as f64 / ep.proxy_cpu_us as f64)) * 100.0
+            } else {
+                0.0
+            };
+            let hdr = bpf.arena.header();
+            println!(
+                "[M3-1c] core7 BPF SOCKHASH kernel splice   : {:.2} Gbps | wall={:.1} ms | proxy_CPU={:.2} ms ({:.2}%, CPU saved={:.1}%) | bpf_pkts={} bpf_MiB={:.1}",
+                sm.throughput_gbps,
+                sm.elapsed_us as f64 / 1000.0,
+                sm.proxy_cpu_us as f64 / 1000.0,
+                sm.cpu_pct,
+                sm_cpu_save,
+                hdr.sockmap_redirect_pkts,
+                hdr.sockmap_redirect_bytes as f64 / (1024.0 * 1024.0)
+            );
+
+            // Also smoke-verify Linux 7.x bpf_qdisc struct_ops registration
+            let qdisc = Core7Qdisc::load(true)?;
+            let (hi, lo, hd, ld) = qdisc.stats()?;
+            println!(
+                "[M3-Q]  Linux 7.x bpf_qdisc (core7_prio struct_ops) register: OK (hi={hi}, lo={lo}, drop={hd}/{ld})"
+            );
+            drop(qdisc);
+            drop(bpf);
+            Ok(())
+        }
+        "tproxy-gw" => {
+            let gw_ns_name = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("core7gw");
+            let nk_ifname = args
+                .get(3)
+                .map(String::as_str)
+                .unwrap_or("nk0_gw");
+            let gw_ip: Ipv4Addr = args
+                .get(4)
+                .map(String::as_str)
+                .unwrap_or("10.77.0.1")
+                .parse()?;
+            let cfg_path = PathBuf::from(
+                args.get(5)
+                    .map(String::as_str)
+                    .unwrap_or("/etc/honk/config.dae"),
+            );
+            let preferred_node = args.get(6).map(String::as_str);
+
+            let bpf = Arc::new(Core7Bpf::load(false)?);
+            let qdisc = Arc::new(Core7Qdisc::load(false)?);
+            bpf.arena.arm_exit_guard(std::process::id());
+            bpf.arena.set_gw_ip4(gw_ip);
+            bpf.arena.set_datapath_ready(true);
+
+            // Pre-populate L1 in-kernel UDP:53 DNS cache in bpf_arena (100% zero-copy!)
+            let yt_ip = Ipv4Addr::new(142, 250, 72, 206);
+            bpf.arena.upsert_dns_l1("www.youtube.com", yt_ip, 300, 0);
+            bpf.arena.upsert_dns_l1("www.baidu.com", Ipv4Addr::new(180, 101, 51, 73), 300, 0);
+            bpf.arena.upsert_dns_l1("www.google.com", Ipv4Addr::new(142, 250, 190, 68), 300, 0);
+            bpf.arena.upsert_dns_l1("api.github.com", Ipv4Addr::new(140, 82, 114, 6), 300, 0);
+            bpf.arena.upsert_projection(yt_ip, "www.youtube.com", CORE7_OUT_PROXY_BASE, 0, 0);
+
+            // Enter isolated gateway netns briefly to create IP_TRANSPARENT listener,
+            // attach SEC("sk_lookup") ONLY to gw_ns, and attach SEC("netkit/peer") to nk_ifname,
+            // then return to host netns so outbound proxy dials go straight out WAN!
+            let host_ns = std::fs::File::open("/proc/self/ns/net")?;
+            let gw_ns_path = format!("/var/run/netns/{gw_ns_name}");
+            let gw_ns = std::fs::File::open(&gw_ns_path)
+                .with_context(|| format!("open {gw_ns_path}"))?;
+
+            let tproxy_lis = unsafe {
+                if libc::setns(gw_ns.as_raw_fd(), libc::CLONE_NEWNET) != 0 {
+                    bail!("setns({gw_ns_path}) failed: {}", std::io::Error::last_os_error());
+                }
+                let res = (|| -> Result<StdTcpListener> {
+                    let c_if = CString::new(nk_ifname)?;
+                    let ifidx = libc::if_nametoindex(c_if.as_ptr()) as i32;
+                    anyhow::ensure!(ifidx > 0, "if_nametoindex({nk_ifname}) failed in {gw_ns_name}");
+                    bpf.attach_netkit_peer(ifidx)?;
+
+                    let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                    anyhow::ensure!(fd >= 0, "socket() failed");
+                    let one: libc::c_int = 1;
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEADDR,
+                        &one as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_IP,
+                        libc::IP_TRANSPARENT,
+                        &one as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                    let mut sa: libc::sockaddr_in = std::mem::zeroed();
+                    sa.sin_family = libc::AF_INET as u16;
+                    sa.sin_addr.s_addr = 0; // INADDR_ANY
+                    sa.sin_port = 19443u16.to_be();
+                    if libc::bind(
+                        fd,
+                        &sa as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    ) != 0
+                    {
+                        let e = std::io::Error::last_os_error();
+                        libc::close(fd);
+                        bail!("bind(0.0.0.0:19443) failed: {e}");
+                    }
+                    if libc::listen(fd, 1024) != 0 {
+                        let e = std::io::Error::last_os_error();
+                        libc::close(fd);
+                        bail!("listen() failed: {e}");
+                    }
+                    bpf.register_listener(0, fd)?;
+                    bpf.attach_sk_lookup(gw_ns.as_raw_fd())?;
+                    Ok(StdTcpListener::from_raw_fd(fd))
+                })();
+                let _ = libc::setns(host_ns.as_raw_fd(), libc::CLONE_NEWNET);
+                res?
+            };
+
+            let arena_arc = Arc::new(unsafe { ArenaView::from_raw(bpf.arena.raw_ptr())? });
+            let ob = Arc::new(outbound::Core7Outbound::load_from_dae(
+                &cfg_path,
+                preferred_node,
+            )?);
+            let _ = ob.warm_carriers().await;
+
+            // Spawn lightweight stats HTTP server on 127.0.0.1:19529 (host netns)
+            let stats_arena = Arc::clone(&arena_arc);
+            let stats_qdisc = Arc::clone(&qdisc);
+            tokio::spawn(async move {
+                if let Ok(slis) = tokio::net::TcpListener::bind("127.0.0.1:19529").await {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    while let Ok((mut s, _)) = slis.accept().await {
+                        let mut req_buf = [0u8; 2048];
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            s.read(&mut req_buf),
+                        )
+                        .await;
+                        let h = stats_arena.header();
+                        let (hi, lo, hd, ld) = stats_qdisc.stats().unwrap_or((0, 0, 0, 0));
+                        let body = format!(
+                            "{{\"netkit_dns_l1_replies\":{},\"dns_l1_hits\":{},\"sk_lookup_assigns\":{},\"netkit_tx_pkts\":{},\"qdisc_hi_enq\":{},\"qdisc_lo_enq\":{},\"qdisc_hi_drop\":{},\"qdisc_lo_drop\":{}}}\n",
+                            h.netkit_dns_l1_replies,
+                            h.dns_l1_hits,
+                            h.sk_lookup_assigns,
+                            h.netkit_tx_pkts,
+                            hi,
+                            lo,
+                            hd,
+                            ld
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    }
+                }
+            });
+
+            let (_, aname, aproto) = ob.active_node();
+            println!(
+                "core7 tproxy-gw READY | gw_ns={gw_ns_name} if={nk_ifname} gw_ip={gw_ip} | node={} ({:?}) | L1_DNS=ON | sk_lookup=ON | core7_prio_qdisc=ON",
+                aname, aproto
+            );
+            let _ = std::io::stdout().flush();
+
+            let res = outbound::serve_transparent_sk_lookup(tproxy_lis, arena_arc, ob).await;
+            drop(qdisc);
+            drop(bpf);
+            res
+        }
+        "gateway" => {
+            // Production Linux 7.x transparent gateway takeover:
+            //   core7 gateway [lan_ifname] [gw_ip] [config.dae] [preferred_node]
+            let t_boot = Instant::now();
+            let lan_if = args.get(2).map(String::as_str).unwrap_or("ens192");
+            let gw_ip: Ipv4Addr = args
+                .get(3)
+                .map(String::as_str)
+                .unwrap_or("192.168.0.142")
+                .parse()?;
+            let cfg_path = PathBuf::from(
+                args.get(4)
+                    .map(String::as_str)
+                    .unwrap_or("/etc/honk/config.dae"),
+            );
+            let preferred_node = args.get(5).map(String::as_str);
+
+            let t_bpf = Instant::now();
+            let bpf = Arc::new(Core7Bpf::load_gateway(false)?);
+            let bpf_ms = t_bpf.elapsed().as_secs_f64() * 1000.0;
+            // 1. Arm 0.118ms SIGKILL bypass failsafe BEFORE touching any hook!
+            bpf.arena.arm_exit_guard(std::process::id());
+            bpf.arena.set_gw_ip4(gw_ip);
+            bpf.arena.set_tproxy_port_host(12345);
+
+            // 2. Load geoip:cn into kernel BPF_MAP_TYPE_LPM_TRIE (~20ns direct bypass) & geosite:cn
+            let t_geo = Instant::now();
+            let cn_cidrs = Arc::new(
+                geodata::load_geoip_v4_cidrs(
+                    PathBuf::from("/var/lib/honk/geoip.dat").as_path(),
+                    "cn",
+                )
+                .unwrap_or_default(),
+            );
+            let mut cn_loaded = 0usize;
+            for c in cn_cidrs.iter() {
+                if bpf.add_cn_cidr(c.ip, c.prefix).is_ok() {
+                    cn_loaded += 1;
+                }
+            }
+            let cn_domains = Arc::new(
+                geodata::load_geosite_domains_multi(
+                    PathBuf::from("/var/lib/honk/geosite.dat").as_path(),
+                    &["cn", "apple-cn", "tencent"],
+                )
+                .unwrap_or_default(),
+            );
+            let geo_ms = t_geo.elapsed().as_secs_f64() * 1000.0;
+
+            // 3. Load outbound config, bypass all literal proxy server IPs in kernel, verify alive node
+            let mut ob_raw = outbound::Core7Outbound::load_from_dae(&cfg_path, preferred_node)?;
+            for ip in &ob_raw.proxy_server_ips {
+                let _ = bpf.add_bypass_ip4(*ip);
+            }
+            ob_raw.auto_select_alive().await;
+            let ob = Arc::new(ob_raw);
+
+            // 3b. Asynchronously resolve domain-based proxy node hosts (e.g. dmit.jinfei.org, cao.wwa.im)
+            // and add their IPv4s to core7_bypass_ip4_map + outbound resolved IP table so OxiDNS DoH is
+            // 100% decoupled from proxy tunnel and bpf_sock_destroy always knows every node's IP!
+            // Retry with short backoff when boot collides with OxiDNS startup instead of waiting 600s.
+            let bypass_bpf = Arc::clone(&bpf);
+            let bypass_ob = Arc::clone(&ob);
+            let bypass_hosts: Vec<(uuid::Uuid, String, u16)> = ob
+                .candidate_nodes
+                .iter()
+                .filter(|(_, _, _, h, _)| h.parse::<Ipv4Addr>().is_err())
+                .map(|(id, _, _, h, p)| (*id, h.clone(), *p))
+                .collect();
+            tokio::spawn(async move {
+                let mut retry_delay_s = 2u64;
+                loop {
+                    let mut unresolved = 0usize;
+                    for (node_id, host, port) in &bypass_hosts {
+                        let mut found = false;
+                        if let Ok(Ok(addrs)) = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            tokio::net::lookup_host((host.as_str(), *port)),
+                        )
+                        .await
+                        {
+                            for addr in addrs {
+                                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                                    let _ = bypass_bpf.add_bypass_ip4(v4);
+                                    bypass_ob.record_resolved_ip(*node_id, v4);
+                                    found = true;
+                                }
+                            }
+                        }
+                        if !found {
+                            unresolved += 1;
+                        }
+                    }
+                    if unresolved > 0 {
+                        tokio::time::sleep(Duration::from_secs(retry_delay_s)).await;
+                        retry_delay_s = (retry_delay_s * 2).min(15);
+                    } else {
+                        retry_delay_s = 2;
+                        tokio::time::sleep(Duration::from_secs(600)).await;
+                    }
+                }
+            });
+
+            // 3c. Pre-attach Linux 7.x SOCKHASH verdict program once (race-free direct splice)
+            if let Err(err) = bpf.attach_sockmap() {
+                eprintln!("core7 warn: attach SOCKHASH direct splice skipped: {err:#}");
+            }
+
+            // 4. Hydrate 168h DomainRegistry snapshot into bpf_arena + start live OxiDNS :9526 bridge
+            let arena_arc = Arc::new(unsafe { ArenaView::from_raw(bpf.arena.raw_ptr())? });
+            let snap_path = PathBuf::from("/var/lib/honk/state/core7_domain_registry.snapshot");
+            let bridge = Arc::new(
+                projection::ProjectionBridge::new(Arc::clone(&arena_arc), snap_path)
+                    .with_cn_domains(Arc::clone(&cn_domains)),
+            );
+            let hydrated = bridge.hydrate();
+            let bridge_srv = Arc::clone(&bridge);
+            tokio::spawn(async move {
+                if let Err(e) =
+                    projection::serve("127.0.0.1:9526".parse().unwrap(), bridge_srv).await
+                {
+                    eprintln!("core7 :9526 projection err: {e:#}");
+                }
+            });
+
+            // 5. Start honkd / 4-page honk-panel wire-compatible Control Plane API on 127.0.0.1:9527
+            let cp = api::ControlPlane::new(
+                Arc::clone(&ob),
+                Some(Arc::clone(&bpf)),
+                Arc::clone(&arena_arc),
+                Arc::clone(&cn_domains),
+                Arc::clone(&cn_cidrs),
+            );
+            cp.start_health_prober();
+            let cp_srv = Arc::clone(&cp);
+            tokio::spawn(async move {
+                if let Err(e) = api::serve("127.0.0.1:9527".parse().unwrap(), cp_srv).await {
+                    eprintln!("core7 :9527 api err: {e:#}");
+                }
+            });
+
+            // 5b. Warm 6 Mux.Cool carriers in background with retry on boot DNS race!
+            let warm_ob = Arc::clone(&ob);
+            tokio::spawn(async move {
+                warm_ob.warm_carriers_with_retry().await;
+            });
+
+            // 6. Start live stats endpoint on 127.0.0.1:19529/stats
+            let stats_arena = Arc::clone(&arena_arc);
+            let stats_ob = Arc::clone(&ob);
+            tokio::spawn(async move {
+                if let Ok(slis) = tokio::net::TcpListener::bind("127.0.0.1:19529").await {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    while let Ok((mut s, _)) = slis.accept().await {
+                        let mut req_buf = [0u8; 2048];
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            s.read(&mut req_buf),
+                        )
+                        .await;
+                        let h = stats_arena.header();
+                        let (_, aname, _) = stats_ob.active_node();
+                        let (tx, rx, ac, tc) = stats_ob.traffic_snapshot();
+                        let body = format!(
+                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{}}}\n",
+                            aname,
+                            h.datapath_ready,
+                            tx,
+                            rx,
+                            ac,
+                            tc,
+                            h.cgroup_direct_bypasses,
+                            h.cgroup_proxy_redirects,
+                            h.cn_lpm_hits,
+                            h.proj_hits,
+                            h.dns_l1_hits,
+                            h.netkit_dns_l1_replies,
+                            h.lan_tproxy_marks,
+                            h.sk_lookup_assigns,
+                            h.sockmap_redirect_pkts,
+                            h.sockmap_redirect_bytes,
+                            h.sock_destroyed_count
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    }
+                }
+            });
+
+            // 7. Create LAN IP_TRANSPARENT listener (0.0.0.0:12346)
+            let lan_lis = unsafe {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                anyhow::ensure!(fd >= 0, "lan socket() failed");
+                let one: libc::c_int = 1;
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    &one as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_IP,
+                    libc::IP_TRANSPARENT,
+                    &one as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let mut sa: libc::sockaddr_in = std::mem::zeroed();
+                sa.sin_family = libc::AF_INET as u16;
+                sa.sin_addr.s_addr = 0;
+                sa.sin_port = 12346u16.to_be();
+                if libc::bind(
+                    fd,
+                    &sa as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                ) != 0
+                {
+                    let e = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    bail!("bind(0.0.0.0:12346) failed: {e}");
+                }
+                if libc::listen(fd, 1024) != 0 {
+                    let e = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    bail!("listen(12346) failed: {e}");
+                }
+                StdTcpListener::from_raw_fd(fd)
+            };
+
+            // Register LAN IP_TRANSPARENT listener in core7_listen_sockmap[0] for sk_lookup delivery
+            bpf.register_listener(0, lan_lis.as_raw_fd())?;
+
+            // Install clean policy route for LAN forwarded fwmark 0x200 -> local delivery (0 iptables!)
+            let _ = Command::new("ip").args(["rule", "del", "pref", "177"]).output();
+            let _ = Command::new("ip")
+                .args(["rule", "add", "fwmark", "0x200", "lookup", "177", "pref", "177"])
+                .output();
+            let _ = Command::new("ip")
+                .args(["route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "177"])
+                .output();
+
+            // Spawn LAN transparent server
+            let lan_bpf = Arc::clone(&bpf);
+            let lan_ob = Arc::clone(&ob);
+            let lan_cn = Arc::clone(&cn_domains);
+            tokio::spawn(async move {
+                if let Err(e) =
+                    outbound::serve_lan_transparent(lan_lis, lan_bpf, lan_ob, lan_cn).await
+                {
+                    eprintln!("core7 lan listener err: {e:#}");
+                }
+            });
+
+            // 8. Bind host transparent listener BEFORE attaching cgroup/connect4!
+            let host_bpf = Arc::clone(&bpf);
+            let host_ob = Arc::clone(&ob);
+            let host_cn = Arc::clone(&cn_domains);
+            let host_task = tokio::spawn(async move {
+                outbound::serve_host_cgroup_tproxy(
+                    "127.0.0.1:12345".parse().unwrap(),
+                    host_bpf,
+                    host_ob,
+                    host_cn,
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // 9. Attach Linux 7.x hooks: TCX_INGRESS on lan_if + sk_lookup on host netns + cgroup/connect4+sockops
+            let c_if = CString::new(lan_if)?;
+            let ifidx = unsafe { libc::if_nametoindex(c_if.as_ptr()) as i32 };
+            if ifidx > 0 {
+                bpf.attach_netkit_peer(ifidx)?;
+            }
+            let netns_file = std::fs::File::open("/proc/self/ns/net")?;
+            bpf.attach_sk_lookup(netns_file.as_raw_fd())?;
+            let cg_file = std::fs::File::open("/sys/fs/cgroup")?;
+            bpf.attach_cgroup(cg_file.as_raw_fd())?;
+            bpf.arena.set_datapath_ready(true);
+
+            let (_, aname, aproto) = ob.active_node();
+            println!(
+                "core7 GATEWAY ACTIVE in {:.1} ms (bpf={:.1}ms, geo={:.1}ms) | if={lan_if}(idx={ifidx}) gw={gw_ip} | node={} ({:?}, warm={}) | geoip_cn={} CIDRs geosite_cn={} | hydrated={} | :9526=ON :9527=ON | LAN_sk_lookup=ON | exit_guard=ARMED",
+                t_boot.elapsed().as_secs_f64() * 1000.0,
+                bpf_ms,
+                geo_ms,
+                aname,
+                aproto,
+                ob.mux_warm_carriers,
+                cn_loaded,
+                cn_domains.len(),
+                hydrated
+            );
+            let _ = std::io::stdout().flush();
+
+            let _ = host_task.await;
+            let _ = Command::new("ip").args(["rule", "del", "pref", "177"]).output();
+            drop(bpf);
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "Usage: core7 [probe | selftest | serve [addr] [snapshot] | proxy-socks [addr] [config.dae] [node]]"
+            );
+            bail!("unknown subcommand: {other}");
+        }
+    }
+}

@@ -1,0 +1,16 @@
+[Unit]
+Description=Honk panel kernel upgrade helper
+After=network-online.target honk-core.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/lib/honk/tools
+ExecStart=/usr/bin/python3 -B /var/lib/honk/tools/honk_updater.py
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

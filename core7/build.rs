@@ -1,0 +1,128 @@
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=ebpf/core7.bpf.c");
+    println!("cargo:rerun-if-changed=ebpf/core7_qdisc.bpf.c");
+    println!("cargo:rerun-if-changed=ebpf/core7_shared.h");
+    println!("cargo:rerun-if-changed=csrc/core7_native.c");
+    println!("cargo:rerun-if-env-changed=CORE7_VMLINUX_H");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "linux" {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    // 1. Ensure vmlinux.h exists (prefer CORE7_VMLINUX_H, else /root/core7-build/vmlinux.h, else generate via bpftool).
+    let vmlinux_dir = if let Ok(p) = env::var("CORE7_VMLINUX_H") {
+        PathBuf::from(p)
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
+    } else if Path::new("/root/core7-build/vmlinux.h").exists() {
+        PathBuf::from("/root/core7-build")
+    } else {
+        let gen_path = out_dir.join("vmlinux.h");
+        if !gen_path.exists() {
+            let output = Command::new("bpftool")
+                .args(["btf", "dump", "file", "/sys/kernel/btf/vmlinux", "format", "c"])
+                .output()
+                .expect("failed to execute bpftool to generate vmlinux.h");
+            assert!(
+                output.status.success(),
+                "bpftool btf dump failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::write(&gen_path, &output.stdout).expect("write vmlinux.h");
+        }
+        out_dir.clone()
+    };
+
+    // 2. Compile ebpf/core7.bpf.c -> OUT_DIR/core7.bpf.o using clang -target bpf -mcpu=v4
+    let bpf_src = manifest_dir.join("ebpf/core7.bpf.c");
+    let bpf_obj = out_dir.join("core7.bpf.o");
+    let ebpf_inc = manifest_dir.join("ebpf");
+
+    let status = Command::new("clang")
+        .args([
+            "-O2",
+            "-g",
+            "-target",
+            "bpf",
+            "-mcpu=v4",
+            "-D__TARGET_ARCH_x86",
+            "-Wall",
+            "-Wno-unused-value",
+            "-Wno-pointer-sign",
+            "-Wno-compare-distinct-pointer-types",
+        ])
+        .arg(format!("-I{}", vmlinux_dir.display()))
+        .arg(format!("-I{}", ebpf_inc.display()))
+        .arg("-c")
+        .arg(&bpf_src)
+        .arg("-o")
+        .arg(&bpf_obj)
+        .status()
+        .expect("failed to invoke clang for core7.bpf.c");
+    assert!(status.success(), "clang failed compiling core7.bpf.c");
+
+    // 2b. Compile ebpf/core7_qdisc.bpf.c -> OUT_DIR/core7_qdisc.bpf.o (Linux 7.x Qdisc_ops)
+    let qdisc_src = manifest_dir.join("ebpf/core7_qdisc.bpf.c");
+    let qdisc_obj = out_dir.join("core7_qdisc.bpf.o");
+    let q_status = Command::new("clang")
+        .args([
+            "-O2",
+            "-g",
+            "-target",
+            "bpf",
+            "-mcpu=v4",
+            "-D__TARGET_ARCH_x86",
+            "-Wall",
+            "-Wno-unused-value",
+            "-Wno-pointer-sign",
+            "-Wno-compare-distinct-pointer-types",
+        ])
+        .arg(format!("-I{}", vmlinux_dir.display()))
+        .arg(format!("-I{}", ebpf_inc.display()))
+        .arg("-c")
+        .arg(&qdisc_src)
+        .arg("-o")
+        .arg(&qdisc_obj)
+        .status()
+        .expect("failed to invoke clang for core7_qdisc.bpf.c");
+    assert!(q_status.success(), "clang failed compiling core7_qdisc.bpf.c");
+
+    // 3. Compile tiny C shim for libbpf + liburing (avoids heavy bindgen / crate-fetch latency)
+    let c_shim = manifest_dir.join("csrc/core7_native.c");
+    let c_obj = out_dir.join("core7_native.o");
+    let c_lib = out_dir.join("libcore7_native.a");
+    let c_status = Command::new("gcc")
+        .args(["-O2", "-pthread", "-Wall", "-Wextra", "-c"])
+        .arg(format!("-I{}", ebpf_inc.display()))
+        .arg(&c_shim)
+        .arg("-o")
+        .arg(&c_obj)
+        .status()
+        .expect("failed to invoke gcc for core7_native.c");
+    assert!(c_status.success(), "gcc failed compiling core7_native.c");
+
+    let ar_status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&c_lib)
+        .arg(&c_obj)
+        .status()
+        .expect("failed to run ar");
+    assert!(ar_status.success(), "ar failed");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=core7_native");
+    println!("cargo:rustc-link-lib=bpf");
+    println!("cargo:rustc-link-lib=elf");
+    println!("cargo:rustc-link-lib=z");
+    println!("cargo:rustc-link-lib=uring");
+    println!("cargo:rustc-link-lib=pthread");
+}

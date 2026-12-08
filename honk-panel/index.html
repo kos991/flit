@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0e1113" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='3.5' y1='29.5' x2='18.2' y2='15.8' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%2338bdf8' stop-opacity='0'/%3E%3Cstop offset='1' stop-color='%2393c5fd'/%3E%3C/linearGradient%3E%3ClinearGradient id='j' x1='16' y1='6' x2='31' y2='20' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%23f0f7ff'/%3E%3Cstop offset='1' stop-color='%2360a5fa'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='36' height='36' rx='10' fill='%23111827'/%3E%3Cpath d='M3.6 29.4Q9.8 20.6 16.7 16.6' fill='none' stroke='url(%23a)' stroke-width='1.8' stroke-linecap='round'/%3E%3Cg transform='translate(23.5 13) rotate(-28) scale(0.93)'%3E%3Cpath d='M9.4 0C8.2-1.05 5.8-1.35 3.2-1.35L-2.4-8.2C-2.85-8.75-3.7-8.55-3.65-7.85L-1.55-1.35L-5.4-1.05L-7.8-3.65C-8.15-4-8.75-3.82-8.65-3.32L-7.45-0.45C-7.95-0.15-7.95 0.15-7.45 0.45L-8.65 3.32C-8.75 3.82-8.15 4-7.8 3.65L-5.4 1.05L-1.55 1.35L-3.65 7.85C-3.7 8.55-2.85 8.75-2.4 8.2L3.2 1.35C5.8 1.35 8.2 1.05 9.4 0Z' fill='url(%23j)'/%3E%3C/g%3E%3C/svg%3E" />
+    <title>honk 控制台</title>
+    <script>
+      try {
+        var t = localStorage.getItem('honk.theme');
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.dataset.theme = t;
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute('content', t === 'light' ? '#f9f9f7' : '#0e1113');
+        }
+        var ct = localStorage.getItem('honk.consoleTitle');
+        if (ct && ct.trim()) {
+          document.title = ct.trim();
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

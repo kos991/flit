@@ -1,0 +1,26 @@
+[package]
+name = "core7"
+version = "0.1.0-alpha.2"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Linux 7.x-native eBPF (bpf_arena, bpf_dynptr, netkit, sk_lookup, bpf_crypto, bpf_sock_destroy, L1 DNS) + io_uring + honk-outbound gateway core"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+honk-config = { path = "../honk-core/crates/honk-config" }
+honk-outbound = { path = "../honk-core/crates/honk-outbound", features = ["rprx"] }
+
+[patch.crates-io]
+boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b65ecaa69b7eefe3c2fecd074b97facd2" }
+quinn = { git = "https://github.com/Glassyiris/quinn", rev = "d98acc02b8c26417a84180a366e1eb5b22af2b24" }
+quinn-proto = { git = "https://github.com/Glassyiris/quinn", rev = "d98acc02b8c26417a84180a366e1eb5b22af2b24" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

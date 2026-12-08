@@ -1,0 +1,1885 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import * as api from '../api/honk'
+import * as sysApi from '../api/sys'
+import { saveUiMeta } from '../api/updater'
+import {
+  AUTONOMOUS_FOUNDATION_SUMMARY,
+  buildAutonomousFeatureRows,
+  confirmOperation,
+  formatAutopilotBadge,
+} from '../settings'
+import { useDataStore } from '../store'
+import { consoleTitle, setConsoleTitle } from '../theme'
+import { validateNetworkInput, buildNewUiUrl, extractIpFromCidrOrIp } from '../networkConfig'
+import OxiDnsAuditPanel from '../components/OxiDnsAuditPanel.vue'
+import NetbirdDrawer from '../components/NetbirdDrawer.vue'
+
+const router = useRouter()
+const data = useDataStore()
+
+/* ===================== 顶部通知与加载态 ===================== */
+const loading = ref(false)
+const busyKey = ref('')
+const msg = ref('')
+const msgKind = ref('ok')
+let msgTimer = null
+
+function notify(text, kind = 'ok', durationMs = 3600) {
+  if (msgTimer) clearTimeout(msgTimer)
+  msg.value = text
+  msgKind.value = kind
+  if (kind === 'ok' && durationMs > 0) {
+    msgTimer = setTimeout(() => {
+      if (msg.value === text) msg.value = ''
+    }, durationMs)
+  }
+}
+
+/* ===================== 组件运行状态 + 纯功能开关 ===================== */
+const compState = ref(null)
+const runtimeInfo = ref(null)
+const netbirdSummary = ref(null)
+const netbirdOpen = ref(false)
+
+const components = computed(() => compState.value?.components || [])
+const toggles = computed(() => compState.value?.toggles || {})
+const nodeSummary = computed(() => compState.value?.nodes || null)
+const core7Info = computed(() => compState.value?.core7 || null)
+const dnsMetrics = computed(() => compState.value?.metrics || null)
+const dualCoreInfo = computed(() => compState.value?.dual_core || null)
+const nftCounters = computed(() => compState.value?.nft_counters || null)
+const kernelProfile = computed(() => compState.value?.kernel_profile || null)
+
+const shortKernel = computed(() => {
+  const rel = String(kernelProfile.value?.release || '').trim()
+  if (!rel) return '7.x'
+  const idx = rel.indexOf('-')
+  return idx > 0 ? rel.slice(0, idx) : rel
+})
+
+const logSources = computed(() =>
+  core7Info.value?.active ? ['core7', 'honk-oxidns', 'honkd'] : ['honk-core', 'honk-oxidns', 'honkd']
+)
+
+function fmtCompact(n) {
+  const v = Number(n || 0)
+  if (!Number.isFinite(v) || v <= 0) return '0'
+  if (v >= 1e8) return (v / 1e8).toFixed(1) + '亿'
+  if (v >= 1e4) return (v / 1e4).toFixed(1) + '万'
+  return Math.round(v).toLocaleString('en-US')
+}
+
+function fmtBytesCompact(b) {
+  const v = Number(b || 0)
+  if (!Number.isFinite(v) || v <= 0) return '0 B'
+  if (v >= 1024 ** 3) return (v / 1024 ** 3).toFixed(1) + ' GB'
+  if (v >= 1024 ** 2) return (v / 1024 ** 2).toFixed(1) + ' MB'
+  if (v >= 1024) return (v / 1024).toFixed(1) + ' KB'
+  return `${Math.round(v)} B`
+}
+
+const componentMap = computed(() => {
+  const map = {}
+  for (const c of components.value) {
+    if (c?.id) map[c.id] = c
+  }
+  return map
+})
+
+const unhealthyComponents = computed(() =>
+  components.value.filter((c) => c?.status === 'warn' || c?.status === 'bad')
+)
+
+function extractMB(text) {
+  const m = /(\d+(?:\.\d+)?)\s*MB/i.exec(String(text || ''))
+  return m ? `${m[1]} MB` : ''
+}
+
+const effectivenessCards = computed(() => {
+  const m = dnsMetrics.value
+  const dc = dualCoreInfo.value
+  const c7 = core7Info.value
+  const nft = nftCounters.value
+  const cm = componentMap.value
+  if (!m && !c7 && !dc && !components.value.length) return []
+
+  const qTotal = Number(m?.query_total || m?.total_lookups || 0)
+  const hitRate = Number(m?.hit_rate_pct || 0)
+  const l1Hits = Number(c7?.dns_l1_hits || 0) + Number(c7?.netkit_dns_l1_replies || 0)
+  const avgLat = Number(m?.avg_latency_ms || 0)
+
+  const cnFwd = Number(m?.forward_cn_queries || 0)
+  const remoteFwd = Number(m?.forward_remote_queries || 0)
+  const fwdTotal = cnFwd + remoteFwd
+  const cnPct = fwdTotal > 0 ? Math.round((cnFwd / fwdTotal) * 1000) / 10 : 0
+  const rescues = Number(m?.cn_guard_rescues || 0)
+  const checks = Number(m?.cn_guard_checks || 0)
+
+  const learned = Number(dc?.learned_cn_count || 0)
+  const projInj = Number(dc?.projection_bridge?.injected_ips || 0)
+  const projReqs = Number(dc?.projection_bridge?.requests || 0)
+  const projErrs = Number(dc?.projection_bridge?.errors || 0)
+
+  const directCnt = Number(c7?.cgroup_direct_bypasses || 0)
+  const proxyCnt = Number(c7?.cgroup_proxy_redirects || 0) + Number(c7?.lan_tproxy_marks || 0)
+  const flowTotal = directCnt + proxyCnt
+  const directPct = flowTotal > 0 ? Math.round((directCnt / flowTotal) * 1000) / 10 : 100
+  const quicPkts = Number(nft?.quic_reject_packets || 0)
+  const quicBytes = Number(nft?.quic_reject_bytes || 0)
+
+  const coreMem = extractMB(cm['honk-core']?.summary)
+  const dnsMem = extractMB(cm['honk-oxidns']?.summary)
+
+  return [
+    {
+      id: 'core7-eff',
+      status: cm['honk-core']?.status || (c7?.active ? 'ok' : 'off'),
+      title: c7?.active ? 'core7 7.x 数据面' : '代理数据面',
+      badge: c7?.active ? (flowTotal > 0 ? `直通 ${directPct.toFixed(0)}%` : '就绪') : (cm['honk-core']?.summary || '运行中'),
+      badgeCls: (cm['honk-core']?.status || 'ok') === 'ok' ? 'ok' : '',
+      barPct: c7?.active ? Math.min(100, Math.max(0, directPct)) : 100,
+      barTone: 'split',
+      line1: c7?.active
+        ? `直通 ${fmtCompact(directCnt)} · 代理 ${fmtCompact(proxyCnt)} · CN LPM ${fmtCompact(c7.cn_lpm_hits)}${coreMem ? ' · ' + coreMem : ''}`
+        : (cm['honk-core']?.detail || '经典数据面运行中'),
+      line2: quicPkts > 0
+        ? `QUIC 已阻断 ${fmtCompact(quicPkts)} 包 (${fmtBytesCompact(quicBytes)}) · BBR+CAKE`
+        : `零 iptables (cgroup/TCX/sk_lookup) · BBR+CAKE`,
+    },
+    {
+      id: 'dns-hit',
+      status: cm['honk-oxidns']?.status || 'ok',
+      title: c7?.active ? 'OxiDNS + L1 缓存' : 'OxiDNS 缓存命中',
+      badge: qTotal > 0 ? `命中 ${hitRate.toFixed(1)}%` : '待采样',
+      badgeCls: hitRate >= 80 ? 'ok' : '',
+      barPct: Math.min(100, Math.max(0, hitRate)),
+      barTone: 'ok',
+      line1: `总查 ${fmtCompact(qTotal)} · 缓存 ${fmtCompact(m?.main_entries || 0)} 条 · 均耗 ${avgLat.toFixed(1)}ms${dnsMem ? ' · ' + dnsMem : ''}`,
+      line2: `L1 内核直回 ${fmtCompact(l1Hits)} · :53 接管生效 · 静默预热 ${fmtCompact(m?.cache_lazy_refreshes || 0)}`,
+    },
+    {
+      id: 'cn-guard',
+      status: cm['rules-data']?.status || 'ok',
+      title: 'CN-IP 防污染分流',
+      badge: fwdTotal > 0 ? `国内 ${cnPct.toFixed(0)}%` : '守护中',
+      badgeCls: 'ok',
+      barPct: fwdTotal > 0 ? Math.min(100, Math.max(0, cnPct)) : 100,
+      barTone: 'split',
+      line1: `国内直析 ${fmtCompact(cnFwd)} 次 · 海外防污染 DoH ${fmtCompact(remoteFwd)} 次`,
+      line2: `CN-IP 校验 ${fmtCompact(checks)} 次 · 污染纠偏 ${fmtCompact(rescues)} 次 · 0 泄露`,
+    },
+    {
+      id: 'self-learn',
+      status: cm['ebpf-projection']?.status || 'ok',
+      title: '自学习与零拷贝投影',
+      badge: `${fmtCompact(learned)} 域名`,
+      badgeCls: 'accent',
+      barPct: Math.min(100, Math.max(12, Math.min(learned, 200) / 2)),
+      barTone: 'accent',
+      line1: `自学习直连 ${fmtCompact(learned)} 域 · bpf_arena 已注入 ${fmtCompact(projInj)} IP`,
+      line2: `Arena 命中 ${fmtCompact(c7?.proj_hits || 0)} 次 · 推送 ${fmtCompact(projReqs)} 次 · ${projErrs} 错误`,
+    },
+  ]
+})
+
+const overallAlertBadge = computed(() => {
+  const s = compState.value
+  if (!s || s.overall === 'ok') return null
+  if (s.overall === 'warn') return { cls: 'warn', text: `部分关注 ${s.healthy_count}/${s.active_count || s.total_count}` }
+  return { cls: 'bad', text: `存在异常 ${s.healthy_count}/${s.active_count || s.total_count}` }
+})
+
+const lifecycleState = computed(() => runtimeInfo.value?.lifecycle?.state || data.lifecycleState || 'running')
+const proxyRunning = computed(() => String(lifecycleState.value).toLowerCase() !== 'suspended')
+const autopilotBadge = computed(() => formatAutopilotBadge(compState.value?.autopilot))
+
+const featureRows = computed(() =>
+  buildAutonomousFeatureRows({
+    proxyRunning: proxyRunning.value,
+    toggles: toggles.value,
+  })
+)
+
+/* ---- 功能偏好内联详情：去广告规则/订阅/拦截记录 & CDN 边缘优选记录 ---- */
+const prefPanel = ref('') // '' | 'adblock' | 'ip_selector'
+const prefLoading = ref(false)
+const adblockSubs = ref([])
+const newSubName = ref('')
+const newSubUrl = ref('')
+const adblockBlockedRecords = ref([])
+const adblockTopBlocked = ref([])
+const ipSelectorRecords = ref([])
+const ipSelectorTopDomains = ref([])
+
+function featureMetaText(key) {
+  const m = dnsMetrics.value
+  const dc = dualCoreInfo.value
+  const c7 = core7Info.value
+  if (key === 'proxy_engine') {
+    if (c7?.active) {
+      return `主出口 ${c7.active_node || '-'} · 活跃 ${c7.active_conns || 0} 连接`
+    }
+    return ''
+  }
+  if (key === 'adblock') {
+    const subCnt = Number(dc?.adblock_sub_enabled || 0)
+    const subRules = Number(dc?.adblock_sub_rules || 0)
+    const customCnt = Number(dc?.adguard_custom_count || 0)
+    const hits = Number(m?.adblock_hits || 0)
+    if (subCnt > 0) {
+      return `OxiDNS 订阅 ${subCnt} 源 (${fmtCompact(subRules)} 条) + geosite:ads · 已拦 ${fmtCompact(hits)} 次`
+    }
+    return `geosite:ads · 自定义 ${customCnt} 条 · 已拦 ${fmtCompact(hits)} 次`
+  }
+  if (key === 'ip_selector') {
+    const sel = Number(m?.ip_selector_selected || 0)
+    const avg = Number(m?.ip_selector_avg_probe_ms || 0)
+    const cached = Number(m?.ip_selector_cache_entries || 0)
+    return `TCP:443 · 已优选 ${fmtCompact(sel)} 次 · 均耗 ${avg.toFixed(1)}ms · 缓存 ${cached} 项`
+  }
+  return ''
+}
+
+function fmtShortTime(tsMs) {
+  const n = Number(tsMs || 0)
+  if (!n) return '—'
+  const d = new Date(n)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const ss = String(d.getSeconds()).padStart(2, '0')
+  return `${hh}:${mm}:${ss}`
+}
+
+function fmtIsoDateShort(iso) {
+  if (!iso) return '未拉取'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mi = String(d.getMinutes()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${mi}`
+}
+
+async function loadPrefPanel(kind) {
+  prefLoading.value = true
+  try {
+    if (kind === 'adblock') {
+      const [rulesRes, auditRes] = await Promise.all([
+        sysApi.getSysDnsEngineRules().catch(() => null),
+        sysApi.getSysDnsEngineAudit({ status: 'blocked', limit: 25, hours: 24 }).catch(() => null),
+      ])
+      if (rulesRes) {
+        adguardText.value = rulesRes.adguard_custom || ''
+        allowText.value = rulesRes.custom_allow || ''
+        adblockSubs.value = Array.isArray(rulesRes.subscriptions) ? rulesRes.subscriptions : []
+      }
+      adblockBlockedRecords.value = Array.isArray(auditRes?.records) ? auditRes.records : []
+      adblockTopBlocked.value = Array.isArray(auditRes?.summary?.top_blocked) ? auditRes.summary.top_blocked : []
+    } else if (kind === 'ip_selector') {
+      const auditRes = await sysApi.getSysDnsEngineAudit({ status: 'ip_selector', limit: 35, hours: 24 }).catch(() => null)
+      ipSelectorRecords.value = Array.isArray(auditRes?.records) ? auditRes.records : []
+      ipSelectorTopDomains.value = Array.isArray(auditRes?.summary?.top_ip_selected) ? auditRes.summary.top_ip_selected : []
+    }
+  } finally {
+    prefLoading.value = false
+  }
+}
+
+async function saveSubList(nextList) {
+  if (busyKey.value) return
+  busyKey.value = 'adblock_subs'
+  try {
+    const payload = nextList.map((s) => ({
+      id: s.id || '',
+      name: s.name || '',
+      url: s.url || '',
+      enabled: Boolean(s.enabled),
+    }))
+    const res = await sysApi.saveSysDnsAdblockSubscriptions(payload)
+    if (Array.isArray(res?.subscriptions)) adblockSubs.value = res.subscriptions
+    notify(res?.message || 'OxiDNS 去广告订阅已更新')
+    await loadStatus()
+  } catch (e) {
+    notify('保存 OxiDNS 规则订阅失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function toggleSubEnabled(sub) {
+  const next = adblockSubs.value.map((s) => (s.id === sub.id ? { ...s, enabled: !s.enabled } : s))
+  await saveSubList(next)
+}
+
+async function addAdblockSub() {
+  const url = String(newSubUrl.value || '').trim()
+  if (!/^https?:\/\//i.test(url)) {
+    notify('请输入以 http:// 或 https:// 开头的 AdGuard 规则订阅地址', 'warn', 4000)
+    return
+  }
+  const name = String(newSubName.value || '').trim() || url.replace(/^https?:\/\//i, '').split('/')[0]
+  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24) || `custom_${Date.now().toString(36)}`
+  const next = [...adblockSubs.value, { id, name, url, enabled: true }]
+  newSubName.value = ''
+  newSubUrl.value = ''
+  await saveSubList(next)
+}
+
+async function removeAdblockSub(sub) {
+  if (!confirm(`确认移除规则订阅「${sub.name}」？`)) return
+  const next = adblockSubs.value.filter((s) => s.id !== sub.id)
+  await saveSubList(next)
+}
+
+async function refreshAdblockSubsNow() {
+  if (busyKey.value) return
+  busyKey.value = 'adblock_subs_refresh'
+  try {
+    const res = await sysApi.refreshSysDnsAdblockSubscriptions()
+    if (Array.isArray(res?.subscriptions)) adblockSubs.value = res.subscriptions
+    notify(res?.message || 'OxiDNS 已完成规则拉取与热重载')
+    await loadStatus()
+  } catch (e) {
+    notify('拉取更新失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function togglePrefPanel(kind) {
+  if (prefPanel.value === kind) {
+    prefPanel.value = ''
+    return
+  }
+  prefPanel.value = kind
+  await loadPrefPanel(kind)
+}
+
+async function quickAllowDomain(domain) {
+  const host = String(domain || '').trim().toLowerCase()
+  if (!host || busyKey.value) return
+  const line = `domain:${host}`
+  const existing = String(allowText.value || '')
+  const hasLine = existing.split(/\r?\n/).some((l) => l.trim().toLowerCase() === line)
+  if (hasLine) {
+    notify(`${host} 已在白名单中`)
+    return
+  }
+  allowText.value = existing.trim() ? `${existing.trimEnd()}\n${line}\n` : `${line}\n`
+  await saveCustomRules()
+  await loadStatus()
+  await loadPrefPanel('adblock')
+}
+
+async function loadStatus() {
+  loading.value = true
+  try {
+    const [comp, rt, nb] = await Promise.all([
+      sysApi.getSysComponents().catch(() => null),
+      api.runtime().catch(() => null),
+      sysApi.getSysNetbird().catch(() => null),
+    ])
+    if (comp) {
+      compState.value = comp
+      if (comp.core7?.active && logSource.value === 'honk-core') {
+        logSource.value = 'core7'
+      }
+    }
+    if (rt) {
+      runtimeInfo.value = rt
+      data.runtime = rt
+    }
+    if (nb) {
+      netbirdSummary.value = nb
+      if (nb.connected && !netbirdOpen.value) {
+        netbirdOpen.value = true
+      }
+    }
+  } finally {
+    loading.value = false
+  }
+}
+
+function onNetbirdChanged(_action, res) {
+  if (res) netbirdSummary.value = res
+  loadStatus()
+}
+
+async function onToggleFeature(row, nextVal) {
+  if (busyKey.value) return
+  if (row.key === 'proxy_engine') {
+    if (!nextVal && !confirm('确认暂停代理数据面？暂停期间所有设备流量将直接直连。')) return
+    busyKey.value = 'toggle_proxy_engine'
+    try {
+      if (nextVal) {
+        await data.resumeEngine()
+        notify('代理数据面已恢复运行')
+      } else {
+        await data.suspendEngine()
+        notify('代理数据面已暂停（流量直连）')
+      }
+      await loadStatus()
+    } catch (e) {
+      notify('切换代理状态失败：' + (e.message || '未知错误'), 'bad', 0)
+    } finally {
+      busyKey.value = ''
+    }
+    return
+  }
+
+  busyKey.value = 'toggle_' + row.key
+  try {
+    const res = await sysApi.toggleSysComponent(row.key, nextVal)
+    if (res?.components) compState.value = res.components
+    notify(res?.message || `已${nextVal ? '开启' : '关闭'}「${row.title}」`)
+  } catch (e) {
+    notify(`切换「${row.title}」失败：` + (e.message || '未知错误'), 'bad', 0)
+    await loadStatus()
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function onRepairComponent(item) {
+  if (!item?.repair_action || busyKey.value) return
+  busyKey.value = 'repair_' + item.id
+  try {
+    const res = await sysApi.repairSysComponent(item.repair_action)
+    if (res?.components) compState.value = res.components
+    notify(res?.message || `已完成「${item.name}」恢复`)
+  } catch (e) {
+    notify(`修复「${item.name}」失败：` + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function doUpdateAllRules() {
+  if (busyKey.value) return
+  busyKey.value = 'update_rules'
+  try {
+    const [cnRes, geoOp] = await Promise.allSettled([
+      sysApi.updateSysDnsEngineCnIp(),
+      api.updateGeodata(),
+    ])
+    if (geoOp.status === 'fulfilled' && geoOp.value) {
+      await confirmOperation(api, geoOp.value).catch(() => null)
+    }
+    const parts = []
+    if (cnRes.status === 'fulfilled' && cnRes.value) {
+      parts.push(`CN-IP ${cnRes.value.entry_count || ''} 段已更新`.trim())
+    }
+    if (geoOp.status === 'fulfilled') {
+      parts.push('geosite / geoip 已同步')
+    }
+    notify(parts.length ? parts.join(' · ') : '规则库更新已执行')
+    await loadStatus()
+  } catch (e) {
+    notify('规则库更新失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+/* ===================== 折叠运维区（默认收起，不干扰日常） ===================== */
+const opsOpen = ref(false)
+const diagView = ref('') // '' | 'rules' | 'audit' | 'logs'
+
+const titleDraft = ref(consoleTitle.value)
+async function saveTitle() {
+  if (busyKey.value) return
+  busyKey.value = 'title'
+  try {
+    const saved = await saveUiMeta(titleDraft.value.trim())
+    setConsoleTitle(saved?.console_title || titleDraft.value.trim())
+    notify('控制台名称已保存')
+  } catch (e) {
+    notify('保存名称失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function doQuickOp(action) {
+  if (busyKey.value) return
+  if (action === 'restart_honk' && !confirm('确认重启 honk-core？OxiDNS :53 不受影响，代理连接将短暂重连数秒。')) return
+  busyKey.value = 'op_' + action
+  try {
+    if (action === 'reload') {
+      const op = await api.reloadConfig()
+      await confirmOperation(api, op)
+      notify('网关配置已热重载')
+    } else if (action === 'restart_honk') {
+      await sysApi.runSysService('restart')
+      notify('honk-core 已重启完成')
+    } else if (action === 'flush_dns') {
+      await sysApi.flushSysDnsEngineCache()
+      notify('OxiDNS 持久化缓存已清理')
+    } else if (action === 'backup') {
+      const res = await sysApi.downloadSysBackup()
+      notify(`已开始下载配置备份：${res.filename}`)
+    }
+    await loadStatus()
+  } catch (e) {
+    notify('运维操作失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+/* ---- 本机管理 IP（60s 安全确认防失联） ---- */
+const netStatus = ref(null)
+const netAddr = ref('')
+const netGw = ref('')
+const netPending = ref(null)
+const netRemainSec = ref(0)
+const netConfirmUrl = ref('')
+const netConfirmNonce = ref('')
+const netTouched = ref(false)
+let netCountdown = null
+let netRefreshTimer = null
+
+const netValidation = computed(() => validateNetworkInput(netAddr.value, netGw.value))
+const netSupported = computed(() => (netStatus.value ? Boolean(netStatus.value.supported) : true))
+const netUnchanged = computed(() => {
+  const st = netStatus.value
+  if (!st || st.method !== 'static') return false
+  return (
+    netAddr.value.trim() === String(st.address || '').trim() &&
+    netGw.value.trim() === String(st.gateway || '').trim()
+  )
+})
+const netIpChangedInPending = computed(() => {
+  const p = netPending.value
+  if (!p) return false
+  const prevIp = extractIpFromCidrOrIp(p.previous?.address || '')
+  const nextIp = extractIpFromCidrOrIp(p.applied?.address || '')
+  return Boolean(prevIp && nextIp && prevIp !== nextIp)
+})
+const canApplyNetwork = computed(() =>
+  Boolean(!busyKey.value && netSupported.value && !netPending.value && netValidation.value.valid && !netUnchanged.value)
+)
+
+function clearNetTimer() {
+  if (netCountdown) {
+    clearInterval(netCountdown)
+    netCountdown = null
+  }
+  if (netRefreshTimer) {
+    clearTimeout(netRefreshTimer)
+    netRefreshTimer = null
+  }
+}
+
+function hydrateNetwork(st, { force = false } = {}) {
+  if (!st || typeof st !== 'object') return
+  if ('interface' in st || 'address' in st || 'supported' in st) {
+    netStatus.value = st
+  }
+  const addrVal = String(st.address || st.runtime_address || '').trim()
+  const gwVal = String(st.gateway || st.runtime_gateway || '').trim()
+  if (addrVal && (force || !netTouched.value || !netAddr.value)) netAddr.value = addrVal
+  if (gwVal && (force || !netTouched.value || !netGw.value)) netGw.value = gwVal
+
+  const pending = st.pending || null
+  netPending.value = pending
+  if (pending) {
+    const parsedDeadline = pending.deadline ? Date.parse(pending.deadline) : NaN
+    const deadlineMs = Number.isFinite(parsedDeadline)
+      ? parsedDeadline
+      : Date.now() + Math.max(0, Number(pending.remaining_sec) || 60) * 1000
+    clearNetTimer()
+    const tick = () => {
+      netRemainSec.value = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000))
+      if (netRemainSec.value <= 0) {
+        clearNetTimer()
+        netRefreshTimer = setTimeout(() => {
+          loadNetwork({ force: true })
+        }, 1200)
+      }
+    }
+    tick()
+    netCountdown = setInterval(tick, 1000)
+  } else {
+    clearNetTimer()
+    netRemainSec.value = 0
+    netConfirmUrl.value = ''
+    netConfirmNonce.value = ''
+  }
+}
+
+async function loadNetwork({ force = false } = {}) {
+  try {
+    const st = await sysApi.getSysNetwork()
+    hydrateNetwork(st, { force })
+    if (st?.pending) opsOpen.value = true
+  } catch {
+    // ignore
+  }
+}
+
+async function applyNetwork() {
+  if (!canApplyNetwork.value) return
+  const addr = netAddr.value.trim()
+  const gw = netGw.value.trim()
+  if (!confirm(`确认将网关管理 IP 修改为 ${addr}（网关 ${gw}）？\n60 秒内未确认将自动回滚原地址。`)) return
+  busyKey.value = 'net_apply'
+  try {
+    const res = await sysApi.applySysNetwork({
+      interface: netStatus.value?.interface || '',
+      address: addr,
+      gateway: gw,
+      dryRun: false,
+    })
+    hydrateNetwork(res)
+    netConfirmNonce.value = res?.confirm_nonce || ''
+    const appliedAddr = res?.pending?.applied?.address || addr
+    const href = typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1:9528/ui/'
+    netConfirmUrl.value =
+      res?.confirm_url ||
+      (appliedAddr ? buildNewUiUrl(href, appliedAddr, { nonce: res?.confirm_nonce || '' }) : '')
+    if (!netIpChangedInPending.value) {
+      notify('网关配置已临时生效，请点击下方「立即确认生效」保留（60 秒内未确认将自动回滚）')
+    } else {
+      notify('新管理 IP 已临时生效，请在 60 秒内访问新地址或点击确认保留')
+    }
+  } catch (e) {
+    notify('应用管理 IP 失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function confirmNetwork() {
+  if (busyKey.value) return
+  busyKey.value = 'net_confirm'
+  try {
+    await sysApi.confirmSysNetwork(netConfirmNonce.value ? { nonce: netConfirmNonce.value } : {})
+    netTouched.value = false
+    netConfirmUrl.value = ''
+    netConfirmNonce.value = ''
+    netPending.value = null
+    clearNetTimer()
+    await loadNetwork({ force: true })
+    notify('网关管理 IP / 网关已确认生效，自动回滚已取消')
+  } catch (e) {
+    notify('确认生效失败：' + (e.message || '未知错误'), 'bad', 0)
+    await loadNetwork()
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function rollbackNetwork() {
+  if (busyKey.value) return
+  busyKey.value = 'net_rollback'
+  try {
+    await sysApi.rollbackSysNetwork()
+    netTouched.value = false
+    netConfirmUrl.value = ''
+    netConfirmNonce.value = ''
+    netPending.value = null
+    clearNetTimer()
+    await loadNetwork({ force: true })
+    notify('已回滚至原管理 IP')
+  } catch (e) {
+    notify('回滚失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+/* ---- 按需查看：自定义拦截规则 / DNS 审计 / 运行日志 ---- */
+const adguardText = ref('')
+const allowText = ref('')
+const logSource = ref('honk-core')
+const logLines = ref([])
+
+async function toggleDiagView(kind) {
+  if (diagView.value === kind) {
+    diagView.value = ''
+    return
+  }
+  diagView.value = kind
+  if (kind === 'rules') {
+    try {
+      const r = await sysApi.getSysDnsEngineRules()
+      adguardText.value = r?.adguard_custom || ''
+      allowText.value = r?.custom_allow || ''
+    } catch (e) {
+      notify('加载自定义规则失败：' + (e.message || '未知错误'), 'bad', 0)
+    }
+  } else if (kind === 'logs') {
+    await loadLogs()
+  }
+}
+
+async function saveCustomRules() {
+  if (busyKey.value) return
+  busyKey.value = 'save_dns_rules'
+  try {
+    await sysApi.saveSysDnsEngineRules({
+      adguard_custom: adguardText.value,
+      custom_allow: allowText.value,
+    })
+    notify('自定义去广告 / 白名单规则已热重载生效')
+  } catch (e) {
+    notify('保存规则失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function loadLogs() {
+  busyKey.value = 'logs'
+  try {
+    const res = await sysApi.getSystemLogs(logSource.value, 120)
+    logLines.value = Array.isArray(res?.lines) ? res.lines : []
+  } catch (e) {
+    notify('读取日志失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+function toggleOpsPanel() {
+  opsOpen.value = !opsOpen.value
+  if (opsOpen.value) {
+    loadNetwork()
+  }
+}
+
+onMounted(() => {
+  loadStatus()
+  loadNetwork()
+})
+
+onBeforeUnmount(() => {
+  clearNetTimer()
+  if (msgTimer) clearTimeout(msgTimer)
+})
+</script>
+
+<template>
+  <div class="st-shell">
+    <!-- 顶部栏：极简无页签 -->
+    <header class="st-header">
+      <div class="st-head-left">
+        <h1 class="st-title">系统设置</h1>
+        <span v-if="overallAlertBadge" class="st-pill" :class="overallAlertBadge.cls">
+          <i class="dot"></i>{{ overallAlertBadge.text }}
+        </span>
+        <span v-if="core7Info?.active" class="st-pill ok mono">
+          <i class="dot"></i>core7 · Linux {{ shortKernel }}
+        </span>
+        <span v-if="nodeSummary && nodeSummary.total > 0" class="st-pill mono">
+          {{ nodeSummary.total }} 节点
+          <template v-if="nodeSummary.protocols?.length">· {{ nodeSummary.protocols.map((p) => p.toUpperCase()).join('/') }}</template>
+          <template v-if="(dualCoreInfo?.mux_warm_carriers || nodeSummary.mux_nodes) > 0">· Mux {{ dualCoreInfo?.mux_warm_carriers || nodeSummary.mux_nodes }}</template>
+        </span>
+      </div>
+
+      <div class="st-head-right">
+        <span class="st-pill st-autopilot-pill" :class="autopilotBadge.cls" :title="autopilotBadge.title">
+          <i class="dot"></i>{{ autopilotBadge.text }}
+        </span>
+        <button type="button" class="st-btn" :disabled="loading" @click="loadStatus">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+            <path d="M20 5v6h-6" />
+          </svg>
+          <span>{{ loading ? '检测中…' : '刷新状态' }}</span>
+        </button>
+      </div>
+    </header>
+
+    <div v-if="msg" class="st-alert" :class="msgKind" role="status">{{ msg }}</div>
+
+    <!-- 1. 核心组件与引擎实效（1 行 4 卡，零重复；底层组件仅异常时自动弹出修复条） -->
+    <section class="st-card">
+      <div class="st-card-head">
+        <div>
+          <h2 class="st-card-title">组件运行状态</h2>
+          <p class="st-card-sub">
+            {{
+              core7Info?.active
+                ? 'core7 Linux 7.x 数据面、OxiDNS 缓存命中、CN-IP 防污染与自学习实时实效'
+                : '双核数据面、OxiDNS 缓存命中与 CN-IP 防污染实时实效'
+            }}
+          </p>
+        </div>
+      </div>
+
+      <div v-if="effectivenessCards.length" class="st-eff-grid">
+        <div
+          v-for="card in effectivenessCards"
+          :key="card.id"
+          class="st-eff-tile"
+          :class="card.status"
+        >
+          <div class="st-eff-top">
+            <span class="st-light" :class="card.status"></span>
+            <span class="st-eff-title">{{ card.title }}</span>
+            <span class="st-eff-val mono" :class="card.badgeCls">{{ card.badge }}</span>
+          </div>
+          <div class="st-eff-bar" :class="card.barTone">
+            <span class="st-eff-fill" :style="{ width: card.barPct + '%' }"></span>
+          </div>
+          <div class="st-eff-line mono" :title="card.line1">{{ card.line1 }}</div>
+          <div class="st-eff-line muted mono" :title="card.line2">{{ card.line2 }}</div>
+        </div>
+      </div>
+      <div v-else class="st-empty">正在读取网关组件状态…</div>
+
+      <!-- 底层子系统仅在出现异常（warn / bad）时显示修复条，正常状态保持零干扰 -->
+      <div v-if="unhealthyComponents.length" class="st-issue-strip">
+        <div
+          v-for="item in unhealthyComponents"
+          :key="item.id"
+          class="st-issue-row"
+          :class="item.status"
+        >
+          <span class="st-light" :class="item.status"></span>
+          <span class="st-issue-name">{{ item.name }}</span>
+          <span class="st-issue-msg mono">{{ item.summary }}{{ item.detail ? ' · ' + item.detail : '' }}</span>
+          <button
+            v-if="item.repair_action"
+            type="button"
+            class="st-repair-btn"
+            :disabled="!!busyKey"
+            @click="onRepairComponent(item)"
+          >
+            {{ busyKey === 'repair_' + item.id ? '修复中…' : '一键修复' }}
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 偏好开关（收敛至 3 个用户偏好，其余双核与加速底座常驻全自动守护） -->
+    <section class="st-card">
+      <div class="st-card-head">
+        <div>
+          <h2 class="st-card-title">功能偏好</h2>
+          <p class="st-card-sub">仅保留日常偏好开关；双核解析、投影续期、防污染与内核加速已常驻自治托管</p>
+        </div>
+      </div>
+
+      <div class="st-toggle-grid">
+        <div
+          v-for="row in featureRows"
+          :key="row.key"
+          class="st-toggle-row"
+          :class="{ disabled: row.disabled, active: prefPanel === row.key }"
+        >
+          <div class="st-toggle-meta">
+            <div class="st-toggle-title-row">
+              <span class="st-toggle-title">{{ row.title }}</span>
+              <button
+                v-if="row.key === 'adblock'"
+                type="button"
+                class="st-inline-btn"
+                :class="{ active: prefPanel === 'adblock' }"
+                @click="togglePrefPanel('adblock')"
+              >
+                {{ prefPanel === 'adblock' ? '收起规则' : '规则与记录' }}
+              </button>
+              <button
+                v-else-if="row.key === 'ip_selector'"
+                type="button"
+                class="st-inline-btn"
+                :class="{ active: prefPanel === 'ip_selector' }"
+                @click="togglePrefPanel('ip_selector')"
+              >
+                {{ prefPanel === 'ip_selector' ? '收起优选' : '优选详情' }}
+              </button>
+            </div>
+            <span class="st-toggle-desc">{{ row.desc }}</span>
+            <span v-if="featureMetaText(row.key)" class="st-toggle-live mono">{{ featureMetaText(row.key) }}</span>
+          </div>
+
+          <button
+            type="button"
+            class="gw-switch"
+            :class="{ on: row.checked }"
+            role="switch"
+            :aria-label="row.title"
+            :aria-checked="row.checked"
+            :disabled="row.disabled || !!busyKey"
+            @click="onToggleFeature(row, !row.checked)"
+          />
+        </div>
+      </div>
+
+      <!-- 内联展开：OxiDNS 原生去广告订阅 + 自定义规则 + 近期拦截记录 -->
+      <div v-if="prefPanel === 'adblock'" class="st-pref-drawer">
+        <div class="st-pref-head">
+          <div class="st-pref-chips">
+            <span class="st-net-chip mono">OxiDNS 原生 download + adguard_rule + cron 24h</span>
+            <span class="st-net-chip mono">geosite:category-ads-all (内置常驻)</span>
+            <span class="st-net-chip mono">订阅生效 {{ fmtCompact(dualCoreInfo?.adblock_sub_rules || 0) }} 条</span>
+            <span class="st-net-chip mono">已拦截 {{ fmtCompact(dnsMetrics?.adblock_hits || 0) }} 次</span>
+          </div>
+          <div class="st-ops-acts">
+            <button
+              type="button"
+              class="st-btn-sm primary"
+              :disabled="!!busyKey || prefLoading"
+              @click="refreshAdblockSubsNow"
+            >
+              {{ busyKey === 'adblock_subs_refresh' ? 'OxiDNS 拉取中…' : '立即拉取热更' }}
+            </button>
+            <button type="button" class="st-btn-sm" :disabled="prefLoading" @click="loadPrefPanel('adblock')">
+              {{ prefLoading ? '加载中…' : '刷新' }}
+            </button>
+            <button type="button" class="st-btn-sm" @click="prefPanel = ''">收起</button>
+          </div>
+        </div>
+
+        <!-- OxiDNS 原生远程 AdGuard 规则订阅表 -->
+        <div class="st-pref-box" style="margin-bottom: 10px;">
+          <div class="st-field-lbl" style="margin-bottom: 6px;">
+            OxiDNS 远程 AdGuard 规则订阅（每 24h 自动拉取并 <code>reload_provider</code> 零中断热更新）
+          </div>
+          <div v-if="adblockSubs.length" class="st-sub-list">
+            <div v-for="sub in adblockSubs" :key="sub.id" class="st-sub-row" :class="{ off: !sub.enabled }">
+              <button
+                type="button"
+                class="gw-switch st-switch-sm"
+                :class="{ on: sub.enabled }"
+                role="switch"
+                :aria-label="sub.name"
+                :aria-checked="sub.enabled"
+                :disabled="!!busyKey"
+                @click="toggleSubEnabled(sub)"
+              />
+              <div class="st-sub-info">
+                <div class="st-sub-name">{{ sub.name }}</div>
+                <div class="st-sub-url mono" :title="sub.url">{{ sub.url }}</div>
+              </div>
+              <span class="st-net-chip mono">
+                {{ sub.rule_count > 0 ? fmtCompact(sub.rule_count) + ' 条' : (sub.enabled ? '待拉取' : '未启用') }}
+              </span>
+              <span v-if="sub.size_bytes > 0" class="muted mono st-sub-meta">{{ fmtBytesCompact(sub.size_bytes) }}</span>
+              <span class="muted mono st-sub-meta">{{ fmtIsoDateShort(sub.updated_at) }}</span>
+              <button
+                type="button"
+                class="st-btn-sm danger"
+                :disabled="!!busyKey"
+                title="移除该订阅源"
+                @click="removeAdblockSub(sub)"
+              >
+                移除
+              </button>
+            </div>
+          </div>
+          <div class="st-sub-add">
+            <input v-model="newSubName" type="text" placeholder="规则名称（如 秋风广告规则）" :disabled="!!busyKey" />
+            <input
+              v-model="newSubUrl"
+              type="url"
+              class="mono"
+              placeholder="AdGuard 规则订阅 URL（https://...）"
+              :disabled="!!busyKey"
+              @keyup.enter="addAdblockSub"
+            />
+            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="addAdblockSub">
+              {{ busyKey === 'adblock_subs' ? '同步中…' : '+ 添加订阅' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="st-pref-cols">
+          <div class="st-pref-box">
+            <div class="st-rules-grid">
+              <label class="st-field">
+                <span class="st-field-lbl">自定义拦截 <code>adguard_custom.txt</code>（如 <code>||ads.example.com^</code>）</span>
+                <textarea v-model="adguardText" class="mono" rows="5" spellcheck="false" />
+              </label>
+              <label class="st-field">
+                <span class="st-field-lbl">白名单优先放行 <code>custom_allow.txt</code>（如 <code>domain:example.com</code>）</span>
+                <textarea v-model="allowText" class="mono" rows="5" spellcheck="false" />
+              </label>
+            </div>
+            <div class="st-diag-foot">
+              <button
+                type="button"
+                class="st-btn-sm primary"
+                :disabled="!!busyKey"
+                @click="saveCustomRules().then(() => loadStatus())"
+              >
+                {{ busyKey === 'save_dns_rules' ? '热重载中…' : '保存并热重载' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="st-pref-box">
+            <div class="st-field-lbl" style="margin-bottom: 6px;">近期拦截广告（24h 实时审计）</div>
+            <div v-if="adblockTopBlocked.length" class="st-pref-chips" style="margin-bottom: 8px;">
+              <span v-for="t in adblockTopBlocked.slice(0, 6)" :key="t.name" class="st-net-chip mono">
+                {{ t.name }} · {{ t.count }}
+              </span>
+            </div>
+            <div v-if="adblockBlockedRecords.length" class="st-pref-list">
+              <div v-for="rec in adblockBlockedRecords.slice(0, 12)" :key="rec.id" class="st-pref-item mono">
+                <span class="st-pref-dom" :title="rec.domain">{{ rec.domain }}</span>
+                <span class="muted">{{ rec.client_ip || 'local' }}</span>
+                <span class="muted">{{ fmtShortTime(rec.ts_ms) }}</span>
+                <button
+                  type="button"
+                  class="st-inline-btn"
+                  :disabled="!!busyKey"
+                  title="将该域名加入白名单放行"
+                  @click="quickAllowDomain(rec.domain)"
+                >
+                  放行
+                </button>
+              </div>
+            </div>
+            <div v-else class="st-pref-empty">{{ prefLoading ? '正在读取拦截记录…' : '近 24 小时暂无广告拦截记录' }}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 内联展开：国内 CDN 边缘优选记录 -->
+      <div v-else-if="prefPanel === 'ip_selector'" class="st-pref-drawer">
+        <div class="st-pref-head">
+          <div class="st-pref-chips">
+            <span class="st-net-chip mono">探测方式 TCP:443</span>
+            <span class="st-net-chip mono">策略 best_within_budget</span>
+            <span class="st-net-chip mono">已优选 {{ fmtCompact(dnsMetrics?.ip_selector_selected || 0) }} 次</span>
+            <span class="st-net-chip mono">均耗 {{ Number(dnsMetrics?.ip_selector_avg_probe_ms || 0).toFixed(1) }}ms</span>
+            <span class="st-net-chip mono">缓存 {{ dnsMetrics?.ip_selector_cache_entries || 0 }} 项</span>
+          </div>
+          <div class="st-ops-acts">
+            <button type="button" class="st-btn-sm" :disabled="prefLoading" @click="loadPrefPanel('ip_selector')">
+              {{ prefLoading ? '加载中…' : '刷新' }}
+            </button>
+            <button type="button" class="st-btn-sm" @click="prefPanel = ''">收起</button>
+          </div>
+        </div>
+
+        <div v-if="ipSelectorTopDomains.length" class="st-pref-chips" style="margin-bottom: 8px;">
+          <span v-for="t in ipSelectorTopDomains.slice(0, 8)" :key="t.name" class="st-net-chip mono">
+            {{ t.name }} · {{ t.count }}次
+          </span>
+        </div>
+
+        <div v-if="ipSelectorRecords.length" class="st-pref-list">
+          <div v-for="rec in ipSelectorRecords.slice(0, 15)" :key="rec.id" class="st-pref-item mono">
+            <span class="st-pref-dom" :title="rec.domain">{{ rec.domain }}</span>
+            <span class="st-pref-ips" :title="(rec.answers || []).join(', ')">
+              {{ (rec.answers && rec.answers.length) ? rec.answers.slice(0, 2).join(', ') : '—' }}
+            </span>
+            <span class="st-pref-ms">{{ rec.elapsed_ms }}ms</span>
+            <span class="muted">{{ rec.client_ip || 'local' }}</span>
+            <span class="muted">{{ fmtShortTime(rec.ts_ms) }}</span>
+          </div>
+        </div>
+        <div v-else class="st-pref-empty">{{ prefLoading ? '正在读取 CDN 优选记录…' : '近 24 小时暂无国内 CDN 优选触发记录' }}</div>
+      </div>
+
+      <div class="st-foundation-strip">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l7 4v5c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V7l7-4z" />
+          <path d="m9.5 12 1.8 1.8 3.5-3.6" />
+        </svg>
+        <span>{{ AUTONOMOUS_FOUNDATION_SUMMARY }}</span>
+      </div>
+    </section>
+
+    <!-- 3. NetBird 自建异地组网（含 wt0 Exit Node 联动与防回环） -->
+    <section class="st-card ops-card">
+      <button type="button" class="st-ops-trigger" :aria-expanded="netbirdOpen" @click="netbirdOpen = !netbirdOpen">
+        <span>NetBird 自建组网</span>
+        <span class="st-ops-hint">
+          <template v-if="netbirdSummary?.connected">
+            已接入 · {{ netbirdSummary.wt0_ip || 'wt0' }} · {{ netbirdSummary.peers_connected ?? 0 }}/{{ netbirdSummary.peers_total ?? 0 }} 节点在线
+          </template>
+          <template v-else-if="netbirdSummary?.installed">
+            已安装 v{{ netbirdSummary.version || '—' }} · 待接入自建管理端
+          </template>
+          <template v-else>
+            自建管理端接入 · 远程设备借道出海 (wt0) · 禁用 DNS 抢占 :53
+          </template>
+        </span>
+        <span class="st-ops-arrow" :class="{ open: netbirdOpen }">▾</span>
+      </button>
+
+      <div v-if="netbirdOpen" class="st-ops-body">
+        <NetbirdDrawer @changed="onNetbirdChanged" />
+      </div>
+    </section>
+
+    <!-- 4. 折叠高级与系统维护（默认完全收起，不干扰日常） -->
+    <section class="st-card ops-card">
+      <button type="button" class="st-ops-trigger" :aria-expanded="opsOpen" @click="toggleOpsPanel">
+        <span>高级与系统维护</span>
+        <span class="st-ops-hint">立即更新规则库 · 重载配置 · 清理 DNS 缓存 · 管理 IP · 备份 · 自定义黑白名单 · 审计与日志</span>
+        <span class="st-ops-arrow" :class="{ open: opsOpen }">▾</span>
+      </button>
+
+      <div v-if="opsOpen" class="st-ops-body">
+        <!-- 快捷维护动作 -->
+        <div class="st-ops-row">
+          <div class="st-ops-lbl">快捷维护</div>
+          <div class="st-ops-acts">
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doUpdateAllRules">
+              {{ busyKey === 'update_rules' ? '更新中…' : '立即更新规则库' }}
+            </button>
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('reload')">热重载配置</button>
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('restart_honk')">重启代理核心</button>
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('flush_dns')">清理 DNS 缓存</button>
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('backup')">导出配置备份</button>
+          </div>
+        </div>
+
+        <!-- 控制台名称 -->
+        <div class="st-ops-row">
+          <div class="st-ops-lbl">控制台名称</div>
+          <div class="st-ops-inline">
+            <input v-model="titleDraft" maxlength="32" placeholder="honk 控制台" />
+            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="saveTitle">保存</button>
+          </div>
+        </div>
+
+        <!-- 本机管理 IP（60s 自动回滚安全保护） -->
+        <div class="st-ops-row">
+          <div class="st-ops-lbl">
+            网关管理 IP
+            <span v-if="netStatus?.interface" class="mono muted">({{ netStatus.interface }})</span>
+            <span v-if="netStatus?.method" class="st-net-chip mono">{{ netStatus.method }}</span>
+          </div>
+          <div class="st-net-grid">
+            <input
+              v-model="netAddr"
+              class="mono"
+              placeholder="本机 IP/掩码，如 192.168.1.2/24"
+              :disabled="!!busyKey || !netSupported || !!netPending"
+              @input="netTouched = true"
+            />
+            <input
+              v-model="netGw"
+              class="mono"
+              placeholder="上级网关，如 192.168.0.1"
+              :disabled="!!busyKey || !netSupported || !!netPending"
+              @input="netTouched = true"
+            />
+            <button type="button" class="st-btn-sm primary" :disabled="!canApplyNetwork" @click="applyNetwork">
+              {{ busyKey === 'net_apply' ? '应用中…' : '安全修改 IP' }}
+            </button>
+          </div>
+          <div v-if="!netSupported && netStatus?.reason" class="st-warn-text">
+            {{ netStatus.reason }}
+          </div>
+          <div v-else-if="(netAddr || netGw) && !netValidation.valid" class="st-warn-text">
+            {{ netValidation.addressError || netValidation.gatewayError }}
+          </div>
+          <div v-if="netPending" class="st-alert warn" style="margin-top: 8px;">
+            <div>
+              变更：<span class="mono">{{ netPending.previous?.address }}</span>（网关 <span class="mono">{{ netPending.previous?.gateway }}</span>）→
+              <span class="mono">{{ netPending.applied?.address }}</span>（网关 <span class="mono">{{ netPending.applied?.gateway }}</span>），
+              剩余确认时间 <b>{{ netRemainSec }}s</b>（超时自动回滚）
+            </div>
+            <div class="st-ops-acts" style="margin-top: 6px;">
+              <button
+                v-if="!netIpChangedInPending"
+                type="button"
+                class="st-btn-sm primary"
+                :disabled="!!busyKey"
+                @click="confirmNetwork"
+              >
+                {{ busyKey === 'net_confirm' ? '确认中…' : '立即确认生效' }}
+              </button>
+              <template v-else>
+                <a v-if="netConfirmUrl" :href="netConfirmUrl" class="st-btn-sm primary">前往新地址确认</a>
+                <button
+                  type="button"
+                  class="st-btn-sm"
+                  :disabled="!!busyKey"
+                  @click="confirmNetwork"
+                >
+                  {{ busyKey === 'net_confirm' ? '确认中…' : '当前页确认' }}
+                </button>
+              </template>
+              <button type="button" class="st-btn-sm danger" :disabled="!!busyKey" @click="rollbackNetwork">
+                {{ busyKey === 'net_rollback' ? '回滚中…' : '立即回滚' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 按需诊断查看按钮 -->
+        <div class="st-ops-row">
+          <div class="st-ops-lbl">规则与只读诊断</div>
+          <div class="st-ops-acts">
+            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'rules' }" @click="toggleDiagView('rules')">
+              自定义拦截 / 白名单
+            </button>
+            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'audit' }" @click="toggleDiagView('audit')">
+              DNS 审计与拦截记录
+            </button>
+            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'logs' }" @click="toggleDiagView('logs')">
+              运行日志
+            </button>
+            <button type="button" class="st-btn-sm" @click="router.push('/rules?explain=1')">
+              路由推演
+            </button>
+          </div>
+        </div>
+
+        <!-- 自定义拦截 / 白名单 -->
+        <div v-if="diagView === 'rules'" class="st-diag-panel">
+          <div class="st-rules-grid">
+            <label class="st-field">
+              <span class="st-field-lbl">自定义拦截 (AdGuard 语法，如 <code>||ads.example.com^</code>)</span>
+              <textarea v-model="adguardText" class="mono" rows="5" spellcheck="false" />
+            </label>
+            <label class="st-field">
+              <span class="st-field-lbl">白名单优先放行 (每行一条，如 <code>domain:example.com</code>)</span>
+              <textarea v-model="allowText" class="mono" rows="5" spellcheck="false" />
+            </label>
+          </div>
+          <div class="st-diag-foot">
+            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="saveCustomRules">
+              {{ busyKey === 'save_dns_rules' ? '重载中…' : '保存并热重载' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 按需加载 DNS 审计面板 -->
+        <div v-else-if="diagView === 'audit'" class="st-diag-panel">
+          <OxiDnsAuditPanel />
+        </div>
+
+        <!-- 只读运行日志 -->
+        <div v-else-if="diagView === 'logs'" class="st-diag-panel">
+          <div class="st-ops-acts" style="margin-bottom: 8px;">
+            <button
+              v-for="src in logSources"
+              :key="src"
+              type="button"
+              class="st-btn-sm mono"
+              :class="{ active: logSource === src }"
+              @click="logSource = src; loadLogs()"
+            >
+              {{ src }}
+            </button>
+            <button type="button" class="st-btn-sm" :disabled="busyKey === 'logs'" @click="loadLogs">刷新</button>
+          </div>
+          <pre class="st-log-pre mono">{{ logLines.length ? logLines.join('\n') : '暂无日志记录' }}</pre>
+        </div>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.st-shell {
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 20px 26px 48px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.st-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 36px;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.st-head-left,
+.st-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.st-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.st-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  border: 1px solid var(--line-soft);
+  background: var(--subtle-fill);
+  color: var(--ink-2);
+}
+.st-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.st-pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--line-soft)); background: color-mix(in srgb, var(--ok) 10%, transparent); }
+.st-pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, var(--line-soft)); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.st-pill.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, var(--line-soft)); background: color-mix(in srgb, var(--bad) 10%, transparent); }
+
+.st-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 33px;
+  padding: 5px 13px;
+  border-radius: 9px;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  box-shadow: var(--card-shadow);
+}
+.st-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--line));
+  background: var(--btn-hover);
+}
+.st-btn-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  text-decoration: none;
+}
+.st-btn-sm.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.st-btn-sm.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, #fff);
+  color: #fff;
+}
+.st-btn-sm.danger:hover:not(:disabled) {
+  border-color: var(--bad);
+  color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 12%, transparent);
+}
+.st-btn-sm.active {
+  background: var(--accent-wash);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.st-alert {
+  padding: 9px 14px;
+  border-radius: 9px;
+  font-size: var(--fs-sm);
+  border: 1px solid var(--line);
+  background: var(--subtle-fill);
+}
+.st-alert.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); background: color-mix(in srgb, var(--ok) 8%, transparent); }
+.st-alert.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, transparent); }
+.st-alert.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); background: color-mix(in srgb, var(--bad) 8%, transparent); }
+
+.st-card {
+  border-radius: 12px;
+  border: 1px solid var(--line-soft);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+}
+
+.st-card-head {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.st-card-title { margin: 0; font-size: var(--fs-md); font-weight: 650; color: var(--ink); }
+.st-card-sub { margin: 3px 0 0; font-size: var(--fs-xs); color: var(--ink-3); }
+
+/* 1. 组件运行状态灯（固定 4×2 均匀栅格，宽屏不留畸形空位） */
+.st-comp-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+@media (max-width: 1080px) {
+  .st-comp-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .st-comp-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.st-comp-tile {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.st-comp-tile.ok { border-color: color-mix(in srgb, var(--ok) 28%, var(--line-soft)); }
+.st-comp-tile.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line-soft)); background: color-mix(in srgb, var(--warn) 6%, var(--sunk)); }
+.st-comp-tile.bad { border-color: color-mix(in srgb, var(--bad) 50%, var(--line-soft)); background: color-mix(in srgb, var(--bad) 7%, var(--sunk)); }
+.st-comp-tile.off { opacity: 0.72; }
+
+.st-comp-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.st-light {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--ink-3);
+}
+.st-light.ok { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent); }
+.st-light.warn { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 20%, transparent); }
+.st-light.bad { background: var(--bad); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 22%, transparent); }
+
+.st-comp-name { font-size: var(--fs-sm); font-weight: 600; color: var(--ink); flex: 1; }
+.st-comp-val { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-2); }
+.st-comp-detail { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.st-repair-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  border: 1px solid color-mix(in srgb, var(--warn) 50%, var(--line));
+  color: var(--ink);
+  background: var(--card-bg);
+}
+
+/* 1. 核心实效 4 卡（1 行 4 列，零重复） */
+.st-eff-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+@media (max-width: 1080px) {
+  .st-eff-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .st-eff-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.st-eff-tile {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.st-eff-tile.ok { border-color: color-mix(in srgb, var(--ok) 26%, var(--line-soft)); }
+.st-eff-tile.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line-soft)); background: color-mix(in srgb, var(--warn) 6%, var(--sunk)); }
+.st-eff-tile.bad { border-color: color-mix(in srgb, var(--bad) 50%, var(--line-soft)); background: color-mix(in srgb, var(--bad) 7%, var(--sunk)); }
+
+.st-eff-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.st-eff-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-eff-val {
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.st-eff-val.ok { color: var(--ok); }
+.st-eff-val.accent { color: var(--accent); }
+
+.st-eff-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line-soft);
+  overflow: hidden;
+}
+.st-eff-bar.split {
+  background: color-mix(in srgb, var(--accent) 45%, var(--line-soft));
+}
+.st-eff-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ok);
+  transition: width 0.25s ease;
+}
+.st-eff-bar.accent .st-eff-fill {
+  background: var(--accent);
+}
+
+.st-eff-line {
+  font-size: 11px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-issue-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--warn) 6%, var(--card-bg));
+}
+.st-issue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+}
+.st-issue-name { font-weight: 600; color: var(--ink); white-space: nowrap; }
+.st-issue-msg {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 2. 纯功能偏好开关（3 列等宽，移动端自适应单列） */
+.st-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.st-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+  border-right: 1px solid var(--line-soft);
+}
+.st-toggle-row:nth-child(3n) { border-right: none; }
+.st-toggle-row.disabled { opacity: 0.5; }
+.st-toggle-row.active { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+
+.st-toggle-live {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-pref-drawer {
+  border-top: 1px solid var(--line-soft);
+  padding: 12px 16px;
+  background: color-mix(in srgb, var(--sunk) 65%, var(--card-bg));
+}
+.st-pref-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.st-pref-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.st-pref-cols {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 1080px) {
+  .st-pref-cols { grid-template-columns: 1fr; }
+}
+.st-pref-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--card-bg);
+  min-width: 0;
+}
+.st-pref-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow: auto;
+}
+.st-pref-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+  font-size: 11.5px;
+}
+.st-pref-dom {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.st-pref-ips {
+  color: var(--ok);
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.st-pref-ms {
+  color: var(--accent);
+  font-weight: 600;
+  min-width: 36px;
+  text-align: right;
+}
+.st-pref-empty {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+
+.st-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.st-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+}
+.st-sub-row.off { opacity: 0.68; }
+.st-switch-sm { transform: scale(0.84); flex: 0 0 auto; }
+.st-sub-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.st-sub-name { font-size: var(--fs-xs); font-weight: 600; color: var(--ink); }
+.st-sub-url {
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.st-sub-meta { font-size: 11px; white-space: nowrap; }
+.st-sub-add {
+  display: grid;
+  grid-template-columns: 180px 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+@media (max-width: 820px) {
+  .st-sub-add { grid-template-columns: 1fr; }
+}
+
+.st-foundation-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--sunk);
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+  line-height: 1.45;
+}
+.st-foundation-strip svg {
+  flex: 0 0 auto;
+  color: var(--ok);
+}
+
+.st-autopilot-pill {
+  min-height: 31px;
+  padding: 4px 11px;
+  font-weight: 500;
+}
+
+.st-toggle-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.st-toggle-title-row { display: flex; align-items: center; gap: 8px; }
+.st-toggle-title { font-size: var(--fs-sm); font-weight: 600; color: var(--ink); }
+.st-toggle-desc { font-size: var(--fs-xs); color: var(--ink-3); }
+
+.st-inline-btn {
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line-soft));
+  background: var(--accent-wash);
+  cursor: pointer;
+}
+.st-inline-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* 3. 折叠运维区 */
+.st-ops-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 16px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.st-ops-hint { flex: 1; font-size: var(--fs-xs); font-weight: 400; color: var(--ink-3); }
+.st-ops-arrow { transition: transform 0.16s; color: var(--ink-3); }
+.st-ops-arrow.open { transform: rotate(180deg); }
+
+.st-ops-body {
+  border-top: 1px solid var(--line-soft);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.st-ops-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.st-ops-lbl { display: flex; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--ink-2); }
+.st-net-chip {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+  background: var(--sunk);
+  border: 1px solid var(--line-soft);
+}
+.st-ops-acts,
+.st-ops-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.st-ops-inline input { max-width: 240px; }
+
+.st-net-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.st-warn-text { font-size: var(--fs-xs); color: var(--bad); }
+
+.st-diag-panel {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+}
+.st-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.st-field { display: flex; flex-direction: column; gap: 5px; }
+.st-field-lbl { font-size: var(--fs-xs); color: var(--ink-2); }
+.st-diag-foot { display: flex; justify-content: flex-end; margin-top: 10px; }
+
+.st-log-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 320px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--card-bg);
+  border: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.st-empty { padding: 18px; text-align: center; font-size: var(--fs-sm); color: var(--ink-3); }
+.muted { color: var(--ink-3); font-weight: 400; }
+
+@media (max-width: 960px) {
+  .st-toggle-grid { grid-template-columns: 1fr; }
+  .st-toggle-row { border-right: none; border-bottom: 1px solid var(--line-soft); }
+  .st-toggle-row:last-child { border-bottom: none; }
+}
+
+@media (max-width: 820px) {
+  .st-shell { padding: 14px 12px calc(80px + env(safe-area-inset-bottom)); }
+  .st-rules-grid,
+  .st-net-grid { grid-template-columns: 1fr; }
+}
+</style>
