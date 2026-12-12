@@ -253,7 +253,7 @@ pub(super) async fn updater_check(State(panel): State<Panel>, headers: HeaderMap
 // ---------------------------------------------------------------------------
 
 async fn collect_components(panel: &Panel, token: &str) -> Value {
-    let (runtime_res, nodes_res, proj_res, diag_res, dns_audit_res) = tokio::join!(
+    let (runtime_res, nodes_res, proj_res, diag_res, dns_audit_res, dns_config) = tokio::join!(
         panel.request(Method::GET, "/api/v1/runtime", Some(token), None),
         panel.request(Method::GET, "/api/v1/nodes", Some(token), None),
         Panel::response_json(panel.client.get(PROJECTION_STATS)),
@@ -264,6 +264,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
             "/api/plugins/recorder/records?limit=100",
             None
         ),
+        host::dns_json(&panel.client, Method::GET, "/api/config", None),
     );
 
     let rt = runtime_res.unwrap_or_else(|_| json!({}));
@@ -333,8 +334,11 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         "enhanced_6_13_plus"
     };
 
-    let adblock_on = *panel.sys.adblock_enabled.lock().unwrap();
-    let ip_sel_on = *panel.sys.ip_selector_enabled.lock().unwrap();
+    let dns_running = dns_config.is_ok();
+    let actual = dns_config.ok().and_then(|v| engine::form(v["content"].as_str()?)).unwrap_or(Value::Null);
+    let adblock_on = actual["adblock_enabled"] == true;
+    let ip_sel_on = actual["ip_selector_enabled"] == true;
+    let extras = tune::collect_stack_extras(false);
     let core_status = if running { "ok" } else { "warn" };
     let core_summary = if rss_mb > 0.1 {
         format!("flit-core 运行中 · {rss_mb:.1} MB")
@@ -400,15 +404,15 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         "checked_at": iso_now(),
         "components": components,
         "toggles": {
-            "oxidns_enabled": true,
+            "oxidns_enabled": dns_running,
             "adblock_enabled": adblock_on,
-            "cn_ip_guard": true,
+            "cn_ip_guard": actual["cn_ip_guard"] == true,
             "ip_selector_enabled": ip_sel_on,
-            "learn_domain_enabled": true,
-            "block_aaaa_https": true,
-            "cn_ip_auto_update": true,
-            "quic_reject_enabled": true,
-            "kernel_net_enabled": true,
+            "learn_domain_enabled": actual["learn_domain_enabled"] == true,
+            "block_aaaa_https": actual["block_aaaa_https"] == true,
+            "cn_ip_auto_update": actual["cn_ip_auto_update"] == true,
+            "quic_reject_enabled": extras.quic_reject_rule,
+            "kernel_net_enabled": extras.cake_active,
         },
         "nodes": {
             "total": nodes_arr.len(),
@@ -525,6 +529,38 @@ pub(super) async fn toggle_component(
         Err(r) => return r,
     };
     let msg = match req.feature.trim() {
+        "oxidns" => {
+            let response = if req.enabled {
+                dns::enable(State(panel.clone()), headers, None).await
+            } else {
+                dns::disable(State(panel.clone()), headers).await
+            };
+            if !response.status().is_success() { return response; }
+            "已更新 DNS 服务状态"
+        }
+        feature @ ("cn_ip_guard" | "learn_domain" | "block_aaaa_https" | "cn_ip_auto_update" | "query_recorder") => {
+            let key = match feature {
+                "learn_domain" => "learn_domain_enabled",
+                "query_recorder" => "query_recorder_enabled",
+                other => other,
+            };
+            if let Err(st) = engine::update(&panel, &json!({(key): req.enabled})).await {
+                return err_resp(st, "toggle_failed", "DNS 组件切换失败");
+            }
+            "已更新 DNS 组件"
+        }
+        "quic_reject" => {
+            if let Err(e) = admin::request(&panel, &token, json!({"action":"extras","quic_reject":req.enabled})).await {
+                return err_resp(StatusCode::CONFLICT,"toggle_failed",&e);
+            }
+            "已更新转发流量 QUIC 规则"
+        }
+        "kernel_net" => {
+            if let Err(e) = admin::request(&panel, &token, json!({"action":"kernel_net","enabled":req.enabled})).await {
+                return err_resp(StatusCode::CONFLICT,"toggle_failed",&e);
+            }
+            "已更新内核调优与 CAKE"
+        }
         "proxy_engine" | "proxy" => {
             let endpoint = if req.enabled {
                 "/api/v1/operations/resume"

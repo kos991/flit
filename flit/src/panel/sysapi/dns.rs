@@ -225,13 +225,21 @@ pub(in crate::panel) async fn enable(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    if let Some(Json(body)) = req
-        && let (Some(content), Some(ver)) = (body.content.as_deref(), body.base_version.as_deref())
-    {
-        if let Err(st) = host::save_dns_config(&panel.client, ver, content).await {
-            return err_resp(st, "invalid_dns_engine_config", "OxiDNS 配置校验失败");
+    let edit = match req.map(|Json(r)| (r.content, r.base_version)) {
+        Some((Some(content), Some(version))) => {
+            Some(json!({"content":content,"base_version":version}))
         }
-    }
+        None | Some((None, None)) => None,
+        _ => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_dns_engine_config",
+                "缺少配置或版本号",
+            );
+        }
+    };
+    let guard = panel.sys.dns_rules_lock.lock().await;
+    let was_active = active_dns_service_state().1;
     let out = tokio::process::Command::new("systemctl")
         .args(["start", "flit-oxidns.service"])
         .output()
@@ -256,18 +264,33 @@ pub(in crate::panel) async fn enable(
         );
     }
     // systemd Type=simple returns before the HTTP control socket is ready.
-    for _ in 0..25 {
-        if host::dns_json(&panel.client, Method::GET, "/api/reload/status", None)
-            .await
-            .is_ok()
-        {
-            break;
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if host::dns_json(&panel.client, Method::GET, "/api/config", None)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    })
+    .await;
+    let result = match (ready, edit) {
+        (Err(_), _) => Err(StatusCode::GATEWAY_TIMEOUT),
+        (Ok(()), Some(body)) => super::engine::update_locked(&panel, &body).await,
+        (Ok(()), None) => Ok(()),
+    };
+    if let Err(st) = result {
+        if !was_active {
+            let _ = tokio::process::Command::new("systemctl")
+                .args(["stop", "flit-oxidns.service"])
+                .output()
+                .await;
+        }
+        return err_resp(st, "reload_failed", "DNS 服务未就绪或配置应用失败");
     }
-    if let Err(st) = host::dns_action(&panel.client, true).await {
-        return err_resp(st, "reload_failed", "DNS 服务未就绪");
-    }
+    drop(guard);
     status(State(panel), headers).await
 }
 
@@ -275,6 +298,7 @@ pub(in crate::panel) async fn disable(State(panel): State<Panel>, headers: Heade
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
+    let _guard = panel.sys.dns_rules_lock.lock().await;
     let out = tokio::process::Command::new("systemctl")
         .args(["stop", "flit-oxidns.service"])
         .output()
@@ -298,6 +322,7 @@ pub(in crate::panel) async fn disable(State(panel): State<Panel>, headers: Heade
             },
         );
     }
+    drop(_guard);
     status(State(panel), headers).await
 }
 
@@ -309,11 +334,19 @@ pub(in crate::panel) async fn update_config(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
+    let guard = panel.sys.dns_rules_lock.lock().await;
     let saved = if body.get("warmup_packs").is_some() || body.get("custom_warmup_domains").is_some()
     {
-        let Ok(prefs) = serde_json::from_value::<WarmupReq>(
-            json!({"packs":body["warmup_packs"],"custom_domains":body["custom_warmup_domains"]}),
-        ) else {
+        let mut values = json!(warmup_defaults());
+        for (input, key) in [
+            ("warmup_packs", "packs"),
+            ("custom_warmup_domains", "custom_domains"),
+        ] {
+            if let Some(value) = body.get(input) {
+                values[key] = value.clone();
+            }
+        }
+        let Ok(prefs) = serde_json::from_value::<WarmupReq>(values) else {
             return err_resp(StatusCode::BAD_REQUEST, "warmup_invalid", "无效预热配置");
         };
         if prefs.custom_domains.len() > 200
@@ -328,7 +361,6 @@ pub(in crate::panel) async fn update_config(
     } else {
         None
     };
-    let guard = panel.sys.dns_rules_lock.lock().await;
     let path = Path::new(WARMUP_PATH);
     let prior = match saved
         .map(|prefs| stage_dns_rule(path, json!(prefs).to_string().as_bytes()))
@@ -343,7 +375,12 @@ pub(in crate::panel) async fn update_config(
             );
         }
     };
-    if let Err(st) = super::engine::update_locked(&panel, &body).await {
+    let only_prefs = prior.is_some()
+        && body.as_object().is_some_and(|m| {
+            m.keys()
+                .all(|key| matches!(key.as_str(), "warmup_packs" | "custom_warmup_domains"))
+        });
+    if !only_prefs && let Err(st) = super::engine::update_locked(&panel, &body).await {
         if let Some(previous) = prior
             && !super::rollback_dns_rules(vec![(path, previous)])
         {

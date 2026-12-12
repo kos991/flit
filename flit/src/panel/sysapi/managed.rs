@@ -263,7 +263,7 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             );
         }
     }
-    if !guard || body["learn_domain_enabled"] == false {
+    if body["cn_ip_guard"] == false || body["learn_domain_enabled"] == false {
         if let Some(seq) = steps(plugins, "seq_main") {
             if let Some(i) = seq.iter().position(|r| {
                 r["matches"] == "qname $learned_cn"

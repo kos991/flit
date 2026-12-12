@@ -97,6 +97,8 @@ try:
         except OSError:
             time.sleep(.1)
     post('enable',expected=401,auth=False)
+    post('enable',{'content':config},400)
+    post('enable',{'content':config,'base_version':'stale'},409)
     post('enable')
     assert post('warmup',{'custom_domains':['example.test']})['succeeded']==1
     prefs=Path('/var/lib/flit-panel/dns-warmup.json')
@@ -113,6 +115,9 @@ try:
         except OSError:
             time.sleep(.1)
     assert 'persist.test' in json.dumps(post('enable'))
+    old_version=version
+    post('config',{'warmup_packs':[]})
+    assert version==old_version and json.loads(prefs.read_bytes())['custom_domains']==['persist.test']
     post('config',{'warmup_packs':[],'custom_warmup_domains':['bad..test']},400)
     assert 'size: 2048' in config
     post('config',dict(saved,cache_size_main=999,custom_warmup_domains=['failed.test']),422)
