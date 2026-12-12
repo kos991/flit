@@ -1,0 +1,14 @@
+[Unit]
+Description=Flit read-only gateway health recorder (incident snapshots)
+After=network-online.target core7.service honk-oxidns.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/flit-netwatch
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
