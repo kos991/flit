@@ -10,7 +10,7 @@ on:
         description: SHA256 for the complete offline asset bundle
       version:
         required: true
-        default: 0.1.0~alpha.2-9
+        default: 0.1.0~alpha.2-10
         description: Debian version
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
       - name: Debian build dependencies
         run: |
           apt-get update
-          apt-get install -y clang llvm libclang-dev libbpf-dev liburing-dev libelf-dev cmake pkg-config curl libssl-dev
+          apt-get install -y clang llvm libclang-dev libbpf-dev liburing-dev libelf-dev zlib1g-dev libzstd-dev cmake pkg-config curl libssl-dev
       - name: Verify inputs and build
         shell: bash
         env:

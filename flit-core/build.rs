@@ -135,8 +135,4 @@ fn main() {
     println!("cargo:rustc-link-lib=z");
     println!("cargo:rustc-link-lib=uring");
     println!("cargo:rustc-link-lib=pthread");
-    // GNU ld can drop the early -lz before BoringSSL references inflateEnd.
-    if target.starts_with("aarch64_") {
-        println!("cargo:rustc-link-arg=-lz");
-    }
 }
