@@ -1,0 +1,25 @@
+[package]
+name = "flit"
+version = "0.1.0-alpha.2"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ar = "0.9"
+axum = { version = "0.8", features = ["multipart"] }
+flit-auth = { path = "../crates/flit-auth" }
+flit-config = { path = "../crates/flit-config" }
+flate2 = "1"
+futures-core = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+uuid = { version = "1", features = ["serde", "v4"] }

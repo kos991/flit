@@ -1,0 +1,176 @@
+use std::env;
+use std::io::{self, Write};
+use std::process::{Command, ExitCode};
+
+mod config_cli;
+mod installer;
+mod network;
+mod package;
+mod panel;
+#[cfg(target_os = "linux")]
+mod qos;
+mod setup;
+mod upgrade;
+
+const CORE_UNIT: &str = "flit-core.service";
+const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart|reload> | panel [listen-address] | qos <config.yaml> | admin init <username> | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
+
+fn run(program: &str, args: &[&str]) -> Result<ExitCode, String> {
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("{program}: {e}"))?;
+    Ok(ExitCode::from(
+        status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(1),
+    ))
+}
+
+fn service_args(action: &str) -> Result<Vec<&str>, String> {
+    match action {
+        "status" => Ok(vec!["--no-pager", "status", CORE_UNIT]),
+        "start" | "stop" | "restart" => Ok(vec![action, CORE_UNIT]),
+        "reload" => Ok(vec!["restart", CORE_UNIT]),
+        _ => Err(format!("unknown service action {action:?}\n{HELP}")),
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<ExitCode, String> {
+    match args {
+        [] => {
+            println!("{HELP}");
+            Ok(ExitCode::SUCCESS)
+        }
+        [arg] if matches!(arg.as_str(), "help" | "--help" | "-h") => {
+            println!("{HELP}");
+            Ok(ExitCode::SUCCESS)
+        }
+        [arg] if matches!(arg.as_str(), "version" | "--version" | "-v") => {
+            println!("flit {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
+        [arg] if arg == "doctor" => run("flit-core", &["probe"]),
+        [cmd, action] if cmd == "service" => {
+            if action == "reload" {
+                let check = run("flit-core", &["check-config", "/etc/flit/config.dae"])?;
+                if check != ExitCode::SUCCESS {
+                    return Ok(check);
+                }
+            }
+            run("systemctl", &service_args(action)?)
+        }
+        [cmd] if cmd == "panel" => start_panel(None),
+        [cmd, listen] if cmd == "panel" => start_panel(Some(listen)),
+        #[cfg(target_os = "linux")]
+        [cmd, config] if cmd == "qos" => {
+            qos::run(config.as_ref()).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, action, username] if cmd == "admin" && action == "init" => {
+            init_admin(username).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, action, source] if cmd == "admin" && action == "import" => {
+            let destination = admin_database().map_err(|err| format!("{err:#}"))?;
+            flit_auth::import_admin(source.as_ref(), &destination)
+                .map_err(|err| format!("{err:#}"))?;
+            println!("Imported the administrator credential");
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, version, arch, assets, output] if cmd == "package" => {
+            package::build(version, arch, assets.as_ref(), output.as_ref())
+                .map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, executable, package, output] if cmd == "wrap" => {
+            installer::wrap(executable.as_ref(), package.as_ref(), output.as_ref())
+                .map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, args @ ..] if cmd == "install" && args.len() == 4 => {
+            installer::install(args).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, interface, address, config, username] if cmd == "setup" => {
+            setup::run(interface, address, config.as_ref(), username)
+                .map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, action, archive] if cmd == "config" => {
+            config_cli::run(action, archive.as_ref()).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, args @ ..] if cmd == "network" => {
+            network::run(args).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, args @ ..] if cmd == "upgrade" => {
+            upgrade::run(args).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(HELP.to_owned()),
+    }
+}
+
+fn start_panel(listen: Option<&str>) -> Result<ExitCode, String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|err| err.to_string())?;
+    runtime
+        .block_on(panel::serve(listen))
+        .map_err(|err| format!("{err:#}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn init_admin(username: &str) -> anyhow::Result<()> {
+    let password = rpassword::prompt_password("Password: ")?;
+    let confirmation = rpassword::prompt_password("Confirm password: ")?;
+    anyhow::ensure!(password == confirmation, "passwords do not match");
+    flit_auth::initialize(&admin_database()?, username, &password)
+}
+
+fn admin_database() -> anyhow::Result<std::path::PathBuf> {
+    let directory = std::path::Path::new("/var/lib/flit/state");
+    let path = directory.join("flit.db");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(directory)?;
+
+    Ok(path)
+}
+
+fn main() -> ExitCode {
+    match dispatch(&env::args().skip(1).collect::<Vec<_>>()) {
+        Ok(code) => code,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_actions_are_bound_to_the_core_unit() {
+        for action in ["start", "stop", "restart", "reload", "status"] {
+            assert_eq!(service_args(action).unwrap().last(), Some(&CORE_UNIT));
+        }
+        assert!(service_args("enable").is_err());
+    }
+}

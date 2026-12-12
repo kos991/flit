@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore an unconfirmed Flit network change at startup
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target networking.service flit-core.service
+ConditionPathExists=/var/lib/flit/state/network-change.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flit network recover
+
+[Install]
+WantedBy=network-pre.target

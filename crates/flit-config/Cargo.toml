@@ -1,0 +1,16 @@
+[package]
+name = "flit-config"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+honk-config = { path = "../../honk-core/crates/honk-config" }
+serde = { version = "1", features = ["derive", "rc"] }
+sha2 = "0.10"
+tempfile = "3"
+uuid = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

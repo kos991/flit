@@ -45,8 +45,8 @@ honk-core/.qa*
 honk-core/target-armbench/
 
 # core7 Linux 7.x-native gateway core build artifacts
-core7/target/
-core7/**/*.o
+flit-core/target/
+flit-core/**/*.o
 
 # Root-level legacy/local scratch items (isolated from gateway/honk-dualcore commits)
 /.alma-snapshots/
@@ -69,3 +69,6 @@ core7/**/*.o
 /internal/
 /mistgate/
 /world_tile.png
+/flit/target/
+/crates/*/target/
+/artifacts/

@@ -1,0 +1,44 @@
+<div data-v-622bbace="" data-v-dfe8876b="" class="globe-stage">
+<img data-v-622bbace="" class="globe-canvas" src="@MAP_URL@" alt="" draggable="false" data-map-image="">@PINS@<header data-v-622bbace="" class="stage-header"><div data-v-622bbace="" class="stage-brand">
+<span data-v-622bbace="" class="live-dot@RUNNING@" aria-hidden="true"></span><span data-v-622bbace="" class="stage-title">@TITLE@</span><span data-v-622bbace="" class="stage-host mono" title="网关管理地址">@HOST@</span><!----><!----><!---->
+</div>
+<div data-v-622bbace="" class="stage-sub">离线矢量出站航线图 · 使用右侧缩放按钮与底部航线切换出口</div></header><!----><div data-v-622bbace="" class="map-zoom-stack" role="group" aria-label="地图缩放控制">
+<a data-v-622bbace="" class="zoom-btn" title="缩小" aria-label="缩小地图" href="@ZOOM_OUT@" data-map-action="out"><svg data-v-622bbace="" viewbox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path data-v-622bbace="" d="M5 12h14"></path></svg></a><a data-v-622bbace="" class="zoom-btn" title="放大" aria-label="放大地图" href="@ZOOM_IN@" data-map-action="in"><svg data-v-622bbace="" viewbox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path data-v-622bbace="" d="M12 5v14M5 12h14"></path></svg></a><a data-v-622bbace="" class="zoom-btn" title="复位视角" aria-label="复位视角" href="/ssr/overview" data-map-action="reset"><svg data-v-622bbace="" viewbox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path data-v-622bbace="" d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path data-v-622bbace="" d="M3 3v5h5"></path></svg></a>
+</div>
+<!----><nav data-v-622bbace="" class="right-dock" aria-label="地图工具栏"><button data-v-622bbace="" type="button" class="rd-btn" title="查看并管理活跃连接与最近流记录" popovertarget="overview-connections"><!----><svg data-v-622bbace="" viewbox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path data-v-622bbace="" d="M4 12h4l2.5-6 3 12 2.5-6H20"></path></svg><span data-v-622bbace="">连接</span></button><button data-v-622bbace="" type="button" class="rd-btn" title="图层与显示设置" popovertarget="overview-settings"><svg viewbox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" data-v-622bbace=""><path d="M4 7h6M14 7h6M4 12h10M18 12h2M4 17h4M12 17h8" data-v-622bbace=""></path><circle cx="12" cy="7" r="2" data-v-622bbace=""></circle><circle cx="16" cy="12" r="2" data-v-622bbace=""></circle><circle cx="10" cy="17" r="2" data-v-622bbace=""></circle></svg><span data-v-622bbace="">显示设置</span></button><a data-v-622bbace="" class="rd-btn" title="进入节点管理与测速页" href="/ssr/nodes"><svg viewbox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" data-v-622bbace=""><rect x="4" y="4" width="6" height="6" rx="1.2" data-v-622bbace=""></rect><rect x="14" y="4" width="6" height="6" rx="1.2" data-v-622bbace=""></rect><rect x="4" y="14" width="6" height="6" rx="1.2" data-v-622bbace=""></rect><rect x="14" y="14" width="6" height="6" rx="1.2" data-v-622bbace=""></rect></svg><span data-v-622bbace="">节点页</span></a></nav><!----><!----><footer data-v-622bbace="" class="ife-footer"><div data-v-622bbace="" class="ife-pill-wrap">
+<!----><button data-v-622bbace="" type="button" class="ife-route-pill" popovertarget="overview-nodes"><span data-v-622bbace="" class="ife-pill-caret">⌃</span><span data-v-622bbace="" class="mono">SHA</span><!----><!----><span data-v-622bbace="" class="ife-pill-dot">·</span><span data-v-622bbace="" class="mono">@EXIT_CODE@</span><span data-v-622bbace="" class="ife-pill-action">切换出口</span></button>
+</div>
+<div data-v-622bbace="" class="ife-endpoints">
+<button data-v-622bbace="" type="button" class="ife-ep left" title="查看网关公网 IP 与运行详情" popovertarget="overview-settings"><span data-v-622bbace="" class="ife-eyebrow">网关起点<!----></span><span data-v-622bbace="" class="ife-code">SHA</span><span data-v-622bbace="" class="ife-city">上海 · @HOST@</span></button><div data-v-622bbace="" class="ife-center-info">
+<div data-v-622bbace="" class="ife-center-label">当前主出口</div>
+<div data-v-622bbace="" class="ife-center-val">
+<!----><span data-v-622bbace="" class="mono">@ACTIVE_NODE@</span><span data-v-622bbace="" class="ife-proto-chip mono" title="@PROTOCOL@">@PROTOCOL@</span><!---->
+</div>
+</div>
+<button data-v-622bbace="" type="button" class="ife-ep right" title="前往节点管理" popovertarget="overview-nodes"><span data-v-622bbace="" class="ife-eyebrow">主出站枢纽</span><span data-v-622bbace="" class="ife-code">@EXIT_CODE@</span><span data-v-622bbace="" class="ife-city">@EXIT_CITY@</span></button>
+</div>
+<div data-v-622bbace="" class="ife-track">
+<span data-v-622bbace="" class="ife-track-dot solid" title="本机网关 SHA (@HOST@)"></span><span data-v-622bbace="" class="ife-track-line"></span><span data-v-622bbace="" class="ife-track-dot solid" title="主出口"></span>
+</div>
+<div data-v-622bbace="" class="ife-metrics">
+<div data-v-622bbace="" class="ife-metric">
+<div data-v-622bbace="" class="ife-m-label">实时速率</div>
+<div data-v-622bbace="" class="ife-m-val-row">
+<span data-v-622bbace="" class="ife-m-num" data-live="download">↓ @DOWN_RATE@</span><span data-v-622bbace="" class="ife-m-unit" data-live="download-unit">@DOWN_UNIT@</span><span data-v-622bbace="" class="ife-m-sub mono" data-live="download-sub">↑ @UP_RATE@</span><!---->
+</div>
+</div>
+<div data-v-622bbace="" class="ife-metric" title="主出口探测延迟与大圆距离">
+<div data-v-622bbace="" class="ife-m-label">出口延迟 · 大圆距离</div>
+<div data-v-622bbace="" class="ife-m-val-row">
+<span data-v-622bbace="" class="ife-m-num" data-live="latency">@DELAY@</span><span data-v-622bbace="" class="ife-m-unit">ms</span><!---->
+</div>
+</div>
+<button data-v-622bbace="" type="button" class="ife-metric clickable" title="展开活跃连接与流记录面板" popovertarget="overview-connections"><div data-v-622bbace="" class="ife-m-label">活跃连接 · 在线设备</div>
+<div data-v-622bbace="" class="ife-m-val-row">
+<span data-v-622bbace="" class="ife-m-num" data-live="connections">@CONNECTIONS@</span><span data-v-622bbace="" class="ife-m-unit">连接</span><span data-v-622bbace="" class="ife-m-sub mono" data-live="connections-sub">@DEVICES@ 台设备</span>
+</div></button><button data-v-622bbace="" type="button" class="ife-metric clickable" title="查看网关公网 IP 与运行详情" popovertarget="overview-settings"><div data-v-622bbace="" class="ife-m-label">数据面 · 累计下行</div>
+<div data-v-622bbace="" class="ife-m-val-row">
+<span data-v-622bbace="" class="ife-m-num accent" data-live="total">@TOTAL_DOWN@</span><span data-v-622bbace="" class="ife-m-unit" data-live="total-unit">@TOTAL_UNIT@</span><span data-v-622bbace="" class="ife-m-sub mono" data-live="total-sub">eBPF tcx · @UPTIME@</span>
+</div></button>
+</div></footer>
+</div>

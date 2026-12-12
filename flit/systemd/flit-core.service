@@ -1,0 +1,23 @@
+[Unit]
+Description=Flit transparent gateway
+Wants=network-online.target sys-kernel-tracing.mount
+After=network-online.target sys-kernel-tracing.mount
+ConditionPathExists=/etc/flit/gateway.env
+ConditionPathExists=/etc/flit/config.dae
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/flit/gateway.env
+Environment=DAE_LOCATION_ASSET=/var/lib/flit
+WorkingDirectory=/var/lib/flit
+RuntimeDirectory=flit-gateway
+ExecStartPre=/usr/bin/flit-core check-config /etc/flit/config.dae
+ExecStart=/usr/bin/flit-core gateway ${FLIT_LAN_INTERFACE} ${FLIT_GATEWAY_IPV4} /etc/flit/config.dae
+ExecStopPost=-/usr/bin/flit-core cleanup-gateway-route
+LimitMEMLOCK=infinity
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

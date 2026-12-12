@@ -1,0 +1,165 @@
+.theme-form, .side-tools > form, .nh-actions > form, .rl-mode-capsule > form,
+.st-toggle-control, .r-actions > form, .acts > form, .rd-acts > form,
+.rl-lan-acts > form, .st-ops-acts > form, .gd-actions > form, .rd-services > form {
+  display: contents;
+}
+
+a.nh-btn, a.rl-btn, a.st-btn, a.rd-btn, a.zoom-btn, a.ife-route-pill, a.ife-ep,
+a.icon-btn, a.rl-btn-sm, a.ife-metric {
+  color: inherit;
+  text-decoration: none;
+}
+
+.side [aria-label]:focus-visible, .theme-form button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.asus-form:has(#login-username:placeholder-shown) .asus-submit {
+  opacity: .56;
+}
+
+.bg-map-canvas, .globe-canvas { object-fit: fill; }
+.globe-stage > img.globe-canvas { display: block; width: 100%; height: 100%; }
+.overview-pins {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  color: #fff;
+  z-index: 2;
+}
+:root[data-theme="light"] .overview-pins { color: #0f172a; }
+.overview-pins text { fill: currentColor; font-family: var(--sans); }
+.overview-pins .gw-label {
+  paint-order: stroke;
+  stroke: #081320;
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+:root[data-theme="light"] .overview-pins .gw-label { stroke: #f4f8fd; }
+
+.flit-dialog[popover] {
+  width: min(38rem, calc(100vw - 2rem));
+  max-height: min(44rem, calc(100dvh - 2rem));
+  overflow: auto;
+  margin: auto;
+  padding: 1.2rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  background: var(--panel-solid);
+  box-shadow: var(--shadow-elevated);
+}
+.flit-dialog.wide[popover] {
+  width: min(64rem, calc(100vw - 2rem));
+}
+
+.flit-dialog::backdrop { background: var(--modal-mask); }
+.flit-dialog header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .8rem;
+}
+.flit-dialog header h2 { margin: 0; }
+
+.flit-detail {
+  width: min(100%, 76rem);
+  align-self: center;
+  padding: clamp(1.1rem, 3vw, 2.4rem);
+}
+.flit-detail > h1, .flit-dialog h2 { font-size: var(--fs-xl); }
+.flit-detail h2, .flit-dialog h2 { line-height: 1.35; }
+.flit-detail h2 { font-size: var(--fs-lg); margin: 1.25rem 0 .65rem; }
+.flit-detail .scroll, .flit-dialog .scroll {
+  max-width: 100%;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.flit-detail .scroll table, .flit-dialog .scroll table { width: 100%; }
+.flit-detail td, .flit-detail th, .flit-dialog td, .flit-dialog th { padding: .55rem .75rem; }
+.flit-detail pre, .flit-dialog pre { overflow: auto; }
+.flit-detail details, .flit-dialog details { margin-block: .7rem; }
+.flit-detail .metrics, .flit-dialog .metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: .7rem;
+}
+.flit-detail .metrics div, .flit-dialog .metrics div {
+  padding: .75rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.flit-detail .metrics dt, .flit-dialog .metrics dt {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+}
+.flit-detail .metrics dd, .flit-dialog .metrics dd {
+  margin: .25rem 0 0;
+  font-weight: 600;
+  font-size: 1.05rem;
+}
+.flit-dialog .query {
+  flex-direction: column;
+  align-items: stretch;
+}
+.flit-dialog .query input, .flit-dialog .query select {
+  width: 100%;
+  box-sizing: border-box;
+}
+.flit-dialog .query button { align-self: flex-start; }
+.scroll button, .st-btn-sm, .st-inline-btn { white-space: nowrap; }
+.st-inline-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.st-ops-acts { flex-shrink: 0; }
+.st-btn-sm.primary, .rl-btn-sm.primary, button.primary { font-weight: 500; }
+@media (min-width: 640px) {
+  .fig.quota-fig[data-v-3cb907d6] { width: 13.5rem; min-width: 13.5rem; }
+}
+
+.inline { display: inline-flex; margin: 0 .25rem .15rem 0; }
+.actions { margin-bottom: .9rem; }
+.query {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .65rem;
+  margin: .8rem 0;
+}
+.query label, .editor label { display: grid; gap: .25rem; }
+.editor textarea { width: 100%; }
+.editor { margin-top: .75rem; }
+.journal { max-width: 100%; }
+.sub, .hint { color: var(--ink-2); }
+.rule-tag { display: inline-flex; align-items: center; gap: .3rem; }
+.flit-alert { color: var(--bad); }
+.st-ops-trigger { list-style: none; cursor: pointer; }
+.st-ops-trigger::-webkit-details-marker { display: none; }
+.feiorg-ops { display: flex; gap: .65rem; flex-wrap: wrap; padding: 0; }
+.feiorg-ops > a, .feiorg-ops > form { margin: 0; }
+.rl-card-body { padding: 0 16px 14px; }
+.flit-dialog .scroll { margin-top: .75rem; }
+.st-eff-fill.pct-0 { width: 0%; }
+.st-eff-fill.pct-10 { width: 10%; }
+.st-eff-fill.pct-20 { width: 20%; }
+.st-eff-fill.pct-30 { width: 30%; }
+.st-eff-fill.pct-40 { width: 40%; }
+.st-eff-fill.pct-50 { width: 50%; }
+.st-eff-fill.pct-60 { width: 60%; }
+.st-eff-fill.pct-70 { width: 70%; }
+.st-eff-fill.pct-80 { width: 80%; }
+.st-eff-fill.pct-90 { width: 90%; }
+.st-eff-fill.pct-100 { width: 100%; }
+
+@media (max-width: 768px) {
+  .flit-detail { padding-bottom: calc(5rem + env(safe-area-inset-bottom)); }
+}
+

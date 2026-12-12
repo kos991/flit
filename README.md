@@ -2,12 +2,15 @@
 
 Flit 是一个基于 eBPF 的 Linux 透明网关，提供策略分流、DNS 管理和 Web 控制台。
 
+Flit 以 Honk 的规则、出站、分组及双栈接管行为为兼容基线。OxiDNS 负责应答，转发核心消费同一轮解析产生的域名和地址。内核优化按运行环境启用，并通过相同的流量用例核对行为。
+
 | 目录 | 用途 |
 | --- | --- |
-| `core7/` | 面向 Linux 7.x 的 eBPF 转发核心 |
-| `honk-core/` | 网关核心、协议实现和 core7 使用的 Rust 依赖 |
-| `honkd/` | Go 控制服务、OxiDNS 管理、内嵌面板和安装器 |
-| `honk-panel/` | Vue 3 管理面板 |
+| `flit/` | Rust CLI 和服务端渲染的网关管理面板 |
+| `flit-core/` | 接入 Honk 库的 eBPF 转发路径，提供 Debian 13 兼容构建和 Linux 7.x 实验功能 |
+| `honk-core/` | Flit 复用的 Rust 配置、协议、订阅与路由库，目录沿用上游名称 |
+| `honkd/` | 旧 Go 控制服务和安装器，供迁移核对与回退 |
+| `honk-panel/` | 旧 Vue 3 管理面板，供迁移核对与回退 |
 
 ## 本地验证
 
@@ -21,7 +24,63 @@ Flit 是一个基于 eBPF 的 Linux 透明网关，提供策略分流、DNS 管�
 ## 构建与发布
 
 推送到 `main` 会触发 GitHub Actions 构建。现有流水线为 Linux amd64 和 arm64
-编译 `honk-core` 并打包 `honkd`，发布标签沿用 `honk-gateway-v*`。
-`core7` 源码随仓库提供，目前需在 Linux 环境单独构建。
+旧发布任务编译 `honk-core` 并打包 `honkd`，标签沿用 `honk-gateway-v*`。
+新系统包使用 `flit-gateway`，服务使用 `flit-core`、`flit-panel` 和 `flit-oxidns`。旧任务用于过渡期的既有版本。
 
 控制面和安装器的使用说明见 [honkd README](honkd/README.md)。
+
+## Rust 面板
+
+用 `cargo build --locked --release --manifest-path flit/Cargo.toml` 构建 `flit`。在 Linux 上用 `flit admin init <username>` 交互式初始化新管理员，也可用 `flit admin import <旧数据库快照>` 迁入现有账号。转发核心的控制 API 启动后，可用 `flit panel 127.0.0.1:8080` 本机验证。[面板 unit](flit/systemd/flit-panel.service) 默认监听 HTTP 80。
+
+Rust 面板包括登录、节点和订阅、运行与活动连接、分流追踪、配置校验与备份恢复、DNS 管理、日志和网络设置。按 [切换计划](FLIT-CUTOVER-PLAN.md) 核对现网行为并完成验收。
+
+为 `flit-panel.service` 提供 `panel.crt` 和 `panel.key` 两项 systemd 凭据时，面板默认在 HTTPS 443 提供管理入口。此时 HTTP 80 只在回环地址提供本地就绪检查。证书应由客户端信任，并覆盖面板的访问地址。以下配置可写入服务的 drop-in。
+
+```ini
+[Service]
+LoadCredential=panel.crt:/etc/flit/tls/panel.crt
+LoadCredential=panel.key:/etc/flit/tls/panel.key
+```
+
+## Honk 与 OxiDNS 的接入
+
+使用 Honk 数据面时，让 OxiDNS 监听 53，并把 OxiDNS 的解析结果经 HTTP `POST /projection` 发到 `127.0.0.1:9526`。Honk 的 `global.external_dns_projection_listen` 启用该接口。Honk 可把端口 53 的透明 DNS 请求转给本机 OxiDNS 上游，能明确发到 OxiDNS 的查询也可通过有序的 `direct(must)` 规则交给它。OxiDNS 继续负责查询的上游选择、缓存和应答。
+
+```dae
+global {
+    external_dns_projection_listen: '127.0.0.1:9526'
+}
+dns {
+    upstream {
+        oxidns: 'udp://127.0.0.1:53'
+    }
+    routing {
+        request {
+            fallback: oxidns
+        }
+    }
+}
+```
+
+## Debian 安装包
+
+在 Debian 构建环境用 `cargo build --locked --release --manifest-path flit-core/Cargo.toml --no-default-features` 构建适用于 Debian 13 的配置。构建需要 Linux BTF、bpftool、Clang、libbpf 和 liburing。Linux 7 系的 BPF qdisc 通过 `bpf-qdisc` 特性构建。
+
+将 Linux 构建的 `flit`、`flit-core` 与相同架构的 `oxidns`，以及 `geoip.dat`、`geosite.dat` 放入候选包资源目录。执行 `flit package <版本> <amd64|arm64> <资源目录> <输出.deb>` 生成 Debian 包，再执行 `flit wrap <Linux-flit> <输出.deb> <安装程序>` 生成自带 Debian 包的安装程序。
+
+一键安装使用 `sudo ./flit-gateway-install install <LAN网卡> <网关IPv4> <配置目录> <管理员>`。部署配置目录提供 `config.dae`、它引用的 `config.d/` 文件以及 `oxidns.yaml`。安装程序会校验并安装包，验证配置和网卡，再初始化管理员和启动服务。
+
+也可用 `sudo apt install ./flit-gateway_版本_amd64.deb` 安装文件，然后用 `flit setup` 接通网关。使用一键安装程序部署的版本可通过 `flit upgrade apply <候选.deb> <SHA-256>` 更新，启动检查失败时自动重装保留的上一版本。
+
+## 丢包恢复与双向整形
+
+在 `config.dae` 所在目录放置内容为 `de-gwd` 的 `link-profile` 文件，可启用代理 TCP 的独立连接策略。`flit setup` 可以随配置目录导入该文件，核心启动时读取。该策略根据当前平台能力为代理出站 TCP 选择 BBR，设置 `TCP_USER_TIMEOUT` 为 30 秒、`TCP_NOTSENT_LOWAT` 为 128 KiB，并跳过 VMess/VLESS 的额外 TCP 复用和相应预热。UDP/XUDP 继续采用节点配置。健康探测在每轮结束后等 8 秒再开始下一轮。主节点连续两次应用层探测失败时，备节点还需通过应用层探测才能接管新连接，旧节点上已建立的 TCP 连接可继续传输。缺少该文件或内容为 `configured` 时采用节点原有配置。修改该文件需要重启核心。
+
+`flit qos <配置.yaml>` 在指定的 WAN 接口装配上行 CAKE，并经独立 IFB 给下行做 CAKE 整形。程序前台运行，收到 `SIGINT` 或 `SIGTERM` 时清理自己创建的对象。接口已有显式根队列或 ingress/clsact 时，程序会报错并保留该配置。设备名和两向带宽由配置指定，单位为 kbit/s。
+
+```yaml
+interface: ens33
+upload_kbit: 20000
+download_kbit: 100000
+```

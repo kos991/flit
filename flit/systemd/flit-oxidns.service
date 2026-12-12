@@ -1,0 +1,16 @@
+[Unit]
+Description=OxiDNS for the Flit gateway
+Wants=flit-core.service network-online.target
+After=flit-core.service network-online.target
+ConditionPathExists=/etc/flit/oxidns.yaml
+
+[Service]
+Type=simple
+ExecStartPre=/usr/lib/flit/oxidns check -c /etc/flit/oxidns.yaml -d /var/lib/flit/oxidns
+ExecStart=/usr/lib/flit/oxidns start -c /etc/flit/oxidns.yaml -d /var/lib/flit/oxidns
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
