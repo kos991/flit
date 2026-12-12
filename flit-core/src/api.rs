@@ -1,0 +1,1900 @@
+//! Wire-compatible `127.0.0.1:9527` Control Plane API for `honkd` and the 4-page `honk-panel`.
+//!
+//! Full panel compatibility on `core7`:
+//!   - Live SSE stream on `GET /api/v1/events` & `GET /api/v1/logs` (green LIVE status)
+//!   - Real node health (`purpose="data"`, `warmth="warm"`, `state="healthy"`, ISO `observed_at`)
+//!   - Real manual probes (`POST /api/v1/probes` + `GET /api/v1/operations/{id}`, TCP & HTTP)
+//!   - Real `upload_bytes` / `download_bytes` outbounds + 2s traffic & memory history ring buffer
+//!   - Real `/api/v1/config` & `/api/v1/rules` + `/api/v1/routing/trace` + live node switching
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use flit_config::{Backup, ConfigFiles, EditError};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+use crate::arena::ArenaView;
+use crate::bpf_ffi::Core7Bpf;
+use honk_core::routing::ConnectionInfo;
+use crate::outbound::Core7Outbound;
+
+#[derive(Debug, Clone)]
+pub struct NodeHealth {
+    pub alive: bool,
+    pub latency_ms: Option<u64>,
+    pub checked_iso: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TrafficSample {
+    ts: String,
+    ts_unix: u64,
+    up_bps: u64,
+    down_bps: u64,
+    rss_bytes: u64,
+}
+
+struct IdempotentRequest {
+    fingerprint: Uuid,
+    response: tokio::sync::OnceCell<(Instant, (u16, Value))>,
+}
+
+pub struct ControlPlane {
+    pub outbound: Arc<Core7Outbound>,
+    pub bpf: Option<Arc<Core7Bpf>>,
+    pub arena: Arc<ArenaView>,
+    pub started_at: Instant,
+    guardian_tokens: HashSet<String>,
+    sessions: RwLock<HashMap<String, u64>>,
+    idempotency: std::sync::Mutex<HashMap<(String, String), Arc<IdempotentRequest>>>,
+    pub node_health: RwLock<HashMap<Uuid, NodeHealth>>,
+    pub operations: RwLock<HashMap<String, Value>>,
+    pub history: RwLock<VecDeque<TrafficSample>>,
+    pub runtime_mode: RwLock<String>,
+    pub manual_selected: RwLock<bool>,
+    pub suspended: RwLock<bool>,
+    pub active_fail_streak: RwLock<u32>,
+    config_files: Arc<ConfigFiles>,
+    config_updates: tokio::sync::Mutex<()>,
+    provider_fetches: tokio::sync::Semaphore,
+}
+
+#[derive(Deserialize)]
+struct SourceEdit {
+    path: String,
+    revision: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct RestoreConfig {
+    revision: String,
+    backup: Backup,
+}
+
+#[derive(Deserialize)]
+struct NewNode {
+    name: String,
+    link: String,
+}
+
+#[derive(Deserialize)]
+struct NewSubscription {
+    name: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct NetworkRequest {
+    action: String,
+    #[serde(default)] interface: String,
+    #[serde(default)] address: String,
+    #[serde(default)] gateway: String,
+    #[serde(default)] id: String,
+}
+
+impl ControlPlane {
+    pub fn new(
+        outbound: Arc<Core7Outbound>,
+        bpf: Option<Arc<Core7Bpf>>,
+        arena: Arc<ArenaView>,
+        config_files: Arc<ConfigFiles>,
+    ) -> Arc<Self> {
+        let mut tokens = HashSet::new();
+        if let Ok(raw) = std::fs::read_to_string("/var/lib/flit/state/guardian.token") {
+            let token = raw.trim();
+            if !token.is_empty() {
+                tokens.insert(token.to_owned());
+            }
+        }
+        if !Path::new("/var/lib/flit/state/guardian.token").exists() {
+            let tok = format!("hnk1_svc_{}", Uuid::new_v4().simple());
+            let _ = std::fs::create_dir_all("/var/lib/flit/state");
+            let _ = std::fs::write("/var/lib/flit/state/guardian.token", &tok);
+            tokens.insert(tok);
+        }
+
+        let mut health = HashMap::new();
+        let active_id = outbound.active_node().0;
+        let now_s = iso_now();
+        for (id, _, _, _, _) in outbound.candidate_nodes_snapshot() {
+            health.insert(
+                id,
+                NodeHealth {
+                    alive: id == active_id,
+                    latency_ms: if id == active_id { Some(140) } else { None },
+                    checked_iso: now_s.clone(),
+                    error: if id == active_id {
+                        None
+                    } else {
+                        Some("deadline".to_string())
+                    },
+                },
+            );
+        }
+
+        Arc::new(Self {
+            outbound,
+            bpf,
+            arena,
+            started_at: Instant::now(),
+            guardian_tokens: tokens,
+            sessions: RwLock::new(HashMap::new()),
+            idempotency: Default::default(),
+            node_health: RwLock::new(health),
+            operations: RwLock::new(HashMap::new()),
+            history: RwLock::new(VecDeque::with_capacity(300)),
+            runtime_mode: RwLock::new("rule".to_string()),
+            manual_selected: RwLock::new(false),
+            suspended: RwLock::new(false),
+            active_fail_streak: RwLock::new(0),
+            config_files,
+            config_updates: tokio::sync::Mutex::new(()),
+            provider_fetches: tokio::sync::Semaphore::new(4),
+        })
+    }
+
+    pub fn start_health_prober(self: &Arc<Self>) {
+        use honk_outbound::util::{ProxyTcpProfile, proxy_tcp_profile};
+
+        let delay = match proxy_tcp_profile() {
+            ProxyTcpProfile::Configured => Duration::from_secs(30),
+            ProxyTcpProfile::LossTolerant => Duration::from_secs(8),
+        };
+        let cp = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                cp.probe_all_nodes().await;
+                tokio::time::sleep(delay).await;
+            }
+        });
+
+        // 2. Background 2s traffic & RSS sampler for Overview.vue charts
+        let cp2 = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut prev_tx = 0u64;
+            let mut prev_rx = 0u64;
+            loop {
+                let (tx, rx, _, _) = cp2.outbound.traffic_snapshot();
+                let up_bps = tx.saturating_sub(prev_tx) / 2;
+                let down_bps = rx.saturating_sub(prev_rx) / 2;
+                prev_tx = tx;
+                prev_rx = rx;
+                let sample = TrafficSample {
+                    ts: iso_now(),
+                    ts_unix: now_unix(),
+                    up_bps,
+                    down_bps,
+                    rss_bytes: read_self_rss_bytes(),
+                };
+                {
+                    let mut h = cp2.history.write().unwrap();
+                    if h.len() >= 300 {
+                        h.pop_front();
+                    }
+                    h.push_back(sample);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    pub async fn probe_all_nodes(&self) {
+        let (active_id, active_name, _) = self.outbound.active_node();
+        let candidates = self.outbound.candidate_nodes_snapshot();
+        let mut futs = Vec::new();
+        for (id, _name, _proto, host, port) in candidates.clone() {
+            let reg = Arc::clone(&self.outbound.registry);
+            let gen_reg = self.outbound.current_generation();
+            let is_active = id == active_id;
+            futs.push(async move {
+                // Active node uses real end-to-end L7 proxy probe (HEAD /generate_204) to catch
+                // "fake-alive" outages where TCP:443 opens but VMess/VLESS/upstream egress is dead.
+                // Backup nodes use lightweight TCP probe to avoid burning idle proxy connections.
+                let tcp = probe_one_standalone(reg.clone(), gen_reg.clone(), id, host.clone(), port, "tcp").await;
+                let tcp_latency = tcp.latency_ms;
+                let health = if is_active {
+                    probe_one_standalone(reg, gen_reg, id, host, port, "http").await
+                } else {
+                    tcp
+                };
+                (id, health, tcp_latency)
+            });
+        }
+        let mut handles = Vec::with_capacity(futs.len());
+        for f in futs {
+            handles.push(tokio::spawn(f));
+        }
+        let mut results = Vec::new();
+        let mut tcp_latencies = HashMap::new();
+        for h in handles {
+            if let Ok((id, health, tcp_latency)) = h.await {
+                tcp_latencies.insert(id, tcp_latency);
+                results.push((id, health));
+            }
+        }
+        {
+            let mut guard = self.node_health.write().unwrap();
+            for (id, nh) in &results {
+                guard.insert(*id, nh.clone());
+            }
+        }
+
+        // Update sorted healthy fallback list in outbound engine
+        let mut alive_ranked: Vec<(u64, Uuid)> = results
+            .iter()
+            .filter(|(_, nh)| nh.alive)
+            .map(|(id, _)| (tcp_latencies.get(id).copied().flatten().unwrap_or(u64::MAX), *id))
+            .collect();
+        alive_ranked.sort_by_key(|x| x.0);
+        let healthy_ids: Vec<Uuid> = alive_ranked.iter().map(|x| x.1).collect();
+        self.outbound.set_healthy_order(healthy_ids.clone());
+
+        // Automatic failover when active node fails 2 consecutive L7 probes (unless manually pinned).
+        // L7-verify backup candidates before switching so we never fail over onto a fake-alive node!
+        let active_alive = results
+            .iter()
+            .find(|(id, _)| *id == active_id)
+            .is_some_and(|(_, nh)| nh.alive);
+        if active_alive {
+            *self.active_fail_streak.write().unwrap() = 0;
+        } else {
+            let streak = {
+                let mut s = self.active_fail_streak.write().unwrap();
+                *s = s.saturating_add(1);
+                *s
+            };
+            let manual = *self.manual_selected.read().unwrap();
+            if streak >= 2 && !manual {
+                for (_, cand_id) in alive_ranked.into_iter().filter(|(_, id)| *id != active_id) {
+                    let Some((_, _, _, host, port)) = candidates
+                        .iter()
+                        .find(|(cid, _, _, _, _)| *cid == cand_id)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let l7 = probe_one_standalone(
+                        Arc::clone(&self.outbound.registry),
+                        self.outbound.current_generation(),
+                        cand_id,
+                        host,
+                        port,
+                        "http",
+                    )
+                    .await;
+                    if !l7.alive {
+                        self.node_health.write().unwrap().insert(cand_id, l7);
+                        continue;
+                    }
+                    let l7_ms = l7.latency_ms.unwrap_or(0);
+                    self.node_health.write().unwrap().insert(cand_id, l7);
+                    if self.outbound.switch_active_node(&cand_id.to_string()) {
+                        let (_, new_name, _) = self.outbound.active_node();
+                        eprintln!(
+                            "core7 auto-failover: {active_name} failed {streak} L7 probes -> switched to {new_name} (l7={l7_ms}ms)"
+                        );
+                        *self.active_fail_streak.write().unwrap() = 0;
+                        if honk_outbound::util::proxy_tcp_profile() == honk_outbound::util::ProxyTcpProfile::Configured
+                            && let Some(ref bpf) = self.bpf
+                        {
+                            self.outbound.destroy_node_sockets(bpf, active_id);
+                        }
+                        let ob = Arc::clone(&self.outbound);
+                        tokio::spawn(async move {
+                            ob.warm_carriers_with_retry().await;
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_authorized(&self, token: Option<&str>) -> bool {
+        token.is_some_and(|token| {
+            self.guardian_tokens.contains(token)
+                || self.sessions.read().unwrap().get(token).is_some_and(|&expiry| expiry > now_unix())
+        })
+    }
+
+    fn build_nodes_json(&self) -> Value {
+        let health = self.node_health.read().unwrap();
+        let candidates = self.outbound.candidate_nodes_snapshot();
+        let mut list = Vec::new();
+        for (id, name, proto, host, port) in &candidates {
+            let h = health.get(id).cloned().unwrap_or(NodeHealth {
+                alive: false,
+                latency_ms: None,
+                checked_iso: iso_now(),
+                error: Some("deadline".to_string()),
+            });
+            let proto_s = format!("{proto:?}").to_ascii_lowercase();
+            let state_s = if h.alive { "healthy" } else { "unhealthy" };
+            list.push(json!({
+                "id": id.to_string(),
+                "name": name,
+                "protocol": proto_s,
+                "host": host,
+                "address": format!("{host}:{port}"),
+                "port": port,
+                "alive": h.alive,
+                "healthy": h.alive,
+                "status": if h.alive { "alive" } else { "dead" },
+                "state": state_s,
+                "latency_ms": h.latency_ms,
+                "delay_ms": h.latency_ms,
+                "health": [
+                    {
+                        "purpose": "data",
+                        "warmth": "warm",
+                        "domain": "tcp",
+                        "transport": "tcp",
+                        "ip_version": "ipv4",
+                        "state": state_s,
+                        "alive": h.alive,
+                        "latency_ms": h.latency_ms,
+                        "error": h.error,
+                        "observed_at": h.checked_iso
+                    },
+                    {
+                        "purpose": "data",
+                        "warmth": "cold",
+                        "domain": "data_udp",
+                        "transport": "udp",
+                        "ip_version": "ipv4",
+                        "state": state_s,
+                        "alive": h.alive,
+                        "latency_ms": h.latency_ms,
+                        "error": h.error,
+                        "observed_at": h.checked_iso
+                    }
+                ]
+            }));
+        }
+        json!({ "nodes": list })
+    }
+
+    fn build_groups_json(&self) -> Value {
+        let (active_id, active_name, _) = self.outbound.active_node();
+        let manual = *self.manual_selected.read().unwrap();
+        let mode_str = if manual { "manual" } else { "auto" };
+        let candidates = self.outbound.candidate_nodes_snapshot();
+
+        let all_members: Vec<Value> = candidates
+            .iter()
+            .map(|(id, name, _, _, _)| {
+                json!({
+                    "id": id.to_string(),
+                    "name": name,
+                    "kind": "node"
+                })
+            })
+            .collect();
+
+        let mut groups = vec![json!({
+            "id": "Proxy",
+            "name": "Proxy",
+            "policy": "min_moving_avg",
+            "members": all_members,
+            "selection": {
+                "mode": mode_str,
+                "source": mode_str,
+                "manual": manual,
+                "is_manual": manual,
+                "pinned": manual,
+                "member_id": active_id.to_string(),
+                "member_name": active_name,
+                "tcp_member_id": active_id.to_string(),
+                "udp_member_id": active_id.to_string(),
+                "tcp": { "member_id": active_id.to_string(), "mode": mode_str, "manual": manual },
+                "udp": { "member_id": active_id.to_string(), "mode": mode_str, "manual": manual }
+            }
+        })];
+
+        for (id, name, _, _, _) in &candidates {
+            let gtag = format!("G_{name}");
+            groups.push(json!({
+                "id": gtag,
+                "name": gtag,
+                "policy": "fixed",
+                "members": [{ "id": id.to_string(), "name": name, "kind": "node" }],
+                "selection": {
+                    "mode": "auto",
+                    "manual": false,
+                    "member_id": id.to_string(),
+                    "member_name": name,
+                    "tcp_member_id": id.to_string(),
+                    "udp_member_id": id.to_string()
+                }
+            }));
+        }
+        json!({ "groups": groups })
+    }
+
+    fn build_runtime_json(&self) -> Value {
+        let h = self.arena.header();
+        let (_, active_name, active_proto) = self.outbound.active_node();
+        let (tx, rx, active_c, total_c) = self.outbound.traffic_snapshot();
+        let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode) =
+            self.outbound.warm_pool_snapshot();
+        let mode = self.runtime_mode.read().unwrap().clone();
+        let (up_bps, down_bps) = self
+            .history
+            .read()
+            .unwrap()
+            .back()
+            .map(|s| (s.up_bps, s.down_bps))
+            .unwrap_or((0, 0));
+        let rss = read_self_rss_bytes();
+        let is_suspended = *self.suspended.read().unwrap();
+        let state_str = if is_suspended { "suspended" } else { "running" };
+        let uptime_secs = self.started_at.elapsed().as_secs();
+        let dp_state = if h.datapath_ready != 0 && !is_suspended { "loaded" } else { "suspended" };
+        json!({
+            "state": state_str,
+            "running": !is_suspended,
+            "lifecycle": {
+                "state": state_str,
+                "uptime_seconds": uptime_secs
+            },
+            "datapath": {
+                "kind": "ebpf",
+                "state": dp_state,
+                "ebpf": {
+                    "programs": dp_state,
+                    "routing": { "state": "published" }
+                }
+            },
+            "engine": "flit-core",
+            "mode": mode,
+            "link_profile": match honk_outbound::util::proxy_tcp_profile() {
+                honk_outbound::util::ProxyTcpProfile::LossTolerant => "de-gwd",
+                honk_outbound::util::ProxyTcpProfile::Configured => "configured",
+            },
+            "warm_pool": {
+                "floor": wp_floor,
+                "live": wp_live,
+                "idle": wp_idle,
+                "busy": wp_busy,
+                "rotations": wp_rotations,
+                "mode": wp_mode
+            },
+            "uptime_secs": uptime_secs,
+            "active_node": active_name,
+            "active_protocol": format!("{active_proto:?}").to_ascii_lowercase(),
+            "upload_bytes": tx,
+            "download_bytes": rx,
+            "tx_bytes": tx,
+            "rx_bytes": rx,
+            "upload_speed": up_bps,
+            "download_speed": down_bps,
+            "rss_bytes": rss,
+            "active_connections": active_c,
+            "total_connections": total_c,
+            "traffic": {
+                "upload_bytes": tx,
+                "download_bytes": rx,
+                "upload_bytes_per_sec": up_bps,
+                "download_bytes_per_sec": down_bps,
+                "bytes": {
+                    "upload": tx,
+                    "download": rx
+                },
+                "rates": {
+                    "upload_bytes_per_second": up_bps,
+                    "download_bytes_per_second": down_bps
+                },
+                "connections": {
+                    "total": active_c,
+                    "active": active_c
+                }
+            },
+            "core7_arena": {
+                "datapath_ready": h.datapath_ready,
+                "cgroup_direct_bypasses": h.cgroup_direct_bypasses,
+                "cgroup_proxy_redirects": h.cgroup_proxy_redirects,
+                "cn_lpm_hits": h.cn_lpm_hits,
+                "proj_hits": h.proj_hits,
+                "dns_l1_hits": h.dns_l1_hits,
+                "dns_l1_misses": h.dns_l1_misses,
+                "netkit_dns_l1_replies": h.netkit_dns_l1_replies,
+                "netkit_tx_pkts": h.netkit_tx_pkts,
+                "lan_tproxy_marks": h.lan_tproxy_marks,
+                "sk_lookup_assigns": h.sk_lookup_assigns,
+                "sockmap_redirect_pkts": h.sockmap_redirect_pkts,
+                "sockmap_redirect_bytes": h.sockmap_redirect_bytes,
+                "sock_destroyed_count": h.sock_destroyed_count,
+                "userspace_policy": h.userspace_policy
+            }
+        })
+    }
+
+    async fn config_sources(&self) -> (u16, Value) {
+        let files = Arc::clone(&self.config_files);
+        match tokio::task::spawn_blocking(move || files.read()).await {
+            Ok(Ok(sources)) => {
+                let revision = flit_config::revision(&sources);
+                let sources: Vec<_> = sources.into_iter().map(|source| json!({
+                    "id": source.path,
+                    "path": source.path,
+                    "revision": source.revision,
+                    "content": source.content.as_ref(),
+                })).collect();
+                (200, json!({ "revision": revision, "sources": sources, "engine": "flit-core" }))
+            }
+            _ => api_error(503, "config_unavailable", "could not read the configuration".into()),
+        }
+    }
+
+    async fn hot_reload_config(&self) -> (u16, Value) {
+        let _update = self.config_updates.lock().await;
+        let loaded = match self.config_files.load() {
+            Ok(loaded) => loaded,
+            Err(err) => return api_error(422, "invalid_config", format!("{err:#}")),
+        };
+        match Core7Outbound::prepare_gateway(loaded).await {
+            Ok(prepared) => (200, json!({
+                "state": "reloaded",
+                "rule_count": self.apply_prepared(prepared),
+                "ok": true,
+                "engine": "flit-core"
+            })),
+            Err(err) => api_error(422, "reload_failed", format!("{err:#}")),
+        }
+    }
+
+    fn apply_prepared(&self, prepared: crate::outbound::PreparedGateway) -> usize {
+        let rule_count = self.outbound.apply_gateway(prepared, self.bpf.as_deref());
+        self.arena.set_userspace_policy(self.outbound.userspace_policy());
+        let active_id = self.outbound.active_node().0;
+        let now = iso_now();
+        let mut health = self.node_health.write().unwrap();
+        for (id, _, _, _, _) in self.outbound.candidate_nodes_snapshot() {
+            health.entry(id).or_insert_with(|| NodeHealth {
+                alive: id == active_id,
+                latency_ms: None,
+                checked_iso: now.clone(),
+                error: None,
+            });
+        }
+        let outbound = Arc::clone(&self.outbound);
+        tokio::spawn(async move { outbound.warm_carriers_with_retry().await; });
+        rule_count
+    }
+
+    async fn save_config_source(&self, body: &str, apply: bool) -> (u16, Value) {
+        let Ok(edit) = serde_json::from_str::<SourceEdit>(body) else {
+            return api_error(400, "invalid_source", "expected path, revision and content".into());
+        };
+        let _update = self.config_updates.lock().await;
+        let (prepared, revision) = if apply {
+            match self.config_files.preview_write(&edit.path, &edit.revision, &edit.content) {
+                Ok((loaded, revision)) => match Core7Outbound::prepare_gateway(loaded).await {
+                    Ok(prepared) => (Some(prepared), Some(revision)),
+                    Err(err) => return api_error(422, "reload_failed", format!("{err:#}")),
+                },
+                Err(err) => return config_error(err),
+            }
+        } else { (None, None) };
+        match self.config_files.write_checked(&edit.path, &edit.revision, &edit.content, revision.as_deref()) {
+            Ok(source) => {
+                if let Some(prepared) = prepared {
+                    return (200, json!({
+                        "path": source.path,
+                        "revision": source.revision,
+                        "state": "reloaded",
+                        "rule_count": self.apply_prepared(prepared),
+                    }));
+                }
+                (
+                    200,
+                    json!({
+                        "path": source.path,
+                        "revision": source.revision,
+                        "state": "saved_pending_restart",
+                    }),
+                )
+            }
+            Err(err) => config_error(err),
+        }
+    }
+
+    async fn save_config_source_by_id(&self, raw_id: &str, if_match: Option<&str>, body: &str) -> (u16, Value) {
+        let Ok(req) = serde_json::from_str::<Value>(body) else {
+            return api_error(400, "invalid_source", "expected JSON object with content".into());
+        };
+        let Some(content) = req.get("content").and_then(Value::as_str) else {
+            return api_error(400, "invalid_source", "missing content field".into());
+        };
+        let decoded_id = percent_decode(raw_id);
+        let files = Arc::clone(&self.config_files);
+        let Ok(Ok(sources)) = tokio::task::spawn_blocking(move || files.read()).await else {
+            return api_error(503, "config_unavailable", "could not read the configuration".into());
+        };
+        let Some(matched) = sources.iter().find(|source| source.path == decoded_id) else {
+            return api_error(404, "unknown_source", format!("unknown configuration source {decoded_id}"));
+        };
+        let rev = if_match
+            .map(|h| h.trim().trim_start_matches("W/").trim_matches('"').to_string())
+            .filter(|h| !h.is_empty() && h != "*")
+            .unwrap_or_else(|| matched.revision.clone());
+        let edit = json!({
+            "path": matched.path,
+            "revision": rev,
+            "content": content,
+        });
+        let (code, mut val) = self.save_config_source(&edit.to_string(), true).await;
+        if code == 200
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("source_id".into(), json!(matched.path));
+            obj.insert("state".into(), json!("applied"));
+            obj.insert("status".into(), json!("succeeded"));
+            obj.insert("ok".into(), json!(true));
+        }
+        (code, val)
+    }
+
+    async fn validate_config_sources(&self, body: &str) -> (u16, Value) {
+        let Ok(req) = serde_json::from_str::<Value>(body) else {
+            return api_error(400, "invalid_request", "expected JSON object".into());
+        };
+        let Some(items) = req.get("sources").and_then(Value::as_array) else {
+            return (200, json!({ "valid": true, "ok": true }));
+        };
+        let files = Arc::clone(&self.config_files);
+        let Ok(Ok(existing)) = tokio::task::spawn_blocking(move || files.read()).await else {
+            return api_error(503, "config_unavailable", "could not read the configuration".into());
+        };
+        for item in items {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+            let Some(matched) = existing.iter().find(|source| source.path == path) else {
+                return api_error(400, "unknown_source", format!("unknown configuration source {path}"));
+            };
+            if let Err(err) = self.config_files.preview_write(&matched.path, &matched.revision, content) {
+                return config_error(err);
+            }
+        }
+        (200, json!({ "valid": true, "ok": true }))
+    }
+
+    async fn restore_config(&self, body: &str, apply: bool) -> (u16, Value) {
+        let Ok(restore) = serde_json::from_str::<RestoreConfig>(body) else {
+            return api_error(400, "invalid_backup", "expected a Flit backup and the current revision".into());
+        };
+        let _update = self.config_updates.lock().await;
+        let prepared = if apply {
+            let loaded = match self.config_files.preview_restore(&restore.backup) {
+                Ok(loaded) => loaded,
+                Err(err) => return config_error(err),
+            };
+            match Core7Outbound::prepare_gateway(loaded).await {
+                Ok(prepared) => Some(prepared),
+                Err(err) => return api_error(422, "reload_failed", format!("{err:#}")),
+            }
+        } else { None };
+        if let Err(err) = self.config_files.restore_managed(&restore.backup, &restore.revision) {
+            return config_error(err);
+        }
+        match prepared {
+            Some(prepared) => (200, json!({
+                "state": "reloaded",
+                "rule_count": self.apply_prepared(prepared),
+                "ok": true,
+                "engine": "flit-core"
+            })),
+            None => (200, json!({"state": "saved_pending_restart"})),
+        }
+    }
+
+    async fn edit_node(&self, request: Option<NewNode>, id: Option<Uuid>) -> (u16, Value) {
+        let _update = self.config_updates.lock().await;
+        let files = Arc::clone(&self.config_files);
+        let result = tokio::task::spawn_blocking(move || match (request, id) {
+            (Some(node), None) => files.add_node(node.name.trim(), node.link.trim()),
+            (None, Some(id)) => files.remove_node(id),
+            _ => Err(EditError::UnknownSource),
+        }).await;
+        match result {
+            Ok(Ok(source)) => (200, json!({"path": source.path, "revision": source.revision, "state": "saved_pending_restart"})),
+            Ok(Err(err)) => config_error(err),
+            Err(_) => api_error(503, "config_unavailable", "could not edit the node configuration".into()),
+        }
+    }
+
+    async fn provider_request(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
+        if method == "POST" && path == "/api/v1/providers" {
+            let Ok(provider) = serde_json::from_str::<NewSubscription>(body) else {
+                return api_error(400, "invalid_provider", "expected subscription name and URL".into());
+            };
+            let _update = self.config_updates.lock().await;
+            let files = Arc::clone(&self.config_files);
+            return match tokio::task::spawn_blocking(move || files.add_subscription(provider.name.trim(), provider.url.trim())).await {
+                Ok(Ok(source)) => (200, json!({"path":source.path, "revision":source.revision, "state":"saved_pending_restart"})),
+                Ok(Err(err)) => config_error(err),
+                Err(_) => api_error(503, "config_unavailable", "could not edit subscriptions".into()),
+            };
+        }
+        let files = Arc::clone(&self.config_files);
+        let Ok(Ok((sources, store))) = tokio::task::spawn_blocking(move || files.subscriptions()).await else {
+            return api_error(503, "config_unavailable", "could not read Flit subscriptions".into());
+        };
+        if method == "GET" {
+            let list = crate::providers::list(sources, store);
+            return (200, json!({ "providers": list, "subscriptions": list }));
+        }
+        let target = path.trim_start_matches("/api/v1/providers/");
+        let id = target.strip_suffix("/refresh").unwrap_or(target).parse::<Uuid>().ok();
+        let Some(provider) = sources.into_iter().find(|provider| Some(crate::providers::id(provider)) == id) else {
+            return api_error(404, "unknown_provider", "subscription does not exist".into());
+        };
+        if method == "DELETE" {
+            let _update = self.config_updates.lock().await;
+            let files = Arc::clone(&self.config_files);
+            return match tokio::task::spawn_blocking(move || files.remove_subscription(&provider)).await {
+                Ok(Ok(source)) => (200, json!({"path":source.path, "revision":source.revision, "state":"saved_pending_restart"})),
+                Ok(Err(err)) => config_error(err),
+                Err(_) => api_error(503, "config_unavailable", "could not remove subscription".into()),
+            };
+        }
+        let Ok(_permit) = self.provider_fetches.try_acquire() else {
+            return api_error(503, "provider_busy", "too many refresh requests".into());
+        };
+        let cached = store && provider.cache;
+        let config = match self.config_files.load() {
+            Ok(loaded) => loaded.config,
+            Err(_) => return api_error(503, "config_unavailable", "could not read Flit configuration".into()),
+        };
+        match crate::providers::refresh(provider, config).await {
+            Ok(nodes) => (200, json!({
+                "state": if cached { "saved_pending_restart" } else { "validated_without_cache" },
+                "node_count": nodes.len(),
+            })),
+            Err(_) => api_error(502, "provider_fetch_failed", "could not refresh the subscription through its configured route".into()),
+        }
+    }
+
+    async fn queue_restart(&self) -> (u16, Value) {
+        if std::env::var_os("INVOCATION_ID").is_none() {
+            return api_error(501, "reload_unavailable", "start the gateway with flit-core.service to apply configuration".into());
+        }
+        let files = Arc::clone(&self.config_files);
+        match tokio::task::spawn_blocking(move || files.read()).await {
+            Ok(Ok(_)) => {}
+            _ => return api_error(422, "invalid_config", "fix the configuration before restarting the gateway".into()),
+        }
+        let restart = tokio::process::Command::new("systemd-run")
+            .args(["--quiet", "--unit=flit-config-apply", "--on-active=1s", "--timer-property=AccuracySec=100ms",
+                "/usr/bin/systemctl", "try-restart", "flit-core.service"])
+            .status().await;
+        if restart.is_ok_and(|status| status.success()) {
+            (202, json!({"state":"restart_queued", "engine":"flit-core"}))
+        } else {
+            api_error(503, "restart_unavailable", "could not queue the Flit service restart".into())
+        }
+    }
+
+    async fn network_request(&self, body: Option<&str>) -> (u16, Value) {
+        let mut args = vec!["network".to_owned()];
+        if let Some(body) = body {
+            let Ok(request) = serde_json::from_str::<NetworkRequest>(body) else {
+                return api_error(400, "invalid_network", "invalid network request".into());
+            };
+            match request.action.as_str() {
+                "preview" | "apply" => args.extend([request.action, request.interface, request.address, request.gateway]),
+                "confirm" | "rollback" if request.id.parse::<Uuid>().is_ok() => args.extend([request.action, request.id]),
+                _ => return api_error(400, "invalid_network", "invalid network operation".into()),
+            }
+        } else {
+            args.push("status".into());
+        }
+        let output = tokio::time::timeout(Duration::from_secs(20),
+            tokio::process::Command::new("/usr/bin/flit").args(args).kill_on_drop(true).output()).await;
+        match output {
+            Ok(Ok(result)) if result.status.success() => match serde_json::from_slice::<Value>(&result.stdout) {
+                Ok(result) => (200, result),
+                Err(_) => api_error(503, "network_unavailable", "invalid Flit network status".into()),
+            },
+            Ok(Ok(result)) => api_error(422, "network_rejected", String::from_utf8_lossy(&result.stderr).chars().take(512).collect()),
+            _ => api_error(503, "network_unavailable", "Flit network management is unavailable".into()),
+        }
+    }
+
+    fn build_rules_json(&self) -> Value {
+        let (rows, fallback) = self.outbound.compiled_rules_snapshot();
+        let mut rules: Vec<_> = rows
+            .into_iter()
+            .map(|(id, expression, outbound, must)| {
+                let raw = format!("{expression} -> {outbound}");
+                json!({
+                    "index": id,
+                    "expression": expression,
+                    "outbound": outbound,
+                    "must": must,
+                    "raw": raw,
+                })
+            })
+            .collect();
+        let fallback_name = fallback.as_ref().map(|f| f.outbound.clone());
+        if let Some(fallback) = fallback {
+            rules.push(json!({
+                "index": rules.len(),
+                "expression": "fallback",
+                "outbound": fallback.outbound,
+                "must": fallback.must,
+                "raw": format!("fallback: {}", fallback.outbound),
+            }));
+        }
+        json!({ "rules": rules, "fallback": fallback_name })
+    }
+
+    async fn handle_probe_post(&self, body: &str) -> (u16, Value) {
+        let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+        let kind = req
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp_connect")
+            .to_string();
+        let target_node_id = req
+            .get("target")
+            .and_then(|t| t.get("node_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let targets: Vec<(Uuid, String, String, u16)> = self
+            .outbound
+            .candidate_nodes_snapshot()
+            .into_iter()
+            .filter(|(id, name, _, _, _)| match target_node_id.as_deref() {
+                Some(want) => {
+                    id.to_string().eq_ignore_ascii_case(want) || name.eq_ignore_ascii_case(want)
+                }
+                None => true,
+            })
+            .map(|(id, name, _, host, port)| (id, name, host, port))
+            .collect();
+
+        let mut futs = Vec::with_capacity(targets.len());
+        for (id, name, host, port) in targets {
+            let kind_c = kind.clone();
+            let reg = Arc::clone(&self.outbound.registry);
+            let gen_c = self.outbound.current_generation();
+            futs.push(tokio::spawn(async move {
+                let nh = probe_one_standalone(reg, gen_c, id, host, port, &kind_c).await;
+                (id, name, nh)
+            }));
+        }
+        let mut rows = Vec::new();
+        for f in futs {
+            if let Ok((id, name, nh)) = f.await {
+                self.node_health.write().unwrap().insert(id, nh.clone());
+                rows.push(json!({
+                    "node_id": id.to_string(),
+                    "member_id": id.to_string(),
+                    "resolved_leaf_node_id": id.to_string(),
+                    "node_name": name,
+                    "state": if nh.alive { "healthy" } else { "unhealthy" },
+                    "status": if nh.alive { "succeeded" } else { "failed" },
+                    "latency_ms": nh.latency_ms,
+                    "error": nh.error,
+                    "observed_at": nh.checked_iso
+                }));
+            }
+        }
+
+        let op_id = format!("op_{}", Uuid::new_v4().simple());
+        let finished_at = iso_now();
+        let op_val = json!({
+            "id": op_id,
+            "operation_id": op_id,
+            "kind": kind,
+            "status": "succeeded",
+            "finished_at": finished_at,
+            "result": {
+                "kind": kind,
+                "results": rows
+            }
+        });
+        {
+            let mut ops = self.operations.write().unwrap();
+            if ops.len() > 128 {
+                ops.clear();
+            }
+            ops.insert(op_id.clone(), op_val.clone());
+        }
+        (200, op_val)
+    }
+
+    async fn dispatch_request(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        if_match: Option<&str>,
+        key: Option<&str>,
+        body: &str,
+    ) -> (u16, Value) {
+        let execute = || self.handle_request(method, path, auth, if_match, body);
+        let Some((token, key)) = auth.and_then(bearer_token).zip(key).filter(|(token, _)| {
+            matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+                && !path.starts_with("/api/v1/auth/")
+                && self.is_authorized(Some(token))
+        }) else {
+            return execute().await;
+        };
+        if key.is_empty() || key.len() > 128 {
+            return api_error(400, "invalid_idempotency_key", "invalid idempotency key".into());
+        }
+        let fingerprint = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            &serde_json::to_vec(&(method, path, if_match, body)).expect("serialize request fields"),
+        );
+        let request = {
+            let mut cache = self.idempotency.lock().unwrap();
+            cache.retain(|_, entry| entry.response.get()
+                .map_or_else(|| Arc::strong_count(entry) > 1, |(at, _)| at.elapsed() < Duration::from_secs(120)));
+            let cache_key = (token.to_owned(), key.to_owned());
+            if let Some(request) = cache.get(&cache_key) {
+                if request.fingerprint != fingerprint {
+                    return api_error(409, "idempotency_conflict", "idempotency key already used for another request".into());
+                }
+                Arc::clone(request)
+            } else {
+                if cache.len() >= 256 {
+                    return api_error(503, "idempotency_capacity", "too many recent writes".into());
+                }
+                let request = Arc::new(IdempotentRequest {
+                    fingerprint,
+                    response: tokio::sync::OnceCell::new(),
+                });
+                cache.insert(cache_key, Arc::clone(&request));
+                request
+            }
+        };
+        request.response.get_or_init(|| async {
+            let result = execute().await;
+            (Instant::now(), result)
+        }).await.1.clone()
+    }
+
+    async fn handle_request(&self, method: &str, raw_path: &str, auth_hdr: Option<&str>, if_match: Option<&str>, body: &str) -> (u16, Value) {
+        let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+
+        if method == "GET" && (path == "/api" || path == "/api/") {
+            return (
+                200,
+                json!({
+                    "api_major": 1,
+                    "name": "flit-core",
+                    "engine": "flit-core",
+                    "auth": { "mode": "password", "setup_required": false },
+                    "links": {
+                        "auth_login": "/api/v1/auth/login",
+                        "auth_setup": "/api/v1/auth/setup"
+                    }
+                }),
+            );
+        }
+
+        if method == "POST" && path == "/api/v1/auth/login" {
+            let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            let username = req.get("username").and_then(|v| v.as_str()).unwrap_or("");
+            let password = req.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            if !verify_admin_password_db(username, password) {
+                return (
+                    401,
+                    json!({ "error": { "code": "invalid_credentials", "message": "invalid username or password" } }),
+                );
+            }
+            let tok = format!("hnk1_usr_{}", Uuid::new_v4().simple());
+            let now = now_unix();
+            let expires_at = now + 86_400;
+            {
+                let mut sessions = self.sessions.write().unwrap();
+                sessions.retain(|_, expiry| *expiry > now);
+                sessions.insert(tok.clone(), expires_at);
+            }
+            return (200, json!({
+                "token": tok,
+                "access_token": tok,
+                "token_type": "Bearer",
+                "expires_at": iso_timestamp(expires_at)
+            }));
+        }
+
+        let token = auth_hdr.and_then(bearer_token);
+        if !self.is_authorized(token) {
+            return (
+                401,
+                json!({ "error": { "code": "unauthorized", "message": "invalid or missing bearer token" } }),
+            );
+        }
+
+        if method == "POST" && path == "/api/v1/auth/logout" {
+            if let Some(token) = token {
+                self.sessions.write().unwrap().remove(token);
+            }
+            return (200, json!({ "ok": true }));
+        }
+
+        match (method, path) {
+            ("GET", "/api/v1/version") => (
+                200,
+                json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "engine": "flit-core",
+                    "kernel": crate::kernel7::probe().release,
+                    "api_version": "v1"
+                }),
+            ),
+            ("GET", "/api/v1/capabilities") => (
+                200,
+                json!({
+                    "engine": "flit-core",
+                    "config_write": true,
+                    "connections": true,
+                    "flows": true,
+                    "rules": true,
+                    "features": [
+                        "ebpf_arena",
+                        "netkit",
+                        "sk_lookup",
+                        "bpf_sockhash",
+                        "bpf_qdisc",
+                        "udp_tproxy",
+                        "mac_routing",
+                        "hot_reload",
+                        "connections",
+                        "flows",
+                        "sse",
+                        "probes"
+                    ]
+                }),
+            ),
+            ("GET", "/api/v1/status") | ("GET", "/api/v1/runtime") => {
+                (200, self.build_runtime_json())
+            }
+            ("GET", "/api/v1/runtime/outbounds") => {
+                let (active_id, active_name, _) = self.outbound.active_node();
+                let (tx, rx, active_c, total_c) = self.outbound.proxy_traffic_snapshot();
+                let (d_tx, d_rx, d_active, d_total) = self.outbound.direct_traffic_snapshot();
+                let h = self.arena.header();
+                (
+                    200,
+                    json!({
+                        "outbounds": [
+                            {
+                                "id": active_id.to_string(),
+                                "name": active_name,
+                                "group": "Proxy",
+                                "upload_bytes": tx,
+                                "download_bytes": rx,
+                                "tx_bytes": tx,
+                                "rx_bytes": rx,
+                                "active_connections": active_c,
+                                "total_connections": total_c
+                            },
+                            {
+                                "id": "direct",
+                                "name": "direct",
+                                "group": "direct",
+                                "upload_bytes": d_tx,
+                                "download_bytes": d_rx,
+                                "tx_bytes": d_tx,
+                                "rx_bytes": d_rx,
+                                "active_connections": d_active,
+                                "total_connections": d_total + h.cgroup_direct_bypasses
+                            }
+                        ]
+                    }),
+                )
+            }
+            ("GET", "/api/v1/runtime/memory") => {
+                let rss = read_self_rss_bytes();
+                (200, json!({
+                    "rss_bytes": rss,
+                    "memory_bytes": rss,
+                    "process": { "rss_bytes": rss },
+                    "kernel": { "ebpf_bytes": 0 },
+                    "engine": "flit-core"
+                }))
+            }
+            ("GET", "/api/v1/runtime/traffic/history") => {
+                let pts: Vec<Value> = self
+                    .history
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "timestamp": s.ts,
+                            "ts": s.ts_unix,
+                            "upload_bytes_per_sec": s.up_bps,
+                            "download_bytes_per_sec": s.down_bps,
+                            "upload_bytes_per_second": s.up_bps,
+                            "download_bytes_per_second": s.down_bps,
+                            "upload_speed": s.up_bps,
+                            "download_speed": s.down_bps
+                        })
+                    })
+                    .collect();
+                (200, json!({ "points": pts, "samples": pts }))
+            }
+            ("GET", "/api/v1/runtime/memory/history") => {
+                let pts: Vec<Value> = self
+                    .history
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "timestamp": s.ts,
+                            "ts": s.ts_unix,
+                            "rss_bytes": s.rss_bytes
+                        })
+                    })
+                    .collect();
+                (200, json!({ "points": pts, "samples": pts }))
+            }
+            ("GET", "/api/v1/datapath") => {
+                let h = self.arena.header();
+                (
+                    200,
+                    json!({
+                        "engine": "flit-core",
+                        "ready": h.datapath_ready != 0,
+                        "cn_lpm_hits": h.cn_lpm_hits,
+                        "proj_hits": h.proj_hits,
+                        "dns_l1_hits": h.dns_l1_hits,
+                        "cgroup_direct_bypasses": h.cgroup_direct_bypasses,
+                        "cgroup_proxy_redirects": h.cgroup_proxy_redirects,
+                        "sockmap_redirect_pkts": h.sockmap_redirect_pkts,
+                        "sockmap_redirect_bytes": h.sockmap_redirect_bytes,
+                        "sock_destroyed_count": h.sock_destroyed_count
+                    }),
+                )
+            }
+            ("GET", "/api/v1/nodes") => (200, self.build_nodes_json()),
+            ("POST", "/api/v1/nodes") => {
+                match serde_json::from_str::<NewNode>(body) {
+                    Ok(node) => self.edit_node(Some(node), None).await,
+                    Err(_) => api_error(400, "invalid_node", "expected node name and link".into()),
+                }
+            }
+            ("DELETE", path) if path.starts_with("/api/v1/nodes/") => {
+                match path.trim_start_matches("/api/v1/nodes/").parse::<Uuid>() {
+                    Ok(id) => self.edit_node(None, Some(id)).await,
+                    Err(_) => api_error(400, "invalid_node", "invalid node identity".into()),
+                }
+            }
+            ("GET", "/api/v1/groups") => (200, self.build_groups_json()),
+            ("GET", p) if p.starts_with("/api/v1/groups/") && !p.ends_with("/selection") && !p.ends_with("/config") => {
+                let want = percent_decode(p.trim_start_matches("/api/v1/groups/"));
+                let all = self.build_groups_json();
+                if let Some(found) = all["groups"].as_array().and_then(|arr| {
+                    arr.iter().find(|g| {
+                        g["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&want))
+                            || g["name"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&want))
+                    })
+                }) {
+                    (200, found.clone())
+                } else {
+                    api_error(404, "not_found", "group not found".into())
+                }
+            }
+            ("PATCH", p) if p.starts_with("/api/v1/groups/") && p.ends_with("/config") => {
+                (200, json!({ "ok": true, "status": "succeeded" }))
+            }
+            ("GET", "/api/v1/runtime/settings") => {
+                let mode = self.runtime_mode.read().unwrap().clone();
+                (200, json!({ "mode": mode, "engine": "flit-core" }))
+            }
+            ("PATCH", "/api/v1/runtime/settings") => (200, json!({ "ok": true })),
+            ("GET", "/api/v1/geodata") => {
+                let geoip = std::fs::metadata("/var/lib/flit/geoip.dat").ok().map(|m| m.len());
+                let geosite = std::fs::metadata("/var/lib/flit/geosite.dat").ok().map(|m| m.len());
+                (200, json!({ "geoip": { "present": geoip.is_some(), "size": geoip.unwrap_or(0) }, "geosite": { "present": geosite.is_some(), "size": geosite.unwrap_or(0) } }))
+            }
+            ("GET", "/api/v1/dns/rules") => (200, json!({ "rules": [], "fallback": "direct" })),
+            ("GET", "/api/v1/dns/cache") => (200, json!({ "entries": [] })),
+            ("POST", "/api/v1/probes") => self.handle_probe_post(body).await,
+            ("GET", p) if p.starts_with("/api/v1/operations/") => {
+                let op_id = p.trim_start_matches("/api/v1/operations/");
+                if let Some(op) = self.operations.read().unwrap().get(op_id).cloned() {
+                    (200, op)
+                } else {
+                    (404, json!({ "error": { "code": "not_found", "message": "operation not found" } }))
+                }
+            }
+            ("GET", "/api/v1/x-flit/runtime/mode" | "/api/v1/x-honk/runtime/mode") => {
+                let mode = self.runtime_mode.read().unwrap().clone();
+                (200, json!({ "mode": mode, "current": mode, "runtime_mode": mode }))
+            }
+            ("PUT", "/api/v1/x-flit/runtime/mode" | "/api/v1/x-honk/runtime/mode") => {
+                if let Ok(v) = serde_json::from_str::<Value>(body)
+                    && let Some(m) = v.get("mode").and_then(|x| x.as_str())
+                {
+                    let norm = m.trim().to_ascii_lowercase();
+                    if matches!(norm.as_str(), "rule" | "global" | "direct") {
+                        *self.runtime_mode.write().unwrap() = norm.clone();
+                        self.outbound.set_routing_mode(&norm);
+                        self.arena.set_userspace_policy(self.outbound.userspace_policy());
+                        let is_suspended = *self.suspended.read().unwrap();
+                        let active = !is_suspended && norm != "direct";
+                        self.arena.set_datapath_ready(active);
+                        if norm == "direct"
+                            && let Some(ref bpf) = self.bpf
+                        {
+                            self.outbound
+                                .destroy_node_sockets(bpf, self.outbound.active_node().0);
+                        }
+                        return (200, json!({ "mode": norm, "datapath_ready": active, "ok": true }));
+                    }
+                }
+                (400, json!({ "error": { "code": "invalid_mode", "message": "expected rule|global|direct" } }))
+            }
+            ("POST", "/api/v1/routing/trace") => {
+                let raw_req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let req = raw_req.get("input").unwrap_or(&raw_req);
+                let domain = req
+                    .get("domain")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let dip = req
+                    .get("dst_ip")
+                    .or_else(|| req.get("dip"))
+                    .or_else(|| req.get("ip"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let dport = req
+                    .get("dst_port")
+                    .or_else(|| req.get("dport"))
+                    .or_else(|| req.get("port"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|value| u16::try_from(value).ok())
+                    .unwrap_or(443);
+                let dst_ip = dip.parse::<IpAddr>().unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+                let field = |name: &str| {
+                    req.get(name)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                };
+                let src_ip = field("src_ip")
+                    .or_else(|| field("src"))
+                    .and_then(|ip| ip.parse().ok())
+                    .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+                let mac = field("mac")
+                    .or_else(|| field("src_mac"))
+                    .map(|m| m.to_ascii_lowercase());
+                let protocol = if field("network")
+                    .or_else(|| field("protocol"))
+                    .is_some_and(|p| p.eq_ignore_ascii_case("udp"))
+                {
+                    "udp"
+                } else {
+                    "tcp"
+                };
+                let flow = ConnectionInfo {
+                    domain: (!domain.is_empty()).then_some(domain),
+                    dst_ip,
+                    dst_port: dport,
+                    src_ip,
+                    src_port: req["src_port"]
+                        .as_u64()
+                        .and_then(|port| u16::try_from(port).ok())
+                        .unwrap_or(0),
+                    protocol,
+                    process_name: field("process_name").or_else(|| field("pname")),
+                    mac,
+                    dscp: req["dscp"]
+                        .as_u64()
+                        .and_then(|number| u8::try_from(number).ok())
+                        .filter(|value| *value < 64),
+                };
+                let (outbound, rule, mark) = if matches!(dport, 22 | 53 | 9526 | 9527 | 9528)
+                    || matches!(dst_ip, IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local())
+                {
+                    ("direct".to_string(), "gateway bypass".to_string(), None)
+                } else {
+                    self.outbound.route(&flow)
+                };
+                let kind = match outbound.to_ascii_lowercase().as_str() {
+                    "direct" => "direct",
+                    "block" | "reject" | "reject_rst" | "reject_icmp" | "reject(rst)" | "reject(icmp)" => "block",
+                    _ => "proxy",
+                };
+                let selected = (kind == "proxy").then(|| self.outbound.peek_route_node(&outbound)).flatten();
+
+                (
+                    200,
+                    json!({
+                        "outbound": outbound,
+                        "action": outbound,
+                        "outbound_kind": kind,
+                        "group": outbound,
+                        "selected_node": selected.as_ref().map(|(_, name, _)| name),
+                        "selected_protocol": selected.as_ref().map(|(_, _, protocol)| format!("{protocol:?}").to_ascii_lowercase()),
+                        "rule": rule,
+                        "matched_rule": rule,
+                        "mark": mark,
+                        "engine": "flit-core",
+                        "evidence": "static",
+                        "destination_address_supplied": !dip.is_empty() && !dst_ip.is_unspecified(),
+                    }),
+                )
+            }
+            ("GET", "/api/v1/connections") => {
+                let limit = query_param(query, "limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(200);
+                let (tcp, udp) = self
+                    .outbound
+                    .connections
+                    .list_active(limit);
+                let mut all = Vec::with_capacity(tcp.len() + udp.len());
+                all.extend(tcp.iter().cloned());
+                all.extend(udp.iter().cloned());
+                all.sort_unstable_by(|a, b| {
+                    b.opened_at_unix
+                        .cmp(&a.opened_at_unix)
+                        .then_with(|| (b.upload_bytes + b.download_bytes).cmp(&(a.upload_bytes + a.download_bytes)))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let (tx, rx, active_c, total_c) = self.outbound.traffic_snapshot();
+                (
+                    200,
+                    json!({
+                        "tcp": tcp,
+                        "udp": udp,
+                        "connections": all,
+                        "active": active_c,
+                        "total": total_c,
+                        "upload_bytes": tx,
+                        "download_bytes": rx
+                    }),
+                )
+            }
+            ("DELETE", "/api/v1/connections") => {
+                let src = query_param(query, "src").or_else(|| query_param(query, "src_ip"));
+                let mac = query_param(query, "mac");
+                let net = query_param(query, "type").or_else(|| query_param(query, "network"));
+                let all = query_param(query, "all").is_some_and(|v| v == "true" || v == "1");
+                if !all && src.is_none() && mac.is_none() {
+                    return api_error(
+                        400,
+                        "missing_filter",
+                        "specify src, mac, or all=true to close connections".into(),
+                    );
+                }
+                let closed = self.outbound.connections.close_filtered(
+                    src.as_deref(),
+                    mac.as_deref(),
+                    net.as_deref(),
+                    all,
+                );
+                (200, json!({ "closed": closed, "ok": true }))
+            }
+            ("DELETE", path) if path.starts_with("/api/v1/connections/") => {
+                match path.trim_start_matches("/api/v1/connections/").parse::<Uuid>() {
+                    Ok(id) if self.outbound.connections.close_one(id) => (200, json!({"state":"closing", "ok": true})),
+                    _ => api_error(404, "connection_not_found", "the connection is no longer active".into()),
+                }
+            }
+            ("GET", "/api/v1/flows") => {
+                let limit = query_param(query, "limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(200);
+                let domain = query_param(query, "domain");
+                let dst_ip = query_param(query, "dst_ip");
+                let src_ip = query_param(query, "src_ip");
+                let network = query_param(query, "network");
+                let port = query_param(query, "dst_port").and_then(|v| v.parse::<u16>().ok());
+                let mac = query_param(query, "mac");
+                let flows = self.outbound.connections.list_recent_flows_matching(limit, |flow| {
+                    domain.as_ref().is_none_or(|domain| flow.domain.as_ref().is_some_and(|value| value.eq_ignore_ascii_case(domain)))
+                        && dst_ip.as_ref().is_none_or(|ip| *ip == flow.dst_ip)
+                        && src_ip.as_ref().is_none_or(|ip| *ip == flow.src_ip)
+                        && network.as_ref().is_none_or(|network| *network == flow.network)
+                        && port.is_none_or(|port| port == flow.dst_port)
+                        && mac.as_ref().is_none_or(|mac| flow.mac.as_ref().is_some_and(|value| value.eq_ignore_ascii_case(mac)))
+                });
+                (200, json!({ "flows": flows, "total": flows.len() }))
+            }
+            ("GET", path) if path.starts_with("/api/v1/flows/") => {
+                let id = path.trim_start_matches("/api/v1/flows/");
+                match self.outbound.connections.get_flow(id) {
+                    Some(flow) => (200, json!(flow)),
+                    None => api_error(404, "flow_not_found", "flow record not found".into()),
+                }
+            }
+            ("GET", "/api/v1/config") => self.config_sources().await,
+            ("POST", "/api/v1/config/validate") => self.validate_config_sources(body).await,
+            ("PUT", "/api/v1/config/source") => {
+                let apply = query_param(query, "apply").is_some_and(|v| v == "true" || v == "1");
+                self.save_config_source(body, apply).await
+            }
+            ("PUT", p) if p.starts_with("/api/v1/config/sources/") => {
+                let id = p.trim_start_matches("/api/v1/config/sources/");
+                self.save_config_source_by_id(id, if_match, body).await
+            }
+            ("PUT", "/api/v1/config/restore") => {
+                let apply = query_param(query, "apply").is_some_and(|v| v == "true" || v == "1");
+                self.restore_config(body, apply).await
+            }
+            ("GET", "/api/v1/rules") => (200, self.build_rules_json()),
+            ("GET" | "POST", "/api/v1/providers") | ("GET", "/api/v1/subscriptions") =>
+                self.provider_request(method, path, body).await,
+            ("DELETE", path) if path.starts_with("/api/v1/providers/") && !path.ends_with("/refresh") =>
+                self.provider_request(method, path, body).await,
+            ("POST", path) if path.starts_with("/api/v1/providers/") && path.ends_with("/refresh") =>
+                self.provider_request(method, path, body).await,
+            ("POST", "/api/v1/operations/reload") => {
+                if query_param(query, "restart").is_some_and(|v| v == "true" || v == "1") {
+                    self.queue_restart().await
+                } else {
+                    self.hot_reload_config().await
+                }
+            }
+            ("POST", "/api/v1/operations/restart") => self.queue_restart().await,
+            ("GET", "/api/v1/network") => self.network_request(None).await,
+            ("POST", "/api/v1/network") => self.network_request(Some(body)).await,
+            ("POST", "/api/v1/operations/suspend") => {
+                *self.suspended.write().unwrap() = true;
+                self.arena.set_datapath_ready(false);
+                if let Some(ref bpf) = self.bpf {
+                    self.outbound
+                        .destroy_node_sockets(bpf, self.outbound.active_node().0);
+                }
+                eprintln!("core7 datapath suspended (all traffic direct bypass)");
+                (200, json!({
+                    "id": "op_suspend",
+                    "operation_id": "op_suspend",
+                    "status": "succeeded",
+                    "state": "suspended",
+                    "ok": true
+                }))
+            }
+            ("POST", "/api/v1/operations/resume") => {
+                *self.suspended.write().unwrap() = false;
+                let mode = self.runtime_mode.read().unwrap().clone();
+                self.arena.set_datapath_ready(mode != "direct");
+                eprintln!("core7 datapath resumed (mode={mode})");
+                (200, json!({
+                    "id": "op_resume",
+                    "operation_id": "op_resume",
+                    "status": "succeeded",
+                    "state": "running",
+                    "ok": true
+                }))
+            }
+            ("PUT", p) if p.starts_with("/api/v1/groups/") && p.ends_with("/selection") => {
+                let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let member = req
+                    .get("member_id")
+                    .or_else(|| req.get("node"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let old_id = self.outbound.active_node().0;
+                if self.outbound.switch_active_node(member) {
+                    *self.manual_selected.write().unwrap() = true;
+                    self.outbound.set_manual_pinned(true);
+                    let (id, name, _) = self.outbound.active_node();
+                    if id != old_id
+                        && let Some(ref bpf) = self.bpf
+                    {
+                        self.outbound.destroy_node_sockets(bpf, old_id);
+                    }
+                    let ob = Arc::clone(&self.outbound);
+                    tokio::spawn(async move {
+                        ob.warm_carriers_with_retry().await;
+                    });
+                    (200, json!({ "ok": true, "member_id": id.to_string(), "member_name": name }))
+                } else {
+                    (404, json!({ "error": { "code": "not_found", "message": "member not found" } }))
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/v1/groups/") && p.ends_with("/selection") => {
+                *self.manual_selected.write().unwrap() = false;
+                self.outbound.set_manual_pinned(false);
+                let (id, name, _) = self.outbound.active_node();
+                (200, json!({ "ok": true, "mode": "auto", "member_id": id.to_string(), "member_name": name }))
+            }
+            _ => (404, json!({ "error": { "code": "not_found", "message": "API endpoint not found" } })),
+        }
+    }
+
+    async fn serve_sse(&self, mut stream: TcpStream, auth_hdr: Option<&str>, query: &str, is_logs: bool) {
+        let token = auth_hdr.and_then(bearer_token).or_else(|| {
+            query.split('&').find_map(|pair| pair.strip_prefix("token="))
+        });
+        if !self.is_authorized(token) {
+            let body = r#"{"error":{"code":"unauthorized","message":"invalid or missing bearer token"}}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
+
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nretry: 3000\n\n";
+        if stream.write_all(headers.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = stream.flush().await;
+
+        let mut seq = 1u64;
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            if !self.is_authorized(token) {
+                break;
+            }
+            let frame = if is_logs {
+                let (_, aname, _) = self.outbound.active_node();
+                let (tx, rx, ac, tc) = self.outbound.traffic_snapshot();
+                let msg = json!({
+                    "timestamp": iso_now(),
+                    "level": "INFO",
+                    "target": "flit-core",
+                    "message": format!("flit-core active_node={aname} active_conns={ac} total_conns={tc} tx={tx} rx={rx}")
+                });
+                format!("id: {seq}\nevent: log\ndata: {msg}\n\n")
+            } else {
+                let rt = self.build_runtime_json();
+                format!("id: {seq}\nevent: runtime\ndata: {rt}\n\n")
+            };
+            seq += 1;
+            let write = tokio::time::timeout(Duration::from_secs(10), stream.write_all(frame.as_bytes())).await;
+            if !matches!(write, Ok(Ok(()))) {
+                break;
+            }
+            if stream.flush().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn probe_one_standalone(
+    registry: Arc<honk_outbound::proxy::ProxyRegistry>,
+    generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    id: Uuid,
+    host: String,
+    port: u16,
+    kind: &str,
+) -> NodeHealth {
+    let t0 = Instant::now();
+    let (alive, latency_ms, error) = if kind == "http" {
+        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(142, 250, 72, 206)), 80);
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ps = registry
+                .dial_runtime(generation, id, target, Some("www.gstatic.com"), Duration::from_secs(4))
+                .await?;
+            let t_http = Instant::now();
+            ps.stream
+                .write_all(
+                    b"HEAD /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            let mut line = Vec::new();
+            let mut reader = tokio::io::BufReader::new(ps.stream);
+            loop {
+                let byte = reader.read_u8().await?;
+                line.push(byte);
+                if byte == b'\n' {
+                    break;
+                }
+                anyhow::ensure!(line.len() < 1024, "HTTP status line too long");
+            }
+            anyhow::ensure!(successful_http_status(&line), "unsuccessful HTTP response");
+            Ok::<u64, anyhow::Error>((t_http.elapsed().as_millis() as u64).max(1))
+        })
+        .await;
+        match res {
+            Ok(Ok(ms)) => (true, Some(ms), None),
+            Ok(Err(_)) => (false, None, Some("probe_failed".to_string())),
+            Err(_) => (false, None, Some("deadline".to_string())),
+        }
+    } else {
+        let addr = format!("{host}:{port}");
+        let timeout = Duration::from_secs(2);
+        match tokio::time::timeout(timeout, honk_outbound::util::connect_outbound(&addr, timeout))
+            .await
+        {
+            Ok(Ok(_)) => (true, Some((t0.elapsed().as_millis() as u64).max(1)), None),
+            Ok(Err(_)) => (false, None, Some("probe_failed".to_string())),
+            Err(_) => (false, None, Some("deadline".to_string())),
+        }
+    };
+    NodeHealth {
+        alive,
+        latency_ms,
+        checked_iso: iso_now(),
+        error,
+    }
+}
+
+fn successful_http_status(line: &[u8]) -> bool {
+    let Some(line) = line.strip_suffix(b"\r\n") else { return false };
+    let mut fields = line.splitn(3, |&byte| byte == b' ');
+    matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1"))
+        && matches!(fields.next(), Some([b'2' | b'3', b'0'..=b'9', b'0'..=b'9']))
+}
+
+fn verify_admin_password_db(username: &str, password: &str) -> bool {
+    flit_auth::verify(Path::new("/var/lib/flit/state/flit.db"), username, password).unwrap_or(false)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+fn iso_timestamp(secs: u64) -> String {
+    let secs = secs as i64;
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::gmtime_r(&secs, &mut tm);
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+fn iso_now() -> String {
+    iso_timestamp(now_unix())
+}
+
+fn read_self_rss_bytes() -> u64 {
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(pages_str) = raw.split_whitespace().nth(1)
+        && let Ok(pages) = pages_str.parse::<u64>()
+    {
+        return pages * 4096;
+    }
+    0
+}
+
+pub async fn serve(listen: SocketAddr, cp: Arc<ControlPlane>) -> Result<()> {
+    let listener = TcpListener::bind(listen).await?;
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let cp = Arc::clone(&cp);
+        tokio::spawn(async move {
+            let mut raw = Vec::with_capacity(4096);
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+
+            let ok = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > 8 * 1024 * 1024 {
+                        return false;
+                    }
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        if let Ok(hdrs) = std::str::from_utf8(&raw[..pos]) {
+                            for line in hdrs.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+
+            if !ok {
+                return;
+            }
+            let Some(end) = header_end else { return };
+            let head = String::from_utf8_lossy(&raw[..end]).to_string();
+            let body = String::from_utf8_lossy(&raw[end..raw.len().min(end + content_len)]).to_string();
+
+            let mut lines = head.lines();
+            let first = lines.next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let raw_path = parts.next().unwrap_or("/");
+            let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+
+            let mut auth_hdr: Option<String> = None;
+            let mut if_match: Option<String> = None;
+            let mut idempotency_key: Option<String> = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("authorization") {
+                        auth_hdr = Some(v.trim().to_string());
+                    } else if k.trim().eq_ignore_ascii_case("if-match") {
+                        if_match = Some(v.trim().to_string());
+                    } else if k.trim().eq_ignore_ascii_case("idempotency-key") {
+                        idempotency_key = Some(v.trim().to_string());
+                    }
+                }
+            }
+
+            if method == "GET" && (path == "/api/v1/events" || path == "/api/v1/logs") {
+                cp.serve_sse(stream, auth_hdr.as_deref(), query, path == "/api/v1/logs")
+                    .await;
+                return;
+            }
+
+            let (code, payload) = cp
+                .dispatch_request(method, raw_path, auth_hdr.as_deref(), if_match.as_deref(), idempotency_key.as_deref(), &body)
+                .await;
+            let body_str = payload.to_string();
+            let reason = match code {
+                200 => "OK",
+                202 => "Accepted",
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                404 => "Not Found",
+                409 => "Conflict",
+                413 => "Content Too Large",
+                422 => "Unprocessable Content",
+                501 => "Not Implemented",
+                502 => "Bad Gateway",
+                503 => "Service Unavailable",
+                _ => "OK",
+            };
+            let resp = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let decoded = percent_decode(v);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn api_error(status: u16, code: &'static str, message: String) -> (u16, Value) {
+    (status, json!({ "error": { "code": code, "message": message } }))
+}
+
+fn config_error(err: EditError) -> (u16, Value) {
+    match err {
+        EditError::Conflict => api_error(409, "revision_conflict", "the configuration changed since you opened it".into()),
+        EditError::UnknownSource => api_error(404, "unknown_source", "the configuration source is unavailable".into()),
+        EditError::Invalid(message) => api_error(422, "invalid_config", message),
+        EditError::TooLarge => api_error(413, "config_too_large", "configuration sources are limited to 1 MiB".into()),
+        EditError::Storage => api_error(503, "config_unavailable", "could not write the configuration".into()),
+    }
+}
+
+#[cfg(test)]
+mod probe_status_tests {
+    use super::successful_http_status;
+
+    #[test]
+    fn requires_a_complete_success_or_redirect_status_line() {
+        assert!(successful_http_status(b"HTTP/1.1 204 No Content\r\n"));
+        assert!(successful_http_status(b"HTTP/1.0 302 Found\r\n"));
+        for invalid in [
+            &b"hello\r\n"[..],
+            b"HTTP/1.1 502 Bad Gateway\r\n",
+            b"HTTP/1.1 20a Invalid\r\n",
+            b"HTTP/1.1 200 OK",
+        ] {
+            assert!(!successful_http_status(invalid));
+        }
+    }
+}

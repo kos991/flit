@@ -23,6 +23,11 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
+extern void bpf_qdisc_skb_drop(struct sk_buff *skb, struct bpf_sk_buff_ptr *to_free) __ksym;
+extern void bpf_kfree_skb(struct sk_buff *skb) __ksym;
+extern void bpf_qdisc_watchdog_schedule(struct Qdisc *sch, __u64 expiry, __u64 delta_ns) __ksym;
+extern void bpf_qdisc_bstats_update(struct Qdisc *sch, const struct sk_buff *skb) __ksym;
+
 #define NET_XMIT_SUCCESS 0x00
 #define NET_XMIT_DROP    0x01
 #define ETH_P_IP_BE      0x0008 /* htons(0x0800) */

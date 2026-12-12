@@ -1,14 +1,20 @@
 mod api;
 mod arena;
 mod bpf_ffi;
+mod connections;
+mod gateway_route;
 mod geodata;
 mod kernel7;
 mod outbound;
 mod projection;
+mod transparent;
+mod providers;
 
 use std::ffi::CString;
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::net::{
+    Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream,
+};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
 use std::process::Command;
@@ -453,9 +459,28 @@ async fn main() -> Result<()> {
     let cmd = args.get(1).map(String::as_str).unwrap_or("probe");
 
     match cmd {
+        "check-config" => {
+            let path = args.get(2).map(String::as_str).unwrap_or("/etc/flit/config.dae");
+            honk_config::parser::parse_dae_config_file(path)
+                .with_context(|| format!("parse {path}"))?;
+            read_link_profile(PathBuf::from(path).as_path())?;
+            println!("Flit configuration is valid");
+            Ok(())
+        }
         "probe" => {
             let caps = kernel7::probe();
             println!("{}", serde_json::to_string_pretty(&caps)?);
+            Ok(())
+        }
+        "check-gateway-load" => {
+            let _bpf = Core7Bpf::load_gateway(true)?;
+            anyhow::ensure!(_bpf.has_exit_guard(), "Flit exit guard needs sched_process_exit in tracefs");
+            println!("Flit gateway BPF object loaded successfully");
+            Ok(())
+        }
+        "check-qdisc-load" => {
+            let _qdisc = Core7Qdisc::load(true)?;
+            println!("Flit qdisc registered successfully");
             Ok(())
         }
         "selftest" => run_selftest(),
@@ -468,7 +493,7 @@ async fn main() -> Result<()> {
             let snap_path = PathBuf::from(
                 args.get(3)
                     .map(String::as_str)
-                    .unwrap_or("/var/lib/honk/state/core7_domain_registry.snapshot"),
+                    .unwrap_or("/var/lib/flit/state/core7_domain_registry.snapshot"),
             );
             let bpf = Arc::new(Core7Bpf::load(false)?);
             bpf.arena.arm_exit_guard(std::process::id());
@@ -492,9 +517,10 @@ async fn main() -> Result<()> {
             let cfg_path = PathBuf::from(
                 args.get(3)
                     .map(String::as_str)
-                    .unwrap_or("/etc/honk/config.dae"),
+                    .unwrap_or("/etc/flit/config.dae"),
             );
             let preferred_node = args.get(4).map(String::as_str);
+            activate_link_profile(&cfg_path)?;
 
             let bpf = Arc::new(Core7Bpf::load(false)?);
             bpf.arena.arm_exit_guard(std::process::id());
@@ -506,7 +532,7 @@ async fn main() -> Result<()> {
             let (_, aname, aproto) = ob.active_node();
             println!(
                 "core7 proxy-socks listening on {listen} | node={} ({:?}) | mux_warm_carriers={} | total_nodes={} | bpf_arena=ACTIVE",
-                aname, aproto, ob.mux_warm_carriers, ob.total_nodes
+                aname, aproto, ob.mux_warm_carriers, ob.total_nodes()
             );
             let _ = ob.warm_carriers().await;
             println!("core7 Mux.Cool warm carriers ready");
@@ -604,7 +630,7 @@ async fn main() -> Result<()> {
             let cfg_path = PathBuf::from(
                 args.get(5)
                     .map(String::as_str)
-                    .unwrap_or("/etc/honk/config.dae"),
+                    .unwrap_or("/etc/flit/config.dae"),
             );
             let preferred_node = args.get(6).map(String::as_str);
 
@@ -740,36 +766,44 @@ async fn main() -> Result<()> {
             drop(bpf);
             res
         }
+        "cleanup-gateway-route" => gateway_route::GatewayRoute::cleanup_service(),
         "gateway" => {
             // Production Linux 7.x transparent gateway takeover:
             //   core7 gateway [lan_ifname] [gw_ip] [config.dae] [preferred_node]
             let t_boot = Instant::now();
-            let lan_if = args.get(2).map(String::as_str).unwrap_or("ens192");
+            let lan_if = args.get(2).context("gateway requires a LAN interface")?.as_str();
+            let interface = CString::new(lan_if)?;
+            let ifidx = unsafe { libc::if_nametoindex(interface.as_ptr()) as i32 };
+            anyhow::ensure!(ifidx > 0, "LAN interface {lan_if} does not exist");
+            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let gw_ip: Ipv4Addr = args
                 .get(3)
                 .map(String::as_str)
-                .unwrap_or("192.168.0.142")
+                .context("gateway requires the local gateway IPv4 address")?
                 .parse()?;
             let cfg_path = PathBuf::from(
                 args.get(4)
                     .map(String::as_str)
-                    .unwrap_or("/etc/honk/config.dae"),
+                    .unwrap_or("/etc/flit/config.dae"),
             );
             let preferred_node = args.get(5).map(String::as_str);
+            activate_link_profile(&cfg_path)?;
 
             let t_bpf = Instant::now();
             let bpf = Arc::new(Core7Bpf::load_gateway(false)?);
+            anyhow::ensure!(bpf.has_exit_guard(), "Flit exit guard needs sched_process_exit in tracefs");
             let bpf_ms = t_bpf.elapsed().as_secs_f64() * 1000.0;
             // 1. Arm 0.118ms SIGKILL bypass failsafe BEFORE touching any hook!
             bpf.arena.arm_exit_guard(std::process::id());
             bpf.arena.set_gw_ip4(gw_ip);
             bpf.arena.set_tproxy_port_host(12345);
+            let _ = bpf.attach_sockmap();
 
             // 2. Load geoip:cn into kernel BPF_MAP_TYPE_LPM_TRIE (~20ns direct bypass) & geosite:cn
             let t_geo = Instant::now();
             let cn_cidrs = Arc::new(
                 geodata::load_geoip_v4_cidrs(
-                    PathBuf::from("/var/lib/honk/geoip.dat").as_path(),
+                    PathBuf::from("/var/lib/flit/geoip.dat").as_path(),
                     "cn",
                 )
                 .unwrap_or_default(),
@@ -782,7 +816,7 @@ async fn main() -> Result<()> {
             }
             let cn_domains = Arc::new(
                 geodata::load_geosite_domains_multi(
-                    PathBuf::from("/var/lib/honk/geosite.dat").as_path(),
+                    PathBuf::from("/var/lib/flit/geosite.dat").as_path(),
                     &["cn", "apple-cn", "tencent"],
                 )
                 .unwrap_or_default(),
@@ -790,12 +824,13 @@ async fn main() -> Result<()> {
             let geo_ms = t_geo.elapsed().as_secs_f64() * 1000.0;
 
             // 3. Load outbound config, bypass all literal proxy server IPs in kernel, verify alive node
-            let mut ob_raw = outbound::Core7Outbound::load_from_dae(&cfg_path, preferred_node)?;
-            for ip in &ob_raw.proxy_server_ips {
-                let _ = bpf.add_bypass_ip4(*ip);
+            let mut ob_raw = outbound::Core7Outbound::load_gateway_config(&cfg_path, preferred_node).await?;
+            for ip in ob_raw.proxy_server_ips_snapshot() {
+                let _ = bpf.add_bypass_ip4(ip);
             }
             ob_raw.auto_select_alive().await;
             let ob = Arc::new(ob_raw);
+            bpf.arena.set_userspace_policy(ob.userspace_policy());
 
             // 3b. Asynchronously resolve domain-based proxy node hosts (e.g. dmit.jinfei.org, cao.wwa.im)
             // and add their IPv4s to core7_bypass_ip4_map + outbound resolved IP table so OxiDNS DoH is
@@ -803,26 +838,26 @@ async fn main() -> Result<()> {
             // Retry with short backoff when boot collides with OxiDNS startup instead of waiting 600s.
             let bypass_bpf = Arc::clone(&bpf);
             let bypass_ob = Arc::clone(&ob);
-            let bypass_hosts: Vec<(uuid::Uuid, String, u16)> = ob
-                .candidate_nodes
-                .iter()
-                .filter(|(_, _, _, h, _)| h.parse::<Ipv4Addr>().is_err())
-                .map(|(id, _, _, h, p)| (*id, h.clone(), *p))
-                .collect();
             tokio::spawn(async move {
                 let mut retry_delay_s = 2u64;
                 loop {
+                    let bypass_hosts: Vec<_> = bypass_ob
+                        .candidate_nodes_snapshot()
+                        .into_iter()
+                        .filter(|(_, _, _, h, _)| h.parse::<Ipv4Addr>().is_err())
+                        .map(|(id, _, _, host, _)| (id, host))
+                        .collect();
                     let mut unresolved = 0usize;
-                    for (node_id, host, port) in &bypass_hosts {
+                    for (node_id, host) in &bypass_hosts {
                         let mut found = false;
                         if let Ok(Ok(addrs)) = tokio::time::timeout(
                             Duration::from_secs(3),
-                            tokio::net::lookup_host((host.as_str(), *port)),
+                            honk_outbound::bootstrap::resolve(host),
                         )
                         .await
                         {
                             for addr in addrs {
-                                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                                if let std::net::IpAddr::V4(v4) = addr {
                                     let _ = bypass_bpf.add_bypass_ip4(v4);
                                     bypass_ob.record_resolved_ip(*node_id, v4);
                                     found = true;
@@ -843,17 +878,14 @@ async fn main() -> Result<()> {
                 }
             });
 
-            // 3c. Pre-attach Linux 7.x SOCKHASH verdict program once (race-free direct splice)
-            if let Err(err) = bpf.attach_sockmap() {
-                eprintln!("core7 warn: attach SOCKHASH direct splice skipped: {err:#}");
-            }
-
             // 4. Hydrate 168h DomainRegistry snapshot into bpf_arena + start live OxiDNS :9526 bridge
             let arena_arc = Arc::new(unsafe { ArenaView::from_raw(bpf.arena.raw_ptr())? });
-            let snap_path = PathBuf::from("/var/lib/honk/state/core7_domain_registry.snapshot");
+            let snap_path = PathBuf::from("/var/lib/flit/state/core7_domain_registry.snapshot");
+            let hint_ob = Arc::clone(&ob);
             let bridge = Arc::new(
                 projection::ProjectionBridge::new(Arc::clone(&arena_arc), snap_path)
-                    .with_cn_domains(Arc::clone(&cn_domains)),
+                    .with_cn_domains(Arc::clone(&cn_domains))
+                    .with_on_overseas_projection(move || hint_ob.hint_overseas_activity()),
             );
             let hydrated = bridge.hydrate();
             let bridge_srv = Arc::clone(&bridge);
@@ -865,13 +897,12 @@ async fn main() -> Result<()> {
                 }
             });
 
-            // 5. Start honkd / 4-page honk-panel wire-compatible Control Plane API on 127.0.0.1:9527
+            // 5. Start honkd / flit-panel wire-compatible Control Plane API on 127.0.0.1:9527
             let cp = api::ControlPlane::new(
                 Arc::clone(&ob),
                 Some(Arc::clone(&bpf)),
                 Arc::clone(&arena_arc),
-                Arc::clone(&cn_domains),
-                Arc::clone(&cn_cidrs),
+                Arc::new(flit_config::ConfigFiles::open(&cfg_path)?),
             );
             cp.start_health_prober();
             let cp_srv = Arc::clone(&cp);
@@ -903,14 +934,22 @@ async fn main() -> Result<()> {
                         let h = stats_arena.header();
                         let (_, aname, _) = stats_ob.active_node();
                         let (tx, rx, ac, tc) = stats_ob.traffic_snapshot();
+                        let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode) =
+                            stats_ob.warm_pool_snapshot();
                         let body = format!(
-                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{}}}\n",
+                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"warm_pool\":{{\"floor\":{},\"live\":{},\"idle\":{},\"busy\":{},\"rotations\":{},\"mode\":\"{}\"}},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{}}}\n",
                             aname,
                             h.datapath_ready,
                             tx,
                             rx,
                             ac,
                             tc,
+                            wp_floor,
+                            wp_live,
+                            wp_idle,
+                            wp_busy,
+                            wp_rotations,
+                            wp_mode,
                             h.cgroup_direct_bypasses,
                             h.cgroup_proxy_redirects,
                             h.cn_lpm_hits,
@@ -934,68 +973,41 @@ async fn main() -> Result<()> {
                 }
             });
 
-            // 7. Create LAN IP_TRANSPARENT listener (0.0.0.0:12346)
-            let lan_lis = unsafe {
-                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-                anyhow::ensure!(fd >= 0, "lan socket() failed");
-                let one: libc::c_int = 1;
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_REUSEADDR,
-                    &one as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_IP,
-                    libc::IP_TRANSPARENT,
-                    &one as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-                let mut sa: libc::sockaddr_in = std::mem::zeroed();
-                sa.sin_family = libc::AF_INET as u16;
-                sa.sin_addr.s_addr = 0;
-                sa.sin_port = 12346u16.to_be();
-                if libc::bind(
-                    fd,
-                    &sa as *const _ as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                ) != 0
-                {
-                    let e = std::io::Error::last_os_error();
-                    libc::close(fd);
-                    bail!("bind(0.0.0.0:12346) failed: {e}");
-                }
-                if libc::listen(fd, 1024) != 0 {
-                    let e = std::io::Error::last_os_error();
-                    libc::close(fd);
-                    bail!("listen(12346) failed: {e}");
-                }
-                StdTcpListener::from_raw_fd(fd)
+            let lan_v4 = (
+                transparent::tcp_listener("0.0.0.0:12346".parse()?)?,
+                transparent::udp_listener("0.0.0.0:12346".parse()?)?,
+            );
+            bpf.arena.set_gateway_netns_cookie(transparent::netns_cookie(&lan_v4.0)?);
+            let lan_v6 = match transparent::tcp_listener("[::]:12346".parse()?) {
+                Ok(tcp) => Some((tcp, transparent::udp_listener("[::]:12346".parse()?)?)),
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)) => None,
+                Err(err) => return Err(err).context("bind IPv6 gateway TCP listener"),
             };
+            bpf.register_listener(0, lan_v4.0.as_raw_fd())?;
+            bpf.register_listener(1, lan_v4.1.as_raw_fd())?;
+            if let Some((tcp, udp)) = &lan_v6 {
+                bpf.register_listener(2, tcp.as_raw_fd())?;
+                bpf.register_listener(3, udp.as_raw_fd())?;
+            }
 
-            // Register LAN IP_TRANSPARENT listener in core7_listen_sockmap[0] for sk_lookup delivery
-            bpf.register_listener(0, lan_lis.as_raw_fd())?;
+            let routes = gateway_route::GatewayRoute::install("-4")?;
+            let routes_v6 = lan_v6.as_ref().map(|_| gateway_route::GatewayRoute::install("-6")).transpose()?;
 
-            // Install clean policy route for LAN forwarded fwmark 0x200 -> local delivery (0 iptables!)
-            let _ = Command::new("ip").args(["rule", "del", "pref", "177"]).output();
-            let _ = Command::new("ip")
-                .args(["rule", "add", "fwmark", "0x200", "lookup", "177", "pref", "177"])
-                .output();
-            let _ = Command::new("ip")
-                .args(["route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "177"])
-                .output();
-
-            // Spawn LAN transparent server
             let lan_bpf = Arc::clone(&bpf);
             let lan_ob = Arc::clone(&ob);
             let lan_cn = Arc::clone(&cn_domains);
-            tokio::spawn(async move {
-                if let Err(e) =
-                    outbound::serve_lan_transparent(lan_lis, lan_bpf, lan_ob, lan_cn).await
-                {
-                    eprintln!("core7 lan listener err: {e:#}");
+            let lan_proj = Arc::clone(&bridge);
+            let mut lan_task = tokio::spawn(async move {
+                let serve = |(tcp, udp)| {
+                    let tcp = outbound::serve_lan_transparent(tcp, lan_bpf.clone(), lan_ob.clone(), lan_cn.clone(), lan_proj.clone());
+                    let udp = outbound::serve_lan_udp_transparent(udp, lan_bpf.clone(), lan_ob.clone(), lan_proj.clone());
+                    async move { tokio::select! { result = tcp => result, result = udp => result } }
+                };
+                let v4 = serve(lan_v4);
+                if let Some(v6) = lan_v6 {
+                    tokio::select! { result = v4 => result, result = serve(v6) => result }
+                } else {
+                    v4.await
                 }
             });
 
@@ -1003,32 +1015,35 @@ async fn main() -> Result<()> {
             let host_bpf = Arc::clone(&bpf);
             let host_ob = Arc::clone(&ob);
             let host_cn = Arc::clone(&cn_domains);
-            let host_task = tokio::spawn(async move {
+            let host_proj = Arc::clone(&bridge);
+            let mut host_task = tokio::spawn(async move {
                 outbound::serve_host_cgroup_tproxy(
                     "127.0.0.1:12345".parse().unwrap(),
                     host_bpf,
                     host_ob,
                     host_cn,
+                    host_proj,
                 )
                 .await
             });
             tokio::time::sleep(Duration::from_millis(30)).await;
 
-            // 9. Attach Linux 7.x hooks: TCX_INGRESS on lan_if + sk_lookup on host netns + cgroup/connect4+sockops
-            let c_if = CString::new(lan_if)?;
-            let ifidx = unsafe { libc::if_nametoindex(c_if.as_ptr()) as i32 };
-            if ifidx > 0 {
-                bpf.attach_netkit_peer(ifidx)?;
+            // Only LAN SYNs admitted by TCX enter the gateway socket lookup hook.
+            let gateway_ns = std::fs::File::open("/proc/self/ns/net")?;
+            match bpf.attach_sk_lookup(gateway_ns.as_raw_fd()) {
+                Ok(()) => bpf.arena.enable_gateway_sk_lookup(),
+                Err(err) => eprintln!("flit-core: scoped sk_lookup unavailable; TCX will assign LAN sockets: {err:#}"),
             }
-            let netns_file = std::fs::File::open("/proc/self/ns/net")?;
-            bpf.attach_sk_lookup(netns_file.as_raw_fd())?;
+
+            // TCX assigns sockets only on LAN ingress. Host cgroup hooks are separate.
+            bpf.attach_netkit_peer(ifidx)?;
             let cg_file = std::fs::File::open("/sys/fs/cgroup")?;
             bpf.attach_cgroup(cg_file.as_raw_fd())?;
             bpf.arena.set_datapath_ready(true);
 
             let (_, aname, aproto) = ob.active_node();
             println!(
-                "core7 GATEWAY ACTIVE in {:.1} ms (bpf={:.1}ms, geo={:.1}ms) | if={lan_if}(idx={ifidx}) gw={gw_ip} | node={} ({:?}, warm={}) | geoip_cn={} CIDRs geosite_cn={} | hydrated={} | :9526=ON :9527=ON | LAN_sk_lookup=ON | exit_guard=ARMED",
+                "flit-core GATEWAY ACTIVE in {:.1} ms (bpf={:.1}ms, geo={:.1}ms) | if={lan_if}(idx={ifidx}) gw={gw_ip} | node={} ({:?}, warm={}) | geoip_cn={} CIDRs geosite_cn={} | hydrated={} | :9526=ON :9527=ON | LAN TCX=TCP+UDP | exit_guard=ARMED",
                 t_boot.elapsed().as_secs_f64() * 1000.0,
                 bpf_ms,
                 geo_ms,
@@ -1041,16 +1056,47 @@ async fn main() -> Result<()> {
             );
             let _ = std::io::stdout().flush();
 
-            let _ = host_task.await;
-            let _ = Command::new("ip").args(["rule", "del", "pref", "177"]).output();
-            drop(bpf);
-            Ok(())
+            let outcome = tokio::select! {
+                _ = terminate.recv() => Ok(()),
+                result = tokio::signal::ctrl_c() => result.context("wait for interrupt"),
+                result = &mut lan_task => result.context("LAN listener task").and_then(|result| result),
+                result = &mut host_task => result.context("local listener task").and_then(|result| result),
+            };
+            bpf.arena.set_datapath_ready(false);
+            lan_task.abort();
+            host_task.abort();
+            drop(routes_v6);
+            drop(routes);
+            outcome
         }
         other => {
             eprintln!(
-                "Usage: core7 [probe | selftest | serve [addr] [snapshot] | proxy-socks [addr] [config.dae] [node]]"
+                "Usage: flit-core probe | selftest | check-gateway-load | check-qdisc-load | check-config [config.dae] | gateway <lan-if> <gateway-ipv4> [config.dae] [node] | serve [addr] [snapshot] | proxy-socks [addr] [config.dae] [node]"
             );
             bail!("unknown subcommand: {other}");
         }
     }
+}
+
+fn read_link_profile(config: &std::path::Path) -> Result<honk_outbound::util::ProxyTcpProfile> {
+    use honk_outbound::util::ProxyTcpProfile;
+
+    let path = config.with_file_name("link-profile");
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => match contents.trim() {
+            "configured" => Ok(ProxyTcpProfile::Configured),
+            "de-gwd" => Ok(ProxyTcpProfile::LossTolerant),
+            _ => bail!("{} must contain configured or de-gwd", path.display()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ProxyTcpProfile::Configured),
+        Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn activate_link_profile(config: &std::path::Path) -> Result<()> {
+    let profile = read_link_profile(config)?;
+    honk_outbound::util::init_proxy_tcp_profile(profile)?;
+    honk_outbound::bootstrap::enable_endpoint_dns_cache();
+    println!("Flit proxy TCP profile: {profile:?}");
+    Ok(())
 }

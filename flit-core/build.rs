@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ebpf/core7_qdisc.bpf.c");
     println!("cargo:rerun-if-changed=ebpf/core7_shared.h");
     println!("cargo:rerun-if-changed=csrc/core7_native.c");
+    println!("cargo:rerun-if-env-changed=FLIT_VMLINUX_H");
     println!("cargo:rerun-if-env-changed=CORE7_VMLINUX_H");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -16,13 +17,21 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let bpf_arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "-D__TARGET_ARCH_x86",
+        Ok("aarch64") => "-D__TARGET_ARCH_arm64",
+        arch => panic!("unsupported Flit eBPF architecture: {arch:?}"),
+    };
 
     // 1. Ensure vmlinux.h exists (prefer CORE7_VMLINUX_H, else /root/core7-build/vmlinux.h, else generate via bpftool).
-    let vmlinux_dir = if let Ok(p) = env::var("CORE7_VMLINUX_H") {
-        PathBuf::from(p)
-            .parent()
-            .unwrap_or(Path::new("."))
-            .to_path_buf()
+    let vmlinux_dir = if let Some(p) = env::var_os("FLIT_VMLINUX_H").or_else(|| env::var_os("CORE7_VMLINUX_H")) {
+        let source = PathBuf::from(p);
+        println!("cargo:rerun-if-changed={}", source.display());
+        let header = out_dir.join("vmlinux.h");
+        if source != header {
+            std::fs::copy(&source, &header).expect("copy supplied vmlinux.h");
+        }
+        out_dir.clone()
     } else if Path::new("/root/core7-build/vmlinux.h").exists() {
         PathBuf::from("/root/core7-build")
     } else {
@@ -54,7 +63,7 @@ fn main() {
             "-target",
             "bpf",
             "-mcpu=v4",
-            "-D__TARGET_ARCH_x86",
+            bpf_arch,
             "-Wall",
             "-Wno-unused-value",
             "-Wno-pointer-sign",
@@ -71,30 +80,24 @@ fn main() {
     assert!(status.success(), "clang failed compiling core7.bpf.c");
 
     // 2b. Compile ebpf/core7_qdisc.bpf.c -> OUT_DIR/core7_qdisc.bpf.o (Linux 7.x Qdisc_ops)
-    let qdisc_src = manifest_dir.join("ebpf/core7_qdisc.bpf.c");
-    let qdisc_obj = out_dir.join("core7_qdisc.bpf.o");
-    let q_status = Command::new("clang")
-        .args([
-            "-O2",
-            "-g",
-            "-target",
-            "bpf",
-            "-mcpu=v4",
-            "-D__TARGET_ARCH_x86",
-            "-Wall",
-            "-Wno-unused-value",
-            "-Wno-pointer-sign",
-            "-Wno-compare-distinct-pointer-types",
-        ])
-        .arg(format!("-I{}", vmlinux_dir.display()))
-        .arg(format!("-I{}", ebpf_inc.display()))
-        .arg("-c")
-        .arg(&qdisc_src)
-        .arg("-o")
-        .arg(&qdisc_obj)
-        .status()
-        .expect("failed to invoke clang for core7_qdisc.bpf.c");
-    assert!(q_status.success(), "clang failed compiling core7_qdisc.bpf.c");
+    if env::var_os("CARGO_FEATURE_BPF_QDISC").is_some() {
+        let qdisc_src = manifest_dir.join("ebpf/core7_qdisc.bpf.c");
+        let qdisc_obj = out_dir.join("core7_qdisc.bpf.o");
+        let q_status = Command::new("clang")
+            .args([
+                "-O2", "-g", "-target", "bpf", "-mcpu=v4", bpf_arch, "-Wall",
+                "-Wno-unused-value", "-Wno-pointer-sign", "-Wno-compare-distinct-pointer-types",
+            ])
+            .arg(format!("-I{}", vmlinux_dir.display()))
+            .arg(format!("-I{}", ebpf_inc.display()))
+            .arg("-c")
+            .arg(&qdisc_src)
+            .arg("-o")
+            .arg(&qdisc_obj)
+            .status()
+            .expect("failed to invoke clang for core7_qdisc.bpf.c");
+        assert!(q_status.success(), "clang failed compiling core7_qdisc.bpf.c");
+    }
 
     // 3. Compile tiny C shim for libbpf + liburing (avoids heavy bindgen / crate-fetch latency)
     let c_shim = manifest_dir.join("csrc/core7_native.c");

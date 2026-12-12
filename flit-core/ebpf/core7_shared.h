@@ -4,7 +4,7 @@
 /* Shared Linux 7.x zero-copy bpf_arena ABI between core7.bpf.c and Rust userspace. */
 
 #define CORE7_ARENA_MAGIC       0x37434F52U /* "COR7" */
-#define CORE7_ARENA_VERSION     2U
+#define CORE7_ARENA_VERSION     3U
 #define CORE7_ARENA_PAGES       256U        /* 1 MiB shared virtual memory */
 #define CORE7_ARENA_ALLOC_PAGES 128U        /* 512 KiB initial layout allocation */
 
@@ -64,6 +64,26 @@ struct core7_arena_header {
     unsigned long long cgroup_proxy_redirects;
     unsigned long long cn_lpm_hits;
     unsigned long long lan_tproxy_marks;
+    unsigned int userspace_policy;
+    unsigned int gateway_sk_lookup;
+    unsigned long long gateway_netns_cookie;
+    unsigned long long tls_sni_kernel_uses;
+};
+
+/* Network-order endpoints for a live LAN TCP session. */
+struct core7_lan_tcp_key {
+    unsigned int src_ip;
+    unsigned int dst_ip;
+    unsigned short src_port;
+    unsigned short dst_port;
+};
+
+struct core7_lan_sni_hint {
+    unsigned long long expires_ns;
+    unsigned char len;
+    unsigned char name[63];
+    unsigned short prefix_len;
+    unsigned char prefix[256];
 };
 
 /* 32-byte IPv4 -> domain/scope/outbound projection slot in bpf_arena */
@@ -109,6 +129,17 @@ struct core7_arena_layout {
     struct core7_proj_entry proj[CORE7_PROJ_SLOTS];
     struct core7_dns_l1_entry dns_l1[CORE7_DNS_L1_SLOTS];
     struct core7_health_entry health[CORE7_HEALTH_MAX];
+};
+
+struct flit_lan_metadata {
+    unsigned char mac[6];
+    unsigned char dscp;
+    unsigned char pad;
+};
+
+struct core7_splice_peer {
+    unsigned long long peer_cookie;
+    unsigned long long bytes;
 };
 
 #endif /* CORE7_SHARED_H */

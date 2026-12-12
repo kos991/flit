@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::arena::{
-    ArenaView, CORE7_OUT_DIRECT, CORE7_OUT_PROXY_BASE, SnapshotRecord, fnv1a_64_lower,
+    ArenaView, CORE7_OUT_DIRECT, CORE7_OUT_PROXY_BASE, DomainRegistrySnapshot, SnapshotRecord,
 };
 use crate::geodata::CnDomainMatcher;
 
@@ -47,13 +47,20 @@ struct LookupResponse {
     applied_in_ebpf: bool,
     has_domain_bitmap: bool,
     l1_dns_cached: bool,
+    owners: Vec<String>,
+    remaining_ttl_secs: Option<u64>,
+    kernel_entries: Vec<serde_json::Value>,
+    l1_dns: Option<serde_json::Value>,
 }
+
+type DnsAssociations = HashMap<(String, String), SnapshotRecord>;
 
 pub struct ProjectionBridge {
     arena: Arc<ArenaView>,
     snapshot_path: PathBuf,
     cn_domains: Option<Arc<CnDomainMatcher>>,
-    records: Mutex<HashMap<(String, String), SnapshotRecord>>,
+    on_overseas_projection: Option<Arc<dyn Fn() + Send + Sync>>,
+    records: Mutex<HashMap<IpAddr, DnsAssociations>>,
     requests: AtomicU64,
     injected_ips: AtomicU64,
     seeded_domains: AtomicU64,
@@ -67,6 +74,7 @@ impl ProjectionBridge {
             arena,
             snapshot_path,
             cn_domains: None,
+            on_overseas_projection: None,
             records: Mutex::new(HashMap::new()),
             requests: AtomicU64::new(0),
             injected_ips: AtomicU64::new(0),
@@ -81,21 +89,73 @@ impl ProjectionBridge {
         self
     }
 
+    pub fn with_on_overseas_projection<F>(mut self, callback: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_overseas_projection = Some(Arc::new(callback));
+        self
+    }
+
     pub fn hydrate(&self) -> usize {
-        let n = self
-            .arena
-            .hydrate_from_snapshot(&self.snapshot_path)
-            .unwrap_or(0);
+        let now = unix_now();
+        let mut n = 0;
+        if let Ok(raw) = std::fs::read(&self.snapshot_path)
+            && let Ok(snap) = serde_json::from_slice::<DomainRegistrySnapshot>(&raw)
+        {
+            let mut records = self.records.lock().unwrap();
+            for mut rec in snap.records {
+                if remaining_ttl(&rec, now) > 0 && let Ok(ip) = rec.ip4.parse() {
+                    rec.outbound_id = self.outbound_for(&rec.domain);
+                    records.entry(ip).or_default().insert((rec.domain.clone(), rec.scope.clone()), rec);
+                    n += 1;
+                }
+            }
+            for (ip, associations) in records.iter() {
+                if let IpAddr::V4(ip) = ip {
+                    self.publish(*ip, associations, now);
+                }
+            }
+        }
         self.seeded_domains.store(n as u64, Ordering::Relaxed);
         self.seeded_ips.store(n as u64, Ordering::Relaxed);
         self.injected_ips.fetch_add(n as u64, Ordering::Relaxed);
         n
     }
 
+    pub fn lookup_domain_by_ip(&self, ip: IpAddr) -> Option<String> {
+        let records = self.records.lock().unwrap();
+        unique_domain(records.get(&ip)?.values(), unix_now()).map(str::to_owned)
+    }
+
+    fn publish(&self, ip: Ipv4Addr, associations: &DnsAssociations, now: u64) {
+        let live = || associations.values().filter(|rec| remaining_ttl(rec, now) > 0);
+        let ttl = live().map(|rec| remaining_ttl(rec, now)).min().unwrap_or(0);
+        let domain = unique_domain(live(), now);
+        let direct = domain.is_some()
+            && live().all(|rec| rec.scope == "global" && rec.outbound_id == CORE7_OUT_DIRECT);
+        let action = if direct { CORE7_OUT_DIRECT } else { CORE7_OUT_PROXY_BASE };
+        let expires = monotonic_now_ns().saturating_add(ttl * 1_000_000_000);
+        self.arena.upsert_projection(ip, domain.unwrap_or_default(), action, 0, expires);
+    }
+
+    fn outbound_for(&self, domain: &str) -> u16 {
+        if self.cn_domains.as_ref().is_some_and(|matcher| matcher.matches(domain)) {
+            CORE7_OUT_DIRECT
+        } else {
+            CORE7_OUT_PROXY_BASE
+        }
+    }
+
     pub fn persist(&self) {
         let snapshot: Vec<SnapshotRecord> = {
-            let guard = self.records.lock().unwrap();
-            guard.values().cloned().collect()
+            let mut records = self.records.lock().unwrap();
+            let now = unix_now();
+            records.retain(|_, associations| {
+                associations.retain(|_, record| remaining_ttl(record, now) > 0);
+                !associations.is_empty()
+            });
+            records.values().flat_map(|associations| associations.values().cloned()).collect()
         };
         let _ = ArenaView::save_snapshot(&self.snapshot_path, &snapshot);
     }
@@ -124,20 +184,18 @@ impl ProjectionBridge {
             .filter(|s| !s.is_empty())
             .unwrap_or("global")
             .to_string();
-        let scope_id = if scope == "global" {
-            0
-        } else {
-            (fnv1a_64_lower(scope.as_bytes()) as u16).max(1)
-        };
-        let ttl_secs = payload.ttl.unwrap_or(7200).clamp(60, 7200) as u32;
+        let ttl_secs = payload.ttl.unwrap_or(60).min(7200) as u32;
+        if ttl_secs == 0 {
+            return 0;
+        }
 
         let mut ips = Vec::new();
         let mut push_raw = |s: &str| {
             for part in s.split(|c| c == ',' || c == ';' || c == ' ') {
-                if let Ok(IpAddr::V4(v4)) = part.trim().parse::<IpAddr>()
-                    && !ips.contains(&v4)
+                if let Ok(ip) = part.trim().parse::<IpAddr>()
+                    && !ips.contains(&ip)
                 {
-                    ips.push(v4);
+                    ips.push(ip);
                 }
             }
         };
@@ -151,81 +209,136 @@ impl ProjectionBridge {
             return 0;
         }
 
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_unix = unix_now();
 
-        let outbound_id = if self
-            .cn_domains
-            .as_ref()
-            .is_some_and(|m| m.matches(&domain))
-        {
-            CORE7_OUT_DIRECT
-        } else {
-            CORE7_OUT_PROXY_BASE
-        };
+        let outbound_id = self.outbound_for(&domain);
 
         // Keep L1 cache bounded to short CDN-safe TTL (<=60s) with monotonic expiry
         // rather than 7200s / never-expiring single-IP pinning.
         let l1_ttl = ttl_secs.min(60);
         let l1_expires_ns = monotonic_now_ns().saturating_add(u64::from(l1_ttl) * 1_000_000_000);
-        self.arena.upsert_dns_l1(&domain, ips[0], l1_ttl, l1_expires_ns);
+        if let [IpAddr::V4(ip)] = ips.as_slice() && scope == "global" {
+            self.arena.upsert_dns_l1(&domain, *ip, l1_ttl, l1_expires_ns);
+        }
 
         let mut guard = self.records.lock().unwrap();
-        for ip4 in &ips {
-            self.arena
-                .upsert_projection(*ip4, &domain, outbound_id, scope_id, 0);
-            guard.insert(
-                (domain.clone(), ip4.to_string()),
+        for ip in &ips {
+            let associations = guard.entry(*ip).or_default();
+            associations.retain(|_, record| remaining_ttl(record, now_unix) > 0);
+            associations.insert(
+                (domain.clone(), scope.clone()),
                 SnapshotRecord {
                     domain: domain.clone(),
-                    ip4: ip4.to_string(),
+                    ip4: ip.to_string(),
                     outbound_id,
                     scope: scope.clone(),
                     ttl_secs,
                     observed_unix_secs: now_unix,
                 },
             );
+            if let IpAddr::V4(ip) = ip {
+                self.publish(*ip, associations, now_unix);
+            }
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.injected_ips.fetch_add(ips.len() as u64, Ordering::Relaxed);
+        if outbound_id == CORE7_OUT_PROXY_BASE
+            && scope == "global"
+            && let Some(cb) = &self.on_overseas_projection
+        {
+            cb();
+        }
         ips.len()
     }
 
-    fn lookup(&self, domain: Option<&str>, ip: Option<Ipv4Addr>) -> LookupResponse {
+    fn lookup(&self, domain: Option<&str>, ip: Option<IpAddr>) -> LookupResponse {
         let guard = self.records.lock().unwrap();
         let norm_dom = domain.map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
-        let ip_str = ip.map(|i| i.to_string());
-
-        let mut ips = Vec::new();
-        let mut found_dom: Option<String> = norm_dom.clone();
-        let mut scope = "global".to_string();
-
-        for rec in guard.values() {
-            let dom_ok = norm_dom.as_deref().is_none_or(|d| rec.domain == d);
-            let ip_ok = ip_str.as_deref().is_none_or(|i| rec.ip4 == i);
-            if dom_ok && ip_ok {
-                if found_dom.is_none() {
-                    found_dom = Some(rec.domain.clone());
-                }
-                scope = rec.scope.clone();
-                if !ips.contains(&rec.ip4) {
-                    ips.push(rec.ip4.clone());
+        let now = unix_now();
+        let mut ips = std::collections::BTreeSet::new();
+        let mut owners = std::collections::BTreeSet::new();
+        let mut scopes = std::collections::BTreeSet::new();
+        let mut ttl = None::<u64>;
+        for (addr, associations) in guard.iter().filter(|(addr, _)| ip.is_none_or(|ip| ip == **addr)) {
+            for rec in associations.values() {
+                let remaining = remaining_ttl(rec, now);
+                if remaining > 0 && norm_dom.as_ref().is_none_or(|d| rec.domain == *d) {
+                    ips.insert(*addr);
+                    owners.insert(rec.domain.clone());
+                    scopes.insert(rec.scope.clone());
+                    ttl = Some(ttl.map_or(remaining, |ttl| ttl.min(remaining)));
                 }
             }
         }
+        let found_dom = norm_dom.or_else(|| {
+            (owners.len() == 1).then(|| owners.first().unwrap().clone())
+        });
+        let now_ns = monotonic_now_ns();
+        let header = self.arena.header();
+        let kernel_entries: Vec<_> = ips.iter().copied().chain(ip).collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|addr| {
+                let IpAddr::V4(addr) = addr else { return None };
+                let entry = self.arena.live_projection(addr, now_ns)?;
+                let domain_matches = found_dom.as_ref().map(|domain| {
+                    crate::arena::fnv1a_64_lower(domain.as_bytes()) == entry.domain_hash
+                });
+                Some(serde_json::json!({
+                    "ip": addr,
+                    "outbound_id": entry.outbound_id,
+                    "hit_count": entry.hit_count,
+                    "domain_matches": domain_matches,
+                    "eligible_for_direct": header.datapath_ready != 0
+                        && header.userspace_policy == 0 && entry.outbound_id == CORE7_OUT_DIRECT
+                        && domain_matches != Some(false),
+                }))
+            })
+            .collect();
+        let l1_dns = found_dom.as_deref().and_then(|domain| {
+            let entry = self.arena.live_dns_l1(domain, now_ns)?;
+            let addr = Ipv4Addr::from(entry.ip4_be.to_ne_bytes());
+            if ip.is_some_and(|wanted| wanted != IpAddr::V4(addr)) {
+                return None;
+            }
+            Some(serde_json::json!({
+                "ip": addr,
+                "hits": entry.hits,
+                "remaining_ttl_secs": (entry.expires_ns != 0)
+                    .then(|| entry.expires_ns.saturating_sub(now_ns).div_ceil(1_000_000_000)),
+            }))
+        });
         let found = !ips.is_empty();
         LookupResponse {
             found,
             domain: found_dom,
-            scope,
-            ips,
-            applied_in_ebpf: found,
-            has_domain_bitmap: found,
-            l1_dns_cached: found,
+            scope: if scopes.len() > 1 { "mixed".to_string() }
+                else { scopes.into_iter().next().unwrap_or_default() },
+            ips: ips.into_iter().map(|ip| ip.to_string()).collect(),
+            applied_in_ebpf: kernel_entries.iter().any(|entry| entry["eligible_for_direct"] == true),
+            has_domain_bitmap: false,
+            l1_dns_cached: l1_dns.is_some(),
+            owners: owners.into_iter().collect(),
+            remaining_ttl_secs: ttl,
+            kernel_entries,
+            l1_dns,
         }
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn remaining_ttl(record: &SnapshotRecord, now: u64) -> u64 {
+    now.checked_sub(record.observed_unix_secs).map_or(0, |elapsed| {
+        u64::from(record.ttl_secs.min(7200)).saturating_sub(elapsed)
+    })
+}
+
+fn unique_domain<'a>(records: impl Iterator<Item = &'a SnapshotRecord>, now: u64) -> Option<&'a str> {
+    let mut live = records.filter(|rec| remaining_ttl(rec, now) > 0);
+    let domain = live.next()?.domain.as_str();
+    live.all(|rec| rec.domain == domain).then_some(domain)
 }
 
 pub async fn serve(listen: SocketAddr, bridge: Arc<ProjectionBridge>) -> anyhow::Result<()> {
@@ -311,7 +424,7 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
             let sips = bridge.seeded_ips.load(Ordering::Relaxed);
             let errs = bridge.errors.load(Ordering::Relaxed);
             let json = serde_json::json!({
-                "engine": "core7-bpf-arena",
+                "engine": "flit-core",
                 "datapath_ready": hdr.datapath_ready != 0,
                 "generation": hdr.generation,
                 "requests": reqs,
@@ -324,9 +437,17 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
                 "dns_l1_misses": hdr.dns_l1_misses,
                 "dynptr_tls_sni_hits": hdr.dynptr_tls_sni_hits,
                 "dynptr_quic_hits": hdr.dynptr_quic_hits,
+                "tls_sni_kernel_uses": hdr.tls_sni_kernel_uses,
+                "sk_lookup_assigns": hdr.sk_lookup_assigns,
+                "gateway_sk_lookup": hdr.gateway_sk_lookup != 0,
                 "proj_hits": hdr.proj_hits,
                 "proj_misses": hdr.proj_misses,
+                "cn_lpm_hits": hdr.cn_lpm_hits,
+                "userspace_policy": hdr.userspace_policy,
                 "netkit_tx_pkts": hdr.netkit_tx_pkts,
+                "netkit_dns_l1_replies": hdr.netkit_dns_l1_replies,
+                "sockmap_redirect_pkts": hdr.sockmap_redirect_pkts,
+                "sockmap_redirect_bytes": hdr.sockmap_redirect_bytes,
                 "sock_destroyed_count": hdr.sock_destroyed_count,
                 "exit_guard_armed_pid": hdr.armed_pid,
                 "exit_guard_triggered_ns": hdr.exit_guard_triggered_ns,
@@ -341,13 +462,17 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
                 if let Some((k, v)) = pair.split_once('=') {
                     match k {
                         "domain" if !v.is_empty() => dom = Some(v),
-                        "ip" if !v.is_empty() => ip = v.parse::<Ipv4Addr>().ok(),
+                        "ip" if !v.is_empty() => ip = v.parse::<IpAddr>().ok(),
                         _ => {}
                     }
                 }
             }
-            let resp = bridge.lookup(dom, ip);
-            ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
+            if dom.is_none() && ip.is_none() {
+                ("400 Bad Request", r#"{"error":"domain or ip required"}"#.into())
+            } else {
+                let resp = bridge.lookup(dom, ip);
+                ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
+            }
         }
         ("POST", "/projection") => {
             let slice = &raw[end..raw.len().min(end + content_len)];
@@ -372,7 +497,7 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
     let _ = stream.write_all(resp.as_bytes()).await;
 }
 
-fn monotonic_now_ns() -> u64 {
+pub(crate) fn monotonic_now_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

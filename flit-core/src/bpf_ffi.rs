@@ -11,14 +11,11 @@ use crate::arena::{ArenaView, Core7ArenaLayout};
 #[cfg(target_os = "linux")]
 static EMBEDDED_BPF_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/core7.bpf.o"));
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "bpf-qdisc"))]
 static EMBEDDED_QDISC_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/core7_qdisc.bpf.o"));
 
 #[cfg(not(target_os = "linux"))]
 static EMBEDDED_BPF_OBJ: &[u8] = &[];
-
-#[cfg(not(target_os = "linux"))]
-static EMBEDDED_QDISC_OBJ: &[u8] = &[];
 
 #[repr(C)]
 struct Core7BpfHandle {
@@ -28,6 +25,14 @@ struct Core7BpfHandle {
 #[repr(C)]
 struct Core7QdiscHandle {
     _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct LanMetadata {
+    mac: [u8; 6],
+    dscp: u8,
+    _pad: u8,
 }
 
 #[cfg(target_os = "linux")]
@@ -56,7 +61,20 @@ unsafe extern "C" {
     fn core7_bpf_attach_netkit_peer(h: *mut Core7BpfHandle, ifindex: i32) -> i32;
     fn core7_bpf_detach_netkit_peer(h: *mut Core7BpfHandle);
     fn core7_bpf_attach_sockmap(h: *mut Core7BpfHandle) -> i32;
+    fn core7_bpf_take_lan_sni(
+        h: *mut Core7BpfHandle,
+        src_ip: u32,
+        dst_ip: u32,
+        src_port: u16,
+        dst_port: u16,
+        now_ns: u64,
+        peek: *const u8,
+        peek_len: usize,
+        name: *mut u8,
+    ) -> i32;
     fn core7_bpf_splice_pair(h: *mut Core7BpfHandle, fd_a: i32, fd_b: i32) -> i32;
+    fn core7_bpf_socket_cookie(fd: i32, cookie_out: *mut u64) -> i32;
+    fn core7_bpf_splice_bytes(h: *mut Core7BpfHandle, cookie: u64, bytes_out: *mut u64) -> i32;
     fn core7_bpf_unsplice_pair(h: *mut Core7BpfHandle, fd_a: i32, fd_b: i32);
     fn core7_bpf_destroy_tcp_sockets(
         h: *mut Core7BpfHandle,
@@ -91,7 +109,9 @@ unsafe extern "C" {
         sport_host: u32,
         ip4_be_out: *mut u32,
         port_host_out: *mut u16,
+        process_out: *mut u8,
     ) -> i32;
+    fn core7_bpf_lan_metadata(h: *mut Core7BpfHandle, source: *const u8, ipv6: i32, value: *mut LanMetadata) -> i32;
     fn core7_bpf_close(h: *mut Core7BpfHandle);
     fn core7_uring_tcp_bench(
         total_mb: u32,
@@ -323,16 +343,43 @@ impl Core7Bpf {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn pop_orig_dst(&self, sport_host: u16) -> Option<(std::net::Ipv4Addr, u16)> {
+    pub fn pop_orig_dst(&self, sport_host: u16) -> Option<(std::net::Ipv4Addr, u16, Option<String>)> {
         let mut ip4_be = 0u32;
         let mut port_host = 0u16;
+        let mut process = [0u8; 16];
         let err = unsafe {
-            core7_bpf_pop_orig_dst(self.raw, sport_host as u32, &mut ip4_be, &mut port_host)
+            core7_bpf_pop_orig_dst(self.raw, sport_host as u32, &mut ip4_be, &mut port_host, process.as_mut_ptr())
         };
         if err != 0 {
             return None;
         }
-        Some((std::net::Ipv4Addr::from(ip4_be.to_ne_bytes()), port_host))
+        let end = process.iter().position(|&byte| byte == 0).unwrap_or(process.len());
+        let process = (end > 0).then(|| String::from_utf8_lossy(&process[..end]).into_owned());
+        Some((std::net::Ipv4Addr::from(ip4_be.to_ne_bytes()), port_host, process))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn lan_metadata(&self, source: std::net::IpAddr) -> Option<(String, u8)> {
+        let mut value = LanMetadata::default();
+        let result = unsafe {
+            match source {
+                std::net::IpAddr::V4(ip) => core7_bpf_lan_metadata(self.raw, ip.octets().as_ptr(), 0, &mut value),
+                std::net::IpAddr::V6(ip) => core7_bpf_lan_metadata(self.raw, ip.octets().as_ptr(), 1, &mut value),
+            }
+        };
+        if result != 0 {
+            return None;
+        }
+        let [a, b, c, d, e, f] = value.mac;
+        if a == 0 && b == 0 && c == 0 && d == 0 && e == 0 && f == 0 {
+            return None;
+        }
+        Some((format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"), value.dscp))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn lan_metadata(&self, _source: std::net::IpAddr) -> Option<(String, u8)> {
+        None
     }
 
     #[cfg(target_os = "linux")]
@@ -365,7 +412,38 @@ impl Core7Bpf {
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
+    pub fn take_lan_sni(
+        &self,
+        src: std::net::SocketAddr,
+        dst: std::net::SocketAddr,
+        peek: &[u8],
+    ) -> Option<String> {
+        let (std::net::SocketAddr::V4(src), std::net::SocketAddr::V4(dst)) = (src, dst) else {
+            return None;
+        };
+        let mut name = [0u8; 63];
+        let len = unsafe {
+            core7_bpf_take_lan_sni(
+                self.raw,
+                u32::from_ne_bytes(src.ip().octets()),
+                u32::from_ne_bytes(dst.ip().octets()),
+                src.port().to_be(),
+                dst.port().to_be(),
+                crate::projection::monotonic_now_ns(),
+                peek.as_ptr(),
+                peek.len(),
+                name.as_mut_ptr(),
+            )
+        };
+        let text = std::str::from_utf8(name.get(..usize::try_from(len).ok()?)?).ok()?;
+        if text.is_empty() {
+            return None;
+        }
+        self.arena.count_kernel_sni_use();
+        Some(text.to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn attach_sockmap(&self) -> Result<()> {
         let _guard = self.sockmap_mu.lock().unwrap();
         let err = unsafe { core7_bpf_attach_sockmap(self.raw) };
@@ -376,14 +454,13 @@ impl Core7Bpf {
     }
 
     #[cfg(not(target_os = "linux"))]
-    #[allow(dead_code)]
     pub fn attach_sockmap(&self) -> Result<()> {
         bail!("core7 eBPF requires Linux 7.x")
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
     pub fn splice_pair(&self, fd_a: i32, fd_b: i32) -> Result<()> {
+        let _guard = self.sockmap_mu.lock().unwrap();
         let err = unsafe { core7_bpf_splice_pair(self.raw, fd_a, fd_b) };
         if err != 0 {
             bail!("core7_bpf_splice_pair failed: {err}");
@@ -392,19 +469,40 @@ impl Core7Bpf {
     }
 
     #[cfg(not(target_os = "linux"))]
-    #[allow(dead_code)]
     pub fn splice_pair(&self, _fd_a: i32, _fd_b: i32) -> Result<()> {
         bail!("core7 eBPF requires Linux 7.x")
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
+    pub fn socket_cookie(&self, fd: i32) -> Option<u64> {
+        let mut cookie = 0u64;
+        let err = unsafe { core7_bpf_socket_cookie(fd, &mut cookie) };
+        (err == 0 && cookie != 0).then_some(cookie)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn socket_cookie(&self, _fd: i32) -> Option<u64> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn splice_bytes(&self, cookie: u64) -> Option<u64> {
+        let mut bytes = 0u64;
+        let err = unsafe { core7_bpf_splice_bytes(self.raw, cookie, &mut bytes) };
+        (err == 0).then_some(bytes)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn splice_bytes(&self, _cookie: u64) -> Option<u64> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn unsplice_pair(&self, fd_a: i32, fd_b: i32) {
         unsafe { core7_bpf_unsplice_pair(self.raw, fd_a, fd_b) };
     }
 
     #[cfg(not(target_os = "linux"))]
-    #[allow(dead_code)]
     pub fn unsplice_pair(&self, _fd_a: i32, _fd_b: i32) {}
 
     #[cfg(target_os = "linux")]
@@ -531,7 +629,7 @@ unsafe impl Send for Core7Qdisc {}
 unsafe impl Sync for Core7Qdisc {}
 
 impl Core7Qdisc {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bpf-qdisc"))]
     pub fn load(verbose: bool) -> Result<Self> {
         let raw = unsafe {
             core7_qdisc_load(
@@ -546,9 +644,9 @@ impl Core7Qdisc {
         Ok(Self { raw })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", feature = "bpf-qdisc")))]
     pub fn load(_verbose: bool) -> Result<Self> {
-        bail!("bpf_qdisc requires Linux 7.x")
+        bail!("Flit was built without the optional BPF qdisc object")
     }
 
     #[cfg(target_os = "linux")]

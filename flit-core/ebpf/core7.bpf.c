@@ -11,6 +11,8 @@
 //  7. tp/sched/sched_process_exit microsecond SIGKILL bypass failsafe
 //  8. iter/tcp + bpf_sock_destroy instant in-kernel stale-socket termination
 
+/* bpftool emits arena kfuncs as BTF tags. The BPF compiler needs the explicit address space. */
+#define BPF_NO_KFUNC_PROTOTYPES
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
@@ -19,7 +21,25 @@
 char LICENSE[] SEC("license") = "GPL";
 
 #define __arena __attribute__((address_space(1)))
+
+extern void __arena *bpf_arena_alloc_pages(void *map, void __arena *address,
+                                           __u32 count, int node, __u64 flags) __ksym __weak;
+extern int bpf_dynptr_from_skb(struct __sk_buff *skb, __u64 flags,
+                              struct bpf_dynptr *out) __ksym __weak;
+extern void *bpf_dynptr_slice(const struct bpf_dynptr *ptr, __u64 offset,
+                             void *buffer, __u64 length) __ksym __weak;
+extern int bpf_dynptr_adjust(struct bpf_dynptr *ptr, __u64 start, __u64 end) __ksym __weak;
+extern int bpf_sock_destroy(struct sock_common *sock) __ksym __weak;
+extern struct bpf_crypto_ctx *bpf_crypto_ctx_create(const struct bpf_crypto_params *params,
+                                                    __u32 size, int *error) __ksym __weak;
+extern void bpf_crypto_ctx_release(struct bpf_crypto_ctx *ctx) __ksym __weak;
+extern int bpf_crypto_encrypt(struct bpf_crypto_ctx *ctx, const struct bpf_dynptr *src,
+                              const struct bpf_dynptr *dst, const struct bpf_dynptr *siv) __ksym __weak;
+extern int bpf_crypto_decrypt(struct bpf_crypto_ctx *ctx, const struct bpf_dynptr *src,
+                              const struct bpf_dynptr *dst, const struct bpf_dynptr *siv) __ksym __weak;
+
 #define ETH_P_IP        0x0800
+#define ETH_P_IPV6      0x86dd
 #define IPPROTO_TCP_VAL 6
 #define IPPROTO_UDP_VAL 17
 #define TC_ACT_UNSPEC   (-1)
@@ -54,8 +74,7 @@ struct {
     __type(value, struct core7_destroy_filter);
 } core7_destroy_filter_map SEC(".maps");
 
-/* Transparent proxy listener socket map for SEC("sk_lookup") in core7ns:
- *   slot 0 = TCPv4 transparent listener, slot 1 = UDPv4 transparent listener */
+/* TCP/UDP listeners for IPv4 in slots 0/1 and IPv6 in slots 2/3. */
 struct {
     __uint(type, BPF_MAP_TYPE_SOCKMAP);
     __uint(max_entries, 8);
@@ -75,7 +94,7 @@ struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
     __type(key, __u64);
-    __type(value, __u64);
+    __type(value, struct core7_splice_peer);
 } core7_splice_peer_map SEC(".maps");
 
 /* Linux 7.x bpf_crypto kptr storage (slot 0 = AES-256-CTR skcipher context). */
@@ -152,7 +171,44 @@ struct core7_orig_dst {
     __u32 ip4_be;
     __u16 port_be;
     __u16 pad;
+    char process[16];
 };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32);
+    __type(value, struct flit_lan_metadata);
+} flit_src_l2 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct in6_addr);
+    __type(value, struct flit_lan_metadata);
+} flit_src_l2_v6 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct core7_lan_tcp_key);
+    __type(value, __u64);
+} core7_lookup_syn_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct core7_lan_tcp_key);
+    __type(value, struct core7_lan_sni_hint);
+} core7_lan_sni_map SEC(".maps");
+
+/* Keep the bounded ClientHello prefix off the BPF stack. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct core7_lan_sni_hint);
+} core7_sni_scratch SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -191,6 +247,8 @@ static __always_inline int is_cn_or_bypass_ip4(__u32 ip_be, struct core7_arena_l
         return 1;
     if (bpf_map_lookup_elem(&core7_bypass_ip4_map, &ip_be))
         return 1;
+    if (a && a->hdr.userspace_policy)
+        return 0;
     struct core7_lpm_v4_key lkey = { .prefixlen = 32, .ip4_be = ip_be };
     if (bpf_map_lookup_elem(&core7_cn_ip4_lpm, &lkey)) {
         if (a)
@@ -198,6 +256,12 @@ static __always_inline int is_cn_or_bypass_ip4(__u32 ip_be, struct core7_arena_l
         return 1;
     }
     return 0;
+}
+
+static __always_inline int projection_is_live(struct core7_proj_entry __arena *entry, __u32 ip)
+{
+    __u64 expires = entry->expires_ns;
+    return entry->ip4_be == ip && (expires == 0 || bpf_ktime_get_ns() < expires);
 }
 
 static __always_inline struct core7_arena_layout __arena *get_arena(void)
@@ -258,7 +322,7 @@ int core7_arena_init(void *ctx)
     if (arena_root)
         return 0;
 
-    void *raw = bpf_arena_alloc_pages(&core7_arena, NULL, CORE7_ARENA_ALLOC_PAGES,
+    void __arena *raw = bpf_arena_alloc_pages(&core7_arena, NULL, CORE7_ARENA_ALLOC_PAGES,
                                       -1 /* NUMA_NO_NODE */, 0);
     if (!raw)
         return -12;
@@ -306,20 +370,22 @@ int core7_exit_guard(void *ctx)
 static __noinline int parse_tls_sni_dynptr(struct bpf_dynptr *dptr,
                                            __u32 payload_off,
                                            __u32 payload_len,
-                                           __u64 *sni_hash_out)
+                                           __u64 *sni_hash_out,
+                                           struct core7_lan_sni_hint *hint)
 {
-    __u8 buf[256];
+    __u8 *buf = hint->prefix;
     if (payload_len < 44)
         return 0;
 
     __u32 read_len = payload_len;
-    if (read_len > sizeof(buf))
-        read_len = sizeof(buf);
+    if (read_len > sizeof(hint->prefix))
+        read_len = sizeof(hint->prefix);
     if (read_len < 44)
         return 0;
 
     if (bpf_dynptr_read(buf, read_len, dptr, payload_off, 0) < 0)
         return 0;
+    hint->prefix_len = read_len;
 
     if (buf[0] != 0x16 || buf[1] != 0x03 || buf[5] != 0x01)
         return 0;
@@ -363,18 +429,25 @@ static __noinline int parse_tls_sni_dynptr(struct bpf_dynptr *dptr,
             if (name_type != 0 || name_len == 0 || name_len > 63)
                 return 0;
             __u32 name_off = pos + 5;
-            if (name_off + name_len > ext_end)
+            if (name_off + name_len > ext_end || 5U + name_len > ext_len ||
+                pos + ext_len > ext_end)
                 return 0;
 
             __u64 h = FNV1A_64_OFFSET;
+            int usable = 1;
             for (int j = 0; j < 63; j++) {
                 if ((__u16)j >= name_len)
                     break;
                 __u8 ch = to_lower_ascii(buf[(name_off + j) & 0xff]);
+                hint->name[j] = ch;
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                      ch == '.' || ch == '-'))
+                    usable = 0;
                 h ^= ch;
                 h *= FNV1A_64_PRIME;
             }
             *sni_hash_out = h;
+            hint->len = usable ? name_len : 0;
             return 1;
         }
         pos += ext_len;
@@ -443,6 +516,10 @@ static __noinline int try_dns_l1_fast_reply(struct __sk_buff *skb,
         return 0;
     if (qbuf[4] != 0 || qbuf[5] != 1)
         return 0;
+    if (qbuf[6] != 0 || qbuf[7] != 0 || qbuf[8] != 0 || qbuf[9] != 0)
+        return 0;
+    if (qbuf[10] != 0 || qbuf[11] > 1)
+        return 0;
 
     struct dns_hash_ctx hc = {
         .qbuf = qbuf,
@@ -464,7 +541,7 @@ static __noinline int try_dns_l1_fast_reply(struct __sk_buff *skb,
 
     __u16 qtype = ((__u16)qbuf[qpos] << 8) | qbuf[qpos + 1];
     __u16 qclass = ((__u16)qbuf[qpos + 2] << 8) | qbuf[qpos + 3];
-    if (qclass != 1 || (qtype != 1 && qtype != 28))
+    if (qclass != 1 || qtype != 1)
         return 0;
 
     __u32 slot = (__u32)h & CORE7_DNS_L1_MASK;
@@ -486,6 +563,12 @@ static __noinline int try_dns_l1_fast_reply(struct __sk_buff *skb,
         __sync_fetch_and_add(&a->hdr.dns_l1_misses, 1);
         return 0;
     }
+    if (qname_len >= 4 &&
+        (to_lower_ascii(qbuf[14]) != ent->qname_wire[2] ||
+         to_lower_ascii(qbuf[15]) != ent->qname_wire[3])) {
+        __sync_fetch_and_add(&a->hdr.dns_l1_misses, 1);
+        return 0;
+    }
 
     __u32 ans_ip4 = ent->ip4_be;
     __u32 ans_ttl = ent->ttl_secs;
@@ -493,12 +576,12 @@ static __noinline int try_dns_l1_fast_reply(struct __sk_buff *skb,
     __sync_fetch_and_add(&a->hdr.dns_l1_hits, 1);
 
     __u32 answer_off = dns_off + qpos + 4;
-    __u32 new_pkt_len = (qtype == 1) ? (answer_off + 16) : answer_off;
+    __u32 new_pkt_len = answer_off + 16;
     if (bpf_skb_change_tail(skb, new_pkt_len, 0) < 0)
         return 0;
 
     __u8 dns_hdr_patch[10] = {
-        0x81, 0x80, 0x00, 0x01, 0x00, (qtype == 1) ? 0x01 : 0x00, 0x00, 0x00, 0x00, 0x00
+        0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00
     };
     if (bpf_skb_store_bytes(skb, dns_off + 2, dns_hdr_patch, sizeof(dns_hdr_patch), 0) < 0)
         return 0;
@@ -616,7 +699,9 @@ int core7_ingress_classify(struct __sk_buff *skb)
         __u32 t_payload_off = l4_off + ((__u32)tcph->doff * 4U);
         if (skb->len > t_payload_off + 44) {
             __u64 sni_hash = 0;
-            if (parse_tls_sni_dynptr(&dptr, t_payload_off, skb->len - t_payload_off, &sni_hash)) {
+            __u32 index = 0;
+            struct core7_lan_sni_hint *hint = bpf_map_lookup_elem(&core7_sni_scratch, &index);
+            if (hint && parse_tls_sni_dynptr(&dptr, t_payload_off, skb->len - t_payload_off, &sni_hash, hint)) {
                 __sync_fetch_and_add(&a->hdr.dynptr_tls_sni_hits, 1);
                 a->hdr.last_sni_hash = sni_hash;
             }
@@ -660,11 +745,11 @@ int core7_netkit_primary(struct __sk_buff *skb)
 {
     struct core7_arena_layout __arena *a = get_arena();
     if (!a || !a->hdr.datapath_ready)
-        return NETKIT_PASS;
+        return TC_ACT_OK;
 
     __sync_fetch_and_add(&a->hdr.netkit_tx_pkts, 1);
     __sync_fetch_and_add(&a->hdr.netkit_tx_bytes, skb->len);
-    return NETKIT_PASS;
+    return TC_ACT_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -674,6 +759,154 @@ int core7_netkit_primary(struct __sk_buff *skb)
  *     and transmitted directly back out nk0_gw -> nk0_cli via bpf_redirect(ifindex, 0)!
  *   - Zero userspace wakeups, zero socket overhead, zero clsact qdisc!
  * ------------------------------------------------------------------------- */
+static __always_inline int assign_lan_tcp(struct __sk_buff *skb,
+                                         struct bpf_sock_tuple *tuple, __u32 size)
+{
+    struct bpf_sock *sk = bpf_skc_lookup_tcp(skb, tuple, size, BPF_F_CURRENT_NETNS, 0);
+    if (!sk)
+        return 0;
+    int found = sk->state != BPF_TCP_LISTEN;
+    int assigned = found ? bpf_sk_assign(skb, sk, 0) : 0;
+    bpf_sk_release(sk);
+    return assigned ? -1 : found;
+}
+
+static __always_inline int deliver_lan(struct __sk_buff *skb,
+                                      struct core7_arena_layout __arena *a,
+                                      __u32 key, int established)
+{
+    if (established < 0)
+        return TCX_DROP;
+    if (!established) {
+        struct bpf_sock *listener = bpf_map_lookup_elem(&core7_listen_sockmap, &key);
+        if (!listener)
+            return TCX_DROP;
+        long err = bpf_sk_assign(skb, listener, 0);
+        bpf_sk_release(listener);
+        if (err)
+            return TCX_DROP;
+    }
+    skb->mark = 0x200;
+    __sync_fetch_and_add(&a->hdr.lan_tproxy_marks, 1);
+    return TCX_PASS;
+}
+
+static __noinline int proxy_lan_ipv6(struct __sk_buff *skb, struct bpf_dynptr *dptr,
+                                    struct core7_arena_layout __arena *a)
+{
+    __u32 offset = sizeof(struct ethhdr);
+    struct ipv6hdr ip6;
+    if (bpf_dynptr_read(&ip6, sizeof(ip6), dptr, offset, 0) < 0)
+        return TCX_NEXT;
+
+    /* The normal routing tables identify local, unusable and forwarded destinations.
+     * A local service must keep its listener even if it has a global address. */
+    struct bpf_fib_lookup fib = {};
+    fib.family = 10; /* AF_INET6 */
+    fib.ifindex = skb->ifindex;
+    __builtin_memcpy(fib.ipv6_src, &ip6.saddr, sizeof(fib.ipv6_src));
+    __builtin_memcpy(fib.ipv6_dst, &ip6.daddr, sizeof(fib.ipv6_dst));
+    __u32 destination = bpf_ntohl(fib.ipv6_dst[0]);
+    if ((destination & 0xff000000U) == 0xff000000U ||
+        (destination & 0xffc00000U) == 0xfe800000U ||
+        (destination & 0xfe000000U) == 0xfc000000U)
+        return TCX_NEXT;
+
+    offset += sizeof(ip6);
+    __u8 proto = ip6.nexthdr;
+    int fragmented = 0;
+    #pragma clang loop unroll(disable)
+    for (int i = 0; i < 8; i++) {
+        if (proto != 0 && proto != 43 && proto != 44 && proto != 51 && proto != 60)
+            break;
+        __u8 header[2];
+        if (bpf_dynptr_read(header, sizeof(header), dptr, offset, 0) < 0)
+            return TCX_NEXT;
+        fragmented = proto == 44;
+        if (fragmented)
+            offset += 8;
+        else if (proto == 51)
+            offset += ((__u32)header[1] + 2) * 4;
+        else
+            offset += ((__u32)header[1] + 1) * 8;
+        proto = header[0];
+        if (fragmented)
+            break;
+    }
+    int incomplete = fragmented || proto == 0 || proto == 43 || proto == 44 || proto == 51 || proto == 60;
+    if (proto != IPPROTO_TCP_VAL && proto != IPPROTO_UDP_VAL && !incomplete)
+        return TCX_NEXT;
+    fib.l4_protocol = proto;
+    if (bpf_fib_lookup(skb, &fib, sizeof(fib), BPF_FIB_LOOKUP_SKIP_NEIGH) != BPF_FIB_LKUP_RET_SUCCESS)
+        return TCX_NEXT;
+    /* Split transport headers cannot be classified before IPv6 reassembly. */
+    if (incomplete)
+        return TCX_DROP;
+
+    struct flit_lan_metadata metadata = {
+        .dscp = ((__u8)(ip6.priority << 4) | (ip6.flow_lbl[0] >> 4)) >> 2,
+    };
+    if (bpf_dynptr_read(metadata.mac, sizeof(metadata.mac), dptr, 6, 0) == 0)
+        bpf_map_update_elem(&flit_src_l2_v6, &ip6.saddr, &metadata, BPF_ANY);
+
+    struct bpf_sock_tuple tuple = {};
+    __builtin_memcpy(tuple.ipv6.saddr, &ip6.saddr, sizeof(tuple.ipv6.saddr));
+    __builtin_memcpy(tuple.ipv6.daddr, &ip6.daddr, sizeof(tuple.ipv6.daddr));
+    __be16 ports[2];
+    if (bpf_dynptr_read(ports, sizeof(ports), dptr, offset, 0) < 0)
+        return TCX_DROP;
+    tuple.ipv6.sport = ports[0];
+    tuple.ipv6.dport = ports[1];
+    __u16 port = bpf_ntohs(ports[1]);
+    if (port == 53 || (proto == IPPROTO_UDP_VAL && port == 123))
+        return TCX_NEXT;
+
+    int established = proto == IPPROTO_TCP_VAL ? assign_lan_tcp(skb, &tuple, sizeof(tuple.ipv6)) : 0;
+    return deliver_lan(skb, a, proto == IPPROTO_TCP_VAL ? 2 : 3, established);
+}
+
+static __noinline void remember_lan_sni(struct __sk_buff *skb, struct bpf_dynptr *dptr,
+                                      struct core7_lan_tcp_key *key, __u32 payload,
+                                      struct core7_arena_layout __arena *a)
+{
+    __u8 prefix[6];
+    if (skb->len <= payload + 44 || bpf_dynptr_read(prefix, sizeof(prefix), dptr, payload, 0) ||
+        prefix[0] != 0x16 || prefix[1] != 3 || prefix[5] != 1)
+        return;
+    __u32 record_len = ((__u32)prefix[3] << 8) + prefix[4] + 5;
+    if (record_len > skb->len - payload)
+        return;
+    __u32 index = 0;
+    struct core7_lan_sni_hint *hint = bpf_map_lookup_elem(&core7_sni_scratch, &index);
+    if (!hint)
+        return;
+    __builtin_memset(hint, 0, sizeof(*hint));
+    __u64 hash = 0;
+    if (parse_tls_sni_dynptr(dptr, payload, record_len, &hash, hint) && hint->len) {
+        hint->expires_ns = bpf_ktime_get_ns() + 2000000000ULL;
+        if (!bpf_map_update_elem(&core7_lan_sni_map, key, hint, BPF_NOEXIST)) {
+            __sync_fetch_and_add(&a->hdr.dynptr_tls_sni_hits, 1);
+            a->hdr.last_sni_hash = hash;
+        }
+    }
+}
+
+static __always_inline int quic_initial_header(struct bpf_dynptr *dptr, __u32 off,
+                                              __u32 packet_len)
+{
+    /* Client Initial datagrams are padded to at least 1200 bytes. The long
+     * header is in cleartext. The encrypted ClientHello is left untouched. */
+    __u8 header[6];
+    if (packet_len < off + 1200 || bpf_dynptr_read(header, sizeof(header), dptr, off, 0) ||
+        (header[0] & 0xc0) != 0xc0 || header[5] > 20)
+        return 0;
+    __u32 version = ((__u32)header[1] << 24) | ((__u32)header[2] << 16) |
+                    ((__u32)header[3] << 8) | header[4];
+    __u8 kind = header[0] & 0x30;
+    return (version == 1 && kind == 0) ||
+           (version == 0x6b3343cfU && kind == 0x10);
+}
+
 SEC("tcx/ingress")
 int core7_netkit_peer(struct __sk_buff *skb)
 {
@@ -690,7 +923,11 @@ int core7_netkit_peer(struct __sk_buff *skb)
 
     struct ethhdr eth_buf;
     struct ethhdr *eth = bpf_dynptr_slice(&dptr, 0, &eth_buf, sizeof(eth_buf));
-    if (!eth || eth->h_proto != bpf_htons(ETH_P_IP))
+    if (!eth)
+        return TCX_NEXT;
+    if (eth->h_proto == bpf_htons(ETH_P_IPV6))
+        return proxy_lan_ipv6(skb, &dptr, a);
+    if (eth->h_proto != bpf_htons(ETH_P_IP))
         return TCX_NEXT;
 
     __u32 l3_off = sizeof(struct ethhdr);
@@ -703,48 +940,99 @@ int core7_netkit_peer(struct __sk_buff *skb)
     if (ihl < sizeof(struct iphdr) || ihl > 60)
         return TCX_NEXT;
 
-    if (iph->protocol == IPPROTO_UDP_VAL) {
-        /* Let OxiDNS serve LAN :53 directly (full multi-IP CDN responses, real TTL,
-         * EDNS0, AdGuard filtering, ip_selector optimization, and query.db audit).
-         * Non-53 LAN UDP forwards via standard Linux routing (QUIC UDP/443 is handled
-         * by nft honk_quic_reject); never mark 0x200 without a registered UDP TPROXY socket. */
-    } else if (iph->protocol == IPPROTO_TCP_VAL) {
-        __u32 dst_ip = iph->daddr;
-        /* Mark only LAN-forwarded non-CN, non-private, non-local TCP for TPROXY delivery */
-        if (a->hdr.tproxy_port_host != 0 &&
-            dst_ip != a->hdr.gw_ip4_be &&
-            !is_cn_or_bypass_ip4(dst_ip, a)) {
-            __u32 l4_off = l3_off + ihl;
-            struct tcphdr tcp_buf;
-            struct tcphdr *tcph = bpf_dynptr_slice(&dptr, l4_off, &tcp_buf, sizeof(tcp_buf));
-            if (tcph && !(tcph->syn && !tcph->ack)) {
-                /* Flow stickiness: if a local transparent socket already owns this 4-tuple,
-                 * keep fwmark 0x200 even if bpf_arena was updated to DIRECT mid-connection. */
-                struct bpf_sock_tuple tuple = {};
-                tuple.ipv4.saddr = iph->saddr;
-                tuple.ipv4.daddr = dst_ip;
-                tuple.ipv4.sport = tcph->source;
-                tuple.ipv4.dport = tcph->dest;
-                struct bpf_sock *sk = bpf_sk_lookup_tcp(
-                    skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
-                if (sk) {
-                    bpf_sk_release(sk);
-                    skb->mark = 0x200;
-                    __sync_fetch_and_add(&a->hdr.lan_tproxy_marks, 1);
-                    return TCX_NEXT;
-                }
-            }
-            __u32 slot = hash_ipv4(dst_ip) & CORE7_PROJ_MASK;
-            struct core7_proj_entry __arena *pe = &a->proj[slot];
-            if (pe->ip4_be == dst_ip && pe->outbound_id == CORE7_OUT_DIRECT) {
-                __sync_fetch_and_add(&a->hdr.proj_hits, 1);
-                return TCX_NEXT;
-            }
-            skb->mark = 0x200;
-            __sync_fetch_and_add(&a->hdr.lan_tproxy_marks, 1);
+    /* Capture L2 source MAC + DSCP for LAN clients before any protocol early return */
+    {
+        __u32 src_ip = iph->saddr;
+        __u32 src_first = bpf_ntohl(src_ip) >> 24;
+        if (src_ip != a->hdr.gw_ip4_be && src_first != 0 && src_first != 127 &&
+            src_first < 224 && is_private_or_special_ip4(src_ip)) {
+            struct flit_lan_metadata metadata = { .dscp = iph->tos >> 2 };
+            __builtin_memcpy(metadata.mac, eth->h_source, sizeof(metadata.mac));
+            bpf_map_update_elem(&flit_src_l2, &src_ip, &metadata, BPF_ANY);
         }
     }
-    return TCX_NEXT;
+
+    __u32 dst_ip = iph->daddr;
+    __u8 proto = iph->protocol;
+    if (proto == IPPROTO_UDP_VAL && dst_ip == a->hdr.gw_ip4_be &&
+        iph->saddr != a->hdr.gw_ip4_be && is_private_or_special_ip4(iph->saddr) &&
+        !(bpf_ntohs(iph->frag_off) & 0x3fff)) {
+        __u32 dns_l4_off = l3_off + ihl;
+        __be16 uports[2];
+        if (bpf_dynptr_read(uports, sizeof(uports), &dptr, dns_l4_off, 0) == 0 &&
+            bpf_ntohs(uports[1]) == 53) {
+            if (try_dns_l1_fast_reply(skb, &dptr, a, l3_off, dns_l4_off)) {
+                __sync_fetch_and_add(&a->hdr.netkit_dns_l1_replies, 1);
+                return bpf_redirect(skb->ifindex, 0);
+            }
+            return TCX_NEXT;
+        }
+    }
+
+    if (a->hdr.tproxy_port_host == 0 || dst_ip == a->hdr.gw_ip4_be ||
+        is_cn_or_bypass_ip4(dst_ip, a) || (proto != IPPROTO_TCP_VAL && proto != IPPROTO_UDP_VAL))
+        return TCX_NEXT;
+
+    struct bpf_fib_lookup fib = {};
+    fib.family = 2; /* AF_INET */
+    fib.ifindex = skb->ifindex;
+    fib.l4_protocol = proto;
+    fib.ipv4_src = iph->saddr;
+    fib.ipv4_dst = dst_ip;
+    fib.tos = iph->tos;
+    if (bpf_fib_lookup(skb, &fib, sizeof(fib), BPF_FIB_LOOKUP_SKIP_NEIGH) != BPF_FIB_LKUP_RET_SUCCESS)
+        return TCX_NEXT;
+    if (bpf_ntohs(iph->frag_off) & 0x3fff)
+        return TCX_DROP;
+
+    __u32 l4_off = l3_off + ihl;
+    __be16 ports[2];
+    if (bpf_dynptr_read(ports, sizeof(ports), &dptr, l4_off, 0) < 0)
+        return TCX_DROP;
+    __u16 port = bpf_ntohs(ports[1]);
+    if (port == 53 || (proto == IPPROTO_UDP_VAL && port == 123))
+        return TCX_NEXT;
+
+    if (proto == IPPROTO_TCP_VAL) {
+        struct bpf_sock_tuple tuple = {};
+        tuple.ipv4.saddr = iph->saddr;
+        tuple.ipv4.daddr = dst_ip;
+        tuple.ipv4.sport = ports[0];
+        tuple.ipv4.dport = ports[1];
+        struct core7_lan_tcp_key flow = {iph->saddr, dst_ip, ports[0], ports[1]};
+        __u8 flags_and_offset[2];
+        if (!bpf_dynptr_read(flags_and_offset, sizeof(flags_and_offset), &dptr, l4_off + 12, 0)) {
+            int syn = (flags_and_offset[1] & 0x17) == 0x02;
+            __u32 tcp_len = (flags_and_offset[0] >> 4) * 4U;
+            if (syn)
+                bpf_map_delete_elem(&core7_lan_sni_map, &flow);
+            if (!syn && tcp_len >= sizeof(struct tcphdr))
+                remember_lan_sni(skb, &dptr, &flow, l4_off + tcp_len, a);
+            if (syn && a->hdr.gateway_sk_lookup) {
+                __u64 expires = bpf_ktime_get_ns() + 1000000000ULL;
+                if (!bpf_map_update_elem(&core7_lookup_syn_map, &flow, &expires, BPF_ANY)) {
+                    skb->mark = 0x200;
+                    __sync_fetch_and_add(&a->hdr.lan_tproxy_marks, 1);
+                    return TCX_PASS;
+                }
+            }
+        }
+        int established = assign_lan_tcp(skb, &tuple, sizeof(tuple.ipv4));
+        if (established)
+            return deliver_lan(skb, a, 0, established);
+    } else if (port == 443 && quic_initial_header(&dptr, l4_off + sizeof(struct udphdr), skb->len)) {
+        __sync_fetch_and_add(&a->hdr.dynptr_quic_hits, 1);
+    }
+
+    __u32 slot = hash_ipv4(dst_ip) & CORE7_PROJ_MASK;
+    struct core7_proj_entry __arena *pe = &a->proj[slot];
+    if (projection_is_live(pe, dst_ip)) {
+        __sync_fetch_and_add(&pe->hit_count, 1);
+        __sync_fetch_and_add(&a->hdr.proj_hits, 1);
+        if (!a->hdr.userspace_policy && pe->outbound_id == CORE7_OUT_DIRECT)
+            return TCX_NEXT;
+    }
+    return deliver_lan(skb, a, proto == IPPROTO_TCP_VAL ? 0 : 1, 0);
 }
 
 /* -------------------------------------------------------------------------
@@ -755,12 +1043,49 @@ int core7_netkit_peer(struct __sk_buff *skb)
  *   - Non-CN overseas TCP is redirected to 127.0.0.1:tproxy_port_host with
  *     original destination recorded cleanly via socket cookie -> sockops!
  * ------------------------------------------------------------------------- */
+static __always_inline int should_block_host_udp4(struct bpf_sock_addr *ctx,
+                                                  struct core7_arena_layout __arena *a)
+{
+    __u32 pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    if (a->hdr.armed_pid != 0 && pid == a->hdr.armed_pid)
+        return 0;
+
+    __u16 dport = bpf_ntohs((__u16)ctx->user_port);
+    if (dport == 53 || dport == 123 || dport == 9526 || dport == 9527 || dport == 9528)
+        return 0;
+
+    __u32 dst_ip = ctx->user_ip4;
+    /* Always check strict CN/private/bypass for host UDP guard (never block CN UDP) */
+    if (is_cn_or_bypass_ip4(dst_ip, NULL))
+        return 0;
+
+    __u32 slot = hash_ipv4(dst_ip) & CORE7_PROJ_MASK;
+    struct core7_proj_entry __arena *pe = &a->proj[slot];
+    if (!a->hdr.userspace_policy && projection_is_live(pe, dst_ip) && pe->outbound_id == CORE7_OUT_DIRECT)
+        return 0;
+    return 1;
+}
+
+SEC("cgroup/sendmsg4")
+int core7_cgroup_sendmsg4(struct bpf_sock_addr *ctx)
+{
+    struct core7_arena_layout __arena *a = get_arena();
+    if (!a || !a->hdr.datapath_ready ||
+        bpf_get_netns_cookie(ctx) != a->hdr.gateway_netns_cookie)
+        return 1;
+    return should_block_host_udp4(ctx, a) ? 0 : 1;
+}
+
 SEC("cgroup/connect4")
 int core7_cgroup_connect4(struct bpf_sock_addr *ctx)
 {
     struct core7_arena_layout __arena *a = get_arena();
-    if (!a || !a->hdr.datapath_ready)
+    if (!a || !a->hdr.datapath_ready ||
+        bpf_get_netns_cookie(ctx) != a->hdr.gateway_netns_cookie)
         return 1;
+
+    if (ctx->protocol == IPPROTO_UDP_VAL)
+        return should_block_host_udp4(ctx, a) ? 0 : 1;
 
     if (ctx->protocol != IPPROTO_TCP_VAL)
         return 1;
@@ -788,12 +1113,14 @@ int core7_cgroup_connect4(struct bpf_sock_addr *ctx)
         if (exp == 0 || bpf_ktime_get_ns() <= exp) {
             __sync_fetch_and_add(&pe->hit_count, 1);
             __sync_fetch_and_add(&a->hdr.proj_hits, 1);
-            if (pe->outbound_id == CORE7_OUT_DIRECT) {
-                __sync_fetch_and_add(&a->hdr.cgroup_direct_bypasses, 1);
-                return 1;
+            if (!a->hdr.userspace_policy) {
+                if (pe->outbound_id == CORE7_OUT_DIRECT) {
+                    __sync_fetch_and_add(&a->hdr.cgroup_direct_bypasses, 1);
+                    return 1;
+                }
+                if (pe->outbound_id == CORE7_OUT_BLOCK)
+                    return 0; /* -EPERM instant kernel reject */
             }
-            if (pe->outbound_id == CORE7_OUT_BLOCK)
-                return 0; /* -EPERM instant kernel reject */
         }
     }
 
@@ -807,6 +1134,7 @@ int core7_cgroup_connect4(struct bpf_sock_addr *ctx)
         .port_be = (__u16)ctx->user_port,
         .pad = 0,
     };
+    bpf_get_current_comm(&od.process, sizeof(od.process));
     bpf_map_update_elem(&core7_cookie_dst_map, &cookie, &od, BPF_ANY);
 
     ctx->user_ip4 = bpf_htonl(0x7F000001U); /* 127.0.0.1 */
@@ -857,15 +1185,31 @@ int core7_sk_lookup(struct bpf_sk_lookup *ctx)
     if (ctx->protocol != IPPROTO_TCP_VAL && ctx->protocol != IPPROTO_UDP_VAL)
         return SK_PASS;
 
-    /* Skip loopback, gateway local IP, private/CN/bypass IPs, SSH, DNS, API ports, and UDP/443 QUIC */
+    struct core7_lan_tcp_key flow = {};
+    if (a->hdr.gateway_sk_lookup) {
+        if (ctx->protocol != IPPROTO_TCP_VAL)
+            return SK_PASS;
+        flow.src_ip = ctx->remote_ip4;
+        flow.dst_ip = ctx->local_ip4;
+        flow.src_port = ctx->remote_port;
+        flow.dst_port = bpf_htons((__u16)ctx->local_port);
+        __u64 *expires = bpf_map_lookup_elem(&core7_lookup_syn_map, &flow);
+        if (!expires || *expires <= bpf_ktime_get_ns())
+            return SK_PASS;
+    }
+
+    /* Skip local services and the same direct destinations as LAN ingress. */
     if (a->hdr.gw_ip4_be != 0 && ctx->local_ip4 == a->hdr.gw_ip4_be)
         return SK_PASS;
-    if (ctx->local_port == 53 || ctx->local_port == 22 ||
-        ctx->local_port == 9526 || ctx->local_port == 9527 || ctx->local_port == 9528)
+    if (ctx->local_port == 53)
         return SK_PASS;
-    if (ctx->protocol == IPPROTO_UDP_VAL && ctx->local_port == 443)
+    if (!a->hdr.gateway_sk_lookup && ctx->protocol == IPPROTO_TCP_VAL &&
+        (ctx->local_port == 22 || ctx->local_port == 9526 ||
+         ctx->local_port == 9527 || ctx->local_port == 9528))
         return SK_PASS;
-    if (is_cn_or_bypass_ip4(ctx->local_ip4, NULL))
+    if (ctx->protocol == IPPROTO_UDP_VAL && ctx->local_port == 123)
+        return SK_PASS;
+    if (is_cn_or_bypass_ip4(ctx->local_ip4, a))
         return SK_PASS;
 
     __u32 key = (ctx->protocol == IPPROTO_UDP_VAL) ? 1 : 0;
@@ -876,6 +1220,8 @@ int core7_sk_lookup(struct bpf_sk_lookup *ctx)
     long err = bpf_sk_assign(ctx, sk, 0);
     bpf_sk_release(sk);
     if (err == 0) {
+        if (a->hdr.gateway_sk_lookup)
+            bpf_map_delete_elem(&core7_lookup_syn_map, &flow);
         __sync_fetch_and_add(&a->hdr.sk_lookup_assigns, 1);
         return SK_PASS;
     }
@@ -890,16 +1236,18 @@ SEC("sk_skb/stream_verdict")
 int core7_sockmap_verdict(struct __sk_buff *skb)
 {
     __u64 self_cookie = bpf_get_socket_cookie(skb);
-    __u64 *peer_cookie = bpf_map_lookup_elem(&core7_splice_peer_map, &self_cookie);
-    if (!peer_cookie)
+    struct core7_splice_peer *peer = bpf_map_lookup_elem(&core7_splice_peer_map, &self_cookie);
+    if (!peer)
         return SK_PASS;
 
+    __sync_fetch_and_add(&peer->bytes, skb->len);
     struct core7_arena_layout __arena *a = get_arena();
     if (a) {
         __sync_fetch_and_add(&a->hdr.sockmap_redirect_pkts, 1);
         __sync_fetch_and_add(&a->hdr.sockmap_redirect_bytes, skb->len);
     }
-    return bpf_sk_redirect_hash(skb, &core7_splice_sockhash, peer_cookie, 0);
+    __u64 target = peer->peer_cookie;
+    return bpf_sk_redirect_hash(skb, &core7_splice_sockhash, &target, 0);
 }
 
 /* -------------------------------------------------------------------------

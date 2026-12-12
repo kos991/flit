@@ -32,6 +32,7 @@ struct core7_bpf_handle {
     struct bpf_link *sock_iter_link;
     struct bpf_link *sk_lookup_link;
     struct bpf_link *cgroup_connect_link;
+    struct bpf_link *cgroup_sendmsg_link;
     struct bpf_link *cgroup_sockops_link;
     int arena_fd;
     void *arena_mmap;
@@ -50,6 +51,8 @@ struct core7_bpf_handle {
     int cn_lpm_fd;
     int bypass_ip4_fd;
     int sport_dst_fd;
+    int lan_metadata_fd;
+    int lan_metadata_v6_fd;
     int crypto_key_map_fd;
     int bss_map_fd;
     int sockmap_attached;
@@ -206,6 +209,10 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     if (bp_map)
         h->bypass_ip4_fd = bpf_map__fd(bp_map);
     struct bpf_map *sd_map = bpf_object__find_map_by_name(h->obj, "core7_sport_dst_map");
+    struct bpf_map *lan_map = bpf_object__find_map_by_name(h->obj, "flit_src_l2");
+    h->lan_metadata_fd = lan_map ? bpf_map__fd(lan_map) : -1;
+    struct bpf_map *lan_v6_map = bpf_object__find_map_by_name(h->obj, "flit_src_l2_v6");
+    h->lan_metadata_v6_fd = lan_v6_map ? bpf_map__fd(lan_v6_map) : -1;
     if (sd_map)
         h->sport_dst_fd = bpf_map__fd(sd_map);
     struct bpf_map *ck_map = bpf_object__find_map_by_name(h->obj, "core7_crypto_key_map");
@@ -389,9 +396,11 @@ int core7_bpf_splice_pair(struct core7_bpf_handle *h, int fd_a, int fd_b)
     if (err) return err;
 
     /* Populate peer map BEFORE inserting sockets so first packet already finds its peer */
-    if (bpf_map_update_elem(h->splice_peer_map_fd, &ca, &cb, BPF_ANY) != 0)
+    struct core7_splice_peer pa = { .peer_cookie = cb, .bytes = 0 };
+    struct core7_splice_peer pb = { .peer_cookie = ca, .bytes = 0 };
+    if (bpf_map_update_elem(h->splice_peer_map_fd, &ca, &pa, BPF_ANY) != 0)
         return -errno;
-    if (bpf_map_update_elem(h->splice_peer_map_fd, &cb, &ca, BPF_ANY) != 0)
+    if (bpf_map_update_elem(h->splice_peer_map_fd, &cb, &pb, BPF_ANY) != 0)
         return -errno;
 
     uint64_t va = (uint64_t)fd_a;
@@ -400,6 +409,43 @@ int core7_bpf_splice_pair(struct core7_bpf_handle *h, int fd_a, int fd_b)
         return -errno;
     if (bpf_map_update_elem(h->splice_sockhash_fd, &cb, &vb, BPF_ANY) != 0)
         return -errno;
+    return 0;
+}
+
+int core7_bpf_take_lan_sni(struct core7_bpf_handle *h, uint32_t src_ip,
+                           uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
+                           uint64_t now_ns, const unsigned char *peek,
+                           size_t peek_len, unsigned char *name)
+{
+    struct bpf_map *map = bpf_object__find_map_by_name(h->obj, "core7_lan_sni_map");
+    if (!map)
+        return 0;
+    struct core7_lan_tcp_key key = {src_ip, dst_ip, src_port, dst_port};
+    struct core7_lan_sni_hint hint = {};
+    if (bpf_map_lookup_and_delete_elem(bpf_map__fd(map), &key, &hint) ||
+        hint.expires_ns <= now_ns || hint.len == 0 || hint.len > sizeof(hint.name) ||
+        hint.prefix_len < 44 || hint.prefix_len > sizeof(hint.prefix) ||
+        peek_len < hint.prefix_len || memcmp(peek, hint.prefix, hint.prefix_len))
+        return 0;
+    memcpy(name, hint.name, hint.len);
+    return hint.len;
+}
+
+int core7_bpf_socket_cookie(int fd, uint64_t *cookie_out)
+{
+    if (fd < 0 || !cookie_out)
+        return -EINVAL;
+    return get_sock_cookie(fd, cookie_out);
+}
+
+int core7_bpf_splice_bytes(struct core7_bpf_handle *h, uint64_t cookie, uint64_t *bytes_out)
+{
+    if (!h || h->splice_peer_map_fd < 0 || !bytes_out)
+        return -EINVAL;
+    struct core7_splice_peer peer;
+    if (bpf_map_lookup_elem(h->splice_peer_map_fd, &cookie, &peer) != 0)
+        return -ENOENT;
+    *bytes_out = peer.bytes;
     return 0;
 }
 
@@ -561,11 +607,16 @@ int core7_bpf_attach_cgroup(struct core7_bpf_handle *h, int cgroup_fd)
         bpf_link__destroy(h->cgroup_connect_link);
         h->cgroup_connect_link = NULL;
     }
+    if (h->cgroup_sendmsg_link) {
+        bpf_link__destroy(h->cgroup_sendmsg_link);
+        h->cgroup_sendmsg_link = NULL;
+    }
     if (h->cgroup_sockops_link) {
         bpf_link__destroy(h->cgroup_sockops_link);
         h->cgroup_sockops_link = NULL;
     }
     struct bpf_program *p_conn = bpf_object__find_program_by_name(h->obj, "core7_cgroup_connect4");
+    struct bpf_program *p_send = bpf_object__find_program_by_name(h->obj, "core7_cgroup_sendmsg4");
     struct bpf_program *p_sops = bpf_object__find_program_by_name(h->obj, "core7_sockops_track");
     if (!p_conn || !p_sops)
         return -ENOENT;
@@ -583,6 +634,18 @@ int core7_bpf_attach_cgroup(struct core7_bpf_handle *h, int cgroup_fd)
         bpf_link__destroy(h->cgroup_sockops_link);
         h->cgroup_sockops_link = NULL;
         return err;
+    }
+    if (p_send) {
+        h->cgroup_sendmsg_link = bpf_program__attach_cgroup(p_send, cgroup_fd);
+        if (libbpf_get_error(h->cgroup_sendmsg_link)) {
+            int err = (int)libbpf_get_error(h->cgroup_sendmsg_link);
+            h->cgroup_sendmsg_link = NULL;
+            bpf_link__destroy(h->cgroup_connect_link);
+            h->cgroup_connect_link = NULL;
+            bpf_link__destroy(h->cgroup_sockops_link);
+            h->cgroup_sockops_link = NULL;
+            return err;
+        }
     }
     return 0;
 }
@@ -614,7 +677,8 @@ int core7_bpf_add_bypass_ip4(struct core7_bpf_handle *h, uint32_t ip4_be)
 int core7_bpf_pop_orig_dst(struct core7_bpf_handle *h,
                            uint32_t sport_host,
                            uint32_t *ip4_be_out,
-                           uint16_t *port_host_out)
+                           uint16_t *port_host_out,
+                           char *process_out)
 {
     if (!h || h->sport_dst_fd < 0)
         return -EINVAL;
@@ -622,12 +686,25 @@ int core7_bpf_pop_orig_dst(struct core7_bpf_handle *h,
         uint32_t ip4_be;
         uint16_t port_be;
         uint16_t pad;
+        char process[16];
     } od;
     if (bpf_map_lookup_elem(h->sport_dst_fd, &sport_host, &od) != 0)
         return -ENOENT;
     bpf_map_delete_elem(h->sport_dst_fd, &sport_host);
     if (ip4_be_out) *ip4_be_out = od.ip4_be;
     if (port_host_out) *port_host_out = ntohs(od.port_be);
+    if (process_out) memcpy(process_out, od.process, sizeof(od.process));
+    return 0;
+}
+
+int core7_bpf_lan_metadata(struct core7_bpf_handle *h, const void *source, int ipv6,
+                          struct flit_lan_metadata *metadata)
+{
+    if (!h)
+        return -EINVAL;
+    int fd = ipv6 ? h->lan_metadata_v6_fd : h->lan_metadata_fd;
+    if (fd < 0 || bpf_map_lookup_elem(fd, source, metadata) != 0)
+        return -ENOENT;
     return 0;
 }
 
@@ -649,6 +726,8 @@ void core7_bpf_close(struct core7_bpf_handle *h)
     }
     if (h->cgroup_connect_link)
         bpf_link__destroy(h->cgroup_connect_link);
+    if (h->cgroup_sendmsg_link)
+        bpf_link__destroy(h->cgroup_sendmsg_link);
     if (h->cgroup_sockops_link)
         bpf_link__destroy(h->cgroup_sockops_link);
     if (h->sk_lookup_link)

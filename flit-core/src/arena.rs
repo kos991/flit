@@ -68,6 +68,10 @@ pub struct Core7ArenaHeader {
     pub cgroup_proxy_redirects: u64,
     pub cn_lpm_hits: u64,
     pub lan_tproxy_marks: u64,
+    pub userspace_policy: u32,
+    pub gateway_sk_lookup: u32,
+    pub gateway_netns_cookie: u64,
+    pub tls_sni_kernel_uses: u64,
 }
 
 #[repr(C)]
@@ -212,6 +216,13 @@ impl ArenaView {
         fence(Ordering::Release);
     }
 
+    pub fn set_userspace_policy(&self, enabled: bool) {
+        unsafe {
+            std::ptr::write_volatile(&mut (*self.ptr).hdr.userspace_policy, u32::from(enabled));
+        }
+        fence(Ordering::Release);
+    }
+
     pub fn set_gw_ip4(&self, ip: Ipv4Addr) {
         let be = u32::from_ne_bytes(ip.octets());
         unsafe {
@@ -223,6 +234,26 @@ impl ArenaView {
     pub fn set_tproxy_port_host(&self, port: u16) {
         unsafe {
             std::ptr::write_volatile(&mut (*self.ptr).hdr.tproxy_port_host, port as u32);
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn enable_gateway_sk_lookup(&self) {
+        unsafe {
+            std::ptr::write_volatile(&mut (*self.ptr).hdr.gateway_sk_lookup, 1);
+        }
+    }
+
+    pub fn count_kernel_sni_use(&self) {
+        unsafe {
+            std::sync::atomic::AtomicU64::from_ptr(&raw mut (*self.ptr).hdr.tls_sni_kernel_uses)
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_gateway_netns_cookie(&self, cookie: u64) {
+        unsafe {
+            std::ptr::write_volatile(&mut (*self.ptr).hdr.gateway_netns_cookie, cookie);
         }
         fence(Ordering::Release);
     }
@@ -267,6 +298,25 @@ impl ArenaView {
             std::ptr::write_volatile(&mut (*self.ptr).proj[slot], entry);
         }
         fence(Ordering::Release);
+    }
+
+    pub fn live_projection(&self, ip: Ipv4Addr, now_ns: u64) -> Option<Core7ProjEntry> {
+        let ip4_be = u32::from_ne_bytes(ip.octets());
+        let slot = (hash_ipv4(ip4_be) as usize) & CORE7_PROJ_MASK;
+        let entry = unsafe { std::ptr::read_volatile(&(*self.ptr).proj[slot]) };
+        (entry.flags & 1 != 0 && entry.ip4_be == ip4_be
+            && (entry.expires_ns == 0 || now_ns < entry.expires_ns)).then_some(entry)
+    }
+
+    pub fn live_dns_l1(&self, domain: &str, now_ns: u64) -> Option<Core7DnsL1Entry> {
+        let wire = encode_dns_wire_qname(domain)?;
+        let hash = fnv1a_64_lower(&wire);
+        let slot = (hash as usize) & CORE7_DNS_L1_MASK;
+        let entry = unsafe { std::ptr::read_volatile(&(*self.ptr).dns_l1[slot]) };
+        (entry.valid != 0 && entry.qname_hash == hash
+            && entry.qname_wire_len as usize == wire.len()
+            && entry.qname_wire[..wire.len()] == wire[..]
+            && (entry.expires_ns == 0 || now_ns < entry.expires_ns)).then_some(entry)
     }
 
     /// Zero-copy write of an L1 in-kernel UDP:53 DNS A-record directly into bpf_arena.

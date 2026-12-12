@@ -1,0 +1,2293 @@
+//! Outbound engine adapter reusing `honk-config` + `honk-core::routing::Router` +
+//! `honk-outbound` (VLESS/VMess Reality + Mux.Cool + XUDP + Hysteria2 + AnyTLS + ECH)
+//! backed by `flit-core`'s Linux eBPF `bpf_arena` 4-quadrant kernel health table.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use honk_config::parser::LoadedConfig;
+use honk_config::types::NodeProtocol;
+use honk_core::routing::{ConnectionInfo, RouteAction, Router};
+use honk_outbound::group::GroupManager;
+use honk_outbound::alive::{IpVersion, ProbeDomain};
+use honk_outbound::proxy::ProxyRegistry;
+use honk_outbound::runtime::{OutboundRuntimeRegistry, set_mux_warm_carriers};
+use honk_outbound::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, SessionEvent};
+use honk_outbound::util::{ProxyTcpProfile, proxy_tcp_profile};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::arena::{ArenaView, CORE7_OUT_PROXY_BASE};
+use crate::bpf_ffi::Core7Bpf;
+use crate::connections::{ConnectionGuard, Connections};
+use crate::geodata::CnDomainMatcher;
+use crate::projection::{ProjectionBridge, monotonic_now_ns};
+
+pub type CandidateNode = (Uuid, String, NodeProtocol, String, u16);
+
+pub struct PreparedGateway {
+    router: Arc<Router>,
+    expressions: Vec<String>,
+    groups: Arc<GroupManager>,
+    generation: Arc<OutboundRuntimeRegistry>,
+    candidates: Vec<CandidateNode>,
+}
+
+pub struct Core7Outbound {
+    pub registry: Arc<ProxyRegistry>,
+    generation: RwLock<Arc<OutboundRuntimeRegistry>>,
+    active: Arc<RwLock<(Uuid, String, NodeProtocol)>>,
+    selector_warm_lock: Arc<tokio::sync::Mutex<()>>,
+    healthy_order: RwLock<Vec<Uuid>>,
+    pub mux_warm_carriers: usize,
+    proxy_server_ips: RwLock<Vec<Ipv4Addr>>,
+    candidate_nodes: RwLock<Vec<CandidateNode>>,
+    resolved_node_ips: RwLock<HashMap<Uuid, Vec<Ipv4Addr>>>,
+    active_dial_fail_streak: AtomicU32,
+    manual_pinned: AtomicBool,
+    pub tx_bytes: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub direct_tx_bytes: AtomicU64,
+    pub direct_rx_bytes: AtomicU64,
+    pub active_conns: AtomicU64,
+    pub total_conns: AtomicU64,
+    pub connections: Connections,
+    router: RwLock<Option<Arc<Router>>>,
+    rule_expressions: RwLock<Vec<String>>,
+    groups: RwLock<Arc<GroupManager>>,
+    mode: AtomicU32,
+    config_gen: AtomicU64,
+    arp_cache: Mutex<(Instant, HashMap<Ipv4Addr, String>)>,
+}
+
+impl Core7Outbound {
+    pub fn load_from_dae(config_path: &Path, preferred_node: Option<&str>) -> Result<Self> {
+        let config = honk_config::parser::parse_dae_config_file(config_path)
+            .with_context(|| format!("parse {}", config_path.display()))?;
+        Self::from_config(config, config_path, preferred_node, false)
+    }
+
+    pub async fn load_gateway_config(
+        config_path: &Path,
+        preferred_node: Option<&str>,
+    ) -> Result<Self> {
+        let mut config = honk_config::parser::parse_dae_config_file(config_path)
+            .with_context(|| format!("parse {}", config_path.display()))?;
+        crate::providers::populate(&mut config).await;
+        Self::from_config(config, config_path, preferred_node, true)
+    }
+
+    pub async fn prepare_gateway(LoadedConfig { mut config, sources }: LoadedConfig) -> Result<PreparedGateway> {
+        crate::providers::populate(&mut config).await;
+        config.ensure_builtin_nodes();
+
+        let candidates: Vec<_> = config
+            .nodes
+            .iter()
+            .filter(|n| !matches!(n.protocol(), NodeProtocol::Direct | NodeProtocol::Block))
+            .map(|n| (n.id, n.name.clone(), n.protocol(), n.host.clone(), n.port))
+            .collect();
+        if candidates.is_empty() {
+            bail!("no proxy nodes found in the Flit configuration");
+        }
+
+        Ok(PreparedGateway {
+            router: Arc::new(Router::from_config(&config.routing).context("compile routing rules")?),
+            expressions: extract_routing_expressions(sources.iter().map(|source| source.content.as_ref())),
+            groups: Arc::new(GroupManager::new(&config.groups, &config.nodes)),
+            generation: Arc::new(OutboundRuntimeRegistry::build(&config.nodes)?),
+            candidates,
+        })
+    }
+
+    /// Publish a validated generation, preserving the selected node when it is still present.
+    pub fn apply_gateway(&self, prepared: PreparedGateway, bpf: Option<&Core7Bpf>) -> usize {
+        let rule_count = prepared.router.route_count();
+        let node_count = prepared.candidates.len();
+        let mut new_proxy_ips = Vec::new();
+        for (id, _, _, host, _) in &prepared.candidates {
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                if !new_proxy_ips.contains(&ip) {
+                    new_proxy_ips.push(ip);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(bpf) = bpf {
+                    let _ = bpf.add_bypass_ip4(ip);
+                }
+                self.record_resolved_ip(*id, ip);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = bpf;
+
+        *self.router.write().unwrap() = Some(prepared.router);
+        *self.rule_expressions.write().unwrap() = prepared.expressions;
+        *self.groups.write().unwrap() = prepared.groups;
+        *self.proxy_server_ips.write().unwrap() = new_proxy_ips;
+        // Hold candidate_nodes -> active in the same order as switch_active_node()
+        // so a concurrent manual node switch cannot be overwritten across reload.
+        let old_gen = {
+            let mut cands = self.candidate_nodes.write().unwrap();
+            let mut active = self.active.write().unwrap();
+            let cur_name = active.1.clone();
+            let next_active = prepared
+                .candidates
+                .iter()
+                .find(|(_, name, _, _, _)| name.eq_ignore_ascii_case(&cur_name))
+                .or_else(|| prepared.candidates.first())
+                .map(|(id, name, proto, _, _)| (*id, name.clone(), *proto));
+            let old_gen = std::mem::replace(
+                &mut *self.generation.write().unwrap(),
+                prepared.generation,
+            );
+            *cands = prepared.candidates;
+            if let Some(na) = next_active {
+                *active = na;
+            }
+            old_gen
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                old_gen.retire_reusable_state().await;
+            });
+        }
+        let gen_num = self.config_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        eprintln!("flit-core hot-reloaded config ({rule_count} rules, {node_count} nodes, gen={gen_num})");
+        rule_count
+    }
+
+    fn from_config(
+        mut config: honk_config::Config,
+        config_path: &Path,
+        preferred_node: Option<&str>,
+        route: bool,
+    ) -> Result<Self> {
+        config.ensure_builtin_nodes();
+
+        let mux_warm = config.global.mux_warm_carriers.clamp(1, 16);
+        set_mux_warm_carriers(mux_warm);
+
+        let proxy_nodes: Vec<_> = config
+            .nodes
+            .iter()
+            .filter(|n| !matches!(n.protocol(), NodeProtocol::Direct | NodeProtocol::Block))
+            .collect();
+        if proxy_nodes.is_empty() {
+            bail!("no proxy nodes found in {}", config_path.display());
+        }
+
+        let selected = if let Some(name) = preferred_node {
+            proxy_nodes
+                .iter()
+                .copied()
+                .find(|n| n.name.eq_ignore_ascii_case(name))
+                .with_context(|| format!("node '{name}' not found in {}", config_path.display()))?
+        } else {
+            proxy_nodes
+                .iter()
+                .copied()
+                .find(|n| n.name == "bwg_vless")
+                .or_else(|| proxy_nodes.iter().copied().find(|n| n.name == "dmit"))
+                .unwrap_or(proxy_nodes[0])
+        };
+
+        let registry = Arc::new(ProxyRegistry::default_resolver()?);
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&config.nodes)?);
+        let router = route
+            .then(|| Router::from_config(&config.routing).map(Arc::new))
+            .transpose()?;
+        let rule_expressions = if route {
+            let files = flit_config::ConfigFiles::open(config_path)?.load()?.sources;
+            extract_routing_expressions(files.iter().map(|source| source.content.as_ref()))
+        } else {
+            Vec::new()
+        };
+        let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+
+        let mut proxy_server_ips = Vec::new();
+        let mut candidate_nodes = Vec::new();
+        let mut resolved_node_ips: HashMap<Uuid, Vec<Ipv4Addr>> = HashMap::new();
+        for n in &proxy_nodes {
+            let host = n.host.clone();
+            let port = n.port;
+            candidate_nodes.push((n.id, n.name.clone(), n.protocol(), host.clone(), port));
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                if !proxy_server_ips.contains(&ip) {
+                    proxy_server_ips.push(ip);
+                }
+                resolved_node_ips.entry(n.id).or_default().push(ip);
+            }
+        }
+
+        Ok(Self {
+            registry,
+            generation: RwLock::new(generation),
+            active: Arc::new(RwLock::new((selected.id, selected.name.clone(), selected.protocol()))),
+            selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
+            healthy_order: RwLock::new(vec![selected.id]),
+            mux_warm_carriers: mux_warm,
+            proxy_server_ips: RwLock::new(proxy_server_ips),
+            candidate_nodes: RwLock::new(candidate_nodes),
+            resolved_node_ips: RwLock::new(resolved_node_ips),
+            active_dial_fail_streak: AtomicU32::new(0),
+            manual_pinned: AtomicBool::new(false),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            direct_tx_bytes: AtomicU64::new(0),
+            direct_rx_bytes: AtomicU64::new(0),
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            connections: Connections::default(),
+            router: RwLock::new(router),
+            rule_expressions: RwLock::new(rule_expressions),
+            groups: RwLock::new(groups),
+            mode: AtomicU32::new(0),
+            config_gen: AtomicU64::new(1),
+            arp_cache: Mutex::new((Instant::now() - Duration::from_secs(60), HashMap::new())),
+        })
+    }
+
+    pub fn current_generation(&self) -> Arc<OutboundRuntimeRegistry> {
+        Arc::clone(&self.generation.read().unwrap())
+    }
+
+    pub fn candidate_nodes_snapshot(&self) -> Vec<CandidateNode> {
+        self.candidate_nodes.read().unwrap().clone()
+    }
+
+    pub fn proxy_server_ips_snapshot(&self) -> Vec<Ipv4Addr> {
+        self.proxy_server_ips.read().unwrap().clone()
+    }
+
+    pub fn total_nodes(&self) -> usize {
+        self.candidate_nodes.read().unwrap().len()
+    }
+
+    pub fn config_generation(&self) -> u64 {
+        self.config_gen.load(Ordering::Acquire)
+    }
+
+    pub fn has_router(&self) -> bool {
+        self.router.read().unwrap().is_some() || self.mode.load(Ordering::Acquire) != 0
+    }
+
+    pub fn userspace_policy(&self) -> bool {
+        let guard = self.router.read().unwrap();
+        let exprs = self.rule_expressions.read().unwrap();
+        let mode = self.mode.load(Ordering::Acquire);
+        !kernel_direct_fastpath_allowed(guard.as_deref(), &exprs, mode)
+    }
+
+    pub fn compiled_rules_snapshot(&self) -> (Vec<(u32, String, String, bool)>, Option<RouteAction>) {
+        let guard = self.router.read().unwrap();
+        let exprs = self.rule_expressions.read().unwrap();
+        match guard.as_ref() {
+            Some(router) => {
+                let rows = router
+                    .compiled_routes()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, r)| {
+                        let expr = if !r.expression.is_empty() {
+                            r.expression.clone()
+                        } else {
+                            exprs
+                                .get(idx)
+                                .cloned()
+                                .filter(|e| !e.is_empty())
+                                .unwrap_or_else(|| r.name.clone())
+                        };
+                        (r.id, expr, r.action.outbound.clone(), r.action.must)
+                    })
+                    .collect();
+                (rows, Some(router.fallback().clone()))
+            }
+            None => (Vec::new(), None),
+        }
+    }
+
+    pub fn set_routing_mode(&self, mode: &str) {
+        let m = match mode {
+            "direct" => 1,
+            "global" => 2,
+            _ => 0,
+        };
+        self.mode.store(m, Ordering::Release);
+        self.config_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn route(&self, flow: &ConnectionInfo) -> (String, String, Option<u32>) {
+        let router_opt = self.router.read().unwrap().clone();
+        let mode = self.mode.load(Ordering::Acquire);
+        let decision = router_opt.as_ref().map(|router| {
+            let (action, hit) = router.route_action(flow);
+            let rule_expr = hit
+                .map(|m| {
+                    let from_compiled = router
+                        .compiled_routes()
+                        .get(m.rule_id as usize)
+                        .map(|r| r.expression.clone())
+                        .filter(|e| !e.is_empty());
+                    if let Some(e) = from_compiled {
+                        return e;
+                    }
+                    let exprs = self.rule_expressions.read().unwrap();
+                    exprs
+                        .get(m.rule_id as usize)
+                        .cloned()
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or_else(|| m.rule_name.to_string())
+                })
+                .unwrap_or_else(|| "fallback".to_string());
+            (action.clone(), rule_expr)
+        });
+
+        match mode {
+            1 => return ("direct".to_string(), "全部直连".to_string(), None),
+            2 if decision.as_ref().is_none_or(|(action, _)| !action.must) => {
+                return ("Proxy".to_string(), "全局代理".to_string(), None);
+            }
+            _ => {}
+        }
+
+        match decision {
+            Some((action, rule_expr)) => (
+                action.outbound,
+                rule_expr,
+                action.mark.map(|m| m.get()),
+            ),
+            None => ("Proxy".to_string(), "fallback".to_string(), None),
+        }
+    }
+
+    pub fn route_node(&self, target: &str) -> Option<(Uuid, String, NodeProtocol)> {
+        if target.eq_ignore_ascii_case("Proxy") {
+            return Some(self.active_node());
+        }
+        let groups = Arc::clone(&self.groups.read().unwrap());
+        if let Some(node) = groups.select_node(target) {
+            return Some((node.id, node.name.clone(), node.protocol()));
+        }
+        let cands = self.candidate_nodes.read().unwrap();
+        cands
+            .iter()
+            .find(|(_, name, _, _, _)| name.eq_ignore_ascii_case(target))
+            .map(|(id, name, proto, _, _)| (*id, name.clone(), *proto))
+    }
+
+    pub fn peek_route_node(&self, target: &str) -> Option<(Uuid, String, NodeProtocol)> {
+        if target.eq_ignore_ascii_case("Proxy") {
+            return Some(self.active_node());
+        }
+        let groups = Arc::clone(&self.groups.read().unwrap());
+        // Core7's production route_node uses the group's TCP/IPv4 selection.
+        let plan = groups.peek_selection_plan_for_domain(target, ProbeDomain::Tcp, IpVersion::V4);
+        if let Some(node) = plan.nodes.first() {
+            return Some((node.id, node.name.clone(), node.protocol()));
+        }
+        self.candidate_nodes.read().unwrap().iter()
+            .find(|(_, name, _, _, _)| name.eq_ignore_ascii_case(target))
+            .map(|(id, name, proto, _, _)| (*id, name.clone(), *proto))
+    }
+
+    /// Resolve LAN client L2 MAC & DSCP: primary source is eBPF `flit_src_l2`, with a
+    /// 5-second cached `/proc/net/arp` fallback so first-packet flows also match `mac(...)`.
+    pub fn resolve_lan_mac(&self, ip: IpAddr, bpf: &Core7Bpf) -> (Option<String>, Option<u8>) {
+        if let Some((mac, dscp)) = bpf.lan_metadata(ip) {
+            return (Some(mac), Some(dscp));
+        }
+        let IpAddr::V4(ip) = ip else { return (None, None); };
+        let mut cache = self.arp_cache.lock().unwrap();
+        if cache.0.elapsed() > Duration::from_secs(5) {
+            let mut next = HashMap::new();
+            if let Ok(raw) = std::fs::read_to_string("/proc/net/arp") {
+                for line in raw.lines().skip(1) {
+                    let mut cols = line.split_whitespace();
+                    let Some(ip_s) = cols.next() else { continue };
+                    let _hw = cols.next();
+                    let _flags = cols.next();
+                    let Some(mac_s) = cols.next() else { continue };
+                    if mac_s == "00:00:00:00:00:00" || mac_s.len() != 17 {
+                        continue;
+                    }
+                    if let Ok(parsed_ip) = ip_s.parse::<Ipv4Addr>() {
+                        next.insert(parsed_ip, mac_s.to_ascii_lowercase());
+                    }
+                }
+            }
+            cache.0 = Instant::now();
+            cache.1 = next;
+        }
+        (cache.1.get(&ip).cloned(), None)
+    }
+
+    pub fn active_node(&self) -> (Uuid, String, NodeProtocol) {
+        self.active.read().unwrap().clone()
+    }
+
+    pub fn set_healthy_order(&self, ids: Vec<Uuid>) {
+        *self.healthy_order.write().unwrap() = ids;
+    }
+
+    pub fn fallback_node_after(&self, failed_id: Uuid) -> Option<(Uuid, String)> {
+        let healthy = self.healthy_order.read().unwrap().clone();
+        let cands = self.candidate_nodes.read().unwrap();
+        for id in healthy.iter() {
+            if *id != failed_id
+                && let Some((_, name, _, _, _)) = cands.iter().find(|(cid, _, _, _, _)| cid == id)
+            {
+                return Some((*id, name.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn switch_active_node(&self, id_or_name: &str) -> bool {
+        let needle = id_or_name.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let cands = self.candidate_nodes.read().unwrap();
+        for (id, name, proto, _, _) in cands.iter() {
+            if id.to_string().eq_ignore_ascii_case(needle) || name.eq_ignore_ascii_case(needle) {
+                let prev_id = {
+                    let mut active = self.active.write().unwrap();
+                    let prev = active.0;
+                    *active = (*id, name.clone(), *proto);
+                    prev
+                };
+                self.active_dial_fail_streak.store(0, Ordering::Relaxed);
+                if prev_id != *id
+                    && let Some(old_rt) = self.current_generation().get(&prev_id)
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    let active_ref = Arc::clone(&self.active);
+                    let warm_lock = Arc::clone(&self.selector_warm_lock);
+                    handle.spawn(async move {
+                        let _guard = warm_lock.lock().await;
+                        // Abort stale deselection if the node became active again before this task ran.
+                        if active_ref.read().unwrap().0 == prev_id {
+                            return;
+                        }
+                        old_rt
+                            .release_warm(honk_outbound::runtime::WarmRetention::Selector)
+                            .await;
+                    });
+                }
+                eprintln!("flit-core live switched active node -> {name} ({proto:?})");
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_manual_pinned(&self, pinned: bool) {
+        self.manual_pinned.store(pinned, Ordering::Relaxed);
+    }
+
+    pub fn is_manual_pinned(&self) -> bool {
+        self.manual_pinned.load(Ordering::Relaxed)
+    }
+
+    pub fn record_resolved_ip(&self, node_id: Uuid, ip: Ipv4Addr) {
+        if ip.is_unspecified() {
+            return;
+        }
+        let mut map = self.resolved_node_ips.write().unwrap();
+        let entry = map.entry(node_id).or_default();
+        if !entry.contains(&ip) {
+            entry.push(ip);
+        }
+    }
+
+    pub fn record_active_dial_success(&self) {
+        self.active_dial_fail_streak.store(0, Ordering::Relaxed);
+    }
+
+    pub fn record_active_dial_failure(&self) -> u32 {
+        self.active_dial_fail_streak
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    pub fn destroy_node_sockets(&self, bpf: &Core7Bpf, node_id: Uuid) -> usize {
+        let cand = self
+            .candidate_nodes
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(cid, _, _, _, _)| *cid == node_id)
+            .cloned();
+        let Some((_, name, _, host, port)) = cand else {
+            return 0;
+        };
+        if port == 0 {
+            return 0;
+        }
+        let mut ips: Vec<Ipv4Addr> = self
+            .resolved_node_ips
+            .read()
+            .unwrap()
+            .get(&node_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Ok(lit) = host.parse::<Ipv4Addr>()
+            && !ips.contains(&lit)
+        {
+            ips.push(lit);
+        }
+        let mut destroyed_targets = 0usize;
+        for ip in ips {
+            if ip.is_unspecified() {
+                continue;
+            }
+            let ip4_be = u32::from_ne_bytes(ip.octets());
+            match bpf.destroy_tcp_sockets(port, ip4_be, 0) {
+                Ok(()) => {
+                    destroyed_targets += 1;
+                    eprintln!(
+                        "flit-core bpf_sock_destroy: reset stale TCP sockets for node={name} ({ip}:{port})"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "flit-core bpf_sock_destroy err for node={name} ({ip}:{port}): {err:#}"
+                    );
+                }
+            }
+        }
+        destroyed_targets
+    }
+
+    pub fn traffic_snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.tx_bytes.load(Ordering::Relaxed) + self.direct_tx_bytes.load(Ordering::Relaxed),
+            self.rx_bytes.load(Ordering::Relaxed) + self.direct_rx_bytes.load(Ordering::Relaxed),
+            self.active_conns.load(Ordering::Relaxed) + self.connections.active.load(Ordering::Relaxed),
+            self.total_conns.load(Ordering::Relaxed) + self.connections.total.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn proxy_traffic_snapshot(&self) -> (u64, u64, u64, u64) {
+        let total_active = self.connections.active.load(Ordering::Relaxed);
+        let direct_active = self.connections.active_direct.load(Ordering::Relaxed);
+        let total_all = self.connections.total.load(Ordering::Relaxed);
+        let direct_all = self.connections.total_direct.load(Ordering::Relaxed);
+        (
+            self.tx_bytes.load(Ordering::Relaxed),
+            self.rx_bytes.load(Ordering::Relaxed),
+            self.active_conns.load(Ordering::Relaxed) + total_active.saturating_sub(direct_active),
+            self.total_conns.load(Ordering::Relaxed) + total_all.saturating_sub(direct_all),
+        )
+    }
+
+    pub fn direct_traffic_snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.direct_tx_bytes.load(Ordering::Relaxed),
+            self.direct_rx_bytes.load(Ordering::Relaxed),
+            self.connections.active_direct.load(Ordering::Relaxed),
+            self.connections.total_direct.load(Ordering::Relaxed),
+        )
+    }
+
+    pub async fn auto_select_alive(&mut self) {
+        let (pref_id, _, _) = self.active_node();
+        let mut futs = Vec::new();
+        for (id, name, proto, host, port) in self.candidate_nodes_snapshot() {
+            futs.push(tokio::spawn(async move {
+                let t0 = Instant::now();
+                let addr_str = format!("{host}:{port}");
+                let timeout = Duration::from_millis(1500);
+                let ok = tokio::time::timeout(
+                    timeout,
+                    honk_outbound::util::connect_outbound(&addr_str, timeout),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+                (ok, t0.elapsed(), id, name, proto)
+            }));
+        }
+        let mut alive: Vec<(Duration, Uuid, String, NodeProtocol)> = Vec::new();
+        for f in futs {
+            if let Ok((true, rtt, id, name, proto)) = f.await {
+                alive.push((rtt, id, name, proto));
+            }
+        }
+        alive.sort_by_key(|x| x.0);
+        self.set_healthy_order(alive.iter().map(|x| x.1).collect());
+
+        if let Some((rtt, id, name, proto)) = alive.iter().find(|x| x.1 == pref_id) {
+            eprintln!(
+                "flit-core verified preferred node alive: {} ({:?}, tcp_rtt={:.1} ms)",
+                name,
+                proto,
+                rtt.as_secs_f64() * 1000.0
+            );
+            *self.active.write().unwrap() = (*id, name.clone(), *proto);
+            return;
+        }
+        if let Some((rtt, id, name, proto)) = alive.into_iter().next() {
+            eprintln!(
+                "flit-core boot failover to fastest alive node: {} ({:?}, tcp_rtt={:.1} ms)",
+                name,
+                proto,
+                rtt.as_secs_f64() * 1000.0
+            );
+            *self.active.write().unwrap() = (id, name, proto);
+        }
+    }
+
+    pub fn warm_pool_snapshot(&self) -> (usize, usize, usize, usize, u64, &'static str) {
+        let (active_id, _, active_proto) = self.active_node();
+        let Some(runtime) = self.current_generation().get(&active_id) else {
+            return (0, 0, 0, 0, 0, "direct");
+        };
+        let Some((floor, live, idle, busy)) = runtime.warm_pool_stats() else {
+            return (0, 0, 0, 0, 0, "direct");
+        };
+        let rotations = runtime.warm_pool_rotations();
+        let mode = match (proxy_tcp_profile(), active_proto) {
+            (ProxyTcpProfile::LossTolerant, NodeProtocol::VLess | NodeProtocol::VMess) => "mux1",
+            (_, NodeProtocol::AnyTLS) => "anytls",
+            (ProxyTcpProfile::Configured, _) => "mux",
+            _ => "direct",
+        };
+        (floor, live, idle, busy, rotations, mode)
+    }
+
+    pub fn hint_overseas_activity(&self) {
+        let (active_id, _, _) = self.active_node();
+        if let Some(runtime) = self.current_generation().get(&active_id) {
+            runtime.hint_replenish();
+        }
+    }
+
+    async fn warm_carriers_once(&self) -> usize {
+        let _guard = self.selector_warm_lock.lock().await;
+        let floor = self.mux_warm_carriers.min(12);
+        let (active_id, active_name, _) = self.active_node();
+        let gen_reg = self.current_generation();
+        let res = self
+            .registry
+            .warm_session(Arc::clone(&gen_reg), active_id, Duration::from_secs(10))
+            .await;
+        if self.active_node().0 != active_id
+            && let Some(stale_rt) = gen_reg.get(&active_id)
+        {
+            stale_rt
+                .release_warm(honk_outbound::runtime::WarmRetention::Selector)
+                .await;
+        }
+        match res {
+            Ok(outcome) => {
+                eprintln!("flit-core warm({active_name}, floor={floor}): {outcome:?}");
+                1
+            }
+            Err(err) => {
+                eprintln!("flit-core warm({active_name}, floor={floor}) err: {err:#}");
+                0
+            }
+        }
+    }
+
+    pub async fn warm_carriers(&self) -> Result<()> {
+        let _ = self.warm_carriers_once().await;
+        Ok(())
+    }
+
+    pub async fn warm_carriers_with_retry(&self) {
+        let delays = [0u64, 3, 6, 10];
+        for (attempt, delay_s) in delays.into_iter().enumerate() {
+            if delay_s > 0 {
+                eprintln!(
+                    "flit-core warm retry #{attempt} in {delay_s}s (waiting for DNS/upstream readiness)..."
+                );
+                tokio::time::sleep(Duration::from_secs(delay_s)).await;
+            }
+            if self.warm_carriers_once().await > 0 {
+                return;
+            }
+        }
+    }
+}
+
+pub async fn serve_socks5(
+    listen: SocketAddr,
+    arena: Arc<ArenaView>,
+    outbound: Arc<Core7Outbound>,
+) -> Result<()> {
+    let listener = TcpListener::bind(listen).await?;
+    arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, 150_000);
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let arena = Arc::clone(&arena);
+        let outbound = Arc::clone(&outbound);
+        tokio::spawn(async move {
+            if let Err(err) = handle_socks5_client(stream, arena, outbound).await {
+                eprintln!("flit-core socks5 err: {err:#}");
+            }
+        });
+    }
+}
+
+async fn handle_socks5_client(
+    mut client: TcpStream,
+    arena: Arc<ArenaView>,
+    outbound: Arc<Core7Outbound>,
+) -> Result<()> {
+    let _ = client.set_nodelay(true);
+
+    let mut hdr = [0u8; 2];
+    client.read_exact(&mut hdr).await?;
+    if hdr[0] != 0x05 {
+        bail!("unsupported SOCKS version {}", hdr[0]);
+    }
+    let nmethods = hdr[1] as usize;
+    let mut methods = vec![0u8; nmethods];
+    client.read_exact(&mut methods).await?;
+    client.write_all(&[0x05, 0x00]).await?;
+
+    let mut req = [0u8; 4];
+    client.read_exact(&mut req).await?;
+    if req[0] != 0x05 || req[1] != 0x01 {
+        client
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        bail!("unsupported SOCKS5 cmd {}", req[1]);
+    }
+
+    let (target_addr, target_domain): (SocketAddr, Option<String>) = match req[3] {
+        0x01 => {
+            let mut b = [0u8; 6];
+            client.read_exact(&mut b).await?;
+            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            let port = u16::from_be_bytes([b[4], b[5]]);
+            (SocketAddr::new(IpAddr::V4(ip), port), None)
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len).await?;
+            let mut dom = vec![0u8; len[0] as usize];
+            client.read_exact(&mut dom).await?;
+            let mut pb = [0u8; 2];
+            client.read_exact(&mut pb).await?;
+            let port = u16::from_be_bytes(pb);
+            let domain = String::from_utf8_lossy(&dom).to_string();
+            (
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), port),
+                Some(domain),
+            )
+        }
+        0x04 => {
+            let mut b = [0u8; 18];
+            client.read_exact(&mut b).await?;
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&b[..16]);
+            let ip = Ipv6Addr::from(oct);
+            let port = u16::from_be_bytes([b[16], b[17]]);
+            (SocketAddr::new(IpAddr::V6(ip), port), None)
+        }
+        atyp => bail!("unsupported atyp {atyp}"),
+    };
+
+    let t0 = Instant::now();
+    let (active_id, _, _) = outbound.active_node();
+    let dial_res = outbound
+        .registry
+        .dial_runtime(
+            outbound.current_generation(),
+            active_id,
+            target_addr,
+            target_domain.as_deref(),
+            Duration::from_secs(10),
+        )
+        .await;
+
+    let mut remote = match dial_res {
+        Ok(ps) => {
+            let rtt_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, rtt_us);
+            if let Some(ref dom) = target_domain
+                && let IpAddr::V4(v4) = target_addr.ip()
+                && !v4.is_unspecified()
+            {
+                arena.upsert_projection(v4, dom, CORE7_OUT_PROXY_BASE, 0, 0);
+            }
+            ps.stream
+        }
+        Err(err) => {
+            arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, false, true, true, true, 1, 0);
+            let _ = client
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Err(err);
+        }
+    };
+
+    client
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    Ok(())
+}
+
+fn extract_tls_sni(buf: &[u8]) -> Option<String> {
+    if buf.len() < 44 || buf[0] != 0x16 || buf[5] != 0x01 {
+        return None;
+    }
+    let mut pos = 43usize;
+    if pos >= buf.len() {
+        return None;
+    }
+    let sid_len = buf[pos] as usize;
+    pos += 1 + sid_len;
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let cs_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+    pos += 2 + cs_len;
+    if pos >= buf.len() {
+        return None;
+    }
+    let comp_len = buf[pos] as usize;
+    pos += 1 + comp_len;
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let ext_total = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+    pos += 2;
+    let ext_end = (pos + ext_total).min(buf.len());
+    while pos + 4 <= ext_end {
+        let etype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let elen = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+        pos += 4;
+        if pos + elen > ext_end {
+            break;
+        }
+        if etype == 0x0000 && elen >= 5 {
+            let ntype = buf[pos + 2];
+            let nlen = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+            if ntype == 0 && pos + 5 + nlen <= ext_end {
+                return std::str::from_utf8(&buf[pos + 5..pos + 5 + nlen])
+                    .ok()
+                    .map(|s| s.to_ascii_lowercase());
+            }
+        }
+        pos += elen;
+    }
+    None
+}
+
+fn http_host(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut headers = text.split("\r\n");
+    if !headers.next()?.contains(" HTTP/1.") {
+        return None;
+    }
+    let value = headers.take_while(|line| !line.is_empty()).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("host").then_some(value.trim())
+    })?;
+    let domain = value.rsplit_once(':').map_or(value, |(name, port)| {
+        if port.parse::<u16>().is_ok() { name } else { value }
+    });
+    (!domain.is_empty()
+        && domain.len() <= 253
+        && domain
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')))
+        .then(|| domain.to_ascii_lowercase())
+}
+
+pub async fn serve_transparent_sk_lookup(
+    std_listener: std::net::TcpListener,
+    arena: Arc<ArenaView>,
+    outbound: Arc<Core7Outbound>,
+) -> Result<()> {
+    std_listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(std_listener)?;
+    arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, 150_000);
+
+    loop {
+        let (client, _) = listener.accept().await?;
+        let arena = Arc::clone(&arena);
+        let outbound = Arc::clone(&outbound);
+        tokio::spawn(async move {
+            if let Err(err) = handle_tproxy_client(client, arena, outbound).await {
+                eprintln!("flit-core tproxy err: {err:#}");
+            }
+        });
+    }
+}
+
+async fn handle_tproxy_client(
+    mut client: TcpStream,
+    arena: Arc<ArenaView>,
+    outbound: Arc<Core7Outbound>,
+) -> Result<()> {
+    let _ = client.set_nodelay(true);
+    let orig_dst = client.local_addr()?;
+
+    let mut peek_buf = [0u8; 1024];
+    let sni = match tokio::time::timeout(Duration::from_millis(200), client.peek(&mut peek_buf)).await
+    {
+        Ok(Ok(n)) if n > 0 => extract_tls_sni(&peek_buf[..n]),
+        _ => None,
+    };
+
+    let t0 = Instant::now();
+    let (active_id, _, _) = outbound.active_node();
+    let ps = outbound
+        .registry
+        .dial_runtime(
+            outbound.current_generation(),
+            active_id,
+            orig_dst,
+            sni.as_deref(),
+            Duration::from_secs(10),
+        )
+        .await?;
+    let rtt_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, rtt_us);
+    if let (Some(dom), IpAddr::V4(v4)) = (sni.as_deref(), orig_dst.ip()) {
+        arena.upsert_projection(v4, dom, CORE7_OUT_PROXY_BASE, 0, 0);
+    }
+
+    let mut remote = ps.stream;
+    outbound.active_conns.fetch_add(1, Ordering::Relaxed);
+    outbound.total_conns.fetch_add(1, Ordering::Relaxed);
+    if let Ok((up_b, dn_b)) = tokio::io::copy_bidirectional(&mut client, &mut remote).await {
+        outbound.tx_bytes.fetch_add(up_b, Ordering::Relaxed);
+        outbound.rx_bytes.fetch_add(dn_b, Ordering::Relaxed);
+    }
+    outbound.active_conns.fetch_sub(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Host-originated zero-iptables transparent proxy listener driven by `SEC("cgroup/connect4")`
+/// + `SEC("sockops")`.
+pub async fn serve_host_cgroup_tproxy(
+    listen: SocketAddr,
+    bpf: Arc<Core7Bpf>,
+    outbound: Arc<Core7Outbound>,
+    cn_domains: Arc<CnDomainMatcher>,
+    projection: Arc<ProjectionBridge>,
+) -> Result<()> {
+    let listener = TcpListener::bind(listen).await?;
+    bpf.arena
+        .set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, 150_000);
+
+    loop {
+        let (client, peer) = listener.accept().await?;
+        let bpf = Arc::clone(&bpf);
+        let outbound = Arc::clone(&outbound);
+        let cn = Arc::clone(&cn_domains);
+        let proj = Arc::clone(&projection);
+        tokio::spawn(async move {
+            let Some((orig_ip, orig_port, process_name)) = bpf.pop_orig_dst(peer.port()) else {
+                return;
+            };
+            let orig_dst = SocketAddr::new(IpAddr::V4(orig_ip), orig_port);
+            if let Err(err) =
+                handle_gateway_tcp(client, orig_dst, bpf, outbound, cn, proj, process_name).await
+            {
+                eprintln!("flit-core host-gw err ({orig_dst}): {err:#}");
+            }
+        });
+    }
+}
+
+/// LAN-forwarded transparent proxy listener (`IP_TRANSPARENT`, `getsockname()` = original dst).
+pub async fn serve_lan_transparent(
+    std_listener: std::net::TcpListener,
+    bpf: Arc<Core7Bpf>,
+    outbound: Arc<Core7Outbound>,
+    cn_domains: Arc<CnDomainMatcher>,
+    projection: Arc<ProjectionBridge>,
+) -> Result<()> {
+    std_listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(std_listener)?;
+
+    loop {
+        let (client, _) = listener.accept().await?;
+        let Ok(orig_dst) = client.local_addr() else {
+            continue;
+        };
+        let bpf = Arc::clone(&bpf);
+        let outbound = Arc::clone(&outbound);
+        let cn = Arc::clone(&cn_domains);
+        let proj = Arc::clone(&projection);
+        tokio::spawn(async move {
+            if let Err(err) =
+                handle_gateway_tcp(client, orig_dst, bpf, outbound, cn, proj, None).await
+            {
+                eprintln!("flit-core lan-gw err ({orig_dst}): {err:#}");
+            }
+        });
+    }
+}
+
+async fn handle_gateway_tcp(
+    mut client: TcpStream,
+    orig_dst: SocketAddr,
+    bpf: Arc<Core7Bpf>,
+    outbound: Arc<Core7Outbound>,
+    cn_domains: Arc<CnDomainMatcher>,
+    projection: Arc<ProjectionBridge>,
+    process_name: Option<String>,
+) -> Result<()> {
+    let _ = client.set_nodelay(true);
+
+    let peer = client.peer_addr()?;
+    let mut peek_buf = [0u8; 4096];
+    let sniffed = match tokio::time::timeout(
+        Duration::from_millis(150),
+        client.peek(&mut peek_buf),
+    ).await {
+        Ok(Ok(n)) if n > 0 => {
+            let data = &peek_buf[..n];
+            #[cfg(target_os = "linux")]
+            let cached = if process_name.is_none() && n >= 44 && data[0] == 0x16 && data[5] == 1 {
+                // Match the admitted TCP stream against the bounded kernel prefix.
+                bpf.take_lan_sni(peer, orig_dst, data)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let cached: Option<String> = None;
+            let tls_sni = cached.or_else(|| extract_tls_sni(data));
+            tls_sni.or_else(|| http_host(data))
+        }
+        _ => None,
+    };
+
+    let is_fake_ip = is_fake_ip_v4(orig_dst.ip());
+    if is_fake_ip && sniffed.is_none() {
+        bail!("ignoring unroutable Fake-IP {orig_dst} without a domain");
+    }
+
+    let domain = sniffed.or_else(|| projection.lookup_domain_by_ip(orig_dst.ip()));
+
+    let (mac, dscp) = if process_name.is_none() {
+        outbound.resolve_lan_mac(peer.ip(), &bpf)
+    } else {
+        (None, None)
+    };
+
+    let connection = ConnectionInfo {
+        domain: domain.clone(),
+        dst_ip: orig_dst.ip(),
+        dst_port: orig_dst.port(),
+        src_ip: peer.ip(),
+        src_port: peer.port(),
+        protocol: "tcp",
+        process_name,
+        mac,
+        dscp,
+    };
+
+    let (target, matched_rule, mark) = if outbound.has_router() {
+        outbound.route(&connection)
+    } else if domain.as_ref().is_some_and(|d| cn_domains.matches(d)) {
+        ("direct".to_string(), "geosite:cn".to_string(), None)
+    } else {
+        ("Proxy".to_string(), "fallback".to_string(), None)
+    };
+
+    let target_low = target.to_ascii_lowercase();
+    let is_block = matches!(
+        target_low.as_str(),
+        "block" | "reject" | "reject_rst" | "reject_icmp" | "reject(rst)" | "reject(icmp)"
+    );
+    if is_block {
+        outbound
+            .connections
+            .record_rejected(&connection, &target, &matched_rule);
+        return Ok(());
+    }
+
+    let preferred = if target.eq_ignore_ascii_case("Proxy") || target_low == "direct" {
+        None
+    } else {
+        match outbound.route_node(&target) {
+            Some(node) => Some(node),
+            None => {
+                eprintln!(
+                    "flit-core warn: outbound '{target}' not found for rule '{matched_rule}', falling back to Proxy"
+                );
+                None
+            }
+        }
+    };
+    let selected_proto = preferred.as_ref().map(|(_, _, p)| *p);
+
+    if selected_proto == Some(NodeProtocol::Block) {
+        outbound
+            .connections
+            .record_rejected(&connection, &target, &matched_rule);
+        return Ok(());
+    }
+
+    if target_low == "direct" || selected_proto == Some(NodeProtocol::Direct) {
+        let direct_target = if is_fake_ip {
+            let dom = domain.as_deref().context("Fake-IP requires a domain")?;
+            tokio::net::lookup_host((dom, orig_dst.port()))
+                .await?
+                .next()
+                .context("domain did not resolve")?
+        } else {
+            orig_dst
+        };
+        let up = direct_connection(direct_target, mark).await?;
+        let _ = up.set_nodelay(true);
+        let (conn_guard, cancel) = outbound.connections.track(
+            &connection,
+            "direct",
+            vec!["direct".to_string()],
+            &matched_rule,
+            None,
+        );
+        relay_direct(&bpf, client, up, &conn_guard, &outbound, cancel).await;
+        return Ok(());
+    }
+
+    let use_active = preferred.is_none();
+    let (node_id, node_name, _) = preferred.unwrap_or_else(|| outbound.active_node());
+    let t0 = Instant::now();
+    let dial_dom = domain.as_deref();
+    let carrier = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let observed_carrier = Arc::clone(&carrier);
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: Uuid::new_v4(),
+            generation: outbound.config_gen.load(Ordering::Acquire),
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "proxy_dial",
+        },
+        Arc::new(move |_, event| match event {
+            FlowEvent::Session(SessionEvent::CarrierFromPool) => observed_carrier.store(1, Ordering::Relaxed),
+            FlowEvent::Session(SessionEvent::CarrierNewDial) => observed_carrier.store(2, Ordering::Relaxed),
+            _ => {}
+        }),
+    ).with_carrier_source();
+    let attempt = observer.scope(outbound.registry.dial_runtime(
+        outbound.current_generation(), node_id, orig_dst, dial_dom, Duration::from_secs(8),
+    )).await;
+    let (ps, used_name) = match attempt {
+        Ok(ps) => {
+            if use_active {
+                outbound.record_active_dial_success();
+            }
+            (ps, node_name)
+        }
+        Err(first_err) if use_active => {
+            if let Some((fb_id, fb_name)) = outbound.fallback_node_after(node_id) {
+                eprintln!(
+                    "flit-core primary dial failed ({first_err:#}), retrying via fallback node {fb_name}"
+                );
+                carrier.store(0, Ordering::Relaxed);
+                let ps = observer.scope(outbound.registry.dial_runtime(
+                    outbound.current_generation(), fb_id, orig_dst, dial_dom, Duration::from_secs(8),
+                )).await?;
+                let streak = outbound.record_active_dial_failure();
+                if streak >= 3
+                    && !outbound.is_manual_pinned()
+                    && outbound.active_node().0 == node_id
+                    && outbound.switch_active_node(&fb_id.to_string())
+                {
+                    eprintln!(
+                        "flit-core data-plane fast-failover: {node_name} failed {streak} dials -> switched to {fb_name}"
+                    );
+                    if proxy_tcp_profile() == ProxyTcpProfile::Configured {
+                        outbound.destroy_node_sockets(&bpf, node_id);
+                    }
+                    let warm_ob = Arc::clone(&outbound);
+                    tokio::spawn(async move {
+                        warm_ob.warm_carriers_with_retry().await;
+                    });
+                }
+                (ps, fb_name)
+            } else {
+                return Err(first_err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    let elapsed = t0.elapsed();
+    drop(observer);
+    let rtt_us = elapsed.as_micros().min(u32::MAX as u128) as u32;
+    bpf.arena
+        .set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, rtt_us);
+    if !outbound.userspace_policy()
+        && !is_fake_ip
+        && projection.lookup_domain_by_ip(orig_dst.ip()).is_none()
+        && let (Some(dom), IpAddr::V4(v4)) = (domain.as_deref(), orig_dst.ip())
+    {
+        let expires_ns = monotonic_now_ns().saturating_add(300 * 1_000_000_000);
+        bpf.arena
+            .upsert_projection(v4, dom, CORE7_OUT_PROXY_BASE, 0, expires_ns);
+    }
+
+    let chain = if target.eq_ignore_ascii_case(&used_name) {
+        vec![used_name.clone()]
+    } else {
+        vec![target.clone(), used_name.clone()]
+    };
+    let dial = crate::connections::DialEvidence {
+        elapsed_ms: elapsed.as_millis() as u64,
+        carrier_source: match carrier.load(Ordering::Relaxed) {
+            1 => Some("pool"),
+            2 => Some("new_dial"),
+            _ => None,
+        },
+    };
+    drop(carrier);
+    let (conn_guard, cancel) = outbound.connections.track(&connection, &target, chain, &matched_rule, Some(dial));
+
+    if let Err(err) =
+        copy_bidirectional_counted(client, ps.stream, &conn_guard, &outbound, false, cancel).await
+    {
+        let is_routine_client_close = err.get_ref().is_none()
+            && matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            );
+        if !is_routine_client_close {
+            eprintln!(
+                "flit-core relay err ({orig_dst} dom={} node={used_name}): {err}",
+                domain.as_deref().unwrap_or("-"),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn copy_bidirectional_counted<A, B>(
+    a: A,
+    b: B,
+    guard: &ConnectionGuard<'_>,
+    outbound: &Core7Outbound,
+    is_direct: bool,
+    mut cancel: oneshot::Receiver<()>,
+) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let global_tx = if is_direct {
+        &outbound.direct_tx_bytes
+    } else {
+        &outbound.tx_bytes
+    };
+    let global_rx = if is_direct {
+        &outbound.direct_rx_bytes
+    } else {
+        &outbound.rx_bytes
+    };
+
+    let c_to_r = async {
+        let mut buf = [0u8; 32768];
+        loop {
+            let n = ar.read(&mut buf).await?;
+            if n == 0 {
+                let _ = bw.shutdown().await;
+                return Ok::<(), std::io::Error>(());
+            }
+            bw.write_all(&buf[..n]).await?;
+            guard.add_upload(n as u64);
+            global_tx.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    };
+
+    let r_to_c = async {
+        let mut buf = [0u8; 32768];
+        loop {
+            let n = br.read(&mut buf).await?;
+            if n == 0 {
+                let _ = aw.shutdown().await;
+                return Ok::<(), std::io::Error>(());
+            }
+            aw.write_all(&buf[..n]).await?;
+            guard.add_download(n as u64);
+            global_rx.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    };
+
+    tokio::pin!(c_to_r);
+    tokio::pin!(r_to_c);
+
+    let mut c_done = false;
+    let mut r_done = false;
+    let mut first_err: Option<std::io::Error> = None;
+
+    while !(c_done && r_done) {
+        let half_closed = c_done || r_done;
+        tokio::select! {
+            _ = &mut cancel => {
+                return Ok(());
+            }
+            res = &mut c_to_r, if !c_done => {
+                c_done = true;
+                if let Err(e) = res {
+                    first_err.get_or_insert(e);
+                    break;
+                }
+            }
+            res = &mut r_to_c, if !r_done => {
+                r_done = true;
+                if let Err(e) = res {
+                    first_err.get_or_insert(e);
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)), if half_closed => {
+                break;
+            }
+        }
+    }
+
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+async fn direct_connection(address: SocketAddr, mark: Option<u32>) -> Result<TcpStream> {
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(mark) = mark {
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const u32).cast(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("set configured direct socket mark");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mark;
+    Ok(tokio::time::timeout(Duration::from_secs(8), socket.connect(address)).await??)
+}
+
+async fn relay_direct(
+    bpf: &Core7Bpf,
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    connection: &ConnectionGuard<'_>,
+    outbound: &Core7Outbound,
+    mut cancel: oneshot::Receiver<()>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some((c_cookie, u_cookie)) = bpf
+            .socket_cookie(client.as_raw_fd())
+            .zip(bpf.socket_cookie(upstream.as_raw_fd()))
+        {
+            let mut drain_buf = [0u8; 8192];
+            let mut pre_eof = false;
+            let mut pre_err = false;
+            loop {
+                match client.try_read(&mut drain_buf) {
+                    Ok(0) => {
+                        pre_eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if upstream.write_all(&drain_buf[..n]).await.is_err() {
+                            pre_err = true;
+                            break;
+                        }
+                        let bytes = n as u64;
+                        connection.add_upload(bytes);
+                        outbound.direct_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        pre_err = true;
+                        break;
+                    }
+                }
+            }
+            if pre_err {
+                return;
+            }
+            if pre_eof {
+                let _ = upstream.shutdown().await;
+                drain_half_with_pipe(
+                    &upstream,
+                    &client,
+                    connection,
+                    outbound,
+                    false,
+                    &mut cancel,
+                )
+                .await;
+                return;
+            }
+
+            let client_fd = client.as_raw_fd();
+            let upstream_fd = upstream.as_raw_fd();
+            if bpf.splice_pair(client_fd, upstream_fd).is_ok() {
+                struct SockmapGuard<'a> {
+                    bpf: &'a Core7Bpf,
+                    client_fd: i32,
+                    upstream_fd: i32,
+                }
+                impl Drop for SockmapGuard<'_> {
+                    fn drop(&mut self) {
+                        self.bpf.unsplice_pair(self.client_fd, self.upstream_fd);
+                    }
+                }
+
+                let guard = Some(SockmapGuard {
+                    bpf,
+                    client_fd,
+                    upstream_fd,
+                });
+                let mut accounted_up = 0u64;
+                let mut accounted_down = 0u64;
+                let sync_bytes = |acc_up: &mut u64, acc_down: &mut u64| {
+                    if let Some(total_up) = bpf.splice_bytes(c_cookie) {
+                        let delta = total_up.saturating_sub(*acc_up);
+                        if delta > 0 {
+                            *acc_up = total_up;
+                            connection.add_upload(delta);
+                            outbound.direct_tx_bytes.fetch_add(delta, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some(total_down) = bpf.splice_bytes(u_cookie) {
+                        let delta = total_down.saturating_sub(*acc_down);
+                        if delta > 0 {
+                            *acc_down = total_down;
+                            connection.add_download(delta);
+                            outbound.direct_rx_bytes.fetch_add(delta, Ordering::Relaxed);
+                        }
+                    }
+                };
+
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut scratch = [0u8; 8192];
+
+                enum HalfCloseAction {
+                    ClientClosed,
+                    UpstreamClosed,
+                    Done,
+                }
+
+                let action = loop {
+                    tokio::select! {
+                        _ = &mut cancel => {
+                            sync_bytes(&mut accounted_up, &mut accounted_down);
+                            break HalfCloseAction::Done;
+                        }
+                        _ = tick.tick() => {
+                            sync_bytes(&mut accounted_up, &mut accounted_down);
+                        }
+                        res = client.readable() => {
+                            if res.is_err() {
+                                break HalfCloseAction::ClientClosed;
+                            }
+                            match client.try_read(&mut scratch) {
+                                Ok(0) => break HalfCloseAction::ClientClosed,
+                                Ok(n) => {
+                                    if upstream.write_all(&scratch[..n]).await.is_err() {
+                                        break HalfCloseAction::Done;
+                                    }
+                                    let bytes = n as u64;
+                                    connection.add_upload(bytes);
+                                    outbound.direct_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => break HalfCloseAction::ClientClosed,
+                            }
+                        }
+                        res = upstream.readable() => {
+                            if res.is_err() {
+                                break HalfCloseAction::UpstreamClosed;
+                            }
+                            match upstream.try_read(&mut scratch) {
+                                Ok(0) => break HalfCloseAction::UpstreamClosed,
+                                Ok(n) => {
+                                    if client.write_all(&scratch[..n]).await.is_err() {
+                                        break HalfCloseAction::Done;
+                                    }
+                                    let bytes = n as u64;
+                                    connection.add_download(bytes);
+                                    outbound.direct_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                Err(_) => break HalfCloseAction::UpstreamClosed,
+                            }
+                        }
+                    }
+                };
+
+                sync_bytes(&mut accounted_up, &mut accounted_down);
+                drop(guard);
+
+                match action {
+                    HalfCloseAction::ClientClosed => {
+                        let _ = upstream.shutdown().await;
+                        drain_half_with_pipe(
+                            &upstream,
+                            &client,
+                            connection,
+                            outbound,
+                            false,
+                            &mut cancel,
+                        )
+                        .await;
+                    }
+                    HalfCloseAction::UpstreamClosed => {
+                        let _ = client.shutdown().await;
+                        drain_half_with_pipe(
+                            &client,
+                            &upstream,
+                            connection,
+                            outbound,
+                            true,
+                            &mut cancel,
+                        )
+                        .await;
+                    }
+                    HalfCloseAction::Done => {}
+                }
+                return;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = bpf;
+
+    let pipes = crate::transparent::Pipe::new().and_then(|upload| {
+        crate::transparent::Pipe::new().map(|download| (upload, download))
+    });
+    let Ok((upload, download)) = pipes else {
+        let _ = copy_bidirectional_counted(client, upstream, connection, outbound, true, cancel).await;
+        return;
+    };
+
+    let relay = async {
+        tokio::try_join!(
+            upload.forward(&client, &upstream, |bytes| {
+                connection.add_upload(bytes);
+                outbound.direct_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }),
+            download.forward(&upstream, &client, |bytes| {
+                connection.add_download(bytes);
+                outbound.direct_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }),
+        )
+    };
+    tokio::select! {
+        _ = &mut cancel => {}
+        result = relay => {
+            if let Err(err) = result {
+                eprintln!("Flit direct TCP relay: {err}");
+            }
+        }
+    }
+}
+
+async fn drain_half_with_pipe(
+    source: &TcpStream,
+    destination: &TcpStream,
+    connection: &ConnectionGuard<'_>,
+    outbound: &Core7Outbound,
+    is_upload: bool,
+    cancel: &mut oneshot::Receiver<()>,
+) {
+    let Ok(pipe) = crate::transparent::Pipe::new() else {
+        return;
+    };
+    let forward_fut = pipe.forward(source, destination, |bytes| {
+        if is_upload {
+            connection.add_upload(bytes);
+            outbound.direct_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            connection.add_download(bytes);
+            outbound.direct_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    });
+    tokio::select! {
+        _ = &mut *cancel => {}
+        _ = tokio::time::timeout(Duration::from_secs(15), forward_fut) => {}
+    }
+}
+
+fn is_fake_ip_v4(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+}
+
+/// LAN-forwarded transparent UDP proxy using TCX and transparent sockets.
+/// Zero nftables: evaluates full `30-routing.dae` rules (including per-device `mac(...)`),
+/// supports `Proxy`, dedicated `G_*` groups, `direct`, and `block`/`reject`, and tracks
+/// every active UDP session with live tx/rx bytes in `Core7Outbound::connections`.
+#[cfg(target_os = "linux")]
+pub async fn serve_lan_udp_transparent(
+    std_udp: std::net::UdpSocket,
+    bpf: Arc<Core7Bpf>,
+    outbound: Arc<Core7Outbound>,
+    projection: Arc<ProjectionBridge>,
+) -> Result<()> {
+    use tokio::io::unix::AsyncFd;
+
+    std_udp.set_nonblocking(true)?;
+    // The loop owns this socket and uses the stable descriptor only through AsyncFd.
+    let async_fd = unsafe { AsyncFd::register_with_interest(std_udp, tokio::io::Interest::READABLE)? };
+
+    type SessionKey = (SocketAddr, SocketAddr);
+    let mut next_session_id: u64 = 1;
+
+    let sessions: Arc<Mutex<HashMap<SessionKey, UdpSessionEntry>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut recv_buf = vec![0u8; 65536];
+
+    loop {
+        let mut guard = async_fd.readable().await?;
+        loop {
+            let res = guard.try_io(|inner| {
+                crate::transparent::recv_udp(inner.get_ref().as_raw_fd(), &mut recv_buf)
+            });
+            match res {
+                Ok(Ok(Some((n, client_addr, orig_dst)))) => {
+                    if n == 0 || client_addr.port() == 0 || orig_dst.port() == 0 {
+                        continue;
+                    }
+                    let payload = recv_buf[..n].to_vec();
+                    let (active_id, _, _) = outbound.active_node();
+                    let cur_gen = outbound.config_generation();
+                    let key = (client_addr, orig_dst);
+
+                    let mut need_spawn = false;
+                    {
+                        let map = sessions.lock().unwrap();
+                        if let Some(ent) = map.get(&key) {
+                            let still_valid = ent.config_gen == cur_gen
+                                && (!ent.uses_active_proxy || ent.node_id == Some(active_id));
+                            if still_valid && ent.tx.try_send(payload.clone()).is_ok() {
+                                continue;
+                            }
+                            need_spawn = true;
+                        } else if map.len() < 4096 {
+                            need_spawn = true;
+                        }
+                    }
+
+                    if need_spawn {
+                        let (mac, dscp) = outbound.resolve_lan_mac(client_addr.ip(), &bpf);
+                        let domain = projection.lookup_domain_by_ip(orig_dst.ip());
+                        let conn_info = ConnectionInfo {
+                            domain,
+                            dst_ip: orig_dst.ip(),
+                            dst_port: orig_dst.port(),
+                            src_ip: client_addr.ip(),
+                            src_port: client_addr.port(),
+                            protocol: "udp",
+                            process_name: None,
+                            mac,
+                            dscp,
+                        };
+                        let (target, matched_rule, mark) = outbound.route(&conn_info);
+                        let target_low = target.to_ascii_lowercase();
+                        if matches!(
+                            target_low.as_str(),
+                            "block"
+                                | "reject"
+                                | "reject_rst"
+                                | "reject_icmp"
+                                | "reject(rst)"
+                                | "reject(icmp)"
+                        ) {
+                            outbound
+                                .connections
+                                .record_rejected(&conn_info, &target, &matched_rule);
+                            continue;
+                        }
+
+                        let session_id = next_session_id;
+                        next_session_id = next_session_id.wrapping_add(1);
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                        let _ = tx.try_send(payload);
+
+                        if target_low == "direct" {
+                            {
+                                let mut map = sessions.lock().unwrap();
+                                map.insert(
+                                    key,
+                                    UdpSessionEntry {
+                                        session_id,
+                                        config_gen: cur_gen,
+                                        uses_active_proxy: false,
+                                        node_id: None,
+                                        tx,
+                                    },
+                                );
+                            }
+                            let sessions_c = Arc::clone(&sessions);
+                            let ob_c = Arc::clone(&outbound);
+                            tokio::spawn(async move {
+                                run_lan_udp_direct_session(
+                                    key,
+                                    session_id,
+                                    conn_info,
+                                    matched_rule,
+                                    mark,
+                                    rx,
+                                    ob_c,
+                                    sessions_c,
+                                )
+                                .await;
+                            });
+                            continue;
+                        }
+
+                        let uses_active_proxy = target.eq_ignore_ascii_case("Proxy");
+                        let (node_id, node_name, proto) = if uses_active_proxy {
+                            outbound.active_node()
+                        } else {
+                            outbound
+                                .route_node(&target)
+                                .unwrap_or_else(|| outbound.active_node())
+                        };
+                        if proto == NodeProtocol::Block {
+                            outbound
+                                .connections
+                                .record_rejected(&conn_info, &target, &matched_rule);
+                            continue;
+                        }
+                        if proto == NodeProtocol::Direct {
+                            {
+                                let mut map = sessions.lock().unwrap();
+                                map.insert(
+                                    key,
+                                    UdpSessionEntry {
+                                        session_id,
+                                        config_gen: cur_gen,
+                                        uses_active_proxy: false,
+                                        node_id: None,
+                                        tx,
+                                    },
+                                );
+                            }
+                            let sessions_c = Arc::clone(&sessions);
+                            let ob_c = Arc::clone(&outbound);
+                            tokio::spawn(async move {
+                                run_lan_udp_direct_session(
+                                    key,
+                                    session_id,
+                                    conn_info,
+                                    matched_rule,
+                                    mark,
+                                    rx,
+                                    ob_c,
+                                    sessions_c,
+                                )
+                                .await;
+                            });
+                            continue;
+                        }
+
+                        {
+                            let mut map = sessions.lock().unwrap();
+                            map.insert(
+                                key,
+                                UdpSessionEntry {
+                                    session_id,
+                                    config_gen: cur_gen,
+                                    uses_active_proxy,
+                                    node_id: Some(node_id),
+                                    tx,
+                                },
+                            );
+                        }
+
+                        let sessions_c = Arc::clone(&sessions);
+                        let ob_c = Arc::clone(&outbound);
+                        tokio::spawn(async move {
+                            run_lan_udp_proxy_session(
+                                key,
+                                session_id,
+                                conn_info,
+                                target,
+                                matched_rule,
+                                uses_active_proxy,
+                                node_id,
+                                node_name,
+                                rx,
+                                ob_c,
+                                sessions_c,
+                            )
+                            .await;
+                        });
+                    }
+                }
+                Ok(Ok(None)) => continue,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(Err(e)) => {
+                    eprintln!("flit-core lan udp recvmsg err: {e}");
+                    break;
+                }
+                Err(_would_block) => break,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct UdpSessionEntry {
+    session_id: u64,
+    config_gen: u64,
+    uses_active_proxy: bool,
+    node_id: Option<Uuid>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn run_lan_udp_direct_session(
+    key: (SocketAddr, SocketAddr),
+    session_id: u64,
+    conn_info: ConnectionInfo,
+    matched_rule: String,
+    mark: Option<u32>,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    outbound: Arc<Core7Outbound>,
+    sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpSessionEntry>>>,
+) {
+    let (client_addr, orig_dst) = key;
+    let address = if orig_dst.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let sock = match tokio::net::UdpSocket::bind(address).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("flit-core lan udp direct bind err ({orig_dst}): {e}");
+            let mut map = sessions.lock().unwrap();
+            if map.get(&key).is_some_and(|ent| ent.session_id == session_id) {
+                map.remove(&key);
+            }
+            return;
+        }
+    };
+    if let Some(m) = mark {
+        unsafe {
+            let _ = libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&m as *const u32).cast(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            );
+        }
+    }
+
+    let (conn_guard, mut cancel) = outbound.connections.track(
+        &conn_info,
+        "direct",
+        vec!["direct".to_string()],
+        &matched_rule,
+        None,
+    );
+
+    let mut rbuf = vec![0u8; 65536];
+    let idle_dur = Duration::from_secs(60);
+    let sleep = tokio::time::sleep(idle_dur);
+    tokio::pin!(sleep);
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel => {
+                break;
+            }
+            maybe_pkt = rx.recv() => {
+                let Some(pkt) = maybe_pkt else { break; };
+                if let Err(e) = sock.send_to(&pkt, orig_dst).await {
+                    eprintln!("flit-core lan udp direct send err ({orig_dst}): {e}");
+                    break;
+                }
+                let n = pkt.len() as u64;
+                conn_guard.add_upload(n);
+                outbound.direct_tx_bytes.fetch_add(n, Ordering::Relaxed);
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+            }
+            res = sock.recv_from(&mut rbuf) => {
+                match res {
+                    Ok((n, from_addr)) if n > 0 => {
+                        let reply_src = if from_addr.is_ipv4() == orig_dst.is_ipv4()
+                            && !from_addr.ip().is_unspecified() && from_addr.port() != 0
+                        {
+                            from_addr
+                        } else {
+                            orig_dst
+                        };
+                        if let Err(e) = crate::transparent::udp_reply(&rbuf[..n], client_addr, reply_src) {
+                            eprintln!("flit-core lan udp direct reply err ({reply_src} -> {client_addr}): {e}");
+                        }
+                        conn_guard.add_download(n as u64);
+                        outbound.direct_rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            () = &mut sleep => {
+                break;
+            }
+        }
+    }
+
+    let mut map = sessions.lock().unwrap();
+    if map.get(&key).is_some_and(|ent| ent.session_id == session_id) {
+        map.remove(&key);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn run_lan_udp_proxy_session(
+    key: (SocketAddr, SocketAddr),
+    session_id: u64,
+    conn_info: ConnectionInfo,
+    target: String,
+    matched_rule: String,
+    allow_fallback: bool,
+    node_id: Uuid,
+    node_name: String,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    outbound: Arc<Core7Outbound>,
+    sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpSessionEntry>>>,
+) {
+    let (client_addr, orig_dst) = key;
+    let dial_dom = conn_info.domain.as_deref();
+    let (transport, used_name) = match outbound
+        .registry
+        .dial_udp_transport_runtime(
+            outbound.current_generation(),
+            node_id,
+            orig_dst,
+            dial_dom,
+            Duration::from_secs(6),
+        )
+        .await
+    {
+        Ok(t) => (t, node_name),
+        Err(first_err) if allow_fallback => {
+            if let Some((fb_id, fb_name)) = outbound.fallback_node_after(node_id) {
+                match outbound
+                    .registry
+                    .dial_udp_transport_runtime(
+                        outbound.current_generation(),
+                        fb_id,
+                        orig_dst,
+                        dial_dom,
+                        Duration::from_secs(6),
+                    )
+                    .await
+                {
+                    Ok(t) => (t, fb_name),
+                    Err(fb_err) => {
+                        eprintln!(
+                            "flit-core lan udp dial err ({orig_dst}, primary={node_name}: {first_err:#}, fb={fb_name}: {fb_err:#})"
+                        );
+                        let mut map = sessions.lock().unwrap();
+                        if map.get(&key).is_some_and(|e| e.session_id == session_id) {
+                            map.remove(&key);
+                        }
+                        return;
+                    }
+                }
+            } else {
+                eprintln!("flit-core lan udp dial err ({orig_dst}, node={node_name}): {first_err:#}");
+                let mut map = sessions.lock().unwrap();
+                if map.get(&key).is_some_and(|e| e.session_id == session_id) {
+                    map.remove(&key);
+                }
+                return;
+            }
+        }
+        Err(err) => {
+            eprintln!("flit-core lan udp dial err ({orig_dst}, target={target}/{node_name}): {err:#}");
+            let mut map = sessions.lock().unwrap();
+            if map.get(&key).is_some_and(|e| e.session_id == session_id) {
+                map.remove(&key);
+            }
+            return;
+        }
+    };
+
+    let chain = if target.eq_ignore_ascii_case(&used_name) {
+        vec![used_name.clone()]
+    } else {
+        vec![target.clone(), used_name.clone()]
+    };
+    let (conn_guard, mut cancel) =
+        outbound
+            .connections
+            .track(&conn_info, &target, chain, &matched_rule, None);
+
+    let mut rbuf = vec![0u8; 65536];
+    let idle_dur = Duration::from_secs(60);
+    let sleep = tokio::time::sleep(idle_dur);
+    tokio::pin!(sleep);
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel => {
+                break;
+            }
+            maybe_pkt = rx.recv() => {
+                let Some(pkt) = maybe_pkt else { break; };
+                if let Err(e) = transport.send_packet(&pkt).await {
+                    eprintln!("flit-core lan udp send err ({orig_dst}): {e}");
+                    break;
+                }
+                let n = pkt.len() as u64;
+                conn_guard.add_upload(n);
+                outbound.tx_bytes.fetch_add(n, Ordering::Relaxed);
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+            }
+            res = transport.recv_packet(&mut rbuf) => {
+                match res {
+                    Ok((n, from_addr)) if n > 0 => {
+                        let reply_src = if from_addr.is_ipv4() == orig_dst.is_ipv4()
+                            && !from_addr.ip().is_unspecified() && from_addr.port() != 0
+                        {
+                            from_addr
+                        } else {
+                            orig_dst
+                        };
+                        if let Err(e) = crate::transparent::udp_reply(&rbuf[..n], client_addr, reply_src) {
+                            eprintln!("flit-core lan udp reply err ({reply_src} -> {client_addr}): {e}");
+                        }
+                        conn_guard.add_download(n as u64);
+                        outbound.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            () = &mut sleep => {
+                break;
+            }
+        }
+    }
+
+    let mut map = sessions.lock().unwrap();
+    if map.get(&key).is_some_and(|e| e.session_id == session_id) {
+        map.remove(&key);
+    }
+}
+
+/// Extract source-spelled rule expressions in compiled order from `config.dae` and
+/// `config.d/*.dae` so `/api/v1/rules`, `/api/v1/routing/trace`, and `/api/v1/connections`
+/// display human-readable expressions when `honk-core` is compiled without `native-api`.
+fn extract_routing_expressions<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut exprs = Vec::new();
+    for raw in sources {
+        let mut in_routing = false;
+        let mut depth = 0i32;
+        for line in raw.lines() {
+            let code = line.split('#').next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+            if !in_routing {
+                if code.starts_with("routing") && code.contains('{') {
+                    in_routing = true;
+                    depth = code.chars().filter(|&c| c == '{').count() as i32
+                        - code.chars().filter(|&c| c == '}').count() as i32;
+                    if depth <= 0 {
+                        in_routing = false;
+                    }
+                }
+                continue;
+            }
+            let opens = code.chars().filter(|&c| c == '{').count() as i32;
+            let closes = code.chars().filter(|&c| c == '}').count() as i32;
+            if depth == 1
+                && let Some((lhs, _)) = code.split_once("->")
+            {
+                let expr = lhs.trim();
+                if !expr.is_empty() {
+                    exprs.push(expr.to_string());
+                }
+            }
+            depth += opens - closes;
+            if depth <= 0 {
+                in_routing = false;
+            }
+        }
+    }
+    exprs
+}
+
+fn normalized_expr_tokens(expr: &str) -> String {
+    expr.chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn kernel_direct_fastpath_allowed(
+    router: Option<&Router>,
+    rule_expressions: &[String],
+    mode: u32,
+) -> bool {
+    if mode != 0 {
+        return false;
+    }
+    let Some(router) = router else {
+        return true;
+    };
+    if !router.fallback().outbound.eq_ignore_ascii_case("Proxy") {
+        return false;
+    }
+    let mut has_geoip_cn = false;
+    let mut has_geosite_cn = false;
+    for (idx, r) in router.compiled_routes().iter().enumerate() {
+        if !r.action.outbound.eq_ignore_ascii_case("direct") || r.action.mark.is_some() {
+            return false;
+        }
+        let expr = if !r.expression.is_empty() {
+            r.expression.as_str()
+        } else {
+            rule_expressions
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or(r.name.as_str())
+        };
+        let norm = normalized_expr_tokens(expr);
+        if norm.contains("dip(geoip:cn)") && !norm.contains("!dip(geoip:cn)") {
+            has_geoip_cn = true;
+        }
+        if norm.contains("domain(geosite:cn)") && !norm.contains("!domain(geosite:cn)") {
+            has_geosite_cn = true;
+        }
+    }
+    has_geoip_cn && has_geosite_cn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_test_router(dae_text: &str) -> (Router, Vec<String>) {
+        let cfg = honk_config::parser::parse_dae_config(dae_text).expect("parse dae test config");
+        let router = Router::from_config(&cfg.routing).expect("compile router");
+        let exprs = extract_routing_expressions(std::iter::once(dae_text));
+        (router, exprs)
+    }
+
+    #[test]
+    fn kernel_direct_fastpath_allows_142_direct_only_rules_in_rule_mode() {
+        let dae = r#"
+routing {
+    pname(oxidns) && dport(53) -> direct(must)
+    pname(nexttrace) -> direct(must)
+    dip(192.168.0.142) -> direct(must)
+    dip(geoip:private) -> direct(must)
+    domain(suffix:wwa.im, suffix:jinfei.org) -> direct(must)
+    domain(geosite:cn) -> direct
+    dip(geoip:cn) -> direct
+    fallback: Proxy
+}
+"#;
+        let (router, exprs) = compile_test_router(dae);
+        assert!(kernel_direct_fastpath_allowed(Some(&router), &exprs, 0));
+        assert!(!kernel_direct_fastpath_allowed(Some(&router), &exprs, 1));
+        assert!(!kernel_direct_fastpath_allowed(Some(&router), &exprs, 2));
+    }
+
+    #[test]
+    fn kernel_direct_fastpath_disables_on_proxy_group_block_mark_or_missing_cn() {
+        let with_mac_proxy = r#"
+routing {
+    mac('aa:bb:cc:dd:ee:ff') -> Proxy
+    domain(geosite:cn) -> direct
+    dip(geoip:cn) -> direct
+    fallback: Proxy
+}
+"#;
+        let (r1, e1) = compile_test_router(with_mac_proxy);
+        assert!(!kernel_direct_fastpath_allowed(Some(&r1), &e1, 0));
+
+        let with_group = r#"
+routing {
+    domain(suffix:youtube.com) -> G_dmit
+    domain(geosite:cn) -> direct
+    dip(geoip:cn) -> direct
+    fallback: Proxy
+}
+"#;
+        let (r2, e2) = compile_test_router(with_group);
+        assert!(!kernel_direct_fastpath_allowed(Some(&r2), &e2, 0));
+
+        let with_block = r#"
+routing {
+    l4proto(udp) && dport(443) -> block
+    domain(geosite:cn) -> direct
+    dip(geoip:cn) -> direct
+    fallback: Proxy
+}
+"#;
+        let (r3, e3) = compile_test_router(with_block);
+        assert!(!kernel_direct_fastpath_allowed(Some(&r3), &e3, 0));
+
+        let with_mark = r#"
+routing {
+    dip(geoip:cn) -> direct(mark: 0x10)
+    domain(geosite:cn) -> direct
+    fallback: Proxy
+}
+"#;
+        let (r4, e4) = compile_test_router(with_mark);
+        assert!(!kernel_direct_fastpath_allowed(Some(&r4), &e4, 0));
+
+        let missing_geosite = r#"
+routing {
+    dip(geoip:cn) -> direct
+    fallback: Proxy
+}
+"#;
+        let (r5, e5) = compile_test_router(missing_geosite);
+        assert!(!kernel_direct_fastpath_allowed(Some(&r5), &e5, 0));
+
+        let non_proxy_fallback = r#"
+routing {
+    domain(geosite:cn) -> direct
+    dip(geoip:cn) -> direct
+    fallback: direct
+}
+"#;
+        let (r6, e6) = compile_test_router(non_proxy_fallback);
+        assert!(!kernel_direct_fastpath_allowed(Some(&r6), &e6, 0));
+    }
+}
