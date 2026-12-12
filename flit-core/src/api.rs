@@ -1639,10 +1639,11 @@ async fn probe_http_target(
     use honk_outbound::urltest::{http_probe_request, validate_routed_http_probe};
 
     let result = tokio::time::timeout(HTTP_PROBE_BUDGET, async {
-        let request = http_probe_request(HTTP_PROBE_URL, "HEAD")
+        let custom = std::env::var("FLIT_HTTP_PROBE_URL").ok();
+        let request = http_probe_request(custom.as_deref().unwrap_or(HTTP_PROBE_URL), "HEAD")
             .map_err(|_| ProbeFailure::Failed("invalid_probe_target"))?;
         let host = request.uri().host().ok_or(ProbeFailure::Failed("invalid_probe_target"))?;
-        let port = request.uri().port_u16().unwrap_or(443);
+        let port = request.uri().port_u16().unwrap_or(if request.uri().scheme_str() == Some("http") {80} else {443});
         let addresses = honk_outbound::bootstrap::resolve(host)
             .await
             .map_err(|_| ProbeFailure::Failed("target_resolution"))?;
