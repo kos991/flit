@@ -152,8 +152,14 @@ fn upgrade(package: &Path, downgrade: bool) -> Result<()> {
             .with_context(|| format!("automatic rollback after {error:#} did not complete"))?;
         return Err(error.context("previous version restored"));
     }
-    copy_to(recovery, Path::new(PREVIOUS))?;
-    remember_installed(package)?;
+    if downgrade {
+        // The displaced package is newer and cannot be a rollback target.
+        remember_installed(package)?;
+        fs::remove_file(PREVIOUS)?;
+    } else {
+        copy_to(recovery, Path::new(PREVIOUS))?;
+        remember_installed(package)?;
+    }
     println!("Flit {next} is installed");
     Ok(())
 }

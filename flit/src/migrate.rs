@@ -76,8 +76,8 @@ pub fn run(root: &Path, source: &str, admin: Option<&Path>) -> Result<()> {
         .tempdir_in(&root)?;
     if source == "rollback" && admin.is_none() {
         ensure!(backup.symlink_metadata()?.is_dir(), "backup missing");
-        swap(&root, &backup, stage.path())?;
         let saved = stage.keep();
+        swap(&root, &backup, &saved)?;
         fs::rename(backup, saved.join("consumed"))?;
         println!(
             "Rolled back. Displaced files retained at {}",
@@ -96,6 +96,10 @@ pub fn run(root: &Path, source: &str, admin: Option<&Path>) -> Result<()> {
     fs::create_dir_all(&cfg)?;
     fs::create_dir_all(data.parent().unwrap())?;
     copy_tree(&root.join(PATHS[1]), &data, false)?;
+    let env = root.join("etc/flit/gateway.env");
+    if env.try_exists()? {
+        copy_tree(&env, &cfg.join("gateway.env"), false)?;
+    }
     for name in [
         "config.dae",
         "oxidns.yaml",
@@ -109,6 +113,25 @@ pub fn run(root: &Path, source: &str, admin: Option<&Path>) -> Result<()> {
             copy_tree(&path, &cfg.join(name), true)?;
         }
     }
+    let mut yaml = fs::read_to_string(cfg.join("oxidns.yaml"))?;
+    for entry in fs::read_dir(src.join("etc/honk"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(file) = name.to_str() else {
+            continue;
+        };
+        if file.ends_with(".txt") && yaml.contains(&format!("/etc/flit/{file}")) {
+            fs::create_dir_all(cfg.join("oxidns"))?;
+            let dest = cfg.join("oxidns").join(file);
+            ensure!(!dest.try_exists()?, "ambiguous DNS rule file {file}");
+            copy_tree(&entry.path(), &dest, false)?;
+            yaml = yaml.replace(
+                &format!("/etc/flit/{file}"),
+                &format!("/etc/flit/oxidns/{file}"),
+            );
+        }
+    }
+    fs::write(cfg.join("oxidns.yaml"), yaml)?;
     ensure!(
         cfg.join("config.dae").is_file() && cfg.join("oxidns.yaml").is_file(),
         "missing gateway configuration"
@@ -169,7 +192,17 @@ fn migrates_and_rolls_back() -> Result<()> {
     let db = src.join("admin.db");
     flit_auth::initialize(&db, "admin", "test-password")?;
     let apply = || run(&root, src.to_str().unwrap(), Some(&db));
+    fs::write(
+        src.join("etc/honk/oxidns.yaml"),
+        "rules: /etc/honk/custom_allow.txt",
+    )?;
+    fs::write(src.join("etc/honk/custom_allow.txt"), "example.test")?;
+    std::os::unix::fs::symlink(&db, src.join("etc/honk/link-profile"))?;
+    assert!(apply().is_err());
+    assert!(root.join("etc/flit/old").is_file());
+    fs::remove_file(src.join("etc/honk/link-profile"))?;
     apply()?;
+    assert!(root.join("etc/flit/oxidns/custom_allow.txt").is_file());
     assert!(apply().is_err());
     assert!(flit_auth::verify(
         &root.join("var/lib/flit/state/flit.db"),
@@ -184,5 +217,22 @@ fn migrates_and_rolls_back() -> Result<()> {
     run(&root, "rollback", None)?;
     assert_eq!(fs::read_to_string(root.join("etc/flit/old"))?, "original");
     assert!(!root.join("var/lib/flit/state/flit.db").exists());
+    let existing = root.join("var/lib/flit/state/flit.db");
+    fs::create_dir_all(existing.parent().unwrap())?;
+    flit_auth::initialize(&existing, "existing", "existing-password")?;
+    apply()?;
+    assert!(flit_auth::verify(
+        &existing,
+        "existing",
+        "existing-password"
+    )?);
+    assert!(!flit_auth::verify(&existing, "admin", "test-password")?);
+    assert_eq!(existing.metadata()?.permissions().mode() & 0o777, 0o600);
+    run(&root, "rollback", None)?;
+    assert!(flit_auth::verify(
+        &existing,
+        "existing",
+        "existing-password"
+    )?);
     Ok(())
 }
