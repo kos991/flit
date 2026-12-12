@@ -367,6 +367,25 @@ int core7_exit_guard(void *ctx)
 /* -------------------------------------------------------------------------
  * In-kernel TLS ClientHello SNI parser using bpf_dynptr_from_skb (ZERO NFQUEUE)
  * ------------------------------------------------------------------------- */
+struct sni_hash_ctx {
+    struct core7_lan_sni_hint *hint;
+    __u64 h;
+    __u32 off, len, usable;
+};
+
+static long sni_hash_cb(__u32 i, struct sni_hash_ctx *c)
+{
+    if (i >= 63 || i >= c->len)
+        return 1;
+    __u8 ch = to_lower_ascii(c->hint->prefix[(c->off + i) & 255]);
+    c->hint->name[i] = ch;
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+          ch == '.' || ch == '-'))
+        c->usable = 0;
+    c->h = (c->h ^ ch) * FNV1A_64_PRIME;
+    return 0;
+}
+
 static __noinline int parse_tls_sni_dynptr(struct bpf_dynptr *dptr,
                                            __u32 payload_off,
                                            __u32 payload_len,
@@ -394,22 +413,24 @@ static __noinline int parse_tls_sni_dynptr(struct bpf_dynptr *dptr,
     if (pos >= read_len)
         return 0;
 
-    __u8 sid_len = buf[pos & 0xff];
+    /* Keep the mask visible to the 6.12 verifier after LLVM range analysis. */
+#define SNI_INDEX(value) ({ __u32 idx_ = (value); asm volatile("" : "+r"(idx_)); idx_ & 255; })
+    __u8 sid_len = buf[SNI_INDEX(pos)];
     pos += 1 + sid_len;
     if (pos + 2 > read_len)
         return 0;
 
-    __u16 cs_len = ((__u16)buf[pos & 0xff] << 8) | buf[(pos + 1) & 0xff];
+    __u16 cs_len = ((__u16)buf[SNI_INDEX(pos)] << 8) | buf[SNI_INDEX((pos + 1))];
     pos += 2 + cs_len;
     if (pos + 1 > read_len)
         return 0;
 
-    __u8 comp_len = buf[pos & 0xff];
+    __u8 comp_len = buf[SNI_INDEX(pos)];
     pos += 1 + comp_len;
     if (pos + 2 > read_len)
         return 0;
 
-    __u16 ext_total = ((__u16)buf[pos & 0xff] << 8) | buf[(pos + 1) & 0xff];
+    __u16 ext_total = ((__u16)buf[SNI_INDEX(pos)] << 8) | buf[SNI_INDEX((pos + 1))];
     pos += 2;
     __u32 ext_end = pos + ext_total;
     if (ext_end > read_len)
@@ -418,14 +439,14 @@ static __noinline int parse_tls_sni_dynptr(struct bpf_dynptr *dptr,
     for (int i = 0; i < 16; i++) {
         if (pos + 4 > ext_end)
             break;
-        __u16 ext_type = ((__u16)buf[pos & 0xff] << 8) | buf[(pos + 1) & 0xff];
-        __u16 ext_len  = ((__u16)buf[(pos + 2) & 0xff] << 8) | buf[(pos + 3) & 0xff];
+        __u16 ext_type = ((__u16)buf[SNI_INDEX(pos)] << 8) | buf[SNI_INDEX((pos + 1))];
+        __u16 ext_len  = ((__u16)buf[SNI_INDEX((pos + 2))] << 8) | buf[SNI_INDEX((pos + 3))];
         pos += 4;
         if (ext_type == 0x0000) {
             if (pos + 5 > ext_end)
                 return 0;
-            __u8 name_type = buf[(pos + 2) & 0xff];
-            __u16 name_len = ((__u16)buf[(pos + 3) & 0xff] << 8) | buf[(pos + 4) & 0xff];
+            __u8 name_type = buf[SNI_INDEX((pos + 2))];
+            __u16 name_len = ((__u16)buf[SNI_INDEX((pos + 3))] << 8) | buf[SNI_INDEX((pos + 4))];
             if (name_type != 0 || name_len == 0 || name_len > 63)
                 return 0;
             __u32 name_off = pos + 5;
@@ -433,21 +454,14 @@ static __noinline int parse_tls_sni_dynptr(struct bpf_dynptr *dptr,
                 pos + ext_len > ext_end)
                 return 0;
 
-            __u64 h = FNV1A_64_OFFSET;
-            int usable = 1;
-            for (int j = 0; j < 63; j++) {
-                if ((__u16)j >= name_len)
-                    break;
-                __u8 ch = to_lower_ascii(buf[(name_off + j) & 0xff]);
-                hint->name[j] = ch;
-                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-                      ch == '.' || ch == '-'))
-                    usable = 0;
-                h ^= ch;
-                h *= FNV1A_64_PRIME;
-            }
-            *sni_hash_out = h;
-            hint->len = usable ? name_len : 0;
+            struct sni_hash_ctx c = {
+                .hint = hint, .off = name_off, .len = name_len,
+                .h = FNV1A_64_OFFSET, .usable = 1,
+            };
+            if (bpf_loop(name_len, sni_hash_cb, &c, 0) != name_len)
+                return 0;
+            *sni_hash_out = c.h;
+            hint->len = c.usable ? name_len : 0;
             return 1;
         }
         pos += ext_len;
@@ -458,6 +472,7 @@ static __noinline int parse_tls_sni_dynptr(struct bpf_dynptr *dptr,
 /* -------------------------------------------------------------------------
  * L1 In-Kernel UDP:53 DNS Fast-Cache Responder (backed by bpf_arena)
  * ------------------------------------------------------------------------- */
+#undef SNI_INDEX
 struct dns_hash_ctx {
     __u8 *qbuf;
     __u32 dns_len;
@@ -535,6 +550,10 @@ static __noinline int try_dns_l1_fast_reply(struct __sk_buff *skb,
 
     __u64 h = hc.h;
     __u32 qpos = hc.qpos;
+    /* Keep the verifier bound on the actual map index, before range folding. */
+    if (qpos > 76)
+        return 0;
+    asm volatile("" : "+r"(qpos));
     __u32 qname_len = hc.qname_len;
     if (qname_len == 0 || qpos < 13 || qpos > 76 || qpos + 4 > dns_len)
         return 0;
