@@ -464,7 +464,8 @@ export function generateRoutingDae(rules, fallback = 'Proxy', header = '') {
 }
 
 export async function waitForSave(result, waitOperation) {
-  const id = result?.operation_id || result?.id
+  if (result?.state === 'applied' && !result.operation_id) return result
+  const id = result?.operation_id
   if (!id) throw new Error('保存响应缺少 operation ID，无法确认生效')
   const op = await waitOperation(id)
   if (op?.status !== 'succeeded') throw new Error(op?.error?.message || `保存操作未成功（${op?.status || 'unknown'}）`)

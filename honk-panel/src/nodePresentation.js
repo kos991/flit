@@ -603,6 +603,7 @@ export function parseNodeLink(link) {
         sid: q.get('sid') || '',
         fp: q.get('fp') || '',
         flow: q.get('flow') || '',
+        packetEncoding: q.get('packetEncoding') || '',
         mode: q.get('mode') || '',
         alpn: q.get('alpn') || '',
         network: q.get('network') || '',
@@ -795,9 +796,10 @@ export function parseNodeLink(link) {
 /**
  * 基于 honk-core ProtocolDescriptor 能力模型，把节点协议栈与真实用法总结为清晰可读的规格画像。
  */
-export function describeNodeProtocol(node, cfg = null) {
+export function describeNodeProtocol(node, cfg = null, opts = null) {
   const parsed = cfg?.parsed || cfg || null
   const proto = String(parsed?.proto || node?.protocol || '').toLowerCase()
+  const isDeGwdProfile = String(opts?.linkProfile || '').toLowerCase() === 'de-gwd'
   const protoNames = {
     vmess: 'VMess',
     vless: 'VLESS',
@@ -835,10 +837,20 @@ export function describeNodeProtocol(node, cfg = null) {
   else if (parsed?.tls || ['hysteria2', 'hy2', 'hysteria', 'tuic', 'juicity', 'anytls', 'trojan'].includes(proto)) securityLabel = 'TLS'
   else if (proto === 'ss' && /^2022-/i.test(parsed?.cipher || '')) securityLabel = 'SS-2022'
 
-  const mux = String(parsed?.mux || '').toLowerCase()
+  const configuredMux = String(parsed?.mux || '').toLowerCase()
+  const isVision = /vision/i.test(parsed?.flow || '')
+  const isXhttp = transportLabel === 'XHTTP'
+  const isDeGwdMux1 =
+    isDeGwdProfile &&
+    ((proto === 'vmess' && !isXhttp) ||
+      (proto === 'vless' && !isVision && !isXhttp && configuredMux === 'xray'))
+  const deGwdHideMux = isDeGwdProfile && !isDeGwdMux1 && (proto === 'vmess' || proto === 'vless')
+  const mux = deGwdHideMux ? '' : isDeGwdMux1 ? 'xray' : configuredMux
   const muxActive = Boolean(mux)
   let muxLabel = ''
-  if (mux === 'xray') {
+  if (isDeGwdMux1) {
+    muxLabel = 'Mux×1'
+  } else if (mux === 'xray') {
     muxLabel = parsed?.concurrency && parsed.concurrency > 0 ? `Mux×${parsed.concurrency}` : 'Mux.Cool'
   } else if (mux === 'h2mux') {
     muxLabel = parsed?.concurrency && parsed.concurrency > 0 ? `H2Mux×${parsed.concurrency}` : 'H2Mux'
@@ -846,28 +858,35 @@ export function describeNodeProtocol(node, cfg = null) {
     muxLabel = 'Mux'
   }
 
+  const network = String(parsed?.network || '').toLowerCase()
+  const encoding = String(parsed?.packetEncoding || '').toLowerCase()
   let xudpLabel = ''
-  if (muxActive && parsed?.xudpConcurrency && parsed.xudpConcurrency > 0) {
-    xudpLabel = `XUDP×${parsed.xudpConcurrency}`
+  if (network !== 'tcp' && (!encoding || encoding === 'auto' || encoding === 'xudp')) {
+    if (isDeGwdMux1 && configuredMux === 'xray' && parsed?.xudpConcurrency > 0) {
+      xudpLabel = 'XUDP×1'
+    } else if (configuredMux === 'xray' && parsed?.xudpConcurrency > 0) {
+      xudpLabel = `XUDP×${parsed.xudpConcurrency}`
+    } else if (proto === 'vless' && encoding === 'xudp') {
+      xudpLabel = 'XUDP'
+    }
   }
 
-  const isVision = /vision/i.test(parsed?.flow || '')
   const isQuicProto = ['hysteria2', 'hy2', 'hysteria', 'tuic', 'juicity'].includes(proto)
   const port = node?.port ?? parsed?.port ?? null
   const hopPorts = parsed?.hopPorts || ''
   const portText = hopPorts || (port != null ? String(port) : '')
   const udp443 = isQuicProto && (Number(port) === 443 || (hopPorts ? portListIncludes443(hopPorts) : false))
 
-  const netRestrict = String(parsed?.network || '').toLowerCase()
   const udpCapable =
     proto === 'socks4' || proto === 'socks4a'
       ? false
-      : netRestrict
-        ? netRestrict.includes('udp')
+      : network
+        ? network.includes('udp')
         : true
 
   const warmCapable =
     muxActive ||
+    (xudpLabel !== 'XUDP' && Boolean(xudpLabel)) ||
     transportLabel === 'XHTTP' ||
     isQuicProto ||
     (proto === 'trojan' && (!transportLabel || transportLabel === 'TCP'))
@@ -889,6 +908,8 @@ export function describeNodeProtocol(node, cfg = null) {
     capabilitiesNote = udp443
       ? 'QUIC 原生并发 · UDP/443（自动避让 QUIC 阻断）'
       : 'QUIC 原生多路复用与原生 UDP 转发'
+  } else if (isDeGwdMux1) {
+    capabilitiesNote = '单流隔离预热池（Mux×1 · 零队头阻塞）'
   } else if (muxActive) {
     capabilitiesNote = '已启用多路复用热连接池，适合高并发拉满带宽'
   } else if (transportLabel === 'XHTTP') {

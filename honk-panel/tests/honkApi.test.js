@@ -446,3 +446,16 @@ test('openSseStream sends Bearer auth, no-store cache, resumes with Last-Event-I
     globalThis.fetch = prevFetch
   }
 })
+
+test('synchronous config writes never poll a source ID', async () => {
+  const env = installMockEnv(() => ({ body: { status: 'succeeded' } }))
+  try {
+    const applied = { source_id: 'config.d/10-nodes.dae', state: 'applied' }
+    assert.equal(await api.waitForConfigWrite(applied), applied)
+    assert.equal(env.calls.length, 0)
+    await api.waitForConfigWrite({ operation_id: 'test-op' })
+    assert.match(env.calls[0].url, /\/api\/v1\/operations\/test-op$/)
+  } finally {
+    env.restore()
+  }
+})

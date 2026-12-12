@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { inject, computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import * as api from '../api/honk'
 import * as sysApi from '../api/sys'
@@ -10,14 +10,17 @@ import {
   confirmOperation,
   formatAutopilotBadge,
 } from '../settings'
-import { useDataStore } from '../store'
+import { useAuthStore, useDataStore } from '../store'
 import { consoleTitle, setConsoleTitle } from '../theme'
 import { validateNetworkInput, buildNewUiUrl, extractIpFromCidrOrIp } from '../networkConfig'
 import OxiDnsAuditPanel from '../components/OxiDnsAuditPanel.vue'
 import NetbirdDrawer from '../components/NetbirdDrawer.vue'
 
 const router = useRouter()
+const auth = useAuthStore()
 const data = useDataStore()
+
+const signOut = inject('signOut')
 
 /* ===================== 顶部通知与加载态 ===================== */
 const loading = ref(false)
@@ -1273,6 +1276,19 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </section>
+
+    <!-- 移动端账户与退出登录（桌面端由左侧侧边栏提供） -->
+    <section class="st-card st-mobile-account-card" aria-label="账户与会话">
+      <div class="st-mobile-account-row">
+        <div class="st-mobile-account-meta">
+          <span class="st-mobile-account-title">当前账户</span>
+          <span class="st-mobile-account-user mono">{{ auth.username || 'admin' }}</span>
+        </div>
+        <button type="button" class="st-btn-sm danger st-mobile-logout-btn" @click="signOut">
+          退出登录
+        </button>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -1877,9 +1893,51 @@ onBeforeUnmount(() => {
   .st-toggle-row:last-child { border-bottom: none; }
 }
 
+.st-mobile-account-card {
+  display: none;
+}
+
+.st-mobile-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.st-mobile-account-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.st-mobile-account-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.st-mobile-account-user {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+
+.st-mobile-logout-btn {
+  min-height: 42px;
+  padding: 0 18px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
 @media (max-width: 820px) {
   .st-shell { padding: 14px 12px calc(80px + env(safe-area-inset-bottom)); }
   .st-rules-grid,
   .st-net-grid { grid-template-columns: 1fr; }
+  .st-inline-btn { padding: 5px 11px; }
+  .st-ops-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+}
+@media (max-width: 768px) {
+  .st-mobile-account-card { display: block; }
+  .st-mobile-logout-btn, .st-inline-btn { min-height: 44px; }
 }
 </style>

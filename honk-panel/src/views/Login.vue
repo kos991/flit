@@ -741,7 +741,7 @@ async function submit() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  filter: drop-shadow(0 0 10px rgba(72, 180, 240, 0.28));
+  filter: drop-shadow(0 0 12px rgba(96, 196, 248, 0.42)) brightness(1.08);
 }
 
 .gw-login-stage.is-light .asus-plane-ico {
@@ -976,6 +976,21 @@ async function submit() {
 .gw-login-stage.is-light .asus-submit:hover:not(:disabled) {
   background: #1d4ed8;
   box-shadow: 0 6px 20px rgba(29, 78, 216, 0.34);
+}
+
+@media (max-width: 768px) {
+  .asus-input-pwd {
+    padding-right: 50px;
+  }
+  .asus-eye-btn {
+    right: 2px;
+    width: 44px;
+    height: 44px;
+  }
+  .asus-submit {
+    height: 44px;
+    font-size: 15px;
+  }
 }
 
 @media (max-width: 520px) {

@@ -346,8 +346,19 @@ function sourceBadgeOf(node) {
   return '本地配置'
 }
 
+const runtimeLinkProfile = computed(() => String(data.runtime?.link_profile || '').toLowerCase())
+
+const alignNewMux = computed({
+  get: () => runtimeLinkProfile.value !== 'de-gwd' && autoAlignGatewayMux.value,
+  set: (checked) => { autoAlignGatewayMux.value = checked },
+})
+const alignEditMux = computed({
+  get: () => runtimeLinkProfile.value !== 'de-gwd' && editAutoAlignMux.value,
+  set: (checked) => { editAutoAlignMux.value = checked },
+})
+
 function protoSpecOf(node) {
-  return describeNodeProtocol(node, nodeConfigOf(node))
+  return describeNodeProtocol(node, nodeConfigOf(node), { linkProfile: runtimeLinkProfile.value })
 }
 
 function protoLabelOf(node) {
@@ -365,7 +376,7 @@ function transportLabelOf(node) {
 const effectiveNewLink = computed(() => {
   const raw = String(newLink.value || '').trim()
   if (!raw) return ''
-  return autoAlignGatewayMux.value ? normalizeNodeLinkForGateway(raw) : raw
+  return alignNewMux.value ? normalizeNodeLinkForGateway(raw) : raw
 })
 
 const parsedNewLink = computed(() => {
@@ -377,7 +388,7 @@ const parsedNewLink = computed(() => {
   return {
     valid: true,
     parsed,
-    spec: describeNodeProtocol(null, parsed),
+    spec: describeNodeProtocol(null, parsed, { linkProfile: runtimeLinkProfile.value }),
     muxAutoAligned: finalLink !== raw,
   }
 })
@@ -385,7 +396,7 @@ const parsedNewLink = computed(() => {
 const effectiveEditLink = computed(() => {
   const raw = String(editLink.value || '').trim()
   if (!raw) return ''
-  return editAutoAlignMux.value ? normalizeNodeLinkForGateway(raw) : raw
+  return alignEditMux.value ? normalizeNodeLinkForGateway(raw) : raw
 })
 
 const parsedEditLink = computed(() => {
@@ -397,7 +408,7 @@ const parsedEditLink = computed(() => {
   return {
     valid: true,
     parsed,
-    spec: describeNodeProtocol(null, parsed),
+    spec: describeNodeProtocol(null, parsed, { linkProfile: runtimeLinkProfile.value }),
     muxAutoAligned: finalLink !== raw,
   }
 })
@@ -494,8 +505,7 @@ async function saveEdit() {
           throw new Error(`配置语法校验未通过：${detail}`)
         }
         const res = await api.writeConfigSource(s.id, newContent, '*')
-        const opId = res?.operation_id || res?.id
-        if (opId) await api.waitOperation(opId)
+        await api.waitForConfigWrite(res)
         if (oldNode.name !== newN) {
           await data.syncGroupsConfig(newN)
         }
@@ -505,7 +515,7 @@ async function saveEdit() {
     }
     if (!updatedInSource) {
       await api.deleteNode(oldNode.id)
-      await data.createNode(newN, newL, { normalizeMux: editAutoAlignMux.value })
+      await data.createNode(newN, newL, { normalizeMux: alignEditMux.value })
     }
     await data.refreshNodes()
     await data.refreshGroups()
@@ -600,7 +610,7 @@ async function addNode() {
   try {
     const addedName = newName.value.trim()
     await data.createNode(addedName, effectiveNewLink.value, {
-      normalizeMux: autoAlignGatewayMux.value,
+      normalizeMux: alignNewMux.value,
     })
     const syncRes = await triggerDualCoreAutoSync()
     const syncSuffix =
@@ -1278,7 +1288,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="anc-foot" style="justify-content: space-between; align-items: center; flex-wrap: wrap;">
           <label style="display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs); color: var(--fg-2); cursor: pointer; user-select: none;">
-            <input v-model="autoAlignGatewayMux" type="checkbox" style="width: auto; margin: 0;" />
+            <input v-model="alignNewMux" :disabled="runtimeLinkProfile === 'de-gwd'" type="checkbox" style="width: auto; margin: 0;" />
             <span>自动对齐网关双核 Mux×8 热连接池协议（推荐）</span>
           </label>
           <div style="display: inline-flex; gap: 8px; margin-left: auto;">
@@ -1550,7 +1560,7 @@ onBeforeUnmount(() => {
               <span v-else>无法识别该链接格式，请检查协议头与参数</span>
             </div>
             <label style="display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; font-size: var(--fs-xs); color: var(--fg-2); cursor: pointer; user-select: none;">
-              <input v-model="editAutoAlignMux" type="checkbox" style="width: auto; margin: 0;" />
+              <input v-model="alignEditMux" :disabled="runtimeLinkProfile === 'de-gwd'" type="checkbox" style="width: auto; margin: 0;" />
               <span>自动对齐网关双核 Mux×8 热连接池协议</span>
             </label>
           </div>
@@ -2613,10 +2623,14 @@ html[data-theme='light'] .active-sheen::after {
 .proto {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+  max-width: 100%;
+  min-width: 0;
   font-size: 10.5px;
+  line-height: 1.45;
   font-family: var(--mono);
-  padding: 1px 7px;
+  padding: 2px 7px;
   border-radius: 5px;
   border: 1px solid var(--line-soft);
   background: var(--subtle-fill);
@@ -3290,6 +3304,65 @@ html[data-theme='light'] .active-sheen::after {
   .nbody {
     padding: 12px 13px 12px 15px;
     gap: 10px;
+  }
+
+  .nc-ident {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .hostrow {
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .metarow {
+    gap: 5px 6px;
+    align-items: center;
+  }
+
+  .meta-sep {
+    display: none;
+  }
+
+  .proto {
+    flex: 0 1 100%;
+    width: fit-content;
+    max-width: 100%;
+    padding: 3px 8px;
+    gap: 3px 5px;
+    font-size: 11px;
+  }
+
+  .proto-feat {
+    padding: 1px 5px;
+    font-size: 10px;
+  }
+
+  .source-lbl {
+    font-size: 10.5px;
+    color: var(--ink-3);
+  }
+
+  .anc-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .anc-hint {
+    line-height: 1.45;
+  }
+
+  .link-detect-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    word-break: break-word;
+  }
+
+  .ldb-host {
+    word-break: break-all;
   }
 
   .rfigs {

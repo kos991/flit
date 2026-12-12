@@ -478,7 +478,7 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath()
 }
 
-function drawOnLineRouteBadge(ctx, apex, routeInfo, isLoading, isHovered, isLight) {
+function drawOnLineRouteBadge(ctx, apex, routeInfo, isLoading, isHovered, isLight, bounds = null) {
   const tier = routeInfo?.tier || 'other'
   const tc = getCarrierTierStyle(tier, isLight)
 
@@ -502,6 +502,11 @@ function drawOnLineRouteBadge(ctx, apex, routeInfo, isLoading, isHovered, isLigh
   const ph = 24
   const px = Math.round(apex.x - pw / 2)
   const py = Math.round(apex.y - ph / 2)
+
+  if (bounds && (px < 8 || px + pw > bounds.width - 8)) {
+    ctx.restore()
+    return null
+  }
 
   roundRectPath(ctx, px, py, pw, ph, ph / 2)
   ctx.shadowColor = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(0, 0, 0, 0.45)'
@@ -678,15 +683,19 @@ export function renderDynamicLayer(ctx, cw, ch, state) {
       ctx.restore()
     }
 
+    const p0 = quadPoint(primaryArc, 0)
+    const p1 = quadPoint(primaryArc, 1)
+    const arcSpan = Math.hypot(p1.x - p0.x, p1.y - p0.y)
     const apex = quadPoint(primaryArc, 0.5)
-    if (apex.x > 80 && apex.x < cw - 80 && apex.y > 46 && apex.y < ch - 210) {
+    if (arcSpan >= 130 && apex.y > 54 && apex.y < ch - 220) {
       routePillHit = drawOnLineRouteBadge(
         ctx,
         apex,
         activeRouteTrace,
         Boolean(activeRouteLoading),
         Boolean(hoverRoutePill),
-        isLight
+        isLight,
+        { width: cw }
       )
     }
   }

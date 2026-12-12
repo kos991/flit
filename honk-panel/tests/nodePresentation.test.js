@@ -443,3 +443,45 @@ test('normalizeNodeLinkForGateway upgrades raw VLESS and VMess links to gateway 
 })
 
 
+
+test('de-gwd hides TCP Mux while preserving Vision and XUDP', () => {
+  const link = 'vless://fixture@example.test:443?security=reality&flow=xtls-rprx-vision&mux=xray&concurrency=8&xudpConcurrency=4'
+  const cfg = parseNodeLink(link)
+  const configured = describeNodeProtocol(null, cfg)
+  const lossTolerant = describeNodeProtocol(null, cfg, { linkProfile: 'de-gwd' })
+  assert.ok(configured.featureBadges.includes('Mux×8'))
+  assert.deepEqual(lossTolerant.featureBadges, ['Vision', 'XUDP×4'])
+})
+
+test('de-gwd unified warm pool displays Muxx1 for non-Vision VLESS mux and VMess', () => {
+  const vlessMuxLink = 'vless://fixture@example.test:8443?security=reality&type=tcp&mux=xray&concurrency=8&xudpConcurrency=4'
+  const vlessDesc = describeNodeProtocol(null, parseNodeLink(vlessMuxLink), { linkProfile: 'de-gwd' })
+  assert.equal(vlessDesc.muxLabel, 'Mux×1')
+  assert.equal(vlessDesc.xudpLabel, 'XUDP×1')
+  assert.ok(vlessDesc.featureBadges.includes('Mux×1'))
+  assert.ok(vlessDesc.featureBadges.includes('XUDP×1'))
+  assert.equal(vlessDesc.capabilitiesNote, '单流隔离预热池（Mux×1 · 零队头阻塞）')
+
+  const vlessXhttpLink = 'vless://fixture@example.test:443?security=reality&type=xhttp&mux=xray&concurrency=8'
+  const xhttpDesc = describeNodeProtocol(null, parseNodeLink(vlessXhttpLink), { linkProfile: 'de-gwd' })
+  assert.equal(xhttpDesc.transportLabel, 'XHTTP')
+  assert.equal(xhttpDesc.muxLabel, '')
+
+  const rawVmessJson = btoa(
+    JSON.stringify({
+      v: '2',
+      ps: 'bwg-vmess',
+      add: 'bwg.example.test',
+      port: 443,
+      id: '11111111-2222-3333-4444-555555555555',
+      net: 'ws',
+      tls: 'tls',
+      sni: 'bwg.example.test',
+      path: '/ws',
+    })
+  )
+  const vmessDesc = describeNodeProtocol(null, parseNodeLink(`vmess://${rawVmessJson}`), { linkProfile: 'de-gwd' })
+  assert.equal(vmessDesc.muxLabel, 'Mux×1')
+  assert.ok(vmessDesc.featureBadges.includes('Mux×1'))
+  assert.equal(vmessDesc.capabilitiesNote, '单流隔离预热池（Mux×1 · 零队头阻塞）')
+})

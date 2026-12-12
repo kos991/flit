@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { provide, computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore, useDataStore } from './store'
 import { theme, toggleTheme, consoleTitle, setConsoleTitle } from './theme'
@@ -93,19 +93,28 @@ const syncBadgeTooltip = computed(() => {
   return '轮询同步模式 · 2.5s'
 })
 
-async function signOut() {
-  stopPolling()
-  await auth.signOut()
-  router.push('/login')
-}
-
 let lightTimer = null
 let historyTimer = null
+let signingOut = false
+
+async function signOut() {
+  if (signingOut) return
+  signingOut = true
+  stopPolling()
+  try {
+    await auth.signOut()
+    await router.push('/login')
+  } finally {
+    signingOut = false
+    if (auth.authed) startPolling()
+  }
+}
+provide('signOut', signOut)
 
 function scheduleLightTimer() {
   if (lightTimer) clearInterval(lightTimer)
   lightTimer = null
-  if (!auth.authed) return
+  if (!auth.authed || signingOut) return
   const intervalMs = data.eventsStatus === 'open' ? 6000 : 2500
   lightTimer = setInterval(() => data.refreshLight(), intervalMs)
 }

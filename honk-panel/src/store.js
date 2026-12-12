@@ -222,7 +222,7 @@ export async function performRemoveNode(nodeOrId, { nodes = [], apiClient = api 
     const nextRt = replaceDeletedGroupInRouting(rtSrc.content, targetName)
     if (nextRt !== rtSrc.content) {
       const rtRes = await apiClient.writeConfigSource(rtSrc.id, nextRt, '*')
-      const rtOpId = rtRes?.operation_id || rtRes?.id
+      const rtOpId = rtRes?.operation_id
       if (rtOpId && typeof apiClient.waitOperation === 'function') {
         await apiClient.waitOperation(rtOpId)
       }
@@ -257,7 +257,7 @@ export async function performRemoveNode(nodeOrId, { nodes = [], apiClient = api 
     })
     if (nextGrp !== grpSrc.content) {
       const grpRes = await apiClient.writeConfigSource(grpSrc.id, nextGrp, '*')
-      const grpOpId = grpRes?.operation_id || grpRes?.id
+      const grpOpId = grpRes?.operation_id
       if (grpOpId && typeof apiClient.waitOperation === 'function') {
         await apiClient.waitOperation(grpOpId)
       }
@@ -267,7 +267,7 @@ export async function performRemoveNode(nodeOrId, { nodes = [], apiClient = api 
   // 3. 最后更新节点所在源文件（如 config.d/10-nodes.dae 或 config.dae）移除节点本身
   const nextNodeContent = removeNodeLineFromContent(nodeSrc.content, targetName)
   const nodeRes = await apiClient.writeConfigSource(nodeSrc.id, nextNodeContent, '*')
-  const nodeOpId = nodeRes?.operation_id || nodeRes?.id
+  const nodeOpId = nodeRes?.operation_id
   if (nodeOpId && typeof apiClient.waitOperation === 'function') {
     await apiClient.waitOperation(nodeOpId)
   }
@@ -1115,8 +1115,7 @@ export const useDataStore = defineStore('data', {
       const newGrpContent = buildGroupsConfigContent(realNames, { subtags, nodeSubtags })
       if (newGrpContent === grpSrc.content) return
       const res = await api.writeConfigSource(grpSrc.id, newGrpContent, '*')
-      const opId = res?.operation_id || res?.id
-      if (opId) await api.waitOperation(opId)
+      await api.waitForConfigWrite(res)
     },
     async switchNode(nodeId) {
       let g = this.activeGroup
@@ -1169,12 +1168,12 @@ export const useDataStore = defineStore('data', {
     },
     async createNode(name, rawLink, options = {}) {
       const link =
-        options.normalizeMux === false
+        options.normalizeMux === false || this.runtime?.link_profile === 'de-gwd'
           ? String(rawLink || '').trim()
           : normalizeNodeLinkForGateway(rawLink)
       let writtenToSubSource = false
-      try {
-        const cfg = await api.config()
+      {
+        const cfg = await api.config().catch(() => null)
         const nodesSrc = cfg?.sources?.find((s) => s.path?.includes('10-nodes.dae') || s.id?.includes('10-nodes.dae'))
         if (nodesSrc?.content && /node\s*\{[\s\S]*\}/.test(nodesSrc.content)) {
           const formattedName = /^[a-zA-Z0-9_-]+$/.test(name) ? name : `'${name}'`
@@ -1184,13 +1183,10 @@ export const useDataStore = defineStore('data', {
           )
           if (nextContent !== nodesSrc.content) {
             const wRes = await api.writeConfigSource(nodesSrc.id, nextContent, '*')
-            const opId = wRes?.operation_id || wRes?.id
-            if (opId) await api.waitOperation(opId)
+            await api.waitForConfigWrite(wRes)
             writtenToSubSource = true
           }
         }
-      } catch {
-        writtenToSubSource = false
       }
       if (!writtenToSubSource) {
         await api.addNode(name, link)

@@ -123,8 +123,8 @@ export async function saveSettings(api, baseline, values, onSubmitted = () => {}
   const result = await api.validateConfig(change.sources, 'full')
   if (result?.valid !== true || result.diagnostics?.some((d) => d.severity !== 'warning' && d.severity !== 'info')) throw new Error('配置校验未通过，未写入；请检查设置')
   onSubmitted()
-  const response = await api.writeConfigSource(change.source.id, change.content, current.revision)
-  await confirmOperation(api, response)
+  const response = await api.writeConfigSource(change.source.id, change.content, change.source.revision || current.revision)
+  if (response?.state !== 'applied' || response.operation_id) await confirmOperation(api, response)
   return api.config()
 }
 

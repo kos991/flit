@@ -208,10 +208,12 @@ test('mock async save must succeed before success is reported', async () => {
     })
   }
   assert.equal(success, false)
-  await assert.rejects(waitForSave({}, async () => ({ status: 'succeeded' })))
-  await assert.rejects(waitForSave({ id: 'mock' }, async () => { throw new Error('timeout') }), /timeout/)
+  const applied = { state: 'applied', source_id: 'config.d/30-routing.dae' }
+  assert.equal(await waitForSave(applied, () => assert.fail('unexpected operation poll')), applied)
+  await assert.rejects(waitForSave({ id: 'config.d/30-routing.dae' }, async () => ({ status: 'succeeded' })))
+  await assert.rejects(waitForSave({ operation_id: 'mock' }, async () => { throw new Error('timeout') }), /timeout/)
   assert.equal(
-    (await waitForSave({ id: 'mock' }, async (id) => {
+    (await waitForSave({ operation_id: 'mock' }, async (id) => {
       assert.equal(id, 'mock')
       return { status: 'succeeded' }
     })).status,

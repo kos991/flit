@@ -1216,6 +1216,12 @@ function closeExplainModal() {
 
 function formatDnsClassification(dns) {
   if (!dns) return { text: '未知', cls: '' }
+  switch (dns.status) {
+    case 'observed': return { text: '已有查询记录', cls: 'ok' }
+    case 'not_observed': return { text: '暂无匹配记录', cls: '' }
+    case 'unavailable': return { text: '记录接口不可用', cls: 'bad' }
+    case 'not_applicable': return { text: '未指定 DNS 域名', cls: '' }
+  }
   switch (dns.classification) {
     case 'adblock':
       return { text: 'OxiDNS 去广告阻断', cls: 'bad' }
@@ -1312,7 +1318,7 @@ async function runRouteTest() {
       port: d.includes('://') && portVal === 443 && d.toLowerCase().startsWith('http://') ? 0 : portVal,
       src_ip: testSrcIp.value.trim(),
       mac: testMac.value.trim(),
-      resolve_live: true,
+      resolve_live: false,
     })
     explainResult.value = res
   } catch (err) {
@@ -1415,7 +1421,7 @@ onMounted(() => {
     <!-- ==================================================================
          视图 A：日常设备分流主视图
          ================================================================== -->
-    <main v-if="!advancedOpen" class="rl-main">
+    <div v-if="!advancedOpen" class="rl-main">
       <!-- 1. 已配置设备 -->
       <section class="rl-sec">
         <div class="rl-sec-head">
@@ -1622,12 +1628,12 @@ onMounted(() => {
           {{ lanLoading ? '正在扫描局域网在线终端…' : '暂无未配置的局域网在线终端' }}
         </div>
       </section>
-    </main>
+    </div>
 
     <!-- ==================================================================
          视图 B：底层规则与配置源（清晰的职责边界 + 双核保护可见）
          ================================================================== -->
-    <main v-else class="rl-main">
+    <div v-else class="rl-main">
       <!-- 双核职责提示条 -->
       <div class="rl-dualcore-banner">
         <span>
@@ -1772,7 +1778,7 @@ onMounted(() => {
           <pre class="rl-pre mono">{{ s.content }}</pre>
         </section>
       </template>
-    </main>
+    </div>
 
     <!-- 右侧滑出：单设备细分抽屉 -->
     <DeviceServiceDrawer
@@ -1968,15 +1974,19 @@ onMounted(() => {
             <section class="rl-stage-card">
               <div class="rl-stage-head">
                 <span class="rl-stage-num">①</span>
-                <span class="rl-stage-title">OxiDNS 解析与防污染分类</span>
+                <span class="rl-stage-title">{{ explainResult.dns?.status ? 'OxiDNS 最近匹配查询' : 'OxiDNS 解析与防污染分类' }}</span>
                 <span class="rl-pill" :class="formatDnsClassification(explainResult.dns).cls">
                   {{ formatDnsClassification(explainResult.dns).text }}
                 </span>
-                <span v-if="explainResult.dns?.latency_ms > 0" class="mono rl-muted-hint">{{ explainResult.dns.latency_ms }} ms</span>
+                <span v-if="explainResult.dns?.latency_ms != null" class="mono rl-muted-hint">{{ explainResult.dns.latency_ms }} ms</span>
               </div>
               <div class="rl-stage-tags">
                 <span class="rl-pill mono">管线: {{ explainResult.dns?.pipeline_stage || '—' }}</span>
-                <span class="rl-pill mono">上游组: {{ explainResult.dns?.upstream_group || '—' }}</span>
+                <span v-if="explainResult.dns?.upstream_group" class="rl-pill mono">上游组 {{ explainResult.dns.upstream_group }}</span>
+                <span v-if="explainResult.dns?.upstream" class="rl-pill mono">上游 {{ explainResult.dns.upstream }}</span>
+                <span v-if="explainResult.dns?.client_ip" class="rl-pill mono">查询客户端 {{ explainResult.dns.client_ip }}</span>
+                <span v-if="explainResult.dns?.rcode" class="rl-pill mono">{{ explainResult.dns.rcode }}</span>
+                <span v-if="explainResult.dns?.timestamp_ms" class="rl-pill mono">{{ new Date(explainResult.dns.timestamp_ms).toLocaleString() }}</span>
                 <span v-if="explainResult.dns?.adblock_hit" class="rl-pill bad">去广告命中</span>
                 <span v-if="explainResult.dns?.custom_allow_hit" class="rl-pill ok">白名单放行</span>
                 <span v-if="explainResult.dns?.learned_cn_hit" class="rl-pill ok">learned_cn 命中</span>
@@ -1987,6 +1997,12 @@ onMounted(() => {
                 解析 IP：{{ explainResult.dns.resolved_ips.join(', ') }}
               </div>
               <div v-if="explainResult.dns?.note" class="rl-muted-hint">{{ explainResult.dns.note }}</div>
+              <details v-if="explainResult.dns?.steps?.length" class="rl-stage-kv">
+                <summary>查看 OxiDNS 实际执行步骤</summary>
+                <ol><li v-for="(step, index) in explainResult.dns.steps" :key="index" class="mono">
+                  {{ step.sequence_tag }} / {{ step.kind }} {{ step.tag || '' }} → {{ step.outcome }}
+                </li></ol>
+              </details>
             </section>
 
             <!-- Stage 2: :9526 eBPF Projection -->
@@ -2002,18 +2018,16 @@ onMounted(() => {
                     !explainResult.projection?.reachable
                       ? '投影桥未连接'
                       : explainResult.projection.applied_in_ebpf
-                        ? '已写入内核 eBPF'
-                        : explainResult.projection.found
-                          ? '已缓存待下发'
-                          : '当前未缓存（首包嗅探/解析后自动水合）'
+                        ? '内核直连投影可用'
+                        : explainResult.projection.kernel_entries?.length
+                          ? '有内核条目'
+                          : explainResult.projection.found ? '有域名证据' : '暂无投影证据'
                   }}
                 </span>
               </div>
               <div v-if="explainResult.projection?.reachable && explainResult.projection?.found" class="rl-stage-tags">
-                <span class="rl-pill mono">剩余 TTL: {{ explainResult.projection.remaining_ttl_secs }}s</span>
-                <span class="rl-pill" :class="explainResult.projection.has_domain_bitmap ? 'ok' : ''">
-                  {{ explainResult.projection.has_domain_bitmap ? '已生成域名规则位图' : '零位图事实' }}
-                </span>
+                <span v-if="explainResult.projection.remaining_ttl_secs != null" class="rl-pill mono">证据最短剩余 TTL {{ explainResult.projection.remaining_ttl_secs }}s</span>
+                <span v-if="explainResult.projection.has_domain_bitmap" class="rl-pill ok">已生成域名规则位图</span>
                 <span v-if="explainResult.projection.owners?.length" class="rl-pill mono">
                   归属域: {{ explainResult.projection.owners.join(', ') }}
                 </span>
@@ -2021,13 +2035,19 @@ onMounted(() => {
               <div v-else-if="explainResult.projection?.error" class="rl-muted-hint mono">
                 {{ explainResult.projection.error }}
               </div>
+              <div v-if="explainResult.projection?.l1_dns" class="rl-stage-kv mono">
+                内核 L1 条目 {{ explainResult.projection.l1_dns.ip }} · 累计命中 {{ explainResult.projection.l1_dns.hits }}
+              </div>
+              <div v-for="entry in explainResult.projection?.kernel_entries || []" :key="entry.ip" class="rl-stage-kv mono">
+                {{ entry.ip }} · 出站编号 {{ entry.outbound_id }} · 累计命中 {{ entry.hit_count }}
+              </div>
             </section>
 
             <!-- Stage 3: honk-core Routing & Active Node -->
             <section class="rl-stage-card">
               <div class="rl-stage-head">
                 <span class="rl-stage-num">③</span>
-                <span class="rl-stage-title">honk-core 路由规则与出口节点</span>
+                <span class="rl-stage-title">路由规则与出口节点推演</span>
                 <span v-if="explainResult.routing?.outbound" class="rl-pill" :class="outboundPillClass(explainResult.routing.outbound)">
                   {{ formatOutboundBadge(explainResult.routing.outbound) }}
                   <template v-if="explainResult.routing?.matched_rule?.must"> (must)</template>
@@ -2036,6 +2056,9 @@ onMounted(() => {
 
               <div v-if="explainResult.routing?.error" class="rl-alert bad">{{ explainResult.routing.error }}</div>
               <template v-else>
+                <p v-if="explainResult.routing?.evidence === 'static' && !explainResult.routing.destination_address_supplied" class="rl-muted-hint">
+                  当前按域名推演，未提供实际目标 IP。
+                </p>
                 <div v-if="explainResult.routing?.matched_rule" class="rl-stage-kv">
                   <div>
                     命中规则：<code class="mono">{{ explainResult.routing.matched_rule.expression }}</code>
@@ -2050,7 +2073,7 @@ onMounted(() => {
                     策略: {{ explainResult.routing.outbound_group.policy }}
                   </span>
                   <span v-if="explainResult.routing.outbound_group.selected_node" class="rl-pill ok">
-                    当前激活节点: {{ explainResult.routing.outbound_group.selected_node }}
+                    推演节点 {{ explainResult.routing.outbound_group.selected_node }}
                     <template v-if="explainResult.routing.outbound_group.selected_protocol">
                       ({{ explainResult.routing.outbound_group.selected_protocol.toUpperCase() }})
                     </template>
@@ -2064,6 +2087,27 @@ onMounted(() => {
                   </span>
                 </div>
               </template>
+            </section>
+            <section v-if="explainResult.flows" class="rl-stage-card">
+              <div class="rl-stage-head"><span class="rl-stage-title">近期匹配连接</span></div>
+              <p v-if="!explainResult.flows.available" class="rl-muted-hint">连接观测不可用</p>
+              <p v-else-if="!explainResult.flows.records.length" class="rl-muted-hint">暂无匹配的用户态记录</p>
+              <div v-for="flow in explainResult.flows.records" :key="flow.id" class="rl-stage-kv mono">
+                {{ new Date(flow.opened_at_unix * 1000).toLocaleString() }} · {{ flow.src }} → {{ flow.dst }}
+                <div>{{ flow.matched_rule }} · {{ flow.chain.join(' → ') }} · {{ flow.state }}</div>
+                <div v-if="flow.dial">
+                  出站建连 {{ flow.dial.elapsed_ms }}ms ·
+                  {{ flow.dial.carrier_source === 'pool' ? '命中已有载体' : flow.dial.carrier_source === 'new_dial' ? '新拨载体' : '载体来源未观测' }}
+                </div>
+              </div>
+            </section>
+            <section v-if="explainResult.cake" class="rl-stage-card">
+              <div class="rl-stage-head"><span class="rl-stage-title">CAKE 队列统计</span></div>
+              <p class="rl-muted-hint">{{ !explainResult.cake.available ? '队列统计不可用' : explainResult.cake.qdiscs.length ? '以下为接口累计值，单条连接的 tin 未观测。' : '当前未发现 CAKE 队列' }}</p>
+              <details v-for="queue in explainResult.cake.qdiscs" :key="`${queue.dev}-${queue.handle}`" class="rl-stage-kv mono">
+                <summary>{{ queue.dev }} {{ queue.handle }} · 丢包 {{ queue.drops ?? '—' }}</summary>
+                <pre>{{ JSON.stringify(queue.tins ?? queue, null, 2) }}</pre>
+              </details>
             </section>
           </div>
 
@@ -2827,5 +2871,11 @@ onMounted(() => {
   .rl-shell { padding: 14px 12px calc(80px + env(safe-area-inset-bottom)); }
   .rl-lan-row { grid-template-columns: 1fr; }
   .rl-modal-grid { grid-template-columns: 1fr; }
+  .rd-name-btn,
+  .rl-btn-sm,
+  .rl-select,
+  .rl-mode-btn {
+    min-height: 44px;
+  }
 }
 </style>

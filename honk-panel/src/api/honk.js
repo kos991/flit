@@ -19,7 +19,9 @@ function storage() {
 
 export function getOrigin() {
   const s = storage()
-  const saved = s ? s.getItem(ORIGIN_KEY) : ''
+  const saved = s && !globalThis.document?.querySelector('meta[name="flit-same-origin"]')
+    ? s.getItem(ORIGIN_KEY)
+    : ''
   if (saved) return saved
   if (typeof globalThis !== 'undefined' && globalThis.window?.location?.origin) {
     return globalThis.window.location.origin
@@ -323,6 +325,15 @@ export const probeGroup = (
  * 轮询 operation 直到结束。测速是异步 job，提交后必须等它成功，
  * health 才会写回 /api/v1/nodes；固定 sleep 猜时间是错的。
  */
+export async function waitForConfigWrite(response) {
+  if (!response?.operation_id) return response
+  const operation = await waitOperation(response.operation_id, { retryAfter: response.retryAfter })
+  if (operation.status !== 'succeeded') {
+    throw new ApiError(409, 'config_write_failed', operation.error?.message || '保存配置失败')
+  }
+  return operation
+}
+
 export async function waitOperation(opId, { timeoutMs = 35000, intervalMs = 700, retryAfter } = {}) {
   const id = typeof opId === 'object' && opId !== null ? opId.operation_id || opId.id : opId
   let nextRetryAfter = retryAfter ?? (typeof opId === 'object' && opId !== null ? opId.retryAfter : undefined)
@@ -388,7 +399,7 @@ export const validateConfig = (contentOrSources, mode = 'syntax') => {
  */
 export const writeConfigSource = (sourceId, content, revision = '*') => {
   const ifMatch = formatIfMatch(revision)
-  return request(`/api/v1/config/sources/${sourceId}`, {
+  return request(`/api/v1/config/sources/${encodeURIComponent(sourceId)}`, {
     method: 'PUT',
     headers: { 'If-Match': ifMatch },
     body: { content },

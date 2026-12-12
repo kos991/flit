@@ -193,6 +193,33 @@ const dualCoreHealth = computed(() => {
   }
 })
 
+const warmPoolTelemetry = computed(() => {
+  const wp = data.runtime?.warm_pool || null
+  const arena = data.runtime?.core7_arena || null
+  if (!wp && !arena) return null
+  const floor = Number(wp?.floor ?? 0)
+  const live = Number(wp?.live ?? 0)
+  const idle = Number(wp?.idle ?? 0)
+  const busy = Number(wp?.busy ?? 0)
+  const mode = String(wp?.mode || 'direct')
+  const modeLabel = mode === 'mux1' ? 'Mux×1 隔离' : mode === 'mux' ? 'Mux' : '直连'
+  const shortMode = mode === 'mux1' ? 'Mux×1' : mode === 'mux' ? 'Mux' : '直连'
+  return {
+    floor,
+    live,
+    idle,
+    busy,
+    mode,
+    modeLabel,
+    shortMode,
+    hitsCN: Number(arena?.cn_lpm_hits ?? 0),
+    hitsProj: Number(arena?.proj_hits ?? 0),
+    hitsL1: Number(arena?.dns_l1_hits ?? 0),
+    sockmapPkts: Number(arena?.sockmap_redirect_pkts ?? 0),
+    hasArena: Boolean(arena),
+  }
+})
+
 /* 流量迷你走势 */
 const sparkPath = computed(() => {
   const s = data.traffic || []
@@ -550,7 +577,7 @@ const allNodes = computed(() => {
   return (data.realNodes || []).map((n) => {
     const meta = nodePresentation(n, data.nodeGeo)
     const h = nodeHealth(n, data.manualProbes)
-    const protoDesc = describeNodeProtocol(n, extMap[n.name])
+    const protoDesc = describeNodeProtocol(n, extMap[n.name], { linkProfile: data.runtime?.link_profile })
     const shortRegion = meta?.region ? meta.region.split('·').pop().trim() : ''
     return {
       id: n.id,
@@ -830,10 +857,15 @@ function markBaseDirty() {
   baseDirty = true
 }
 
+const MIN_ZOOM = 1.5
+const MAX_ZOOM = 6
+
 function computeDefaultFlatZoom(width) {
-  if (!width || width < 400) return 2.45
-  const raw = Math.log2((width * 0.76) / (256 * (152 / 360)))
-  return Number(Math.min(3.95, Math.max(2.35, raw)).toFixed(3))
+  if (!width) return 2.45
+  const mobileZoom = Math.log2((width * 0.86) / (256 * (138 / 360)))
+  const desktopZoom = Math.max(2.35, Math.log2((width * 0.76) / (256 * (152 / 360))))
+  const blend = Math.min(1, Math.max(0, (width - 440) / 160))
+  return Number(Math.min(3.95, Math.max(MIN_ZOOM, mobileZoom * (1 - blend) + desktopZoom * blend)).toFixed(3))
 }
 
 function resetView() {
@@ -845,7 +877,7 @@ function resetView() {
 
 function zoomBy(direction) {
   const prevZ = flatState.zoom
-  const nextZ = Number(Math.min(6.0, Math.max(2.0, prevZ + (direction > 0 ? 0.35 : -0.35))).toFixed(3))
+  const nextZ = Number(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prevZ + (direction > 0 ? 0.35 : -0.35))).toFixed(3))
   if (nextZ !== prevZ) {
     const ratio = Math.pow(2, nextZ - prevZ)
     flatState.panX *= ratio
@@ -903,7 +935,7 @@ function onMapWheel(e) {
   const px = rect ? e.clientX - rect.left - cw / 2 : 0
   const py = rect ? e.clientY - rect.top - ch / 2 : 0
   const prevZ = flatState.zoom
-  const nextZ = Number(Math.min(6.0, Math.max(2.0, prevZ + (e.deltaY < 0 ? 0.24 : -0.24))).toFixed(3))
+  const nextZ = Number(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prevZ + (e.deltaY < 0 ? 0.24 : -0.24))).toFixed(3))
   if (nextZ !== prevZ) {
     const ratio = Math.pow(2, nextZ - prevZ)
     flatState.panX = (flatState.panX - px) * ratio + px
@@ -1327,6 +1359,31 @@ onUnmounted(() => {
         <div class="hc-kv wide">
           <span class="k">累计上 / 下行</span>
           <span class="v mono">↑ {{ totalUpParts.v }}{{ totalUpParts.u }} · ↓ {{ totalDownParts.v }}{{ totalDownParts.u }}</span>
+        </div>
+      </div>
+
+      <div v-if="warmPoolTelemetry" class="hc-section">
+        <div class="hc-section-title">
+          <span>内核加速与预热池</span>
+        </div>
+        <div class="hc-gw-grid hc-accel-grid">
+          <div class="hc-kv">
+            <span class="k">预热池 ({{ warmPoolTelemetry.modeLabel }})</span>
+            <span class="v mono">
+              <template v-if="warmPoolTelemetry.floor > 0">
+                待命 {{ warmPoolTelemetry.idle }}/{{ warmPoolTelemetry.floor }} · 在用 {{ warmPoolTelemetry.busy }}
+              </template>
+              <template v-else>待机 ({{ warmPoolTelemetry.live }})</template>
+            </span>
+          </div>
+          <div v-if="warmPoolTelemetry.hasArena" class="hc-kv">
+            <span class="k">Kernel 7.x 命中</span>
+            <span class="v mono">CN {{ warmPoolTelemetry.hitsCN.toLocaleString() }} · L1 {{ warmPoolTelemetry.hitsL1.toLocaleString() }}</span>
+          </div>
+          <div v-if="warmPoolTelemetry.hasArena" class="hc-kv wide">
+            <span class="k">零拷贝 / 域名投影</span>
+            <span class="v mono">投影 {{ warmPoolTelemetry.hitsProj.toLocaleString() }} · Sockmap {{ warmPoolTelemetry.sockmapPkts.toLocaleString() }} pkt</span>
+          </div>
         </div>
       </div>
 
@@ -1841,14 +1898,14 @@ onUnmounted(() => {
               {{ activeInfo.protoShort }}
             </span>
             <button
-              v-if="activeRouteTrace"
+              v-if="data.activeNodeId"
               type="button"
               class="ife-carrier-chip"
-              :class="`tier-${activeRouteTrace.tier}`"
-              :title="activeRouteTrace.pathSummary || '点击查看 NextTrace 逐跳路由'"
-              @click.stop="openRouteCard(data.activeNodeId, false)"
+              :class="`tier-${activeRouteTrace?.tier || ''}`"
+              :title="activeRouteTrace?.pathSummary || '点击查看 NextTrace 逐跳路由'"
+              @click.stop="openRouteCard(data.activeNodeId, !activeRouteTrace)"
             >
-              {{ activeRouteTrace.carrierLabel }}
+              {{ activeRouteTrace?.carrierLabel || 'NextTrace' }}
             </button>
           </div>
         </div>
@@ -1937,7 +1994,9 @@ onUnmounted(() => {
           <div class="ife-m-val-row">
             <span class="ife-m-num accent">{{ totalDownParts.v }}</span>
             <span class="ife-m-unit">{{ totalDownParts.u }}</span>
-            <span class="ife-m-sub mono">{{ dualCoreHealth?.engineText || datapathText }} · {{ uptimeText }}</span>
+            <span class="ife-m-sub mono">
+              <template v-if="warmPoolTelemetry?.floor > 0">{{ warmPoolTelemetry.shortMode }} {{ warmPoolTelemetry.idle }}/{{ warmPoolTelemetry.floor }} · </template>{{ dualCoreHealth?.engineText || datapathText }} · {{ uptimeText }}
+            </span>
           </div>
         </button>
       </div>
@@ -2755,6 +2814,11 @@ onUnmounted(() => {
   gap: 10px 12px;
   padding: 12px 15px;
   border-bottom: 1px solid rgba(168, 204, 240, 0.10);
+}
+
+.hc-accel-grid {
+  padding: 8px 0 0;
+  border-bottom: none;
 }
 
 .hc-kv {
@@ -4105,8 +4169,8 @@ html[data-theme='light'] .enb-body {
   }
 
   .zoom-btn {
-    width: 30px;
-    height: 30px;
+    width: 44px;
+    height: 44px;
     border-radius: 8px;
   }
 
