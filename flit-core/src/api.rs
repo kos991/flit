@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::arena::ArenaView;
 use crate::bpf_ffi::Core7Bpf;
 use honk_core::routing::ConnectionInfo;
+use honk_config::types::NodeProtocol;
 use crate::outbound::Core7Outbound;
 
 #[derive(Debug, Clone)]
@@ -31,7 +32,97 @@ pub struct NodeHealth {
     pub alive: bool,
     pub latency_ms: Option<u64>,
     pub checked_iso: String,
-    pub error: Option<String>,
+    kind: Option<ProbeKind>,
+    failure: Option<ProbeFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeKind {
+    TcpConnect,
+    Http,
+}
+
+impl ProbeKind {
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "http" => Some(Self::Http),
+            "tcp" | "tcp_connect" => Some(Self::TcpConnect),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::TcpConnect => "tcp_connect",
+            Self::Http => "http",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeFailure {
+    Failed(&'static str),
+    EndpointRefused,
+}
+
+impl ProbeFailure {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Failed(_) => "probe_failed",
+            Self::EndpointRefused => "node_unreachable",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Failed(reason) => reason,
+            Self::EndpointRefused => "connection_refused",
+        }
+    }
+}
+
+impl NodeHealth {
+    fn pending(alive: bool) -> Self {
+        Self {
+            alive,
+            latency_ms: None,
+            checked_iso: String::new(),
+            kind: None,
+            failure: None,
+        }
+    }
+
+    fn measured(kind: ProbeKind, result: Result<Duration, ProbeFailure>) -> Self {
+        Self {
+            alive: result.is_ok(),
+            latency_ms: result.ok().map(|time| (time.as_millis() as u64).max(1)),
+            checked_iso: iso_now(),
+            kind: Some(kind),
+            failure: result.err(),
+        }
+    }
+
+    fn state(&self) -> &'static str {
+        match self.failure {
+            Some(ProbeFailure::EndpointRefused) => "unavailable",
+            Some(ProbeFailure::Failed(_)) => "probe_failed",
+            None if self.kind.is_none() => "not_probed",
+            None => "healthy",
+        }
+    }
+
+    fn result(&self) -> Value {
+        json!({
+            "state": self.state(),
+            "probe_kind": self.kind.map(ProbeKind::name),
+            "probe_status": self.failure.map(ProbeFailure::code)
+                .unwrap_or(if self.kind.is_some() { "succeeded" } else { "not_probed" }),
+            "latency_ms": self.latency_ms,
+            "error": self.failure.map(ProbeFailure::code),
+            "reason": self.failure.map(ProbeFailure::reason),
+            "observed_at": self.checked_iso,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,21 +216,8 @@ impl ControlPlane {
 
         let mut health = HashMap::new();
         let active_id = outbound.active_node().0;
-        let now_s = iso_now();
         for (id, _, _, _, _) in outbound.candidate_nodes_snapshot() {
-            health.insert(
-                id,
-                NodeHealth {
-                    alive: id == active_id,
-                    latency_ms: if id == active_id { Some(140) } else { None },
-                    checked_iso: now_s.clone(),
-                    error: if id == active_id {
-                        None
-                    } else {
-                        Some("deadline".to_string())
-                    },
-                },
-            );
+            health.insert(id, NodeHealth::pending(id == active_id));
         }
 
         Arc::new(Self {
@@ -212,7 +290,7 @@ impl ControlPlane {
         let (active_id, active_name, _) = self.outbound.active_node();
         let candidates = self.outbound.candidate_nodes_snapshot();
         let mut futs = Vec::new();
-        for (id, _name, _proto, host, port) in candidates.clone() {
+        for (id, _name, proto, host, port) in candidates.clone() {
             let reg = Arc::clone(&self.outbound.registry);
             let gen_reg = self.outbound.current_generation();
             let is_active = id == active_id;
@@ -220,10 +298,10 @@ impl ControlPlane {
                 // Active node uses real end-to-end L7 proxy probe (HEAD /generate_204) to catch
                 // "fake-alive" outages where TCP:443 opens but VMess/VLESS/upstream egress is dead.
                 // Backup nodes use lightweight TCP probe to avoid burning idle proxy connections.
-                let tcp = probe_one_standalone(reg.clone(), gen_reg.clone(), id, host.clone(), port, "tcp").await;
+                let tcp = probe_tcp_endpoint(&host, port, proto).await;
                 let tcp_latency = tcp.latency_ms;
                 let health = if is_active {
-                    probe_one_standalone(reg, gen_reg, id, host, port, "http").await
+                    probe_http_target(reg, gen_reg, id).await
                 } else {
                     tcp
                 };
@@ -276,20 +354,13 @@ impl ControlPlane {
             let manual = *self.manual_selected.read().unwrap();
             if streak >= 2 && !manual {
                 for (_, cand_id) in alive_ranked.into_iter().filter(|(_, id)| *id != active_id) {
-                    let Some((_, _, _, host, port)) = candidates
-                        .iter()
-                        .find(|(cid, _, _, _, _)| *cid == cand_id)
-                        .cloned()
-                    else {
+                    if !candidates.iter().any(|(id, ..)| *id == cand_id) {
                         continue;
-                    };
-                    let l7 = probe_one_standalone(
+                    }
+                    let l7 = probe_http_target(
                         Arc::clone(&self.outbound.registry),
                         self.outbound.current_generation(),
                         cand_id,
-                        host,
-                        port,
-                        "http",
                     )
                     .await;
                     if !l7.alive {
@@ -332,14 +403,13 @@ impl ControlPlane {
         let candidates = self.outbound.candidate_nodes_snapshot();
         let mut list = Vec::new();
         for (id, name, proto, host, port) in &candidates {
-            let h = health.get(id).cloned().unwrap_or(NodeHealth {
-                alive: false,
-                latency_ms: None,
-                checked_iso: iso_now(),
-                error: Some("deadline".to_string()),
-            });
+            let h = health.get(id).cloned().unwrap_or_else(|| NodeHealth::pending(false));
             let proto_s = format!("{proto:?}").to_ascii_lowercase();
-            let state_s = if h.alive { "healthy" } else { "unhealthy" };
+            let mut sample = h.result();
+            sample["purpose"] = json!("data");
+            sample["domain"] = json!("tcp");
+            sample["transport"] = json!("tcp");
+            sample["alive"] = json!(h.alive);
             list.push(json!({
                 "id": id.to_string(),
                 "name": name,
@@ -349,36 +419,12 @@ impl ControlPlane {
                 "port": port,
                 "alive": h.alive,
                 "healthy": h.alive,
-                "status": if h.alive { "alive" } else { "dead" },
-                "state": state_s,
+                "status": if h.state() == "healthy" { "alive" } else { h.state() },
+                "state": h.state(),
+                "probe_status": sample["probe_status"],
                 "latency_ms": h.latency_ms,
                 "delay_ms": h.latency_ms,
-                "health": [
-                    {
-                        "purpose": "data",
-                        "warmth": "warm",
-                        "domain": "tcp",
-                        "transport": "tcp",
-                        "ip_version": "ipv4",
-                        "state": state_s,
-                        "alive": h.alive,
-                        "latency_ms": h.latency_ms,
-                        "error": h.error,
-                        "observed_at": h.checked_iso
-                    },
-                    {
-                        "purpose": "data",
-                        "warmth": "cold",
-                        "domain": "data_udp",
-                        "transport": "udp",
-                        "ip_version": "ipv4",
-                        "state": state_s,
-                        "alive": h.alive,
-                        "latency_ms": h.latency_ms,
-                        "error": h.error,
-                        "observed_at": h.checked_iso
-                    }
-                ]
+                "health": [sample]
             }));
         }
         json!({ "nodes": list })
@@ -577,15 +623,9 @@ impl ControlPlane {
         let rule_count = self.outbound.apply_gateway(prepared, self.bpf.as_deref());
         self.arena.set_userspace_policy(self.outbound.userspace_policy());
         let active_id = self.outbound.active_node().0;
-        let now = iso_now();
         let mut health = self.node_health.write().unwrap();
         for (id, _, _, _, _) in self.outbound.candidate_nodes_snapshot() {
-            health.entry(id).or_insert_with(|| NodeHealth {
-                alive: id == active_id,
-                latency_ms: None,
-                checked_iso: now.clone(),
-                error: None,
-            });
+            health.entry(id).or_insert_with(|| NodeHealth::pending(id == active_id));
         }
         let outbound = Arc::clone(&self.outbound);
         tokio::spawn(async move { outbound.warm_carriers_with_retry().await; });
@@ -861,18 +901,16 @@ impl ControlPlane {
 
     async fn handle_probe_post(&self, body: &str) -> (u16, Value) {
         let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-        let kind = req
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tcp_connect")
-            .to_string();
+        let Some(kind) = ProbeKind::parse(req.get("kind").and_then(Value::as_str).unwrap_or("tcp_connect")) else {
+            return api_error(400, "unsupported_probe_kind", "expected http or tcp_connect".into());
+        };
         let target_node_id = req
             .get("target")
             .and_then(|t| t.get("node_id"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
 
-        let targets: Vec<(Uuid, String, String, u16)> = self
+        let targets: Vec<_> = self
             .outbound
             .candidate_nodes_snapshot()
             .into_iter()
@@ -882,16 +920,17 @@ impl ControlPlane {
                 }
                 None => true,
             })
-            .map(|(id, name, _, host, port)| (id, name, host, port))
             .collect();
 
         let mut futs = Vec::with_capacity(targets.len());
-        for (id, name, host, port) in targets {
-            let kind_c = kind.clone();
+        for (id, name, proto, host, port) in targets {
             let reg = Arc::clone(&self.outbound.registry);
             let gen_c = self.outbound.current_generation();
             futs.push(tokio::spawn(async move {
-                let nh = probe_one_standalone(reg, gen_c, id, host, port, &kind_c).await;
+                let nh = match kind {
+                    ProbeKind::Http => probe_http_target(reg, gen_c, id).await,
+                    ProbeKind::TcpConnect => probe_tcp_endpoint(&host, port, proto).await,
+                };
                 (id, name, nh)
             }));
         }
@@ -899,17 +938,13 @@ impl ControlPlane {
         for f in futs {
             if let Ok((id, name, nh)) = f.await {
                 self.node_health.write().unwrap().insert(id, nh.clone());
-                rows.push(json!({
-                    "node_id": id.to_string(),
-                    "member_id": id.to_string(),
-                    "resolved_leaf_node_id": id.to_string(),
-                    "node_name": name,
-                    "state": if nh.alive { "healthy" } else { "unhealthy" },
-                    "status": if nh.alive { "succeeded" } else { "failed" },
-                    "latency_ms": nh.latency_ms,
-                    "error": nh.error,
-                    "observed_at": nh.checked_iso
-                }));
+                let mut row = nh.result();
+                row["node_id"] = json!(id);
+                row["member_id"] = json!(id);
+                row["resolved_leaf_node_id"] = json!(id);
+                row["node_name"] = json!(name);
+                row["status"] = json!(if nh.alive { "succeeded" } else { "failed" });
+                rows.push(row);
             }
         }
 
@@ -918,11 +953,11 @@ impl ControlPlane {
         let op_val = json!({
             "id": op_id,
             "operation_id": op_id,
-            "kind": kind,
+            "kind": kind.name(),
             "status": "succeeded",
             "finished_at": finished_at,
             "result": {
-                "kind": kind,
+                "kind": kind.name(),
                 "results": rows
             }
         });
@@ -1592,70 +1627,80 @@ impl ControlPlane {
     }
 }
 
-async fn probe_one_standalone(
+const HTTP_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+const HTTP_PROBE_BUDGET: Duration = Duration::from_secs(5);
+const TCP_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+async fn probe_http_target(
     registry: Arc<honk_outbound::proxy::ProxyRegistry>,
     generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     id: Uuid,
-    host: String,
-    port: u16,
-    kind: &str,
 ) -> NodeHealth {
-    let t0 = Instant::now();
-    let (alive, latency_ms, error) = if kind == "http" {
-        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(142, 250, 72, 206)), 80);
-        let res = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut ps = registry
-                .dial_runtime(generation, id, target, Some("www.gstatic.com"), Duration::from_secs(4))
-                .await?;
-            let t_http = Instant::now();
-            ps.stream
-                .write_all(
-                    b"HEAD /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n",
-                )
-                .await?;
-            let mut line = Vec::new();
-            let mut reader = tokio::io::BufReader::new(ps.stream);
-            loop {
-                let byte = reader.read_u8().await?;
-                line.push(byte);
-                if byte == b'\n' {
-                    break;
-                }
-                anyhow::ensure!(line.len() < 1024, "HTTP status line too long");
-            }
-            anyhow::ensure!(successful_http_status(&line), "unsuccessful HTTP response");
-            Ok::<u64, anyhow::Error>((t_http.elapsed().as_millis() as u64).max(1))
-        })
-        .await;
-        match res {
-            Ok(Ok(ms)) => (true, Some(ms), None),
-            Ok(Err(_)) => (false, None, Some("probe_failed".to_string())),
-            Err(_) => (false, None, Some("deadline".to_string())),
-        }
-    } else {
-        let addr = format!("{host}:{port}");
-        let timeout = Duration::from_secs(2);
-        match tokio::time::timeout(timeout, honk_outbound::util::connect_outbound(&addr, timeout))
+    use honk_outbound::urltest::{http_probe_request, validate_routed_http_probe};
+
+    let result = tokio::time::timeout(HTTP_PROBE_BUDGET, async {
+        let request = http_probe_request(HTTP_PROBE_URL, "HEAD")
+            .map_err(|_| ProbeFailure::Failed("invalid_probe_target"))?;
+        let host = request.uri().host().ok_or(ProbeFailure::Failed("invalid_probe_target"))?;
+        let port = request.uri().port_u16().unwrap_or(443);
+        let addresses = honk_outbound::bootstrap::resolve(host)
             .await
-        {
-            Ok(Ok(_)) => (true, Some((t0.elapsed().as_millis() as u64).max(1)), None),
-            Ok(Err(_)) => (false, None, Some("probe_failed".to_string())),
-            Err(_) => (false, None, Some("deadline".to_string())),
-        }
-    };
-    NodeHealth {
-        alive,
-        latency_ms,
-        checked_iso: iso_now(),
-        error,
+            .map_err(|_| ProbeFailure::Failed("target_resolution"))?;
+        let ip = addresses
+            .into_iter()
+            .next()
+            .ok_or(ProbeFailure::Failed("target_resolution"))?;
+        let proxy = registry
+            .dial_runtime(
+                generation,
+                id,
+                SocketAddr::new(ip, port),
+                Some(host),
+                Duration::from_secs(4),
+            )
+            .await
+            .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
+        // TLS SNI, certificate verification and authority all use the probe URL.
+        let measurement = validate_routed_http_probe(proxy, &request, HTTP_PROBE_BUDGET)
+            .await
+            .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
+        Ok(measurement.latency)
+    })
+    .await
+    .unwrap_or(Err(ProbeFailure::Failed("timeout")));
+    NodeHealth::measured(ProbeKind::Http, result)
+}
+
+fn tcp_endpoint_failure(host: &str, protocol: NodeProtocol, kind: std::io::ErrorKind) -> ProbeFailure {
+    use std::io::ErrorKind;
+
+    // A named endpoint may have several addresses, while the shared dialer reports
+    // one error. Only classify a refusal for one explicit TCP endpoint as unreachable.
+    let single_tcp_endpoint = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok()
+        && matches!(protocol, NodeProtocol::VLess | NodeProtocol::VMess | NodeProtocol::SS
+            | NodeProtocol::Socks5 | NodeProtocol::Trojan | NodeProtocol::AnyTLS);
+    match kind {
+        ErrorKind::ConnectionRefused if single_tcp_endpoint => ProbeFailure::EndpointRefused,
+        ErrorKind::ConnectionRefused => ProbeFailure::Failed("connection_refused"),
+        ErrorKind::TimedOut => ProbeFailure::Failed("timeout"),
+        _ => ProbeFailure::Failed("endpoint_connect"),
     }
 }
 
-fn successful_http_status(line: &[u8]) -> bool {
-    let Some(line) = line.strip_suffix(b"\r\n") else { return false };
-    let mut fields = line.splitn(3, |&byte| byte == b' ');
-    matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1"))
-        && matches!(fields.next(), Some([b'2' | b'3', b'0'..=b'9', b'0'..=b'9']))
+async fn probe_tcp_endpoint(host: &str, port: u16, protocol: NodeProtocol) -> NodeHealth {
+    let address = format!("{host}:{port}");
+    let start = Instant::now();
+    let result = match tokio::time::timeout(
+        TCP_PROBE_BUDGET,
+        honk_outbound::util::connect_outbound(&address, TCP_PROBE_BUDGET),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(start.elapsed()),
+        Ok(Err(error)) => Err(tcp_endpoint_failure(host, protocol, error.kind())),
+        Err(_) => Err(ProbeFailure::Failed("timeout")),
+    };
+    NodeHealth::measured(ProbeKind::TcpConnect, result)
 }
 
 fn verify_admin_password_db(username: &str, password: &str) -> bool {
@@ -1882,19 +1927,53 @@ fn config_error(err: EditError) -> (u16, Value) {
 
 #[cfg(test)]
 mod probe_status_tests {
-    use super::successful_http_status;
+    use super::*;
+    use std::io::ErrorKind;
 
     #[test]
-    fn requires_a_complete_success_or_redirect_status_line() {
-        assert!(successful_http_status(b"HTTP/1.1 204 No Content\r\n"));
-        assert!(successful_http_status(b"HTTP/1.0 302 Found\r\n"));
-        for invalid in [
-            &b"hello\r\n"[..],
-            b"HTTP/1.1 502 Bad Gateway\r\n",
-            b"HTTP/1.1 20a Invalid\r\n",
-            b"HTTP/1.1 200 OK",
-        ] {
-            assert!(!successful_http_status(invalid));
+    fn timeout_reports_probe_failure_instead_of_an_unreachable_node() {
+        let sample = NodeHealth::measured(ProbeKind::Http, Err(ProbeFailure::Failed("timeout"))).result();
+        assert_eq!(sample["probe_status"], "probe_failed");
+        assert_eq!(sample["reason"], "timeout");
+        assert_eq!(sample["state"], "probe_failed");
+        assert!(sample["latency_ms"].is_null());
+    }
+
+    #[test]
+    fn only_an_explicit_tcp_endpoint_refusal_reports_unreachable() {
+        for host in ["192.0.2.1", "[2001:db8::1]"] {
+            let failure = tcp_endpoint_failure(host, NodeProtocol::VLess, ErrorKind::ConnectionRefused);
+            let sample = NodeHealth::measured(ProbeKind::TcpConnect, Err(failure)).result();
+            assert_eq!(sample["probe_status"], "node_unreachable");
+            assert_eq!(sample["reason"], "connection_refused");
         }
+        for (host, protocol, error) in [
+            ("example.test", NodeProtocol::VLess, ErrorKind::ConnectionRefused),
+            ("192.0.2.1", NodeProtocol::Tuic, ErrorKind::ConnectionRefused),
+            ("192.0.2.1", NodeProtocol::VMess, ErrorKind::TimedOut),
+        ] {
+            assert_eq!(tcp_endpoint_failure(host, protocol, error).code(), "probe_failed");
+        }
+    }
+
+    #[test]
+    fn no_sample_has_no_synthetic_latency_or_timestamp() {
+        let sample = NodeHealth::pending(true).result();
+        assert_eq!(sample["probe_status"], "not_probed");
+        assert!(sample["reason"].is_null());
+        assert!(sample["latency_ms"].is_null());
+        assert_eq!(sample["observed_at"], "");
+    }
+
+    #[tokio::test]
+    async fn tcp_probe_records_reachable_loopback_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sample = probe_tcp_endpoint("127.0.0.1", port, NodeProtocol::VMess).await;
+        assert!(sample.alive);
+        let result = sample.result();
+        assert_eq!(result["probe_status"], "succeeded");
+        assert_eq!(result["probe_kind"], "tcp_connect");
+        assert!(result["latency_ms"].as_u64().is_some());
     }
 }
