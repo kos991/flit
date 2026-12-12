@@ -6,7 +6,13 @@ After=flit-core.service
 [Service]
 Type=simple
 ExecStart=/usr/bin/flit panel
-DynamicUser=yes
+User=flit-panel
+Group=flit-panel
+StateDirectory=flit-panel
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=+/usr/lib/flit/prepare-panel
+ReadWritePaths=-/etc/flit/oxidns
 SupplementaryGroups=systemd-journal
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

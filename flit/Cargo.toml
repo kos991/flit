@@ -12,7 +12,7 @@ flit-auth = { path = "../crates/flit-auth" }
 flit-config = { path = "../crates/flit-config" }
 flate2 = "1"
 futures-core = "0.3"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 const POSTINST: &[u8] = br#"#!/bin/sh
 set -eu
 if [ "$1" = configure ]; then
+    getent passwd flit-panel >/dev/null || adduser --system --group --no-create-home --home /nonexistent flit-panel
     install -d -m 0700 /etc/flit /var/lib/flit /var/lib/flit/state /var/lib/flit/oxidns
     for file in geoip.dat geosite.dat; do
         if [ ! -e "/var/lib/flit/$file" ]; then
@@ -33,7 +34,10 @@ fi
 "#;
 
 const UNITS: [(&str, &str); 5] = [
-    ("flit-netwatch.service", include_str!("../contrib/netwatch/flit-netwatch.service")),
+    (
+        "flit-netwatch.service",
+        include_str!("../contrib/netwatch/flit-netwatch.service"),
+    ),
     (
         "flit-core.service",
         include_str!("../systemd/flit-core.service"),
@@ -67,7 +71,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
     };
     let mut control = archive()?;
     let metadata = format!(
-        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, curl, bind9-dnsutils, iproute2, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g\nDescription: Flit transparent gateway with Rust management panel\n"
+        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, adduser, polkitd, ca-certificates, curl, bind9-dnsutils, iproute2, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g\nDescription: Flit transparent gateway with Rust management panel\n"
     );
     entry(&mut control, "./control", metadata.as_bytes(), 0o644)?;
     entry(&mut control, "./postinst", POSTINST, 0o755)?;
@@ -83,6 +87,8 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
         "./usr/lib/systemd/system",
         "./usr/share",
         "./usr/share/flit",
+        "./usr/share/polkit-1",
+        "./usr/share/polkit-1/rules.d",
     ] {
         let mut directory = header(0, 0o755);
         directory.set_entry_type(tar::EntryType::Directory);
@@ -109,7 +115,28 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
             0o644,
         )?;
     }
-    entry(&mut payload, "./usr/bin/flit-netwatch", include_str!("../contrib/netwatch/flit-netwatch.sh").replace("\r\n", "\n").as_bytes(), 0o755)?;
+    entry(
+        &mut payload,
+        "./usr/bin/flit-netwatch",
+        include_str!("../contrib/netwatch/flit-netwatch.sh")
+            .replace("\r\n", "\n")
+            .as_bytes(),
+        0o755,
+    )?;
+    entry(
+        &mut payload,
+        "./usr/lib/flit/prepare-panel",
+        include_str!("../systemd/prepare-panel")
+            .replace("\r\n", "\n")
+            .as_bytes(),
+        0o755,
+    )?;
+    entry(
+        &mut payload,
+        "./usr/share/polkit-1/rules.d/49-flit-panel.rules",
+        include_bytes!("../systemd/49-flit-panel.rules"),
+        0o644,
+    )?;
     for (unit, text) in UNITS {
         entry(
             &mut payload,

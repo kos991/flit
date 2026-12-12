@@ -90,13 +90,19 @@ pub async fn serve(listen: Option<&str>) -> Result<()> {
         .route("/api", any(proxy::forward_api))
         .route("/api/", any(proxy::forward_api))
         .route("/api/{*rest}", any(proxy::forward_api))
-        // Native Rust /sys/* control plane (replacing Go honkd)
+        // Native Rust /sys/* control plane (full parity replacing Go honkd)
         .route("/sys/health", get(sysapi::health))
         .route("/sys/metrics", get(sysapi::metrics))
-        .route("/sys/doctor", get(sysapi::stub_ok))
-        .route("/sys/kernel", get(sysapi::stub_ok))
-        .route("/sys/kernel/upgrade/status", get(sysapi::stub_ok))
-        .route("/sys/tune", get(sysapi::stub_ok))
+        .route("/sys/doctor", get(sysapi::doctor::get_doctor))
+        .route("/sys/interfaces", get(sysapi::doctor::get_interfaces))
+        .route("/sys/kernel", get(sysapi::kernel::get_status))
+        .route("/sys/kernel/upgrade", post(sysapi::kernel::post_upgrade))
+        .route("/sys/kernel/upgrade/status", get(sysapi::kernel::get_upgrade_status))
+        .route("/sys/tune", get(sysapi::tune::get_status))
+        .route("/sys/tune/probe", post(sysapi::tune::post_probe))
+        .route("/sys/tune/apply", post(sysapi::tune::post_apply))
+        .route("/sys/tune/rollback", post(sysapi::tune::post_rollback))
+        .route("/sys/tune/extras", post(sysapi::tune::post_extras))
         .route(
             "/sys/updater/ui-meta",
             get(sysapi::get_ui_meta).post(sysapi::save_ui_meta),
@@ -112,27 +118,29 @@ pub async fn serve(listen: Option<&str>) -> Result<()> {
         .route("/sys/trace/devices/alias", put(sysapi::save_device_alias))
         .route("/sys/trace/geo", get(sysapi::trace_geo))
         .route("/sys/trace/wan", get(sysapi::trace_wan))
-        .route("/sys/trace/route", get(sysapi::trace_route))
-        .route("/sys/dns-engine", get(sysapi::dns_engine_status))
+        .route("/sys/trace/route", get(sysapi::trace::get_route))
+        .route("/sys/trace/target", get(sysapi::trace::get_target))
+        .route("/sys/trace/run", get(sysapi::trace::get_run))
+        .route("/sys/dns-engine", get(sysapi::dns::status))
         .route("/sys/dns-engine/audit", get(sysapi::dns_engine_audit))
         .route(
             "/sys/dns-engine/rules",
             get(sysapi::dns_engine_rules_get).post(sysapi::dns_engine_rules_post),
         )
         .route("/sys/dns-engine/flush", post(sysapi::dns_engine_flush))
-        .route("/sys/dns-engine/warmup", post(sysapi::dns_engine_unimplemented))
-        .route("/sys/dns-engine/update-cn-ip", post(sysapi::dns_engine_unimplemented))
-        .route("/sys/dns-engine/learned/clear", post(sysapi::dns_engine_unimplemented))
-        .route("/sys/dns-engine/enable", post(sysapi::dns_engine_unimplemented))
-        .route("/sys/dns-engine/disable", post(sysapi::dns_engine_unimplemented))
-        .route("/sys/dns-engine/config", post(sysapi::dns_engine_unimplemented))
+        .route("/sys/dns-engine/warmup", post(sysapi::dns::warmup))
+        .route("/sys/dns-engine/update-cn-ip", post(sysapi::dns::update_cn_ip))
+        .route("/sys/dns-engine/learned/clear", post(sysapi::dns::clear_learned))
+        .route("/sys/dns-engine/enable", post(sysapi::dns::enable))
+        .route("/sys/dns-engine/disable", post(sysapi::dns::disable))
+        .route("/sys/dns-engine/config", post(sysapi::dns::update_config))
         .route(
             "/sys/dns-engine/adblock-subscriptions",
-            post(sysapi::dns_engine_unimplemented),
+            post(sysapi::dns::save_adblock_subscriptions),
         )
         .route(
             "/sys/dns-engine/adblock-subscriptions/refresh",
-            post(sysapi::dns_engine_unimplemented),
+            post(sysapi::dns::refresh_adblock_subscriptions),
         )
         .route("/sys/network", get(sysapi::network_status))
         .route("/sys/network/apply", post(sysapi::network_apply))
@@ -140,9 +148,13 @@ pub async fn serve(listen: Option<&str>) -> Result<()> {
         .route("/sys/network/rollback", post(sysapi::network_rollback))
         .route("/sys/logs", get(sysapi::system_logs))
         .route("/sys/service/{action}", post(sysapi::service_action))
-        .route("/sys/backup", get(sysapi::download_backup))
-        .route("/sys/netbird", get(sysapi::netbird_status))
-        .route("/sys/subscription/fetch", post(sysapi::sub_fetch))
+        .route("/sys/backup", get(sysapi::dns::backup_archive))
+        .route("/sys/netbird", get(sysapi::netbird::get_status))
+        .route("/sys/netbird/install", post(sysapi::netbird::post_install))
+        .route("/sys/netbird/up", post(sysapi::netbird::post_up))
+        .route("/sys/netbird/down", post(sysapi::netbird::post_down))
+        .route("/sys/netbird/config", post(sysapi::netbird::post_config))
+        .route("/sys/subscription/fetch", post(sysapi::dns::subscription_fetch))
         // Emergency zero-JS SSR fallback routes under /ssr/*
         .route(
             "/ssr/login",

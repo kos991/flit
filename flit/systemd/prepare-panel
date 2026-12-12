@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+# Grant directory traversal only. Keep credentials and gateway state private.
+for parent in /etc/flit /var/lib/flit; do
+    test -d "$parent" && test ! -L "$parent"
+    chgrp flit-panel "$parent"
+    chmod 0710 "$parent"
+done
+test ! -L /etc/flit/oxidns
+install -d -o root -g flit-panel -m 2770 /etc/flit/oxidns
+find /etc/flit/oxidns -maxdepth 1 -type f -links 1 -name '*.txt' -exec chgrp flit-panel {} + -exec chmod 0660 {} +

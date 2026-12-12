@@ -1,0 +1,930 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use flate2::{Compression, write::GzEncoder};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tar::Builder;
+use tokio::net::UdpSocket;
+
+use super::{
+    ADGUARD_CUSTOM_PATH, CUSTOM_ALLOW_PATH, PROJECTION_STATS, Panel, err_resp, host, iso_now,
+    json_resp, require_auth, rollback_dns_rules, stage_dns_rule,
+};
+
+const ADBLOCK_SUBS_STATE_PATH: &str = "/var/lib/flit-panel/adblock-subs.json";
+const PREF_STATE_PATH: &str = "/var/lib/flit-panel/dns-prefs.json";
+pub(super) const ADBLOCK_COMPILED_PATH: &str = "/etc/flit/oxidns/adguard_subs.txt";
+const MAX_SUB_FETCH_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ADBLOCK_BYTES: usize = 5 * 1024 * 1024;
+
+const CN_TOP_DOMAINS: &[&str] = &[
+    "www.baidu.com",
+    "www.qq.com",
+    "www.taobao.com",
+    "www.jd.com",
+    "www.bilibili.com",
+    "www.zhihu.com",
+    "www.163.com",
+    "www.weibo.com",
+];
+
+const GLOBAL_TOP_DOMAINS: &[&str] = &[
+    "www.google.com",
+    "www.youtube.com",
+    "i.ytimg.com",
+    "github.com",
+    "api.github.com",
+    "www.cloudflare.com",
+    "x.com",
+    "apple.com",
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct AdblockSub {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub rule_count: usize,
+    pub updated_at: String,
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct DnsPrefs {
+    pub adblock_enabled: bool,
+    pub ip_selector_enabled: bool,
+}
+
+impl Default for DnsPrefs {
+    fn default() -> Self {
+        Self {
+            adblock_enabled: true,
+            ip_selector_enabled: true,
+        }
+    }
+}
+
+pub(super) fn load_prefs() -> DnsPrefs {
+    std::fs::read_to_string(PREF_STATE_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_prefs(prefs: &DnsPrefs) {
+    if let Some(parent) = Path::new(PREF_STATE_PATH).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(PREF_STATE_PATH, raw);
+    }
+}
+
+pub(super) fn load_adblock_subs() -> Vec<AdblockSub> {
+    std::fs::read_to_string(ADBLOCK_SUBS_STATE_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_adblock_subs(subs: &[AdblockSub]) -> std::io::Result<()> {
+    if let Some(parent) = Path::new(ADBLOCK_SUBS_STATE_PATH).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let raw = serde_json::to_string_pretty(subs)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    stage_dns_rule(Path::new(ADBLOCK_SUBS_STATE_PATH), raw.as_bytes()).map(|_| ())
+}
+
+fn oxidns_dir() -> PathBuf {
+    PathBuf::from("/etc/flit/oxidns")
+}
+
+fn cn_ip_file_path() -> PathBuf {
+    let dir = oxidns_dir();
+    for name in ["cn_ip.txt", "chnroutes.txt", "cn-ip.txt"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from("/etc/flit/oxidns/cn_ip.txt")
+}
+
+fn count_valid_cidrs(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains('/'))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn active_dns_service_state() -> (&'static str, bool) {
+    for unit in ["flit-oxidns.service"] {
+        if let Ok(out) = Command::new("systemctl").args(["is-active", unit]).output()
+            && String::from_utf8_lossy(&out.stdout).trim() == "active"
+        {
+            return (unit, true);
+        }
+    }
+    ("flit-oxidns.service", false)
+}
+
+pub(in crate::panel) async fn status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let (proj_res, ready_res, current) = tokio::join!(
+        Panel::response_json(panel.client.get(PROJECTION_STATS)),
+        host::dns_json(&panel.client, Method::GET, "/api/readyz", None),
+        host::dns_json(&panel.client, Method::GET, "/api/config", None),
+    );
+    let proj = proj_res.unwrap_or_else(|_| json!({}));
+    let api_ready = ready_res.is_ok();
+    let (unit, svc_active) = active_dns_service_state();
+    let installed = Path::new("/usr/lib/flit/oxidns").is_file()
+        || Path::new("/usr/local/bin/oxidns").is_file()
+        || api_ready;
+    let running = api_ready || svc_active;
+    let cn_path = cn_ip_file_path();
+    let cn_count = count_valid_cidrs(&cn_path);
+    let subs = load_adblock_subs();
+    let sub_enabled = subs.iter().filter(|s| s.enabled).count();
+    let sub_rules: usize = subs
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.rule_count)
+        .sum();
+
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "installed": installed,
+            "config":current.ok().and_then(|v|super::engine::form(v["content"].as_str()?)),
+            "adblock_subscriptions":subs,
+            "enabled": running,
+            "running": running,
+            "service_unit": unit,
+            "service_active": svc_active || api_ready,
+            "engine": "oxidns",
+            "listen": ":53",
+            "records": proj["records"].as_u64().unwrap_or(0),
+            "cn_ip": {
+                "path": cn_path.display().to_string(),
+                "entry_count": cn_count,
+            },
+            "adblock": {
+                "custom_count": super::count_non_empty_lines(ADGUARD_CUSTOM_PATH),
+                "allow_count": super::count_non_empty_lines(CUSTOM_ALLOW_PATH),
+                "subscriptions_enabled": sub_enabled,
+                "subscription_rules": sub_rules,
+            },
+        }),
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(in crate::panel) struct DnsEnableReq {
+    content: Option<String>,
+    base_version: Option<String>,
+}
+
+pub(in crate::panel) async fn enable(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    req: Option<Json<DnsEnableReq>>,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    if let Some(Json(body)) = req
+        && let (Some(content), Some(ver)) = (body.content.as_deref(), body.base_version.as_deref())
+    {
+        if let Err(st) = host::save_dns_config(&panel.client, ver, content).await {
+            return err_resp(st, "invalid_dns_engine_config", "OxiDNS 配置校验失败");
+        }
+    }
+    let out = tokio::process::Command::new("systemctl")
+        .args(["start", "flit-oxidns.service"])
+        .output()
+        .await;
+    let Ok(res) = out else {
+        return err_resp(
+            StatusCode::BAD_GATEWAY,
+            "systemctl_failed",
+            "无法执行 systemctl",
+        );
+    };
+    if !res.status.success() {
+        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dns_engine_enable_failed",
+            if err.is_empty() {
+                "无法启动 flit-oxidns.service"
+            } else {
+                &err
+            },
+        );
+    }
+    if let Err(st) = host::dns_action(&panel.client, true).await {
+        return err_resp(st, "reload_failed", "DNS 服务未就绪");
+    }
+    status(State(panel), headers).await
+}
+
+pub(in crate::panel) async fn disable(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let out = tokio::process::Command::new("systemctl")
+        .args(["stop", "flit-oxidns.service"])
+        .output()
+        .await;
+    let Ok(res) = out else {
+        return err_resp(
+            StatusCode::BAD_GATEWAY,
+            "systemctl_failed",
+            "无法执行 systemctl",
+        );
+    };
+    if !res.status.success() {
+        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dns_engine_disable_failed",
+            if err.is_empty() {
+                "无法停止 flit-oxidns.service"
+            } else {
+                &err
+            },
+        );
+    }
+    status(State(panel), headers).await
+}
+
+pub(in crate::panel) async fn update_config(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    match super::engine::update(&panel, &body).await {
+        Ok(()) => status(State(panel), headers).await,
+        Err(st) => err_resp(
+            st,
+            "dns_engine_config_failed",
+            "OxiDNS 配置校验、写入或重载失败",
+        ),
+    }
+}
+
+pub(super) fn build_dns_a_query(id: u16, domain: &str) -> Option<Vec<u8>> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard recursive query
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Some(pkt)
+}
+
+async fn warmup_single_domain(server: SocketAddr, id: u16, domain: &str) -> bool {
+    let Some(pkt) = build_dns_a_query(id, domain) else {
+        return false;
+    };
+    let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
+    else {
+        return false;
+    };
+    if sock.connect(server).await.is_err() || sock.send(&pkt).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    matches!(
+        tokio::time::timeout(Duration::from_millis(1500), sock.recv(&mut buf)).await,
+        Ok(Ok(n)) if n >= 12 && buf[0..2] == id.to_be_bytes() && buf[2]&128 != 0 && buf[3]&15 == 0 && buf[6..8] != [0,0]
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(in crate::panel) struct WarmupReq {
+    packs: Vec<String>,
+    custom_domains: Vec<String>,
+}
+
+pub(in crate::panel) async fn warmup(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    req: Option<Json<WarmupReq>>,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let body = req.map(|j| j.0).unwrap_or_default();
+    let mut domains: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let packs = if body.packs.is_empty() && body.custom_domains.is_empty() {
+        vec!["cn_top".to_string(), "global_top".to_string()]
+    } else {
+        body.packs
+    };
+    for pack in &packs {
+        let list: &[&str] = match pack.as_str() {
+            "cn" | "cn_top" => CN_TOP_DOMAINS,
+            "global" | "global_top" => GLOBAL_TOP_DOMAINS,
+            _ => &[],
+        };
+        for &d in list {
+            if seen.insert(d.to_string()) {
+                domains.push(d.to_string());
+            }
+        }
+    }
+    for d in body.custom_domains {
+        let clean = d.trim().to_ascii_lowercase();
+        if !clean.is_empty() && seen.insert(clean.clone()) && domains.len() < 200 {
+            domains.push(clean);
+        }
+    }
+
+    let t0 = Instant::now();
+    let server: SocketAddr = "127.0.0.1:53".parse().unwrap();
+    let mut handles = Vec::with_capacity(domains.len());
+    for (idx, domain) in domains.iter().enumerate() {
+        let dom = domain.clone();
+        let qid = 0x4100u16.wrapping_add(idx as u16);
+        handles.push(tokio::spawn(async move {
+            (dom.clone(), warmup_single_domain(server, qid, &dom).await)
+        }));
+    }
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for h in handles {
+        if matches!(h.await, Ok((_, true))) {
+            succeeded += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "total": domains.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+        }),
+    )
+}
+
+pub(in crate::panel) async fn update_cn_ip(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let url = "https://raw.githubusercontent.com/jacyl4/chnroute/main/IPchnroute";
+    let checksum = format!("{url}.sha256sum");
+    let (Ok(bytes), Ok(hash)) = tokio::join!(
+        download(&panel.client, url, 16 << 20),
+        download(&panel.client, &checksum, 65536)
+    ) else {
+        return err_resp(
+            StatusCode::BAD_GATEWAY,
+            "cnip_fetch_failed",
+            "下载失败，保留原规则",
+        );
+    };
+    let Some((count, digest)) = validate_cn(&bytes, &hash) else {
+        return err_resp(
+            StatusCode::BAD_GATEWAY,
+            "cnip_invalid",
+            "校验失败，保留原规则",
+        );
+    };
+    let _guard = panel.sys.dns_rules_lock.lock().await;
+    let path = cn_ip_file_path();
+    let changed = std::fs::read(&path).ok().as_ref() != Some(&bytes);
+    if changed && let Err(resp) = apply_rules(&panel, &[path], &bytes).await {
+        return resp;
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({"ok":true,"updated":changed,"unchanged":!changed,"restarted":changed,"entry_count":count,"sha256":digest,"size_bytes":bytes.len(),"source_url":url}),
+    )
+}
+
+fn validate_cn(bytes: &[u8], checksum: &[u8]) -> Option<(usize, String)> {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    if !std::str::from_utf8(checksum)
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .eq_ignore_ascii_case(&digest)
+    {
+        return None;
+    }
+    let mut count = 0;
+    for line in std::str::from_utf8(bytes)
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        let (ip, bits) = line.split_once('/')?;
+        ip.parse::<Ipv4Addr>().ok()?;
+        if !(1..=32).contains(&bits.parse::<u8>().ok()?) {
+            return None;
+        }
+        count += 1;
+    }
+    (count >= 100).then_some((count, digest))
+}
+
+async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| "下载失败")?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "读取失败")? {
+        if bytes.len() + chunk.len() > limit {
+            return Err("文件超限".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn apply_rules(panel: &Panel, paths: &[PathBuf], bytes: &[u8]) -> Result<(), Response> {
+    let mut undo = vec![];
+    for p in paths {
+        match stage_dns_rule(p, bytes) {
+            Ok(old) => undo.push((p.as_path(), old)),
+            Err(_) => {
+                rollback_dns_rules(undo);
+                return Err(err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "write_failed",
+                    "无法写入规则",
+                ));
+            }
+        }
+    }
+    if let Err(st) = host::dns_action(&panel.client, true).await {
+        let ok = rollback_dns_rules(undo) && host::dns_action(&panel.client, true).await.is_ok();
+        return Err(err_resp(
+            st,
+            "reload_failed",
+            if ok {
+                "已恢复原规则"
+            } else {
+                "回退失败，需人工检查"
+            },
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::panel) async fn clear_learned(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let _guard = panel.sys.dns_rules_lock.lock().await;
+    let mut files = vec![];
+    for name in [
+        "learned_cn.txt",
+        "auto_cn.txt",
+        "cn_learned.txt",
+        "learned_domain.txt",
+    ] {
+        let p = oxidns_dir().join(name);
+        if p.is_file() {
+            files.push(p);
+        }
+    }
+    if !files.is_empty()
+        && let Err(resp) = apply_rules(&panel, &files, b"").await
+    {
+        return resp;
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({"ok":true,"cleared_files":files,"reloaded":!files.is_empty()}),
+    )
+}
+
+fn normalize_sub_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("订阅地址格式无效: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("仅支持 http:// 或 https:// 订阅地址".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+pub(super) fn sanitize_adblock_rules(body: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('!') || t.starts_with('#') || t.starts_with('[') {
+            continue;
+        }
+        if t.len() <= 512 && !t.chars().any(char::is_control) {
+            out.push_str(t);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+async fn refresh_and_compile_subs(
+    panel: &Panel,
+    subs: &mut [AdblockSub],
+    fetch_remote: bool,
+) -> Result<(), String> {
+    let mut combined = String::new();
+    for sub in subs.iter_mut() {
+        if !sub.enabled {
+            continue;
+        }
+        if fetch_remote {
+            let data = download(&panel.client, &sub.url, MAX_ADBLOCK_BYTES).await?;
+            let cleaned =
+                sanitize_adblock_rules(std::str::from_utf8(&data).map_err(|_| "订阅编码错误")?);
+            if cleaned.trim().is_empty() || combined.len() + cleaned.len() > MAX_ADBLOCK_BYTES {
+                return Err("无有效规则或规则总量超限".into());
+            }
+            sub.rule_count = cleaned.lines().count();
+            sub.updated_at = iso_now();
+            sub.last_error.clear();
+            combined.push_str(&cleaned);
+            combined.push('\n');
+        }
+    }
+    if fetch_remote {
+        let target = Path::new(ADBLOCK_COMPILED_PATH);
+        let prev = stage_dns_rule(target, combined.as_bytes())
+            .map_err(|e| format!("写入去广告规则文件失败: {e}"))?;
+        let state = Path::new(ADBLOCK_SUBS_STATE_PATH);
+        let old = match std::fs::read(state) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                rollback_dns_rules(vec![(target, prev)]);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = save_adblock_subs(subs) {
+            rollback_dns_rules(vec![(target, prev)]);
+            return Err(e.to_string());
+        }
+        if let Err(st) =
+            super::engine::update_locked(panel, &json!({"bind_subscription_rules":true})).await
+        {
+            let restored = rollback_dns_rules(vec![(target, prev), (state, old)])
+                && host::dns_action(&panel.client, true).await.is_ok();
+            return Err(format!(
+                "去广告规则加载失败 (HTTP {st}), 恢复原状态: {restored}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub(in crate::panel) struct AdblockSubsReq {
+    subscriptions: Vec<AdblockSub>,
+}
+
+pub(in crate::panel) async fn save_adblock_subscriptions(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(req): Json<AdblockSubsReq>,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let _guard = panel.sys.dns_rules_lock.lock().await;
+    let existing = load_adblock_subs();
+    let mut normalized = Vec::with_capacity(req.subscriptions.len());
+    for mut s in req.subscriptions {
+        match normalize_sub_url(&s.url) {
+            Ok(u) => s.url = u,
+            Err(msg) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_adblock_subscriptions",
+                    &msg,
+                );
+            }
+        }
+        if s.id.trim().is_empty() {
+            s.id = format!("sub_{}", normalized.len() + 1);
+        }
+        if let Some(prev) = existing.iter().find(|e| e.id == s.id && e.url == s.url) {
+            if s.rule_count == 0 {
+                s.rule_count = prev.rule_count;
+            }
+            if s.updated_at.is_empty() {
+                s.updated_at = prev.updated_at.clone();
+            }
+        }
+        normalized.push(s);
+    }
+
+    if let Err(msg) = refresh_and_compile_subs(&panel, &mut normalized, true).await {
+        return err_resp(
+            StatusCode::BAD_GATEWAY,
+            "adblock_subscriptions_failed",
+            &msg,
+        );
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "subscriptions": normalized,
+            "message": "OxiDNS 去广告订阅已保存并完成重载",
+        }),
+    )
+}
+
+pub(in crate::panel) async fn refresh_adblock_subscriptions(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let _guard = panel.sys.dns_rules_lock.lock().await;
+    let mut subs = load_adblock_subs();
+    if let Err(msg) = refresh_and_compile_subs(&panel, &mut subs, true).await {
+        return err_resp(
+            StatusCode::BAD_GATEWAY,
+            "adblock_subscriptions_refresh_failed",
+            &msg,
+        );
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "subscriptions": subs,
+            "message": "OxiDNS 已完成规则拉取与热重载",
+        }),
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(in crate::panel) struct SubFetchReq {
+    url: String,
+    ua: String,
+    hwid: String,
+    timeout_sec: Option<u64>,
+}
+
+pub(in crate::panel) async fn subscription_fetch(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(req): Json<SubFetchReq>,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    let url = match normalize_sub_url(&req.url) {
+        Ok(u) => u,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_url", &msg),
+    };
+    let timeout_secs = req.timeout_sec.unwrap_or(15).clamp(1, 30);
+    let ua = if req.ua.trim().is_empty() {
+        "mihomo/1.19.9"
+    } else {
+        req.ua.trim()
+    };
+    let mut builder = panel
+        .client
+        .get(&url)
+        .header(header::USER_AGENT, ua)
+        .timeout(Duration::from_secs(timeout_secs));
+    if !req.hwid.trim().is_empty() {
+        builder = builder.header("X-HWID", req.hwid.trim());
+    }
+    let mut resp = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, "fetch_failed", &e.to_string()),
+    };
+    let status_code = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let hdr = |name: &str| -> String {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut hdrs = json!({
+        "subscription_userinfo": hdr("subscription-userinfo"),
+    });
+    if let Some(obj) = hdrs.as_object_mut() {
+        for (k, h) in [
+            ("profile_update_interval", "profile-update-interval"),
+            ("content_disposition", "content-disposition"),
+            ("profile_web_page_url", "profile-web-page-url"),
+        ] {
+            let v = hdr(h);
+            if !v.is_empty() {
+                obj.insert(k.to_string(), json!(v));
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= MAX_SUB_FETCH_BYTES => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(Some(_)) => {
+                return err_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "body_too_large",
+                    "subscription body exceeds 10 MiB limit",
+                );
+            }
+            Ok(None) => break,
+            Err(_) => return err_resp(StatusCode::BAD_GATEWAY, "read_failed", "订阅读取失败"),
+        }
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "status_code": status_code,
+            "content_type": content_type,
+            "headers": hdrs,
+            "body": body,
+            "bytes": bytes.len(),
+        }),
+    )
+}
+
+pub(in crate::panel) async fn backup_archive(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let (cfg_res, dns_res) = tokio::join!(
+        panel.request(Method::GET, "/api/v1/config", Some(&token), None),
+        host::dns_json(&panel.client, Method::GET, "/api/config", None),
+    );
+    let (Ok(config), Ok(dns)) = (cfg_res, dns_res) else {
+        return err_resp(
+            StatusCode::BAD_GATEWAY,
+            "backup_failed",
+            "无法读取核心或 DNS 配置",
+        );
+    };
+    let Some(content) = dns["content"].as_str() else {
+        return err_resp(StatusCode::BAD_GATEWAY, "backup_failed", "缺少 DNS 配置");
+    };
+    let result = (|| -> std::io::Result<Vec<u8>> {
+        let enc = GzEncoder::new(Vec::new(), Compression::default());
+        let mut tar = Builder::new(enc);
+        tar.follow_symlinks(false);
+        let manifest = json!({"format":"flit-backup-v1","exported_at":iso_now(),"config":config,"dns_config":content});
+        let raw = serde_json::to_vec_pretty(&manifest)?;
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(raw.len() as u64);
+        hdr.set_mode(0o600);
+        hdr.set_cksum();
+        tar.append_data(&mut hdr, "manifest.json", raw.as_slice())?;
+        for (prefix, path) in [
+            ("dns-rules", "/etc/flit/oxidns"),
+            ("panel", "/var/lib/flit-panel"),
+        ] {
+            if Path::new(path).try_exists()? {
+                tar.append_dir_all(prefix, path)?;
+            }
+        }
+        tar.into_inner()?.finish()
+    })();
+    let Ok(bytes) = result else {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup_failed",
+            "生成备份失败",
+        );
+    };
+    let filename = format!("flit-backup-{}.tar.gz", iso_now().replace([':', '-'], ""));
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/gzip"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                    .unwrap_or_else(|_| {
+                        HeaderValue::from_static("attachment; filename=\"flit-backup.tar.gz\"")
+                    }),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_damaged_cn_lists() {
+        use sha2::{Digest, Sha256};
+        let raw = (0..100)
+            .map(|i| format!("10.{i}.0.0/16\n"))
+            .collect::<String>();
+        let sha = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        assert_eq!(validate_cn(raw.as_bytes(), sha.as_bytes()).unwrap().0, 100);
+        assert!(validate_cn(b"bad", sha.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn builds_valid_rfc1035_dns_a_query_and_sanitizes_adblock() {
+        let pkt = build_dns_a_query(0x1234, "www.google.com.").unwrap();
+        assert_eq!(&pkt[0..2], &[0x12, 0x34]);
+        assert!(pkt.len() > 16);
+        assert!(build_dns_a_query(1, "").is_none());
+
+        let cleaned =
+            sanitize_adblock_rules("! comment\n||ads.example.com^\n# hash\n@@||ok.example.com^\n");
+        assert_eq!(cleaned, "||ads.example.com^\n@@||ok.example.com^\n");
+    }
+
+    #[test]
+    fn validates_subscription_urls_and_rejects_bad_schemes() {
+        assert!(normalize_sub_url("https://example.com/sub.txt").is_ok());
+        assert!(normalize_sub_url("file:///etc/passwd").is_err());
+        assert!(normalize_sub_url("not a url").is_err());
+    }
+}

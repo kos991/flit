@@ -1,4 +1,12 @@
-mod explain;
+mod engine;
+pub(super) mod dns;
+pub(super) mod doctor;
+pub(super) mod explain;
+pub(super) mod kernel;
+pub(super) mod netbird;
+pub(super) mod trace;
+pub(super) mod tune;
+
 pub(super) use explain::explain_route;
 
 use std::{
@@ -22,12 +30,12 @@ use std::io::{self, Write};
 
 use super::{PROJECTION_STATS, Panel, host, routing};
 
-const UI_META_PATH: &str = "/var/lib/flit/state/ui-meta.json";
-const ALIAS_PATH: &str = "/var/lib/flit/state/device-aliases.json";
+const UI_META_PATH: &str = "/var/lib/flit-panel/ui-meta.json";
+const ALIAS_PATH: &str = "/var/lib/flit-panel/device-aliases.json";
 const ADGUARD_CUSTOM_PATH: &str = "/etc/flit/oxidns/adguard_custom.txt";
 const CUSTOM_ALLOW_PATH: &str = "/etc/flit/oxidns/custom_allow.txt";
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct SysState {
     console_title: Arc<Mutex<String>>,
     aliases: Arc<Mutex<HashMap<String, String>>>,
@@ -35,6 +43,15 @@ pub(super) struct SysState {
     dns_rules_lock: Arc<tokio::sync::Mutex<()>>,
     adblock_enabled: Arc<Mutex<bool>>,
     ip_selector_enabled: Arc<Mutex<bool>>,
+    kernel_job: Arc<Mutex<kernel::KernelUpgradeJobStatus>>,
+    trace_slots: Arc<tokio::sync::Semaphore>,
+    route_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+}
+
+impl Default for SysState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SysState {
@@ -56,14 +73,18 @@ impl SysState {
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let prefs = dns::load_prefs();
 
         Self {
             console_title: Arc::new(Mutex::new(title)),
             aliases: Arc::new(Mutex::new(aliases)),
             wan_cache: Arc::default(),
             dns_rules_lock: Arc::default(),
-            adblock_enabled: Arc::new(Mutex::new(true)),
-            ip_selector_enabled: Arc::new(Mutex::new(true)),
+            adblock_enabled: Arc::new(Mutex::new(prefs.adblock_enabled)),
+            ip_selector_enabled: Arc::new(Mutex::new(prefs.ip_selector_enabled)),
+            kernel_job: Arc::default(),
+            trace_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            route_cache: Arc::default(),
         }
     }
 }
@@ -213,11 +234,11 @@ pub(super) async fn updater_check(State(panel): State<Panel>, headers: HeaderMap
         StatusCode::OK,
         json!({
             "managed_by_bundle": true,
-            "core_checked": true,
+            "core_checked": false,
             "current": ver,
-            "latest": ver,
+            "latest": null,
             "has_update": false,
-            "geodata": { "checked": true, "has_update": false },
+            "geodata": { "checked": false, "has_update": false },
         }),
     )
 }
@@ -361,6 +382,11 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         "warn"
     };
 
+    let adblock_subs = dns::load_adblock_subs();
+    let sub_enabled = adblock_subs.iter().filter(|s| s.enabled).count();
+    let sub_rules: usize = adblock_subs.iter().filter(|s| s.enabled).map(|s| s.rule_count).sum();
+    let warm_pool = rt.get("warm_pool").cloned().unwrap_or(Value::Null);
+
     json!({
         "overall": overall,
         "healthy_count": healthy_count,
@@ -396,8 +422,8 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         "dual_core": {
             "enabled": true,
             "learned_cn_count": proj_records,
-            "adblock_sub_enabled": 0,
-            "adblock_sub_rules": 0,
+            "adblock_sub_enabled": sub_enabled,
+            "adblock_sub_rules": sub_rules,
             "adguard_custom_count": count_non_empty_lines(ADGUARD_CUSTOM_PATH),
             "projection_bridge": {
                 "injected_ips": proj_records,
@@ -438,6 +464,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
             "rx_bytes": rx_bytes,
             "active_conns": active_conns,
             "total_conns": total_conns,
+            "warm_pool": warm_pool,
             "cgroup_direct_bypasses": direct_cnt,
             "cgroup_proxy_redirects": proxy_cnt,
             "cn_lpm_hits": cn_lpm_hits,
@@ -455,6 +482,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         },
     })
 }
+
 
 fn count_non_empty_lines(path: &str) -> usize {
     std::fs::read_to_string(path)
@@ -511,7 +539,13 @@ pub(super) async fn toggle_component(
             }
         }
         "adblock" => {
+            if let Err(st)=engine::update(&panel,&json!({"adblock_enabled":req.enabled})).await {return err_resp(st,"toggle_failed","DNS 组件切换失败");}
             *panel.sys.adblock_enabled.lock().unwrap() = req.enabled;
+            let prefs = dns::DnsPrefs {
+                adblock_enabled: req.enabled,
+                ip_selector_enabled: *panel.sys.ip_selector_enabled.lock().unwrap(),
+            };
+            dns::save_prefs(&prefs);
             if req.enabled {
                 "已开启 OxiDNS 广告拦截"
             } else {
@@ -519,14 +553,20 @@ pub(super) async fn toggle_component(
             }
         }
         "ip_selector" => {
+            if let Err(st)=engine::update(&panel,&json!({"ip_selector_enabled":req.enabled})).await {return err_resp(st,"toggle_failed","DNS 组件切换失败");}
             *panel.sys.ip_selector_enabled.lock().unwrap() = req.enabled;
+            let prefs = dns::DnsPrefs {
+                adblock_enabled: *panel.sys.adblock_enabled.lock().unwrap(),
+                ip_selector_enabled: req.enabled,
+            };
+            dns::save_prefs(&prefs);
             if req.enabled {
                 "已开启国内 CDN 边缘优选"
             } else {
                 "已关闭国内 CDN 边缘优选"
             }
         }
-        _ => "状态已同步",
+        _ => return err_resp(StatusCode::BAD_REQUEST,"unknown_component","未知组件"),
     };
     let components = collect_components(&panel, &token).await;
     json_resp(
@@ -551,29 +591,37 @@ pub(super) async fn repair_component(
     };
     let msg = match req.id.trim() {
         "restart_honk" | "honk-core" => {
-            let _ = panel
+            if let Err(st) = panel
                 .request(
                     Method::POST,
                     "/api/v1/operations/reload?restart=true",
                     Some(&token),
                     Some(json!({})),
                 )
-                .await;
+                .await
+            {
+                return err_resp(st, "repair_failed", "重启 flit-core 失败");
+            }
             "已提交 flit-core 重启请求"
         }
         "restart_oxidns" | "honk-oxidns" => {
-            let _ = host::dns_action(&panel.client, true).await;
+            if let Err(st) = host::dns_action(&panel.client, true).await {
+                return err_resp(st, "repair_failed", "重载 OxiDNS 失败");
+            }
             "已触发 OxiDNS 配置重载"
         }
         _ => {
-            let _ = panel
+            if let Err(st) = panel
                 .request(
                     Method::POST,
                     "/api/v1/operations/reload",
                     Some(&token),
                     Some(json!({})),
                 )
-                .await;
+                .await
+            {
+                return err_resp(st, "repair_failed", "热重载双核路由规则失败");
+            }
             "已热重载双核路由规则"
         }
     };
@@ -589,14 +637,17 @@ pub(super) async fn sync_dualcore_nodes(State(panel): State<Panel>, headers: Hea
         Ok(t) => t,
         Err(r) => return r,
     };
-    let _ = panel
+    if let Err(st) = panel
         .request(
             Method::POST,
             "/api/v1/operations/reload",
             Some(&token),
             Some(json!({})),
         )
-        .await;
+        .await
+    {
+        return err_resp(st, "sync_failed", "同步双核节点配置失败");
+    }
     json_resp(
         StatusCode::OK,
         json!({ "ok": true, "summary": "已同步双核节点配置" }),
@@ -980,65 +1031,9 @@ pub(super) async fn trace_wan(
     json_resp(StatusCode::OK, json!({ "gateway": gateway }))
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(super) struct RouteQuery {
-    node_id: String,
-}
-
-pub(super) async fn trace_route(
-    State(panel): State<Panel>,
-    headers: HeaderMap,
-    Query(q): Query<RouteQuery>,
-) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
-    }
-    if q.node_id.trim().is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "node_id_required", "missing node_id");
-    }
-    json_resp(
-        StatusCode::OK,
-        json!({
-            "node_id": q.node_id,
-            "target": "",
-            "mode": "icmp",
-            "probed_at": iso_now(),
-            "cached": false,
-            "trace": {
-                "target": "",
-                "mode": "icmp",
-                "port": null,
-                "hops": [],
-                "stop": { "hop": 0, "reason": "nexttrace_unavailable" },
-                "map": null,
-            }
-        }),
-    )
-}
-
 // ---------------------------------------------------------------------------
-// DNS Engine (/sys/dns-engine/*)
+// DNS Engine Audit & Rules (/sys/dns-engine/*)
 // ---------------------------------------------------------------------------
-
-pub(super) async fn dns_engine_status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
-    }
-    let proj = Panel::response_json(panel.client.get(PROJECTION_STATS))
-        .await
-        .unwrap_or_else(|_| json!({}));
-    json_resp(
-        StatusCode::OK,
-        json!({
-            "enabled": true,
-            "running": true,
-            "engine": "oxidns",
-            "listen": ":53",
-            "records": proj["records"].as_u64().unwrap_or(0),
-        }),
-    )
-}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -1180,7 +1175,7 @@ pub(super) async fn dns_engine_rules_get(State(panel): State<Panel>, headers: He
         json!({
             "adguard_custom": adguard,
             "custom_allow": allow,
-            "subscriptions": [],
+            "subscriptions": dns::load_adblock_subs(),
         }),
     )
 }
@@ -1280,15 +1275,8 @@ pub(super) async fn dns_engine_flush(State(panel): State<Panel>, headers: Header
     }
 }
 
-pub(super) async fn dns_engine_unimplemented(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
-    }
-    err_resp(StatusCode::NOT_IMPLEMENTED, "not_implemented", "当前版本暂不支持此操作")
-}
-
 // ---------------------------------------------------------------------------
-// Network, Logs, Service, Backup, Metrics, NetBird
+// Network, Logs, Service, Metrics
 // ---------------------------------------------------------------------------
 
 pub(super) async fn network_status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
@@ -1537,90 +1525,94 @@ pub(super) async fn service_action(
     }
 }
 
-pub(super) async fn download_backup(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    let token = match require_auth(&panel, &headers).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let (cfg_res, dns_res) = tokio::join!(
-        panel.request(Method::GET, "/api/v1/config", Some(&token), None),
-        host::dns_json(&panel.client, Method::GET, "/api/config", None),
-    );
-    let Ok(cfg) = cfg_res else {
-        return err_resp(StatusCode::BAD_GATEWAY, "backup_failed", "无法读取核心配置");
-    };
-    let backup = json!({
-        "format": "flit-backup-v1",
-        "exported_at": iso_now(),
-        "revision": cfg["revision"],
-        "sources": cfg["sources"],
-        "dns_config": dns_res.ok().and_then(|v| v["content"].as_str().map(str::to_string)),
-    });
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
-            (
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment; filename=\"flit-backup.json\""),
-            ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        ],
-        serde_json::to_string_pretty(&backup).unwrap_or_default(),
-    )
-        .into_response()
-}
-
 pub(super) async fn metrics(State(panel): State<Panel>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
+    let cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let (l1, l5, l15) = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|s| {
+            let mut p = s.split_whitespace();
+            let a = p.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let b = p.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let c = p.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            (a, b, c)
+        })
+        .unwrap_or((0.0, 0.0, 0.0));
+    let (mem_total, mem_avail, swap_total, swap_free) = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .map(|s| {
+            let mut mt = 0u64;
+            let mut ma = 0u64;
+            let mut st = 0u64;
+            let mut sf = 0u64;
+            for line in s.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && let Some(kb) = v.split_whitespace().next().and_then(|n| n.parse::<u64>().ok())
+                {
+                    let bytes = kb * 1024;
+                    match k.trim() {
+                        "MemTotal" => mt = bytes,
+                        "MemAvailable" => ma = bytes,
+                        "SwapTotal" => st = bytes,
+                        "SwapFree" => sf = bytes,
+                        _ => {}
+                    }
+                }
+            }
+            (mt, ma, st, sf)
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let mem_used = mem_total.saturating_sub(mem_avail);
+    let used_pct = if mem_total > 0 {
+        ((mem_used as f64) * 1000.0 / (mem_total as f64)).round() / 10.0
+    } else {
+        0.0
+    };
+    let uptime_sec = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or(0);
+    let model = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("model name").then(|| v.trim().to_string())
+            })
+        })
+        .unwrap_or_default();
+    let usage_pct = (((l1 / (cores as f64)) * 100.0).min(100.0) * 10.0).round() / 10.0;
+
     json_resp(
         StatusCode::OK,
         json!({
             "status": "ok",
+            "available": mem_total > 0 || uptime_sec > 0,
             "engine": "flit-panel",
             "timestamp": iso_now(),
+            "uptime_sec": uptime_sec,
+            "cpu": {
+                "usage_pct": usage_pct,
+                "cores": cores,
+                "load1": l1,
+                "load5": l5,
+                "load15": l15,
+                "model": model,
+            },
+            "memory": {
+                "total_bytes": mem_total,
+                "used_bytes": mem_used,
+                "available_bytes": mem_avail,
+                "used_pct": used_pct,
+                "swap_total_bytes": swap_total,
+                "swap_used_bytes": swap_total.saturating_sub(swap_free),
+            },
         }),
-    )
-}
-
-pub(super) async fn netbird_status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
-    }
-    json_resp(
-        StatusCode::OK,
-        json!({
-            "installed": false,
-            "connected": false,
-            "version": "",
-            "wt0_ip": "",
-            "peers_connected": 0,
-            "peers_total": 0,
-        }),
-    )
-}
-
-pub(super) async fn stub_ok(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
-    }
-    json_resp(StatusCode::OK, json!({ "ok": true, "engine": "flit-panel" }))
-}
-
-pub(super) async fn sub_fetch(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    let token = match require_auth(&panel, &headers).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let _ = panel
-        .request(Method::GET, "/api/v1/providers", Some(&token), None)
-        .await;
-    err_resp(
-        StatusCode::NOT_IMPLEMENTED,
-        "use_native_providers",
-        "请直接通过订阅管理添加订阅源",
     )
 }
 
