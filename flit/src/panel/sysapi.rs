@@ -216,12 +216,15 @@ pub(super) async fn save_ui_meta(
     } else {
         clean
     };
-    *panel.sys.console_title.lock().unwrap() = title.clone();
+    let mut current=panel.sys.console_title.lock().unwrap();
     let payload = json!({ "console_title": title });
     if let Some(parent) = Path::new(UI_META_PATH).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(UI_META_PATH, payload.to_string());
+    if stage_dns_rule(Path::new(UI_META_PATH),payload.to_string().as_bytes()).is_err(){
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR,"ui_write_failed","保存面板标题失败");
+    }
+    *current=title;
     json_resp(StatusCode::OK, payload)
 }
 
@@ -842,8 +845,9 @@ pub(super) async fn save_device_alias(
         .filter(|c| !c.is_control())
         .take(32)
         .collect();
+    let mut current=panel.sys.aliases.lock().unwrap();
     let snapshot = {
-        let mut map = panel.sys.aliases.lock().unwrap();
+        let mut map = current.clone();
         if clean.is_empty() {
             map.remove(&key);
         } else {
@@ -854,9 +858,10 @@ pub(super) async fn save_device_alias(
     if let Some(parent) = Path::new(ALIAS_PATH).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(raw) = serde_json::to_string_pretty(&snapshot) {
-        let _ = std::fs::write(ALIAS_PATH, raw);
+    if stage_dns_rule(Path::new(ALIAS_PATH),json!(snapshot).to_string().as_bytes()).is_err(){
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR,"alias_write_failed","保存设备别名失败");
     }
+    *current=snapshot;
     json_resp(StatusCode::OK, json!({ "ok": true, "key": key, "alias": clean }))
 }
 

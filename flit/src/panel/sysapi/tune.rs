@@ -116,7 +116,9 @@ fn active_sysctl_path() -> &'static str {
 }
 
 fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
-    let tc_out = Command::new("tc").args(["-j", "-s", "qdisc", "show"]).output();
+    let tc_out = Command::new("tc")
+        .args(["-j", "-s", "qdisc", "show"])
+        .output();
     let (cake_active, tc_summary) = match tc_out {
         Ok(res) if res.status.success() => {
             let rows: Vec<Value> = serde_json::from_slice(&res.stdout).unwrap_or_default();
@@ -135,10 +137,13 @@ fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
         }
         _ => (false, "tc 不可用".to_string()),
     };
-    let quic_reject_rule = ["/etc/flit/config.d/30-routing.dae", "/etc/honk/config.d/30-routing.dae"]
-        .into_iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .any(|s| s.contains("dport(443)") && s.contains("block"));
+    let quic_reject_rule = [
+        "/etc/flit/config.d/30-routing.dae",
+        "/etc/honk/config.d/30-routing.dae",
+    ]
+    .into_iter()
+    .filter_map(|p| std::fs::read_to_string(p).ok())
+    .any(|s| s.contains("dport(443)") && s.contains("block"));
     StackExtrasStatus {
         cake_active,
         quic_reject_rule,
@@ -218,8 +223,16 @@ pub(super) fn render_sysctl_profile(
     if !matches!(qdisc, "fq" | "cake" | "fq_codel") {
         return Err(format!("unsupported qdisc {qdisc:?}"));
     }
-    let bw = if bandwidth_mbps == 0 { 500 } else { bandwidth_mbps.clamp(10, 40_000) };
-    let rtt = if rtt_ms == 0 { 150 } else { rtt_ms.clamp(5, 1000) };
+    let bw = if bandwidth_mbps == 0 {
+        500
+    } else {
+        bandwidth_mbps.clamp(10, 40_000)
+    };
+    let rtt = if rtt_ms == 0 {
+        150
+    } else {
+        rtt_ms.clamp(5, 1000)
+    };
     let bdp_bytes = ((bw as i64 * 125_000) * (rtt as i64)) / 1000;
     let max_buf = match resolved {
         "low-mem" => (bdp_bytes * 2).clamp(2 * 1024 * 1024, 8 * 1024 * 1024),
@@ -232,22 +245,14 @@ pub(super) fn render_sysctl_profile(
     params.insert("net.core.default_qdisc".into(), qdisc.into());
     params.insert("net.core.rmem_max".into(), max_buf.to_string());
     params.insert("net.core.wmem_max".into(), max_buf.to_string());
-    params.insert(
-        "net.ipv4.tcp_rmem".into(),
-        format!("4096 131072 {max_buf}"),
-    );
-    params.insert(
-        "net.ipv4.tcp_wmem".into(),
-        format!("4096 65536 {max_buf}"),
-    );
+    params.insert("net.ipv4.tcp_rmem".into(), format!("4096 131072 {max_buf}"));
+    params.insert("net.ipv4.tcp_wmem".into(), format!("4096 65536 {max_buf}"));
     params.insert("net.ipv4.tcp_slow_start_after_idle".into(), "0".into());
     params.insert("net.ipv4.tcp_mtu_probing".into(), "1".into());
     params.insert("net.ipv4.tcp_fastopen".into(), "3".into());
     params.insert("net.ipv4.ip_forward".into(), "1".into());
 
-    let mut content = format!(
-        "# Managed by Flit gateway ({resolved}, {bw}Mbps, {rtt}ms RTT)\n"
-    );
+    let mut content = format!("# Managed by Flit gateway ({resolved}, {bw}Mbps, {rtt}ms RTT)\n");
     for (k, v) in &params {
         content.push_str(&format!("{k} = {v}\n"));
     }
@@ -274,7 +279,10 @@ pub(in crate::panel) struct TuneExtrasReq {
     quic_reject: Option<bool>,
 }
 
-pub(in crate::panel) async fn get_status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+pub(in crate::panel) async fn get_status(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
@@ -284,7 +292,10 @@ pub(in crate::panel) async fn get_status(State(panel): State<Panel>, headers: He
     )
 }
 
-pub(in crate::panel) async fn post_probe(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+pub(in crate::panel) async fn post_probe(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
@@ -293,7 +304,10 @@ pub(in crate::panel) async fn post_probe(State(panel): State<Panel>, headers: He
         .output()
         .ok()
         .and_then(|o| serde_json::from_slice::<Vec<Value>>(&o.stdout).ok())
-        .and_then(|rows| rows.first().and_then(|r| r["dev"].as_str().map(str::to_string)))
+        .and_then(|rows| {
+            rows.first()
+                .and_then(|r| r["dev"].as_str().map(str::to_string))
+        })
         .unwrap_or_default();
     let link_speed = if !default_if.is_empty() {
         std::fs::read_to_string(format!("/sys/class/net/{default_if}/speed"))
@@ -304,7 +318,11 @@ pub(in crate::panel) async fn post_probe(State(panel): State<Panel>, headers: He
     } else {
         0
     };
-    let bw = if link_speed > 0 { link_speed.min(2500) } else { 500 };
+    let bw = if link_speed > 0 {
+        link_speed.min(2500)
+    } else {
+        500
+    };
     let rtt = 150i64;
     let bdp_bytes = (bw * 125_000 * rtt) / 1000;
     let max_buf = (bdp_bytes * 3).clamp(8 * 1024 * 1024, 32 * 1024 * 1024);
@@ -406,14 +424,20 @@ pub(in crate::panel) async fn post_apply(
             &format!("write sysctl config: {err}"),
         );
     }
-    let out = Command::new("sysctl").args(["-p", FLIT_SYSCTL_PATH]).output();
+    let out = Command::new("sysctl")
+        .args(["-p", FLIT_SYSCTL_PATH])
+        .output();
     let sysctl_applied = out.as_ref().is_ok_and(|o| o.status.success());
     if !sysctl_applied {
         let stderr = out
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
             .unwrap_or_else(|| "sysctl execution failed".to_string());
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "tune_apply_failed", &stderr);
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tune_apply_failed",
+            &stderr,
+        );
     }
 
     json_resp(
@@ -432,7 +456,10 @@ pub(in crate::panel) async fn post_apply(
     )
 }
 
-pub(in crate::panel) async fn post_rollback(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+pub(in crate::panel) async fn post_rollback(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
@@ -445,7 +472,17 @@ pub(in crate::panel) async fn post_rollback(State(panel): State<Panel>, headers:
                 &err.to_string(),
             );
         }
-        let _ = Command::new("sysctl").args(["--system"]).output();
+        if !Command::new("sysctl")
+            .arg("--system")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tune_reload_failed",
+                "配置文件已变更，sysctl 重载失败",
+            );
+        }
         return json_resp(
             StatusCode::OK,
             json!({ "ok": true, "restored": true, "message": "已回滚至先前 sysctl 配置" }),
@@ -459,7 +496,17 @@ pub(in crate::panel) async fn post_rollback(State(panel): State<Panel>, headers:
                 &err.to_string(),
             );
         }
-        let _ = Command::new("sysctl").args(["--system"]).output();
+        if !Command::new("sysctl")
+            .arg("--system")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tune_reload_failed",
+                "配置文件已变更，sysctl 重载失败",
+            );
+        }
         return json_resp(
             StatusCode::OK,
             json!({ "ok": true, "restored": true, "message": "已移除托管 sysctl 配置并重载系统默认参数" }),
@@ -481,19 +528,20 @@ pub(in crate::panel) async fn post_extras(
     }
     let ip_fwd = read_sysctl("net.ipv4.ip_forward").as_deref() == Some("1");
     let status = collect_stack_extras(ip_fwd);
+    let matches = req.cake.is_none_or(|v| v == status.cake_active)
+        && req.quic_reject.is_none_or(|v| v == status.quic_reject_rule)
+        && req.route_tune.is_none()
+        && req.pkt_qos.is_none();
+    if !matches {
+        return err_resp(
+            StatusCode::CONFLICT,
+            "external_tuning_required",
+            "请通过 flit qos 和路由规则管理这些设置，面板未修改系统状态",
+        );
+    }
     json_resp(
         StatusCode::OK,
-        json!({
-            "ok": true,
-            "requested": {
-                "cake": req.cake,
-                "route_tune": req.route_tune,
-                "pkt_qos": req.pkt_qos,
-                "quic_reject": req.quic_reject,
-            },
-            "status": status,
-            "message": "Flit 7.x / eBPF 栈已接管路由转发与 UDP/443 阻断；CAKE 由 flit qos 管理",
-        }),
+        json!({"ok":true,"changed":false,"status":status}),
     )
 }
 
@@ -507,7 +555,10 @@ mod tests {
             render_sysctl_profile("balanced", 1000, 100, "bbr", "fq").unwrap();
         assert_eq!(bdp, 12_500_000);
         assert_eq!(max_buf, 32 * 1024 * 1024);
-        assert_eq!(params.get("net.ipv4.tcp_congestion_control").unwrap(), "bbr");
+        assert_eq!(
+            params.get("net.ipv4.tcp_congestion_control").unwrap(),
+            "bbr"
+        );
         assert!(content.contains("net.ipv4.ip_forward = 1"));
         assert!(render_sysctl_profile("bogus", 500, 100, "bbr", "fq").is_err());
     }

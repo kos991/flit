@@ -22,6 +22,7 @@ use super::{
 };
 
 const ADBLOCK_SUBS_STATE_PATH: &str = "/var/lib/flit-panel/adblock-subs.json";
+const WARMUP_PATH: &str = "/var/lib/flit-panel/dns-warmup.json";
 const PREF_STATE_PATH: &str = "/var/lib/flit-panel/dns-prefs.json";
 pub(super) const ADBLOCK_COMPILED_PATH: &str = "/etc/flit/oxidns/adguard_subs.txt";
 const MAX_SUB_FETCH_BYTES: usize = 10 * 1024 * 1024;
@@ -173,11 +174,20 @@ pub(in crate::panel) async fn status(State(panel): State<Panel>, headers: Header
         .map(|s| s.rule_count)
         .sum();
 
+    let mut config = current
+        .ok()
+        .and_then(|v| super::engine::form(v["content"].as_str()?));
+    if let Some(cfg) = config.as_mut() {
+        let saved = warmup_defaults();
+        cfg["warmup_packs"] = json!(saved.packs);
+        cfg["custom_warmup_domains"] = json!(saved.custom_domains);
+        cfg["adblock_subscriptions"] = json!(subs);
+    }
     json_resp(
         StatusCode::OK,
         json!({
             "installed": installed,
-            "config":current.ok().and_then(|v|super::engine::form(v["content"].as_str()?)),
+            "config": config,
             "adblock_subscriptions":subs,
             "enabled": running,
             "running": running,
@@ -289,8 +299,39 @@ pub(in crate::panel) async fn update_config(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
+    let saved = if body.get("warmup_packs").is_some() || body.get("custom_warmup_domains").is_some()
+    {
+        let Ok(prefs) = serde_json::from_value::<WarmupReq>(
+            json!({"packs":body["warmup_packs"],"custom_domains":body["custom_warmup_domains"]}),
+        ) else {
+            return err_resp(StatusCode::BAD_REQUEST, "warmup_invalid", "无效预热配置");
+        };
+        if prefs.custom_domains.len() > 200
+            || prefs
+                .custom_domains
+                .iter()
+                .any(|d| build_dns_a_query(1, d).is_none())
+        {
+            return err_resp(StatusCode::BAD_REQUEST, "warmup_invalid", "请检查预热域名");
+        }
+        Some(prefs)
+    } else {
+        None
+    };
     match super::engine::update(&panel, &body).await {
-        Ok(()) => status(State(panel), headers).await,
+        Ok(()) => {
+            if let Some(prefs) = saved
+                && stage_dns_rule(Path::new(WARMUP_PATH), json!(prefs).to_string().as_bytes())
+                    .is_err()
+            {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "warmup_write_failed",
+                    "配置已生效，预热选项保存失败",
+                );
+            }
+            status(State(panel), headers).await
+        }
         Err(st) => err_resp(
             st,
             "dns_engine_config_failed",
@@ -342,7 +383,13 @@ async fn warmup_single_domain(server: SocketAddr, id: u16, domain: &str) -> bool
     )
 }
 
-#[derive(Default, Deserialize)]
+fn warmup_defaults() -> WarmupReq {
+    std::fs::read(WARMUP_PATH)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+#[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(in crate::panel) struct WarmupReq {
     packs: Vec<String>,
@@ -358,6 +405,11 @@ pub(in crate::panel) async fn warmup(
         return resp;
     }
     let body = req.map(|j| j.0).unwrap_or_default();
+    let body = if body.packs.is_empty() && body.custom_domains.is_empty() {
+        warmup_defaults()
+    } else {
+        body
+    };
     let mut domains: Vec<String> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let packs = if body.packs.is_empty() && body.custom_domains.is_empty() {
@@ -367,6 +419,11 @@ pub(in crate::panel) async fn warmup(
     };
     for pack in &packs {
         let list: &[&str] = match pack.as_str() {
+            "youtube" => &["www.youtube.com", "i.ytimg.com"],
+            "google" => &["www.google.com", "www.gstatic.com"],
+            "github" => &["github.com", "raw.githubusercontent.com"],
+            "ai" => &["chatgpt.com", "claude.ai"],
+            "social" => &["x.com", "www.instagram.com"],
             "cn" | "cn_top" => CN_TOP_DOMAINS,
             "global" | "global_top" => GLOBAL_TOP_DOMAINS,
             _ => &[],
@@ -410,6 +467,7 @@ pub(in crate::panel) async fn warmup(
             "total": domains.len(),
             "succeeded": succeeded,
             "failed": failed,
+            "duration_ms":t0.elapsed().as_millis() as u64,
             "elapsed_ms": t0.elapsed().as_millis() as u64,
         }),
     )
