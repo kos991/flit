@@ -255,6 +255,16 @@ pub(in crate::panel) async fn enable(
             },
         );
     }
+    // systemd Type=simple returns before the HTTP control socket is ready.
+    for _ in 0..25 {
+        if host::dns_json(&panel.client, Method::GET, "/api/reload/status", None)
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     if let Err(st) = host::dns_action(&panel.client, true).await {
         return err_resp(st, "reload_failed", "DNS 服务未就绪");
     }
@@ -318,26 +328,39 @@ pub(in crate::panel) async fn update_config(
     } else {
         None
     };
-    match super::engine::update(&panel, &body).await {
-        Ok(()) => {
-            if let Some(prefs) = saved
-                && stage_dns_rule(Path::new(WARMUP_PATH), json!(prefs).to_string().as_bytes())
-                    .is_err()
-            {
-                return err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "warmup_write_failed",
-                    "配置已生效，预热选项保存失败",
-                );
-            }
-            status(State(panel), headers).await
+    let guard = panel.sys.dns_rules_lock.lock().await;
+    let path = Path::new(WARMUP_PATH);
+    let prior = match saved
+        .map(|prefs| stage_dns_rule(path, json!(prefs).to_string().as_bytes()))
+        .transpose()
+    {
+        Ok(prior) => prior,
+        Err(_) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "warmup_write_failed",
+                "预热选项保存失败",
+            );
         }
-        Err(st) => err_resp(
+    };
+    if let Err(st) = super::engine::update_locked(&panel, &body).await {
+        if let Some(previous) = prior
+            && !super::rollback_dns_rules(vec![(path, previous)])
+        {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "warmup_restore_failed",
+                "预热选项回退失败",
+            );
+        }
+        return err_resp(
             st,
             "dns_engine_config_failed",
             "OxiDNS 配置校验、写入或重载失败",
-        ),
+        );
     }
+    drop(guard);
+    status(State(panel), headers).await
 }
 
 pub(super) fn build_dns_a_query(id: u16, domain: &str) -> Option<Vec<u8>> {

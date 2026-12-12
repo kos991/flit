@@ -1,0 +1,280 @@
+//! Build only missing standard frontend pieces. Never replace an unrelated
+//! sequence, a custom forwarder or a user-managed cron job.
+use serde_json::{Value, json};
+
+fn has(plugins: &[Value], tag: &str) -> bool {
+    plugins.iter().any(|p| p["tag"] == tag)
+}
+fn add(plugins: &mut Vec<Value>, tag: &str, kind: &str, args: Value) {
+    if !has(plugins, tag) {
+        plugins.push(json!({"tag":tag,"type":kind,"args":args}));
+    }
+}
+fn steps<'a>(plugins: &'a mut [Value], tag: &str) -> Option<&'a mut Vec<Value>> {
+    plugins.iter_mut().find(|p| p["tag"] == tag)?["args"].as_array_mut()
+}
+fn prepend(seq: &mut Vec<Value>, rule: Value) {
+    if !seq.iter().any(|s| {
+        s["exec"] == rule["exec"]
+            && (s["exec"] != "$block_ads"
+                || s["matches"].as_array().and_then(|a| a.last())
+                    == rule["matches"].as_array().and_then(|a| a.last()))
+    }) {
+        let at = seq.iter().take_while(|s| s["exec"] == "$metrics").count();
+        seq.insert(at, rule);
+    }
+}
+
+pub(super) fn flags(plugins: &[Value]) -> (bool, bool) {
+    let guard = plugins
+        .iter()
+        .filter(|p| p["tag"] == "seq_main")
+        .filter_map(|p| p["args"].as_array())
+        .flatten()
+        .any(|r| r["exec"] == "$seq_unknown_zero_leak" || r["exec"] == "$fallback_cn");
+    let cron = plugins
+        .iter()
+        .filter(|p| p["tag"] == "daily_cron")
+        .filter_map(|p| p["args"]["jobs"].as_array())
+        .flatten()
+        .any(|job| job["name"] == "refresh_cn_ip");
+    (guard, cron)
+}
+
+fn schedule(plugins: &mut Vec<Value>, on: bool) -> Option<()> {
+    if on {
+        let cn = plugins.iter().find(|p| p["tag"] == "cn_ip")?;
+        if !cn["args"]["files"]
+            .as_array()?
+            .iter()
+            .any(|s| s == "/etc/flit/oxidns/cn_ip.txt")
+        {
+            return None;
+        }
+        add(
+            plugins,
+            "dl_cnip",
+            "download",
+            json!({"timeout":"30s","startup_if_missing":false,"downloads":[{"url":"https://cdn.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute","dir":"/etc/flit/oxidns","filename":"cn_ip.txt"}]}),
+        );
+        add(plugins, "reload_cnip", "reload_provider", json!(["$cn_ip"]));
+        add(
+            plugins,
+            "seq_update_cnip",
+            "sequence",
+            json!([{"exec":"$dl_cnip"},{"exec":"$reload_cnip"}]),
+        );
+        add(
+            plugins,
+            "daily_cron",
+            "cron",
+            json!({"timezone":"Asia/Shanghai","jobs":[]}),
+        );
+    }
+    if let Some(i) = plugins.iter().position(|p| p["tag"] == "daily_cron") {
+        let jobs = plugins[i]["args"]["jobs"].as_array_mut()?;
+        if on {
+            if !jobs.iter().any(|j| j["name"] == "refresh_cn_ip") {
+                jobs.push(json!({"name":"refresh_cn_ip","schedule":"0 4 * * *","executors":["$seq_update_cnip"]}));
+            }
+        } else {
+            jobs.retain(|j| j["name"] != "refresh_cn_ip");
+            if jobs.is_empty() {
+                plugins.remove(i);
+            }
+        }
+    }
+    Some(())
+}
+
+pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
+    let (active, auto) = flags(plugins);
+    let guard = body["cn_ip_guard"].as_bool().unwrap_or(active);
+    let requested = body.get("cn_ip_guard").is_some() || body.get("cn_ip_auto_update").is_some();
+    let set = |k: &str| body[k] == true;
+    if guard && !active {
+        if !has(plugins, "forward_remote") || !has(plugins, "forward_cn") {
+            return None;
+        }
+        add(
+            plugins,
+            "cn_ip",
+            "ip_set",
+            json!({"files":["/etc/flit/oxidns/cn_ip.txt"],"ips":["10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16"]}),
+        );
+        add(
+            plugins,
+            "seq_cn_verified",
+            "sequence",
+            json!([{"exec":"$forward_cn"},{"matches":"resp_ip $cn_ip","exec":"accept"},{"exec":"drop_resp"}]),
+        );
+        add(
+            plugins,
+            "fallback_cn",
+            "fallback",
+            json!({"primary":"seq_cn_verified","secondary":"forward_remote","threshold":150,"always_standby":false}),
+        );
+        add(
+            plugins,
+            "seq_promote_cn",
+            "sequence",
+            json!([{"exec":"$forward_cn"},{"exec":"accept"}]),
+        );
+        add(
+            plugins,
+            "seq_unknown_zero_leak",
+            "sequence",
+            json!([{"exec":"$forward_remote"},{"matches":"resp_ip $cn_ip","exec":"$seq_promote_cn"},{"exec":"accept"}]),
+        );
+    }
+    if guard != active {
+        let seq = steps(plugins, "seq_main")?;
+        let last = seq.last_mut()?;
+        if last["exec"]
+            != if guard {
+                "$forward_remote"
+            } else {
+                "$seq_unknown_zero_leak"
+            }
+            || !last["matches"].is_null()
+        {
+            return None;
+        }
+        last["exec"] = json!(if guard {
+            "$seq_unknown_zero_leak"
+        } else {
+            "$forward_remote"
+        });
+        for step in seq {
+            let m = &step["matches"];
+            if (m == "qname $geosite_cn" || m == "qname $learned_cn")
+                && (step["exec"] == "$fallback_cn" || step["exec"] == "$forward_cn")
+            {
+                step["exec"] = json!(if guard { "$fallback_cn" } else { "$forward_cn" });
+            }
+        }
+    }
+    if requested {
+        schedule(
+            plugins,
+            guard && body["cn_ip_auto_update"].as_bool().unwrap_or(auto),
+        )?;
+    }
+    if set("adblock_enabled") {
+        add(
+            plugins,
+            "custom_allow",
+            "domain_set",
+            json!({"files":["/etc/flit/oxidns/custom_allow.txt"]}),
+        );
+        add(
+            plugins,
+            "geosite_ads",
+            "geosite",
+            json!({"file":"/var/lib/flit/geosite.dat","selectors":["category-ads-all"]}),
+        );
+        add(
+            plugins,
+            "adguard_custom",
+            "adguard_rule",
+            json!({"files":["/etc/flit/oxidns/adguard_custom.txt"]}),
+        );
+        add(
+            plugins,
+            "block_ads",
+            "black_hole",
+            json!({"mode":"nxdomain","short_circuit":true}),
+        );
+        let seq = steps(plugins, "seq_main")?;
+        for matcher in ["qname $adguard_custom", "qname $geosite_ads"] {
+            prepend(
+                seq,
+                json!({"matches":["!qname $custom_allow",matcher],"exec":"$block_ads"}),
+            );
+        }
+    }
+    if set("block_aaaa_https") {
+        add(
+            plugins,
+            "block_nodata",
+            "black_hole",
+            json!({"mode":"nodata","short_circuit":true}),
+        );
+        prepend(
+            steps(plugins, "seq_main")?,
+            json!({"matches":"qtype AAAA HTTPS SVCB","exec":"$block_nodata"}),
+        );
+    }
+    if set("query_recorder_enabled") {
+        add(
+            plugins,
+            "recorder",
+            "query_recorder",
+            json!({"path":"/var/lib/flit/oxidns/queries.db","retention_days":7,"cleanup_interval_hours":1}),
+        );
+        prepend(steps(plugins, "seq_main")?, json!({"exec":"$recorder"}));
+    }
+    if guard && set("ip_selector_enabled") {
+        add(
+            plugins,
+            "cn_ip_selector",
+            "ip_selector",
+            json!({"selection_mode":"best_within_budget","probe_methods":["tcp:443"],"cache":{"enabled":true}}),
+        );
+        for name in ["seq_cn_verified", "seq_promote_cn"] {
+            let seq = steps(plugins, name)?;
+            if !seq.iter().any(|r| r["exec"] == "$cn_ip_selector") {
+                let pos = seq.iter().position(|r| r["exec"] == "$forward_cn")?;
+                seq.insert(
+                    pos + 1,
+                    json!({"matches":"resp_ip $cn_ip","exec":"$cn_ip_selector"}),
+                );
+            }
+        }
+    }
+    if guard && set("learn_domain_enabled") {
+        add(
+            plugins,
+            "learned_cn",
+            "dynamic_domain_set",
+            json!({"path":"/etc/flit/oxidns/learned_cn.txt"}),
+        );
+        add(
+            plugins,
+            "learn_cn",
+            "learn_domain",
+            json!({"provider":"learned_cn","phase":"after","questions":"first","qtypes":["A"],"success_only":true,"answer_required":true,"rule_kind":"domain","error_mode":"continue"}),
+        );
+        prepend(
+            steps(plugins, "seq_promote_cn")?,
+            json!({"exec":"$learn_cn"}),
+        );
+        let seq = steps(plugins, "seq_main")?;
+        if !seq.iter().any(|r| r["matches"] == "qname $learned_cn") {
+            let i = seq
+                .iter()
+                .position(|r| r["matches"] == "qname $geosite_cn")?;
+            seq.splice(
+                i..i,
+                [
+                    json!({"matches":"qname $learned_cn","exec":"$fallback_cn"}),
+                    json!({"matches":"has_resp","exec":"accept"}),
+                ],
+            );
+        }
+    }
+    if !guard || body["learn_domain_enabled"] == false {
+        if let Some(seq) = steps(plugins, "seq_main") {
+            if let Some(i) = seq.iter().position(|r| {
+                r["matches"] == "qname $learned_cn"
+                    && (r["exec"] == "$fallback_cn" || r["exec"] == "$forward_cn")
+            }) {
+                seq.remove(i);
+                if seq.get(i) == Some(&json!({"matches":"has_resp","exec":"accept"})) {
+                    seq.remove(i);
+                }
+            }
+        }
+    }
+    Some(requested)
+}

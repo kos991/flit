@@ -12,10 +12,8 @@ use serde_json::json;
 
 use super::{Panel, doctor, err_resp, iso_now, json_resp, require_auth};
 
-const XANMOD_KEY_URL: &str = "https://dl.xanmod.org/archive.key";
 const XANMOD_KEYRING_PATH: &str = "/etc/apt/keyrings/xanmod-archive-keyring.gpg";
 const XANMOD_LIST_PATH: &str = "/etc/apt/sources.list.d/xanmod-release.list";
-const BACKPORTS_LIST_PATH: &str = "/etc/apt/sources.list.d/flit-backports.list";
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub(super) struct DistroInfo {
@@ -144,7 +142,9 @@ pub(super) fn parse_os_release(content: &str) -> DistroInfo {
 
 pub(super) fn detect_psabi_level(cpuinfo: &str) -> &'static str {
     const V2: &[&str] = &["cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3"];
-    const V3: &[&str] = &["avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "movbe", "xsave"];
+    const V3: &[&str] = &[
+        "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "movbe", "xsave",
+    ];
     const V4: &[&str] = &["avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"];
 
     let mut sets: Vec<std::collections::HashSet<String>> = Vec::new();
@@ -152,13 +152,18 @@ pub(super) fn detect_psabi_level(cpuinfo: &str) -> &'static str {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("flags")
         {
-            let set = v.split_whitespace().map(|f| f.to_ascii_lowercase()).collect();
+            let set = v
+                .split_whitespace()
+                .map(|f| f.to_ascii_lowercase())
+                .collect();
             sets.push(set);
         }
     }
     if sets.is_empty() {
-        let set: std::collections::HashSet<String> =
-            cpuinfo.split_whitespace().map(|f| f.to_ascii_lowercase()).collect();
+        let set: std::collections::HashSet<String> = cpuinfo
+            .split_whitespace()
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
         sets.push(set);
     }
     let has_all = |req: &[&str]| {
@@ -187,7 +192,11 @@ fn go_arch_name() -> &'static str {
 fn list_installed_kernels() -> Vec<String> {
     let mut kernels = Vec::new();
     if let Ok(out) = Command::new("dpkg-query")
-        .args(["-W", "-f=${Package}\t${Version}\t${db:Status-Abbrev}\n", "linux-image-*"])
+        .args([
+            "-W",
+            "-f=${Package}\t${Version}\t${db:Status-Abbrev}\n",
+            "linux-image-*",
+        ])
         .output()
         && out.status.success()
     {
@@ -315,86 +324,30 @@ fn build_plan(req: &KernelUpgradeReq, status: &KernelStatus) -> Result<UpgradePl
     };
     let mut steps = Vec::new();
     let mut commands = Vec::new();
-    let package = if flavor == "xanmod" {
-        let pkg = if branch == "main" {
-            format!("linux-xanmod-x64{level}")
-        } else {
-            format!("linux-xanmod-{branch}-x64{level}")
-        };
-        let repo_line = format!("deb [signed-by={XANMOD_KEYRING_PATH}] http://deb.xanmod.org releases main\n");
-        steps.push(PlanStep {
-            action: "fetch_gpg_key".to_string(),
-            description: format!("下载并安装 XanMod GPG 密钥至 {XANMOD_KEYRING_PATH}"),
-            command: XANMOD_KEY_URL.to_string(),
-            args: Vec::new(),
-            write_file: XANMOD_KEYRING_PATH.to_string(),
-            content: String::new(),
-        });
-        steps.push(PlanStep {
-            action: "write_file".to_string(),
-            description: format!("写入 APT 源列表 {XANMOD_LIST_PATH}"),
-            command: String::new(),
-            args: Vec::new(),
-            write_file: XANMOD_LIST_PATH.to_string(),
-            content: repo_line,
-        });
-        steps.push(PlanStep {
-            action: "exec".to_string(),
-            description: "刷新 APT 软件源索引".to_string(),
-            command: "apt-get".to_string(),
-            args: vec!["update".into()],
-            write_file: String::new(),
-            content: String::new(),
-        });
-        steps.push(PlanStep {
-            action: "exec".to_string(),
-            description: format!("安装目标内核包 {pkg}"),
-            command: "apt-get".to_string(),
-            args: vec!["install".into(), "-y".into(), pkg.clone()],
-            write_file: String::new(),
-            content: String::new(),
-        });
-        commands.push(format!("curl -fsSL {XANMOD_KEY_URL} | gpg --dearmor -o {XANMOD_KEYRING_PATH}"));
-        commands.push("apt-get update".to_string());
-        commands.push(format!("apt-get install -y {pkg}"));
-        pkg
-    } else {
-        let pkg = format!("linux-image-{}", status.arch);
-        let bp_line = format!("deb http://deb.debian.org/debian {codename}-backports main\n");
-        steps.push(PlanStep {
-            action: "write_file".to_string(),
-            description: format!("配置 {codename}-backports 源列表"),
-            command: String::new(),
-            args: Vec::new(),
-            write_file: BACKPORTS_LIST_PATH.to_string(),
-            content: bp_line,
-        });
-        steps.push(PlanStep {
-            action: "exec".to_string(),
-            description: "刷新 APT 软件源索引".to_string(),
-            command: "apt-get".to_string(),
-            args: vec!["update".into()],
-            write_file: String::new(),
-            content: String::new(),
-        });
-        steps.push(PlanStep {
-            action: "exec".to_string(),
-            description: format!("安装 backports 内核包 {pkg}"),
-            command: "apt-get".to_string(),
-            args: vec![
-                "install".into(),
-                "-y".into(),
-                "-t".into(),
-                format!("{codename}-backports"),
-                pkg.clone(),
-            ],
-            write_file: String::new(),
-            content: String::new(),
-        });
-        commands.push("apt-get update".to_string());
-        commands.push(format!("apt-get install -y -t {codename}-backports {pkg}"));
-        pkg
-    };
+    let package =
+        super::admin::kernel_package(flavor, branch, level, true).map_err(|e| e.to_string())?;
+    let mut args = vec![
+        "install".to_string(),
+        "-y".into(),
+        "--no-install-recommends".into(),
+        "--no-remove".into(),
+    ];
+    if flavor == "debian-backports" {
+        if codename != "trixie" {
+            return Err("仅支持 Debian trixie-backports".into());
+        }
+        args.extend(["-t".into(), "trixie-backports".into()]);
+    }
+    args.push(package.clone());
+    commands.push(format!("apt-get {}", args.join(" ")));
+    steps.push(PlanStep {
+        action: "exec".into(),
+        description: format!("仅从已配置的软件源安装 {package}"),
+        command: "apt-get".into(),
+        args,
+        write_file: String::new(),
+        content: String::new(),
+    });
     if req.reboot {
         steps.push(PlanStep {
             action: "reboot".to_string(),
@@ -421,7 +374,10 @@ fn build_plan(req: &KernelUpgradeReq, status: &KernelStatus) -> Result<UpgradePl
     })
 }
 
-pub(in crate::panel) async fn get_status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+pub(in crate::panel) async fn get_status(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
@@ -439,7 +395,10 @@ pub(in crate::panel) async fn get_upgrade_status(
         return resp;
     }
     let job = panel.sys.kernel_job.lock().unwrap().clone();
-    json_resp(StatusCode::OK, serde_json::to_value(job).unwrap_or_default())
+    json_resp(
+        StatusCode::OK,
+        serde_json::to_value(job).unwrap_or_default(),
+    )
 }
 
 pub(in crate::panel) async fn post_upgrade(
@@ -447,9 +406,10 @@ pub(in crate::panel) async fn post_upgrade(
     headers: HeaderMap,
     Json(req): Json<KernelUpgradeReq>,
 ) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
-    }
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
     if !req.dry_run && !req.yes {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -460,7 +420,13 @@ pub(in crate::panel) async fn post_upgrade(
     let status = collect_status();
     let plan = match build_plan(&req, &status) {
         Ok(p) => p,
-        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_kernel_upgrade_option", &msg),
+        Err(msg) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_kernel_upgrade_option",
+                &msg,
+            );
+        }
     };
     if req.dry_run {
         return json_resp(
@@ -508,7 +474,14 @@ pub(in crate::panel) async fn post_upgrade(
     let panel_bg = panel.clone();
     let plan_bg = plan.clone();
     tokio::spawn(async move {
-        let res = execute_plan(&panel_bg, &plan_bg).await;
+        let res = super::admin::request(
+            &panel_bg,
+            &token,
+            json!({"action":"kernel","flavor":plan_bg.flavor,
+             "branch":plan_bg.branch,"level":plan_bg.level,"yes":req.yes,"reboot":req.reboot}),
+        )
+        .await
+        .map(|_| ());
         let mut job = panel_bg.sys.kernel_job.lock().unwrap();
         job.running = false;
         job.finished_at = iso_now();
@@ -531,7 +504,10 @@ pub(in crate::panel) async fn post_upgrade(
     });
 
     if req.async_job {
-        json_resp(StatusCode::ACCEPTED, json!({ "accepted": true, "job": snap }))
+        json_resp(
+            StatusCode::ACCEPTED,
+            json!({ "accepted": true, "job": snap }),
+        )
     } else {
         json_resp(
             StatusCode::ACCEPTED,
@@ -547,87 +523,27 @@ pub(in crate::panel) async fn post_upgrade(
     }
 }
 
-async fn execute_plan(panel: &Panel, plan: &UpgradePlan) -> Result<(), String> {
-    let total = plan.steps.len().max(1);
-    for (idx, step) in plan.steps.iter().enumerate() {
-        {
-            let mut job = panel.sys.kernel_job.lock().unwrap();
-            job.step_index = idx + 1;
-            job.step_action = step.action.clone();
-            job.step_label = step.description.clone();
-            job.percent = (((idx + 1) * 90) / total) as u8;
-            job.logs.push(format!("[{}/{}] {}", idx + 1, total, step.description));
-        }
-        match step.action.as_str() {
-            "write_file" => {
-                if let Some(parent) = Path::new(&step.write_file).parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(&step.write_file, &step.content).map_err(|e| e.to_string())?;
-            }
-            "fetch_gpg_key" => {
-                let bytes = panel
-                    .client
-                    .get(&step.command)
-                    .timeout(std::time::Duration::from_secs(20))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(parent) = Path::new(&step.write_file).parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let mut child = Command::new("gpg")
-                    .args(["--dearmor", "--yes", "-o", &step.write_file])
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    stdin.write_all(&bytes).map_err(|e| e.to_string())?;
-                }
-                let st = child.wait().map_err(|e| e.to_string())?;
-                if !st.success() {
-                    return Err(format!("gpg --dearmor exited with {st}"));
-                }
-            }
-            "exec" | "reboot" => {
-                let out = tokio::process::Command::new(&step.command)
-                    .args(&step.args)
-                    .env("DEBIAN_FRONTEND", "noninteractive")
-                    .output()
-                    .await
-                    .map_err(|e| format!("{}: {e}", step.command))?;
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    return Err(format!("{} failed: {}", step.command, stderr.trim()));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_debian_trixie_os_release_and_psabi_v3() {
-        let info = parse_os_release("ID=debian\nVERSION_CODENAME=trixie\nPRETTY_NAME=\"Debian GNU/Linux 13\"\n");
+        let info = parse_os_release(
+            "ID=debian\nVERSION_CODENAME=trixie\nPRETTY_NAME=\"Debian GNU/Linux 13\"\n",
+        );
         assert_eq!(info.id, "debian");
         assert_eq!(info.version_codename, "trixie");
         assert_eq!(
-            detect_psabi_level("flags : fpu cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma movbe xsave"),
+            detect_psabi_level(
+                "flags : fpu cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma movbe xsave"
+            ),
             "v3"
         );
         assert_eq!(
-            detect_psabi_level("flags : cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma movbe xsave avx512f avx512bw avx512cd avx512dq avx512vl"),
+            detect_psabi_level(
+                "flags : cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma movbe xsave avx512f avx512bw avx512cd avx512dq avx512vl"
+            ),
             "v4"
         );
     }
@@ -660,6 +576,6 @@ mod tests {
         };
         let plan = build_plan(&req, &status).unwrap();
         assert_eq!(plan.package, "linux-xanmod-lts-x64v3");
-        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(plan.steps.len(), 1);
     }
 }

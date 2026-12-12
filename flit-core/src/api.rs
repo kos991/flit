@@ -845,6 +845,35 @@ impl ControlPlane {
         }
     }
 
+    // Invoked only after dispatch_request validates the bearer. Sensitive
+    // arguments travel over stdin, never via shell interpolation or argv.
+    async fn admin_operation(body: &str) -> (u16, Value) {
+        use std::process::Stdio;
+        if body.len() > 8192 {
+            return api_error(413, "oversize", "operation too large".into());
+        }
+        let run = async {
+            let mut child = tokio::process::Command::new("/usr/bin/flit")
+                .arg("admin-operation")
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .kill_on_drop(true).spawn()?;
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(body.as_bytes()).await?;
+            drop(input);
+            child.wait_with_output().await
+        };
+        match tokio::time::timeout(Duration::from_secs(900), run).await {
+            Ok(Ok(out)) if out.status.success() => match serde_json::from_slice(&out.stdout) {
+                Ok(data) => (200, data),
+                Err(_) => api_error(502,"admin_failed","invalid operation result".into()),
+            },
+            Ok(Ok(out)) => api_error(422,"admin_rejected",String::from_utf8_lossy(&out.stderr).chars().take(256).collect()),
+            _ => api_error(503,"admin_unavailable","operation unavailable".into()),
+        }
+    }
+
     async fn network_request(&self, body: Option<&str>) -> (u16, Value) {
         let mut args = vec!["network".to_owned()];
         if let Some(body) = body {
@@ -1506,6 +1535,7 @@ impl ControlPlane {
                 }
             }
             ("POST", "/api/v1/operations/restart") => self.queue_restart().await,
+            ("POST", "/api/v1/x-flit/admin-operation") => Self::admin_operation(body).await,
             ("GET", "/api/v1/network") => self.network_request(None).await,
             ("POST", "/api/v1/network") => self.network_request(Some(body)).await,
             ("POST", "/api/v1/operations/suspend") => {

@@ -8,7 +8,7 @@ use axum::{
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Panel, err_resp, json_resp, require_auth};
 
@@ -66,7 +66,7 @@ fn save_config(cfg: &NetbirdConfig) -> std::io::Result<()> {
     }
     let raw = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(NETBIRD_CFG_PATH, raw)
+    super::stage_dns_rule(Path::new(NETBIRD_CFG_PATH), raw.as_bytes()).map(|_| ())
 }
 
 pub(super) fn parse_status_json(raw: &[u8]) -> (bool, String, usize, usize, String) {
@@ -90,14 +90,12 @@ pub(super) fn parse_status_json(raw: &[u8]) -> (bool, String, usize, usize, Stri
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let total = val["peers"]["total"].as_u64().unwrap_or(peers.len() as u64) as usize;
-    let online = val["peers"]["connected"]
-        .as_u64()
-        .unwrap_or_else(|| {
-            peers
-                .iter()
-                .filter(|p| p["status"].as_str() == Some("Connected"))
-                .count() as u64
-        }) as usize;
+    let online = val["peers"]["connected"].as_u64().unwrap_or_else(|| {
+        peers
+            .iter()
+            .filter(|p| p["status"].as_str() == Some("Connected"))
+            .count() as u64
+    }) as usize;
     (connected, wt0_ip, online, total, mgmt_url)
 }
 
@@ -152,7 +150,10 @@ pub(super) fn collect_status() -> NetbirdStatus {
     }
 }
 
-pub(in crate::panel) async fn get_status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+pub(in crate::panel) async fn get_status(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
@@ -162,7 +163,10 @@ pub(in crate::panel) async fn get_status(State(panel): State<Panel>, headers: He
     )
 }
 
-pub(in crate::panel) async fn post_install(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+pub(in crate::panel) async fn post_install(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
@@ -171,25 +175,14 @@ pub(in crate::panel) async fn post_install(State(panel): State<Panel>, headers: 
         st.message = "NetBird 客户端已安装".to_string();
         return json_resp(StatusCode::OK, serde_json::to_value(st).unwrap_or_default());
     }
-    let out = tokio::process::Command::new("sh")
-        .args(["-c", "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y netbird"])
-        .output()
-        .await;
-    match out {
-        Ok(res) if res.status.success() => {
-            let mut st = collect_status();
-            st.message = "NetBird 安装完成".to_string();
-            json_resp(StatusCode::OK, serde_json::to_value(st).unwrap_or_default())
-        }
-        Ok(res) => {
-            let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
-            err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "netbird_install_failed",
-                if err.is_empty() { "apt 安装 netbird 失败（请配置官方源或离线包）" } else { &err },
-            )
-        }
-        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "netbird_install_failed", &err.to_string()),
+    let token = super::extract_bearer(&headers).unwrap();
+    match super::admin::request(&panel, &token, json!({"action":"install_netbird"})).await {
+        Ok(_) => json_resp(StatusCode::OK, json!(collect_status())),
+        Err(msg) => err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "netbird_install_failed",
+            &msg,
+        ),
     }
 }
 
@@ -209,8 +202,12 @@ fn validate_url_opt(raw: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     let parsed = reqwest::Url::parse(t).map_err(|e| format!("管理端地址格式错误: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err("管理端地址仅支持 http:// 或 https://".to_string());
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+    {
+        return Err("管理端地址仅支持 https://".to_string());
     }
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
@@ -223,8 +220,12 @@ pub(in crate::panel) async fn post_up(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let Some(exe) = find_netbird() else {
-        return err_resp(StatusCode::PRECONDITION_FAILED, "netbird_not_installed", "未检测到 netbird 客户端");
+    let Some(_) = find_netbird() else {
+        return err_resp(
+            StatusCode::PRECONDITION_FAILED,
+            "netbird_not_installed",
+            "未检测到 netbird 客户端",
+        );
     };
     let body = req.map(|j| j.0).unwrap_or_default();
     let mut cfg = load_saved_config();
@@ -249,63 +250,36 @@ pub(in crate::panel) async fn post_up(
     if !body.setup_key.trim().is_empty() {
         cfg.setup_key_configured = true;
     }
-    let _ = save_config(&cfg);
-
-    let mut args = vec!["up".to_string()];
-    if !cfg.management_url.is_empty() {
-        args.push("--management-url".to_string());
-        args.push(cfg.management_url.clone());
+    let token = super::extract_bearer(&headers).unwrap();
+    let op = json!({"action":"netbird_up","management_url":cfg.management_url,"admin_url":cfg.admin_url,
+        "setup_key":body.setup_key.trim(),"disable_dns":cfg.disable_dns});
+    if let Err(msg) = super::admin::request(&panel, &token, op).await {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "netbird_up_failed", &msg);
     }
-    if !cfg.admin_url.is_empty() {
-        args.push("--admin-url".to_string());
-        args.push(cfg.admin_url.clone());
+    if let Err(e) = save_config(&cfg) {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "netbird_save_failed",
+            &e.to_string(),
+        );
     }
-    if !body.setup_key.trim().is_empty() {
-        args.push("--setup-key".to_string());
-        args.push(body.setup_key.trim().to_string());
-    }
-    if cfg.disable_dns {
-        args.push("--disable-dns".to_string());
-    }
-
-    let out = tokio::process::Command::new(&exe).args(&args).output().await;
-    match out {
-        Ok(res) if res.status.success() => {
-            json_resp(StatusCode::OK, serde_json::to_value(collect_status()).unwrap_or_default())
-        }
-        Ok(res) => {
-            let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
-            err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "netbird_up_failed",
-                if err.is_empty() { "netbird up 执行失败" } else { &err },
-            )
-        }
-        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "netbird_up_failed", &err.to_string()),
-    }
+    json_resp(StatusCode::OK, json!(collect_status()))
 }
-
-pub(in crate::panel) async fn post_down(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
-    }
-    let Some(exe) = find_netbird() else {
-        return err_resp(StatusCode::PRECONDITION_FAILED, "netbird_not_installed", "未检测到 netbird 客户端");
+pub(in crate::panel) async fn post_down(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+) -> Response {
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
     };
-    let out = tokio::process::Command::new(&exe).arg("down").output().await;
-    match out {
-        Ok(res) if res.status.success() => {
-            json_resp(StatusCode::OK, serde_json::to_value(collect_status()).unwrap_or_default())
-        }
-        Ok(res) => {
-            let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
-            err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "netbird_down_failed",
-                if err.is_empty() { "netbird down 执行失败" } else { &err },
-            )
-        }
-        Err(err) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "netbird_down_failed", &err.to_string()),
+    match super::admin::request(&panel, &token, json!({"action":"netbird_down"})).await {
+        Ok(_) => json_resp(StatusCode::OK, json!(collect_status())),
+        Err(msg) => err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "netbird_down_failed",
+            &msg,
+        ),
     }
 }
 
@@ -327,9 +301,16 @@ pub(in crate::panel) async fn post_config(
         Err(m) => return err_resp(StatusCode::BAD_REQUEST, "invalid_netbird_config", &m),
     }
     if let Err(err) = save_config(&cfg) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "netbird_config_failed", &err.to_string());
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "netbird_config_failed",
+            &err.to_string(),
+        );
     }
-    json_resp(StatusCode::OK, serde_json::to_value(collect_status()).unwrap_or_default())
+    json_resp(
+        StatusCode::OK,
+        serde_json::to_value(collect_status()).unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

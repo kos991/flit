@@ -99,9 +99,24 @@ try:
     post('enable',expected=401,auth=False)
     post('enable')
     assert post('warmup',{'custom_domains':['example.test']})['succeeded']==1
-    post('config',{'cache_size_main':2048})
+    prefs=Path('/var/lib/flit-panel/dns-warmup.json')
+    saved={'warmup_packs':[],'custom_warmup_domains':['persist.test']}
+    post('config',dict(saved,cache_size_main=2048))
+    assert json.loads(prefs.read_bytes())['custom_domains']==['persist.test']
+    panel.terminate()
+    panel.wait()
+    panel=subprocess.Popen([sys.argv[1],'panel','127.0.0.1:18528'])
+    for i in range(50):
+        try:
+            urlopen(base+'/login').close()
+            break
+        except OSError:
+            time.sleep(.1)
+    assert 'persist.test' in json.dumps(post('enable'))
+    post('config',{'warmup_packs':[],'custom_warmup_domains':['bad..test']},400)
     assert 'size: 2048' in config
-    post('config',{'cache_size_main':999},422)
+    post('config',dict(saved,cache_size_main=999,custom_warmup_domains=['failed.test']),422)
+    assert json.loads(prefs.read_bytes())['custom_domains']==['persist.test']
     assert 'size: 2048' in config
     post('learned/clear')
     assert not (rules/'learned_cn.txt').read_bytes()

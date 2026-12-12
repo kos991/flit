@@ -53,6 +53,10 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
             println!("flit {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
+        [cmd] if cmd == "admin-operation" => {
+            panel::sysapi::admin::run().map_err(|e|format!("{e:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
         [arg] if arg == "doctor" => run("flit-core", &["probe"]),
         [cmd, action] if cmd == "service" && action == "reload" => reload::run(false),
         [cmd, action, flag] if cmd == "service" && action == "reload" && flag == "--restart" => {

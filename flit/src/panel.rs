@@ -3,7 +3,7 @@ mod geo;
 mod host;
 mod proxy;
 mod routing;
-mod sysapi;
+pub(crate) mod sysapi;
 mod tls;
 mod view;
 mod webui;

@@ -43,6 +43,13 @@ pub(super) fn form(text: &str) -> Option<Value> {
             }
         }
     }
+    let (guard, auto) = super::managed::flags(doc["plugins"].as_array()?);
+    out["cn_ip_guard"] = json!(guard);
+    out["cn_ip_auto_update"] = json!(auto);
+    if !guard {
+        out["learn_domain_enabled"] = json!(false);
+        out["ip_selector_enabled"] = json!(false);
+    }
     Some(out)
 }
 
@@ -70,7 +77,29 @@ fn disabled(rule: &Value) -> bool {
 }
 fn patch(text: &str, body: &Value) -> Option<String> {
     let mut doc: Value = serde_yaml::from_str(text).ok()?;
-    let mut recognized = false;
+    for k in [
+        "cn_ip_guard",
+        "cn_ip_auto_update",
+        "adblock_enabled",
+        "learn_domain_enabled",
+        "ip_selector_enabled",
+        "query_recorder_enabled",
+        "block_aaaa_https",
+    ] {
+        if body.get(k).is_some() && !body[k].is_boolean() {
+            return None;
+        }
+    }
+    let mut recognized = super::managed::ensure(doc["plugins"].as_array_mut()?, body)?;
+    let guard = super::managed::flags(doc["plugins"].as_array()?).0;
+    if !guard
+        && body["cn_ip_guard"].is_null()
+        && (body["ip_selector_enabled"] == true
+            || body["learn_domain_enabled"] == true
+            || body["cn_ip_auto_update"] == true)
+    {
+        return None;
+    }
     for p in doc["plugins"].as_array_mut()? {
         let tag = p["tag"].as_str()?.to_owned();
         let args = &mut p["args"];
@@ -86,6 +115,9 @@ fn patch(text: &str, body: &Value) -> Option<String> {
             if tag == t && !body[f].is_null() {
                 let n = body[f].as_u64()?;
                 if n > 16777216 || (n == 0 && k != "lazy_cache_ttl") {
+                    return None;
+                }
+                if (k == "retention_days" && n > 365) || (k == "threshold" && n > 60000) {
                     return None;
                 }
                 args[k] = json!(n);
@@ -126,6 +158,9 @@ fn patch(text: &str, body: &Value) -> Option<String> {
                 if let Some(key) = switch(rule)
                     && let Some(enable) = body[key].as_bool()
                 {
+                    let enable = enable
+                        && (guard
+                            || !matches!(key, "learn_domain_enabled" | "ip_selector_enabled"));
                     recognized = true;
                     if enable == disabled(rule) {
                         let mut m = match rule.get("matches") {
@@ -199,4 +234,75 @@ fn preserves_proxy_and_restores_sequence() {
     let restored = patch(&new, &json!({"adblock_enabled":true})).unwrap();
     assert_eq!(form(&restored).unwrap()["adblock_enabled"], true);
     assert!(restored.contains("qname $ads"));
+}
+
+#[test]
+fn restores_dualcore_switches_preserving_custom_routes() {
+    let base = r#"api:
+  http: {listen: "127.0.0.1:9099"}
+plugins:
+- tag: geosite_cn
+  type: domain_set
+  args: {exps: ["domain:example.test"]}
+- tag: forward_cn
+  type: forward
+  args: {upstreams: [{addr: "udp://127.0.0.1:5454"}]}
+- tag: forward_remote
+  type: forward
+  args: {upstreams: [{addr: "udp://127.0.0.1:5455"}]}
+- tag: main_cache
+  type: cache
+  args: {size: 2048}
+- tag: seq_main
+  type: sequence
+  args:
+  - {exec: "$main_cache"}
+  - {matches: "qname $geosite_cn", exec: "$forward_cn"}
+  - {matches: "has_resp", exec: accept}
+  - {exec: "$forward_remote"}
+- tag: udp_main
+  type: udp_server
+  args: {entry: seq_main, listen: "127.0.0.1:5553"}
+"#;
+    for bad in [
+        json!({"cn_ip_guard":"yes"}),
+        json!({"remote_upstreams":[]}),
+        json!({"learn_domain_enabled":true}),
+        json!({"query_recorder_enabled":true,"query_retention_days":400}),
+    ] {
+        assert!(patch(base, &bad).is_none());
+    }
+    let flags = [
+        "cn_ip_guard",
+        "cn_ip_auto_update",
+        "learn_domain_enabled",
+        "ip_selector_enabled",
+        "query_recorder_enabled",
+        "adblock_enabled",
+        "block_aaaa_https",
+    ];
+    let mut text = base.to_owned();
+    for on in [true, false, true] {
+        let mut body = json!({"query_retention_days":5,"cn_fallback_threshold_ms":240});
+        for k in flags {
+            body[k] = json!(on);
+        }
+        text = patch(&text, &body).unwrap();
+        let status = form(&text).unwrap();
+        for k in flags {
+            assert_eq!(status[k], on, "{k}");
+        }
+        assert_eq!(status["query_retention_days"], 5);
+        assert_eq!(status["cn_fallback_threshold_ms"], 240);
+        assert!(text.contains("127.0.0.1:5455"));
+        assert_eq!(text.matches("tag: block_ads").count(), 1);
+        assert_eq!(text.matches("tag: daily_cron").count(), usize::from(on));
+        if let Some(dir) = std::env::var_os("FLIT_TEST_RENDER_DIR") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("switches-{on}.yaml")),
+                &text,
+            )
+            .unwrap();
+        }
+    }
 }

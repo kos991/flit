@@ -1,3 +1,5 @@
+mod managed;
+pub(crate) mod admin;
 mod engine;
 pub(super) mod dns;
 pub(super) mod doctor;

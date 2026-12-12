@@ -15,7 +15,6 @@ use super::{Panel, err_resp, json_resp, require_auth};
 
 const FLIT_SYSCTL_PATH: &str = "/etc/sysctl.d/99-flit-tcp.conf";
 const LEGACY_SYSCTL_PATH: &str = "/etc/sysctl.d/99-honk-tcp.conf";
-const SYSCTL_BACKUP_SUFFIX: &str = ".bak";
 
 const STATUS_SYSCTL_KEYS: &[&str] = &[
     "net.ipv4.tcp_congestion_control",
@@ -404,118 +403,29 @@ pub(in crate::panel) async fn post_apply(
         );
     }
 
-    let backup_path = format!("{FLIT_SYSCTL_PATH}{SYSCTL_BACKUP_SUFFIX}");
-    if Path::new(FLIT_SYSCTL_PATH).is_file() {
-        let _ = std::fs::copy(FLIT_SYSCTL_PATH, &backup_path);
+    let token = super::extract_bearer(&headers).unwrap();
+    let request = json!({"action":"tune","profile":resolved_profile,"bandwidth_mbps":req.bandwidth_mbps,"rtt_ms":req.rtt_ms,"cc":req.cc.trim(),"qdisc":req.qdisc.trim()});
+    match super::admin::request(&panel, &token, request).await {
+        Ok(_) => json_resp(
+            StatusCode::OK,
+            json!({"dry_run":false,"applied":true,"config_path":FLIT_SYSCTL_PATH,
+            "profile":resolved_profile,"rendered":rendered,"diff":diff,"sysctl_applied":true}),
+        ),
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "tune_apply_failed", &e),
     }
-    if let Some(parent) = Path::new(FLIT_SYSCTL_PATH).parent() {
-        if let Err(err) = std::fs::create_dir_all(parent) {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tune_apply_failed",
-                &format!("create sysctl.d dir: {err}"),
-            );
-        }
-    }
-    if let Err(err) = std::fs::write(FLIT_SYSCTL_PATH, &content) {
-        return err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "tune_apply_failed",
-            &format!("write sysctl config: {err}"),
-        );
-    }
-    let out = Command::new("sysctl")
-        .args(["-p", FLIT_SYSCTL_PATH])
-        .output();
-    let sysctl_applied = out.as_ref().is_ok_and(|o| o.status.success());
-    if !sysctl_applied {
-        let stderr = out
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-            .unwrap_or_else(|| "sysctl execution failed".to_string());
-        return err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "tune_apply_failed",
-            &stderr,
-        );
-    }
-
-    json_resp(
-        StatusCode::OK,
-        json!({
-            "dry_run": false,
-            "applied": true,
-            "config_path": FLIT_SYSCTL_PATH,
-            "backup_path": backup_path,
-            "profile": resolved_profile,
-            "rendered": rendered,
-            "diff": diff,
-            "sysctl_applied": true,
-            "message": format!("已应用 {resolved_profile} 内核参数至 {FLIT_SYSCTL_PATH}"),
-        }),
-    )
 }
-
 pub(in crate::panel) async fn post_rollback(
     State(panel): State<Panel>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match super::admin::request(&panel, &token, json!({"action":"rollback"})).await {
+        Ok(_) => json_resp(StatusCode::OK, json!({"ok":true,"restored":true})),
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "tune_rollback_failed", &e),
     }
-    let backup_path = format!("{FLIT_SYSCTL_PATH}{SYSCTL_BACKUP_SUFFIX}");
-    if Path::new(&backup_path).is_file() {
-        if let Err(err) = std::fs::rename(&backup_path, FLIT_SYSCTL_PATH) {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tune_rollback_failed",
-                &err.to_string(),
-            );
-        }
-        if !Command::new("sysctl")
-            .arg("--system")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tune_reload_failed",
-                "配置文件已变更，sysctl 重载失败",
-            );
-        }
-        return json_resp(
-            StatusCode::OK,
-            json!({ "ok": true, "restored": true, "message": "已回滚至先前 sysctl 配置" }),
-        );
-    }
-    if Path::new(FLIT_SYSCTL_PATH).is_file() {
-        if let Err(err) = std::fs::remove_file(FLIT_SYSCTL_PATH) {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tune_rollback_failed",
-                &err.to_string(),
-            );
-        }
-        if !Command::new("sysctl")
-            .arg("--system")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tune_reload_failed",
-                "配置文件已变更，sysctl 重载失败",
-            );
-        }
-        return json_resp(
-            StatusCode::OK,
-            json!({ "ok": true, "restored": true, "message": "已移除托管 sysctl 配置并重载系统默认参数" }),
-        );
-    }
-    json_resp(
-        StatusCode::OK,
-        json!({ "ok": true, "restored": false, "message": "当前无待回滚的托管调优文件" }),
-    )
 }
 
 pub(in crate::panel) async fn post_extras(

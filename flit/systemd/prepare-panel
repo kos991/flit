@@ -7,5 +7,12 @@ for parent in /etc/flit /var/lib/flit; do
     chmod 0710 "$parent"
 done
 test ! -L /etc/flit/oxidns
-install -d -o root -g flit-panel -m 2770 /etc/flit/oxidns
+install -d -o root -g flit-panel -m 2700 /etc/flit/oxidns
+# Keep the directory closed to panel writers while root handles existing files.
+for name in adguard_custom custom_allow learned_cn; do
+    file="/etc/flit/oxidns/$name.txt"
+    test ! -L "$file"
+    test -e "$file" || install -m 0660 -g flit-panel /dev/null "$file"
+done
 find /etc/flit/oxidns -maxdepth 1 -type f -links 1 -name '*.txt' -exec chgrp flit-panel {} + -exec chmod 0660 {} +
+chmod 2770 /etc/flit/oxidns
