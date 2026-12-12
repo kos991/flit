@@ -114,6 +114,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         }
         if shrank {
             self.capacity_notify.notify_waiters();
+        } else if self.config.max_streams_per_session == 1 {
+            self.trigger_replenish();
         }
     }
 
@@ -136,6 +138,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         }
         let mut interval = tokio::time::interval(self.config.janitor_interval);
         interval.tick().await;
+        const MAX_IDLE_ROTATE_PER_PASS: usize = 2;
         // Zero-stream streak start for sessions that keep no idle clock,
         // keyed by Arc identity (positions in the vec shift as sessions
         // come and go). Sessions with a clock answer from their own transitions.
@@ -144,36 +147,68 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // fleet of same-age sessions never reconnects in lockstep).
         let mut drain_at: HashMap<usize, Instant> = HashMap::new();
         loop {
-            tokio::select! {
-                biased;
-                // Pool shutdown: exit, no further prewarm/reap.
-                _ = shutdown_rx.changed() => return,
-                _ = interval.tick() => {}
+            let mut woken_by_replenish = false;
+            if self.config.max_streams_per_session == 1 {
+                tokio::select! {
+                    biased;
+                    // Pool shutdown: exit, no further prewarm/reap.
+                    _ = shutdown_rx.changed() => return,
+                    _ = self.replenish_notify.notified() => {
+                        woken_by_replenish = true;
+                    }
+                    _ = interval.tick() => {}
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    // Pool shutdown: exit, no further prewarm/reap.
+                    _ = shutdown_rx.changed() => return,
+                    _ = interval.tick() => {}
+                }
+            }
+            if woken_by_replenish {
+                // Brief coalesce window so simultaneous burst requests trigger one parallel refill batch.
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
             }
             let now = Instant::now();
-            let (idle_to_close, capacity_changed) = {
+            let (idle_to_close, rotated_count, capacity_changed) = {
                 let mut pool = self.pool.lock();
                 if self.state() != PoolState::Running {
                     return;
                 }
                 let previous_live = pool.sessions.len();
                 pool.sessions.retain(|s| !s.is_closed());
-                let live = &pool.sessions;
-                let mut to_close = Vec::new();
-                idle_since.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
-                drain_at.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
                 let min_idle = pool.base_min_idle.max(pool.warm_floor);
-                let mut remaining_active = live
+                let mut remaining_active = pool
+                    .sessions
                     .iter()
                     .filter(|session| session.state() == SessionState::Active)
                     .count();
                 let initial_active = remaining_active;
-                for s in live {
+                let mut remaining_idle = pool
+                    .sessions
+                    .iter()
+                    .filter(|session| {
+                        session.state() == SessionState::Active && session.active_streams() == 0
+                    })
+                    .count();
+                let mut to_close = Vec::new();
+                let mut rotated = 0usize;
+                let mut rotated_total = 0u64;
+                let single_stream_warm =
+                    self.config.max_streams_per_session == 1 && min_idle > 0;
+                let max_age = self.config.max_session_age;
+                pool.sessions.retain(|s| {
                     let ptr = Arc::as_ptr(s) as usize;
                     let was_active = s.state() == SessionState::Active;
+                    let was_idle = was_active && s.active_streams() == 0;
                     // Max-age drain: stop taking new streams past the
                     // jittered deadline; close once fully drained.
-                    if let Some(max_age) = self.config.max_session_age {
+                    if let Some(max_age) = max_age {
                         let deadline = drain_at.entry(ptr).or_insert_with(|| {
                             let jitter = 0.9 + ((ptr % 200) as f64) / 1000.0;
                             s.created_at() + max_age.mul_f64(jitter)
@@ -183,75 +218,155 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         }
                     }
                     if was_active && s.state() != SessionState::Active {
-                        remaining_active -= 1;
+                        remaining_active = remaining_active.saturating_sub(1);
+                        if was_idle {
+                            remaining_idle = remaining_idle.saturating_sub(1);
+                        }
                     }
                     if s.state() != SessionState::Active && s.active_streams() == 0 {
                         to_close.push(Arc::clone(s));
-                        continue;
+                        idle_since.remove(&ptr);
+                        drain_at.remove(&ptr);
+                        return false;
                     }
                     if s.active_streams() > 0 {
                         idle_since.remove(&ptr);
-                        continue;
+                        return true;
                     }
                     let since = match s.idle_since() {
                         Some(since) => since,
                         None => *idle_since.entry(ptr).or_insert(now),
                     };
-                    if now.duration_since(since) >= idle_timeout && remaining_active > min_idle {
-                        to_close.push(Arc::clone(s));
-                        remaining_active -= 1;
+                    let (should_prune, is_rotation) = if single_stream_warm {
+                        if remaining_idle > min_idle && now.duration_since(since) >= idle_timeout {
+                            (true, false)
+                        } else if !woken_by_replenish && rotated < MAX_IDLE_ROTATE_PER_PASS {
+                            let jitter = 0.85 + (((ptr >> 4) % 301) as f64) / 1000.0;
+                            (
+                                now.duration_since(since) >= idle_timeout.mul_f64(jitter),
+                                true,
+                            )
+                        } else {
+                            (false, false)
+                        }
+                    } else {
+                        (
+                            now.duration_since(since) >= idle_timeout
+                                && remaining_active > min_idle,
+                            false,
+                        )
+                    };
+                    if should_prune {
+                        // Drain and unlink atomically under the pool lock so a concurrent
+                        // offer/offer_reserved cannot reserve a carrier slated for close.
+                        s.begin_drain();
+                        remaining_active = remaining_active.saturating_sub(1);
+                        if was_idle {
+                            remaining_idle = remaining_idle.saturating_sub(1);
+                        }
+                        if is_rotation {
+                            rotated += 1;
+                            rotated_total += 1;
+                        }
+                        if s.active_streams() == 0 {
+                            to_close.push(Arc::clone(s));
+                            idle_since.remove(&ptr);
+                            drain_at.remove(&ptr);
+                            return false;
+                        }
                     }
-                }
+                    true
+                });
+                let live = &pool.sessions;
+                idle_since.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
+                drain_at.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
                 (
                     to_close,
+                    rotated_total,
                     previous_live != live.len() || remaining_active != initial_active,
                 )
             };
-            for s in &idle_to_close {
-                self.invalidate(s);
+            if rotated_count > 0 {
+                self.rotations.fetch_add(rotated_count, Ordering::Relaxed);
             }
-            if capacity_changed && idle_to_close.is_empty() {
+            for s in &idle_to_close {
+                s.close();
+            }
+            if capacity_changed || !idle_to_close.is_empty() {
                 self.capacity_notify.notify_waiters();
             }
             // Prewarm to the explicit or runtime-pinned floor while the pool
             // remains live.
-            let (current, min_idle) = {
-                let pool = self.pool.lock();
-                if self.state() != PoolState::Running {
-                    return;
-                }
-                (
-                    pool.sessions
-                        .iter()
-                        .filter(|session| session.state() == SessionState::Active)
-                        .count(),
-                    pool.base_min_idle.max(pool.warm_floor),
-                )
-            };
-            if current < min_idle {
-                let deficit = (min_idle - current).min(4);
-                let admission = self
-                    .dial_admission()
-                    .unwrap_or_else(crate::runtime::capture_dial_admission);
-                if deficit == 1 {
-                    if let Ok(s) = admission
-                        .scope(self.replenish({
-                            let prewarm = prewarm.clone();
-                            move || prewarm()
-                        }))
-                        .await
-                    {
-                        drop(s);
+            if self.config.max_streams_per_session == 1 {
+                for _ in 0..4 {
+                    let guard = self.reserve_janitor_dials(4);
+                    if guard.granted() == 0 {
+                        break;
                     }
-                } else {
-                    let futs = (0..deficit).map(|_| {
+                    let admission = self
+                        .dial_admission()
+                        .unwrap_or_else(crate::runtime::capture_dial_admission);
+                    let futs = (0..guard.granted()).map(|_| {
                         let prewarm = prewarm.clone();
                         let admission = admission.clone();
                         async move { admission.scope(prewarm()).await }
                     });
+                    let mut ok = 0usize;
+                    let mut had_error = false;
                     for res in futures_util::future::join_all(futs).await {
-                        if let Ok(s) = res {
-                            self.deposit_warm(s);
+                        match res {
+                            Ok(s) => {
+                                if self.deposit_warm_if_floor(s) {
+                                    ok += 1;
+                                }
+                            }
+                            Err(_) => had_error = true,
+                        }
+                    }
+                    guard.finish(ok, had_error);
+                    if ok == 0 {
+                        break;
+                    }
+                }
+            } else {
+                let (current, min_idle) = {
+                    let pool = self.pool.lock();
+                    if self.state() != PoolState::Running {
+                        return;
+                    }
+                    (
+                        pool.sessions
+                            .iter()
+                            .filter(|session| session.state() == SessionState::Active)
+                            .count(),
+                        pool.base_min_idle.max(pool.warm_floor),
+                    )
+                };
+                if current < min_idle {
+                    let deficit = (min_idle - current).min(4);
+                    let admission = self
+                        .dial_admission()
+                        .unwrap_or_else(crate::runtime::capture_dial_admission);
+                    if deficit == 1 {
+                        if let Ok(s) = admission
+                            .scope(self.replenish({
+                                let prewarm = prewarm.clone();
+                                move || prewarm()
+                            }))
+                            .await
+                        {
+                            drop(s);
+                        }
+                    } else {
+                        let futs = (0..deficit).map(|_| {
+                            let prewarm = prewarm.clone();
+                            let admission = admission.clone();
+                            async move { admission.scope(prewarm()).await }
+                        });
+                        for res in futures_util::future::join_all(futs).await {
+                            if let Ok(s) = res {
+                                self.deposit_warm(s);
+                            }
                         }
                     }
                 }

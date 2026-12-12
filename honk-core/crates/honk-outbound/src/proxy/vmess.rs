@@ -431,6 +431,9 @@ impl AsyncWrite for VmessStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        if let Some(error) = this.relay_error() {
+            return Poll::Ready(Err(error));
+        }
         let inner = &mut this.inner;
         match this
             .pipe
@@ -713,7 +716,7 @@ impl TcpOutbound for VmessHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<ProxyStream> {
-        if node.vmess().unwrap().uses_cool_tcp() {
+        if crate::util::proxy_tcp_profile().uses_vmess_mux(node.vmess().unwrap()) {
             let owner = crate::runtime::NodeRuntime::try_ephemeral_guarded(node)?;
             let stream =
                 Self::open_cool_tcp(owner.runtime(), target, target_domain, connect_timeout)
@@ -735,7 +738,7 @@ impl TcpOutbound for VmessHandler {
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<ProxyStream> {
         anyhow::ensure!(
-            !node.vmess().unwrap().uses_cool_tcp(),
+            !crate::util::proxy_tcp_profile().uses_vmess_mux(node.vmess().unwrap()),
             "VMess multiplexed TCP cannot use a bare pooled connection"
         );
         let uuid = uuid(node)?;
@@ -751,7 +754,7 @@ impl TcpOutbound for VmessHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
     ) -> anyhow::Result<ProxyStream> {
-        if runtime.node.vmess().unwrap().uses_cool_tcp() {
+        if crate::util::proxy_tcp_profile().uses_vmess_mux(runtime.node.vmess().unwrap()) {
             return Self::open_cool_tcp(runtime, target, target_domain, connect_timeout).await;
         }
         let uuid = uuid(&runtime.node)?;
@@ -793,9 +796,13 @@ impl WarmableOutbound for VmessHandler {
         let operation = async {
             let cool_path = match requirement {
                 WarmRequirement::Session => {
-                    runtime.node.vmess().unwrap().uses_cool_tcp().then_some(false)
+                    crate::util::proxy_tcp_profile()
+                        .uses_vmess_mux(runtime.node.vmess().unwrap())
+                        .then_some(false)
                 }
-                WarmRequirement::Udp => match runtime.node.vmess().unwrap().udp_path(0) {
+                WarmRequirement::Udp => match crate::util::proxy_tcp_profile()
+                    .vmess_udp_path(runtime.node.vmess().unwrap(), 0)
+                {
                     Some(honk_config::node::VmessUdpPath::CoolShared) => Some(false),
                     Some(honk_config::node::VmessUdpPath::CoolSeparate) => Some(true),
                     Some(honk_config::node::VmessUdpPath::UotV2) | None => None,

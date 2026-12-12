@@ -16,9 +16,10 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+mod endpoint_cache;
 mod wire;
 
 pub use wire::qtype_name;
@@ -27,7 +28,7 @@ use wire::{
 };
 
 /// A direct DNS server used to resolve proxy-server hostnames.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BootstrapResolver {
     server: SocketAddr,
     use_tcp: bool,
@@ -85,6 +86,12 @@ pub trait NodeHostResolver: Send + Sync {
 }
 
 static NODE_HOSTS: RwLock<Option<Arc<dyn NodeHostResolver>>> = RwLock::new(None);
+static ENDPOINT_CACHE: OnceLock<endpoint_cache::EndpointCache> = OnceLock::new();
+
+/// Share positive DNS answers between gateway node probes and outbound dials.
+pub fn enable_endpoint_dns_cache() {
+    ENDPOINT_CACHE.get_or_init(endpoint_cache::EndpointCache::new);
+}
 
 /// Install (or clear) the process-wide node host resolver alongside
 /// [`set_global`].
@@ -99,16 +106,24 @@ pub fn set_node_host_resolver(resolver: Option<Arc<dyn NodeHostResolver>>) {
 /// to the system nameserver.
 pub async fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if crate::runtime::pinned_server_address(bare).is_none() && bare.parse::<IpAddr>().is_err() {
-        let resolver = NODE_HOSTS
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(lookup) = resolver.and_then(|resolver| resolver.lookup(bare)) {
-            return lookup.await;
-        }
+    if let Some(ip) = crate::runtime::pinned_server_address(bare) {
+        return Ok(vec![ip]);
     }
-    resolve_with(global(), host).await
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let resolver = NODE_HOSTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(lookup) = resolver.and_then(|resolver| resolver.lookup(bare)) {
+        return lookup.await;
+    }
+    let bootstrap = global();
+    if let Some(cache) = ENDPOINT_CACHE.get() {
+        return cache.resolve(bootstrap, bare).await;
+    }
+    resolve_with(bootstrap, bare).await
 }
 
 /// Address families requested from a bootstrap DNS lookup.

@@ -510,6 +510,23 @@ impl SubscriptionManager {
         })
     }
 
+    /// Use a gateway's configured routes and outbounds for routed downloads.
+    pub fn for_gateway(config: honk_config::Config) -> anyhow::Result<Self> {
+        use std::sync::Arc;
+        let manager = Self::new()?;
+        let router = crate::routing::Router::from_config(&config.routing)?;
+        let groups = honk_outbound::group::GroupManager::new(&config.groups, &config.nodes);
+        let registry = honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes)?;
+        manager.route_through(crate::download_route::SharedOutbounds {
+            router: Arc::new(tokio::sync::RwLock::new(router)),
+            config: Arc::new(tokio::sync::RwLock::new(Arc::new(config))),
+            group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(groups))),
+            proxy_registry: Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver()?),
+            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(registry))),
+        });
+        Ok(manager)
+    }
+
     #[cfg(feature = "native-api")]
     async fn new_owned() -> anyhow::Result<Self> {
         let network = network::SubscriptionNetwork::new()?;

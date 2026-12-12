@@ -109,11 +109,12 @@ impl VmessHandler {
 impl VmessHandler {
     fn udp_path(node: &Node, port: u16) -> anyhow::Result<VmessUdpPath> {
         let vmess = node.vmess().unwrap();
-        if !vmess.udp_enabled() {
+        let profile = crate::util::proxy_tcp_profile();
+        if !vmess.udp_enabled() && profile.vmess_udp_path(vmess, 0).is_none() {
             anyhow::bail!("UDP not supported for this VMess node");
         }
-        vmess
-            .udp_path(port)
+        profile
+            .vmess_udp_path(vmess, port)
             .ok_or_else(|| PacketRejection::Policy.into())
     }
 }

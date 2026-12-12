@@ -103,6 +103,13 @@ struct RegistrySnapshotFile {
     entries: Vec<RegistryRecord>,
 }
 
+#[derive(Default)]
+struct LiveProjection {
+    v4: Vec<IpAddr>,
+    v6: Vec<IpAddr>,
+    ttl: Duration,
+}
+
 /// In-memory 168h scoped domain registry backed by atomic disk snapshots.
 #[derive(Default)]
 pub(crate) struct DomainRegistry {
@@ -151,23 +158,19 @@ impl DomainRegistry {
         ttl_secs: u64,
         observed_at_ms: i64,
         now_ms: i64,
-    ) -> (Vec<IpAddr>, Vec<IpAddr>) {
+    ) -> LiveProjection {
         let scope_norm = normalize_scope(Some(scope));
         let key = (scope_norm.clone(), domain.to_string());
-        let effective_ttl = ttl_secs.max(30);
         let entry = RegistryRecord {
             domain: domain.to_string(),
             scope: scope_norm,
             v4: v4.to_vec(),
             v6: v6.to_vec(),
-            ttl_secs: effective_ttl,
+            ttl_secs: ttl_secs.min(DEFAULT_EXTERNAL_TTL_SECS),
             observed_at_ms,
         };
         let replace = match self.entries.get(&key) {
-            Some(prev) => {
-                observed_at_ms >= prev.observed_at_ms
-                    || (prev.v4 != entry.v4 || prev.v6 != entry.v6)
-            }
+            Some(prev) => observed_at_ms >= prev.observed_at_ms,
             None => true,
         };
         if replace {
@@ -180,21 +183,24 @@ impl DomainRegistry {
         self.merged_ips_for_domain(domain, now_ms)
     }
 
-    fn merged_ips_for_domain(&self, domain: &str, now_ms: i64) -> (Vec<IpAddr>, Vec<IpAddr>) {
-        let cutoff = now_ms.saturating_sub(REGISTRY_RETENTION_MS);
+    fn merged_ips_for_domain(&self, domain: &str, now_ms: i64) -> LiveProjection {
         let mut v4_set = BTreeSet::new();
         let mut v6_set = BTreeSet::new();
+        let mut earliest_expiry = None::<i64>;
         for ((_, dom), rec) in &self.entries {
-            if dom == domain && rec.observed_at_ms >= cutoff {
-                for ip in &rec.v4 {
-                    v4_set.insert(*ip);
-                }
-                for ip in &rec.v6 {
-                    v6_set.insert(*ip);
-                }
+            let ttl_ms = rec.ttl_secs.min(DEFAULT_EXTERNAL_TTL_SECS) as i64 * 1000;
+            let expiry = rec.observed_at_ms.saturating_add(ttl_ms);
+            if dom == domain && rec.observed_at_ms <= now_ms && expiry > now_ms {
+                v4_set.extend(rec.v4.iter().copied());
+                v6_set.extend(rec.v6.iter().copied());
+                earliest_expiry = Some(earliest_expiry.map_or(expiry, |first| first.min(expiry)));
             }
         }
-        (v4_set.into_iter().collect(), v6_set.into_iter().collect())
+        LiveProjection {
+            v4: v4_set.into_iter().collect(),
+            v6: v6_set.into_iter().collect(),
+            ttl: Duration::from_millis(earliest_expiry.map_or(0, |expiry| (expiry - now_ms) as u64)),
+        }
     }
 
     fn counts(&self) -> (usize, usize) {
@@ -560,7 +566,7 @@ async fn handle_client(
                             let ttl_secs = payload.ttl.unwrap_or(DEFAULT_EXTERNAL_TTL_SECS);
                             let scope = normalize_scope(payload.scope.as_deref());
                             let now_ms = now_unix_ms();
-                            let (merged_v4, merged_v6) = registry.write().record_and_merge(
+                            let merged = registry.write().record_and_merge(
                                 &scope,
                                 &qname,
                                 &v4,
@@ -569,16 +575,15 @@ async fn handle_client(
                                 now_ms,
                                 now_ms,
                             );
-                            let ttl = Duration::from_secs(ttl_secs);
                             let injected = controller
-                                .inject_external_projection(&qname, &merged_v4, &merged_v6, ttl)
+                                .inject_external_projection(&qname, &merged.v4, &merged.v6, merged.ttl)
                                 .await;
                             stats
                                 .injected_ips
                                 .fetch_add(injected as u64, Ordering::Relaxed);
                             (
                                 "200 OK",
-                                format!("{{\"injected\":{injected},\"scope\":\"{scope}\"}}"),
+                                serde_json::json!({"injected": injected, "scope": scope}).to_string(),
                             )
                         }
                     } else {
@@ -790,7 +795,7 @@ pub(crate) async fn hydrate_and_persist(
                     let Some(dom) = normalize_domain(&rec.domain) else {
                         continue;
                     };
-                    let (merged_v4, merged_v6) = registry.write().record_and_merge(
+                    let merged = registry.write().record_and_merge(
                         &rec.scope,
                         &dom,
                         &rec.v4,
@@ -802,9 +807,9 @@ pub(crate) async fn hydrate_and_persist(
                     let injected = controller
                         .inject_external_projection(
                             &dom,
-                            &merged_v4,
-                            &merged_v6,
-                            Duration::from_secs(rec.ttl_secs.max(DEFAULT_EXTERNAL_TTL_SECS)),
+                            &merged.v4,
+                            &merged.v6,
+                            merged.ttl,
                         )
                         .await;
                     if injected > 0 {
@@ -843,7 +848,7 @@ pub(crate) async fn hydrate_and_persist(
                     let mut domains = 0u64;
                     let mut ips = 0u64;
                     for (domain, entry) in entries {
-                        let (merged_v4, merged_v6) = registry.write().record_and_merge(
+                        let merged = registry.write().record_and_merge(
                             DEFAULT_SCOPE,
                             &domain,
                             &entry.v4,
@@ -855,9 +860,9 @@ pub(crate) async fn hydrate_and_persist(
                         let injected = controller
                             .inject_external_projection(
                                 &domain,
-                                &merged_v4,
-                                &merged_v6,
-                                Duration::from_secs(entry.ttl_secs),
+                                &merged.v4,
+                                &merged.v6,
+                                merged.ttl,
                             )
                             .await;
                         if injected > 0 {
@@ -969,12 +974,16 @@ mod tests {
         let ip_global: IpAddr = "52.1.1.1".parse().unwrap();
         let ip_tw: IpAddr = "203.69.1.2".parse().unwrap();
 
-        let (v4_1, _) = reg.record_and_merge("global", "netflix.com", &[ip_global], &[], 7200, now, now);
-        assert_eq!(v4_1, vec![ip_global]);
+        let global = reg.record_and_merge("global", "netflix.com", &[ip_global], &[], 7200, now, now);
+        assert_eq!(global.v4, vec![ip_global]);
 
         // Recording a second outbound scope must union IPs for eBPF while keeping scopes isolated.
-        let (v4_2, _) = reg.record_and_merge("G_tw_nat_vless", "netflix.com", &[ip_tw], &[], 7200, now, now);
-        assert_eq!(v4_2, vec![ip_global, ip_tw]);
+        let both = reg.record_and_merge("G_tw_nat_vless", "netflix.com", &[ip_tw], &[], 1, now, now);
+        assert_eq!(both.v4, vec![ip_global, ip_tw]);
+        assert_eq!(both.ttl, Duration::from_secs(1));
+        let after = reg.merged_ips_for_domain("netflix.com", now + 1000);
+        assert_eq!(after.v4, vec![ip_global]);
+        assert_eq!(after.ttl, Duration::from_secs(7199));
         assert_eq!(reg.counts(), (2, 1));
 
         let (scopes_tw, ips_tw, _) = reg.lookup_scopes(Some("netflix.com"), None, Some("G_tw_nat_vless"), now);
@@ -1010,6 +1019,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].domain, "fresh.example");
         assert_eq!(loaded[0].v4, vec![ip_fresh]);
+        assert!(reg.merged_ips_for_domain("fresh.example", now).v4.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

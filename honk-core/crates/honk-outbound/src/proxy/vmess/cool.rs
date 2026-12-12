@@ -29,18 +29,21 @@ impl VmessHandler {
     }
 
     pub(super) fn cool_limit(node: &Node, separate: bool) -> anyhow::Result<usize> {
-        let VlessMultiplex::Xray { tcp, udp, .. } = &node.vmess().unwrap().multiplex else {
-            anyhow::bail!("VMess Cool path has no Xray multiplex settings");
-        };
+        let profile = crate::util::proxy_tcp_profile();
+        let vmess = node.vmess().unwrap();
         if separate {
-            let VlessUdpMux::Separate(limit) = udp else {
+            let VlessMultiplex::Xray {
+                udp: VlessUdpMux::Separate(limit),
+                ..
+            } = &vmess.multiplex
+            else {
                 anyhow::bail!("VMess separate Cool path has no concurrency");
             };
-            Ok(limit.get() as usize)
+            Ok(profile.vmess_udp_mux_concurrency(limit.get() as usize))
         } else {
-            Ok(tcp
-                .ok_or_else(|| anyhow::anyhow!("VMess shared Cool path has no concurrency"))?
-                .get() as usize)
+            profile
+                .vmess_tcp_mux_concurrency(vmess)
+                .ok_or_else(|| anyhow::anyhow!("VMess shared Cool path has no concurrency"))
         }
     }
 
@@ -149,52 +152,78 @@ impl VmessHandler {
         } else {
             "VMess shared Cool pool retired during warm-up"
         };
-        let janitor_runtime = Arc::clone(&runtime);
-        let min_idle = pool.warm_floor().clamp(2, 6);
-        pool.ensure_janitor(min_idle, Duration::from_secs(180), move || {
-            let rt = Arc::clone(&janitor_runtime);
-            async move { Self::dial_cool_session(rt, active_limit, connect_timeout).await }
-        });
         let target = pool.warm_floor().max(1);
         if target <= 1 {
             let dial_runtime = Arc::clone(&runtime);
-            return Self::warm_mux_pool(
-                pool,
+            let res = Self::warm_mux_pool(
+                Arc::clone(&pool),
                 move || Self::dial_cool_session(dial_runtime, active_limit, connect_timeout),
                 retired_error,
             )
             .await;
-        }
-        let active = pool.active_session_count();
-        if active >= target {
-            return Ok(());
-        }
-        let needed = target - active;
-        let futs = (0..needed).map(|_| {
-            let rt = Arc::clone(&runtime);
-            let pool = Arc::clone(&pool);
-            async move {
-                let session = Self::dial_cool_session(rt, active_limit, connect_timeout).await?;
-                session
-                    .clone()
-                    .check_ready()
-                    .await
-                    .map_err(Self::open_error)?;
-                if !pool.deposit_warm(session) {
-                    anyhow::bail!(retired_error);
-                }
-                Ok::<(), anyhow::Error>(())
+            if res.is_ok() {
+                let janitor_runtime = Arc::clone(&runtime);
+                let idle_timeout = crate::util::proxy_tcp_profile().vmess_cool_idle_timeout();
+                pool.ensure_janitor(0, idle_timeout, move || {
+                    let rt = Arc::clone(&janitor_runtime);
+                    async move { Self::dial_cool_session(rt, active_limit, connect_timeout).await }
+                });
             }
-        });
+            return res;
+        }
         let mut ok = 0usize;
         let mut last_err = None;
-        for res in futures_util::future::join_all(futs).await {
-            match res {
-                Ok(()) => ok += 1,
-                Err(err) => last_err = Some(err),
+        for _ in 0..4 {
+            let active = pool.active_session_count();
+            if active >= target {
+                break;
+            }
+            let guard = pool.reserve_background_dials(target - active);
+            if guard.granted() == 0 {
+                break;
+            }
+            let futs = (0..guard.granted()).map(|_| {
+                let rt = Arc::clone(&runtime);
+                let pool = Arc::clone(&pool);
+                async move {
+                    let session = Self::dial_cool_session(rt, active_limit, connect_timeout).await?;
+                    session
+                        .clone()
+                        .check_ready()
+                        .await
+                        .map_err(Self::open_error)?;
+                    if !pool.deposit_warm_if_floor(session) {
+                        anyhow::bail!(retired_error);
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+            });
+            let mut batch_ok = 0usize;
+            let mut batch_err = false;
+            for res in futures_util::future::join_all(futs).await {
+                match res {
+                    Ok(()) => {
+                        ok += 1;
+                        batch_ok += 1;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        batch_err = true;
+                    }
+                }
+            }
+            guard.finish(batch_ok, batch_err);
+            if batch_ok == 0 {
+                break;
             }
         }
+        let janitor_runtime = Arc::clone(&runtime);
+        let idle_timeout = crate::util::proxy_tcp_profile().vmess_cool_idle_timeout();
         if ok > 0 || pool.active_session_count() > 0 {
+            pool.ensure_janitor(0, idle_timeout, move || {
+                let rt = Arc::clone(&janitor_runtime);
+                async move { Self::dial_cool_session(rt, active_limit, connect_timeout).await }
+            });
             Ok(())
         } else {
             Err(last_err.unwrap_or_else(|| anyhow::anyhow!(retired_error)))

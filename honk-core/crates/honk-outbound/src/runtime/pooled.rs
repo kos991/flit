@@ -11,6 +11,13 @@ trait PooledLifecycle {
     fn live_session_count(&self) -> usize;
     fn is_warm_or_stateless_for(&self, requirement: crate::proxy::WarmRequirement) -> bool;
     fn bind_dial_admission(&self, admission: &CapturedDialAdmission);
+    fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        None
+    }
+    fn warm_pool_rotations(&self) -> u64 {
+        0
+    }
+    fn hint_replenish(&self) {}
 }
 
 impl PooledLifecycle for AnyTlsRuntime {
@@ -38,6 +45,9 @@ impl PooledLifecycle for AnyTlsRuntime {
     fn is_warm_or_stateless_for(&self, _: crate::proxy::WarmRequirement) -> bool {
         self.pool.has_usable_session()
     }
+    fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        Some(self.pool.pool_stats())
+    }
 }
 
 #[cfg(any(feature = "rprx", test))]
@@ -61,6 +71,15 @@ impl PooledLifecycle for super::VlessRuntime {
         self.is_warm_or_stateless_for(requirement)
     }
     fn bind_dial_admission(&self, _: &CapturedDialAdmission) {}
+    fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        self.warm_pool_stats()
+    }
+    fn warm_pool_rotations(&self) -> u64 {
+        self.warm_pool_rotations()
+    }
+    fn hint_replenish(&self) {
+        self.hint_replenish();
+    }
 }
 
 #[cfg(any(feature = "rprx", test))]
@@ -84,6 +103,15 @@ impl PooledLifecycle for super::VmessRuntime {
         self.is_warm_or_stateless_for(requirement)
     }
     fn bind_dial_admission(&self, _: &CapturedDialAdmission) {}
+    fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        self.warm_pool_stats()
+    }
+    fn warm_pool_rotations(&self) -> u64 {
+        self.warm_pool_rotations()
+    }
+    fn hint_replenish(&self) {
+        self.hint_replenish();
+    }
 }
 
 impl PooledLifecycle for XhttpRuntime {
@@ -167,6 +195,25 @@ impl NodeRuntime {
     pub(super) fn pools_are_warm_for(&self, requirement: crate::proxy::WarmRequirement) -> bool {
         self.pooled_lifecycles()
             .all(|pool| pool.is_warm_or_stateless_for(requirement))
+    }
+
+    /// Snapshot `(floor, live, idle, busy)` from the node's session pool, if any.
+    pub fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        self.protocol_pool()
+            .and_then(PooledLifecycle::warm_pool_stats)
+    }
+
+    /// Cumulative stale idle carrier rotations on this node's session pool.
+    pub fn warm_pool_rotations(&self) -> u64 {
+        self.protocol_pool()
+            .map_or(0, PooledLifecycle::warm_pool_rotations)
+    }
+
+    /// Nudge single-stream carrier prewarming when overseas activity is predicted.
+    pub fn hint_replenish(&self) {
+        if let Some(pool) = self.protocol_pool() {
+            pool.hint_replenish();
+        }
     }
     pub(crate) async fn retain_warm(self: &Arc<Self>, reason: WarmRetention) -> WarmAttempt {
         let mut retention = Arc::clone(&self.warm_retention).lock_owned().await;

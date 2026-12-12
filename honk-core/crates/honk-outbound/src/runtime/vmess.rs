@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use honk_config::node::{VlessMultiplex, VlessTcpPath, VlessUdpMux, VmessConfig, VmessUdpPath};
+use honk_config::node::{VlessMultiplex, VlessUdpMux, VmessConfig, VmessUdpPath};
 
 use super::WarmRetention;
 use crate::proxy::WarmRequirement;
@@ -15,9 +15,12 @@ enum PoolKind {
     SeparateCool,
 }
 
-fn vmess_cool_pool_config(max_streams_per_session: usize) -> crate::session::SessionPoolConfig {
+fn vmess_cool_pool_config(
+    max_streams_per_session: usize,
+    max_session_age: Duration,
+) -> crate::session::SessionPoolConfig {
     let mut config = crate::proxy::vless::cool::session_pool_config(max_streams_per_session);
-    config.max_session_age = Some(MAX_VMESS_MUX_SESSION_AGE);
+    config.max_session_age = Some(max_session_age);
     config
 }
 
@@ -31,29 +34,33 @@ pub struct VmessRuntime {
 
 impl VmessRuntime {
     pub(super) fn new(config: &VmessConfig) -> Self {
-        let (shared_cool, separate_cool) = match &config.multiplex {
-            VlessMultiplex::Off | VlessMultiplex::H2 { .. } => (None, None),
-            VlessMultiplex::Xray { tcp, udp, .. } => (
-                tcp.map(|limit| {
-                    Arc::new(crate::session::SessionPool::new(vmess_cool_pool_config(
-                        limit.get() as usize,
-                    )))
-                }),
-                match udp {
-                    VlessUdpMux::Separate(limit) => Some(Arc::new(
-                        crate::session::SessionPool::new(vmess_cool_pool_config(
-                            limit.get() as usize,
-                        )),
-                    )),
-                    VlessUdpMux::Protocol | VlessUdpMux::SharedTcp => None,
-                },
-            ),
+        let profile = crate::util::proxy_tcp_profile();
+        let max_age = if profile == crate::util::ProxyTcpProfile::Configured {
+            MAX_VMESS_MUX_SESSION_AGE
+        } else {
+            profile.vmess_cool_max_session_age()
         };
-        let tcp_warm = match config.tcp_path() {
-            VlessTcpPath::Cool => Some(PoolKind::SharedCool),
-            VlessTcpPath::Direct | VlessTcpPath::H2 => None,
+        let shared_cool = profile.vmess_tcp_mux_concurrency(config).map(|limit| {
+            Arc::new(crate::session::SessionPool::new(vmess_cool_pool_config(
+                limit, max_age,
+            )))
+        });
+        let separate_cool = match &config.multiplex {
+            VlessMultiplex::Xray {
+                udp: VlessUdpMux::Separate(limit),
+                ..
+            } => Some(Arc::new(crate::session::SessionPool::new(
+                vmess_cool_pool_config(
+                    profile.vmess_udp_mux_concurrency(limit.get() as usize),
+                    max_age,
+                ),
+            ))),
+            _ => None,
         };
-        let udp_warm = match config.udp_path(0) {
+        let tcp_warm = profile
+            .uses_vmess_mux(config)
+            .then_some(PoolKind::SharedCool);
+        let udp_warm = match profile.vmess_udp_path(config, 0) {
             Some(VmessUdpPath::CoolShared) => Some(PoolKind::SharedCool),
             Some(VmessUdpPath::CoolSeparate) => Some(PoolKind::SeparateCool),
             Some(VmessUdpPath::UotV2) | None => None,
@@ -93,7 +100,12 @@ impl VmessRuntime {
             let udp = retention & WarmRetention::Udp.bit() != 0
                 && self.udp_warm == Some(kind);
             if selector {
-                super::mux_warm_carriers()
+                let count = super::mux_warm_carriers();
+                if crate::util::proxy_tcp_profile() == crate::util::ProxyTcpProfile::LossTolerant {
+                    count.clamp(2, 12)
+                } else {
+                    count
+                }
             } else if udp {
                 1
             } else {
@@ -144,6 +156,32 @@ impl VmessRuntime {
                 .separate_cool
                 .as_ref()
                 .map_or(0, |pool| pool.live_session_count())
+    }
+
+    pub(super) fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        if self.tcp_warm == Some(PoolKind::SharedCool) {
+            self.shared_cool.as_ref().map(|pool| pool.pool_stats())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn warm_pool_rotations(&self) -> u64 {
+        if self.tcp_warm == Some(PoolKind::SharedCool) {
+            self.shared_cool
+                .as_ref()
+                .map_or(0, |pool| pool.rotation_count())
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn hint_replenish(&self) {
+        if self.tcp_warm == Some(PoolKind::SharedCool)
+            && let Some(pool) = &self.shared_cool
+        {
+            pool.trigger_replenish();
+        }
     }
 
     pub(super) fn is_warm_or_stateless_for(&self, requirement: WarmRequirement) -> bool {

@@ -69,7 +69,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         .filter(|wait| *wait > Duration::ZERO)
                     {
                         Step::Backoff(wait)
-                    } else if Self::occupied_slots(&pool) >= self.config.max_sessions {
+                    } else if Self::occupied_slots(&pool) >= self.config.max_sessions
+                        || (self.config.max_streams_per_session == 1
+                            && pool
+                                .concurrent_dials
+                                .saturating_add(pool.provisional.len())
+                                >= super::MAX_SINGLE_STREAM_CONCURRENT_DIALS)
+                    {
                         Step::Capacity
                     } else {
                         let slot_id = pool.next_provisional_id;

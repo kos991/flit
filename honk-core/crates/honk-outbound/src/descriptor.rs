@@ -67,10 +67,11 @@ fn vless_supports_warm(node: &Node, requirement: WarmRequirement) -> bool {
     let vless = node
         .vless()
         .expect("VLESS descriptor requires VLESS config");
+    let profile = crate::util::proxy_tcp_profile();
     stream_supports_warm(node, requirement)
         || match requirement {
             WarmRequirement::Session => {
-                matches!(vless.tcp_path(), VlessTcpPath::H2 | VlessTcpPath::Cool)
+                matches!(profile.vless_tcp_path(vless), VlessTcpPath::H2 | VlessTcpPath::Cool)
             }
             WarmRequirement::Udp => matches!(
                 vless.udp_path(0),
@@ -84,25 +85,29 @@ fn vless_supports_udp(node: &Node) -> bool {
 }
 
 fn vless_pool_bare_tcp(node: &Node) -> bool {
-    stream_pool_bare_tcp(node) && node.vless().unwrap().tcp_path() == VlessTcpPath::Direct
+    stream_pool_bare_tcp(node)
+        && crate::util::proxy_tcp_profile().vless_tcp_path(node.vless().unwrap())
+            == VlessTcpPath::Direct
 }
 
 fn vmess_supports_warm(node: &Node, requirement: WarmRequirement) -> bool {
     let vmess = node
         .vmess()
         .expect("VMess descriptor requires VMess config");
+    let profile = crate::util::proxy_tcp_profile();
     stream_supports_warm(node, requirement)
         || match requirement {
-            WarmRequirement::Session => vmess.uses_cool_tcp(),
+            WarmRequirement::Session => profile.uses_vmess_mux(vmess),
             WarmRequirement::Udp => matches!(
-                vmess.udp_path(0),
+                profile.vmess_udp_path(vmess, 0),
                 Some(VmessUdpPath::CoolShared | VmessUdpPath::CoolSeparate)
             ),
         }
 }
 
 fn vmess_pool_bare_tcp(node: &Node) -> bool {
-    stream_pool_bare_tcp(node) && !node.vmess().unwrap().uses_cool_tcp()
+    stream_pool_bare_tcp(node)
+        && !crate::util::proxy_tcp_profile().uses_vmess_mux(node.vmess().unwrap())
 }
 
 /// Poolable only on the plain TCP transport: `dial()` completes the TLS
@@ -136,7 +141,11 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::VMess,
-        supports_udp: |node| node.vmess().unwrap().udp_enabled(),
+        supports_udp: |node| {
+            let vmess = node.vmess().unwrap();
+            let profile = crate::util::proxy_tcp_profile();
+            vmess.udp_enabled() || profile.vmess_udp_path(vmess, 0).is_some()
+        },
         pool_ready_streams: never,
         pool_bare_tcp: vmess_pool_bare_tcp,
         supports_warm: vmess_supports_warm,

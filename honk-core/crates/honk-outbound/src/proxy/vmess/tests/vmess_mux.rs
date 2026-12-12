@@ -277,3 +277,140 @@ async fn vmess_cool_multiplexes_multiple_tcp_streams_over_single_carrier() {
     );
     registry.shutdown().await;
 }
+
+#[test]
+fn loss_tolerant_profile_enables_vmess_concurrency_one_and_udp_without_changing_configured() {
+    use crate::util::ProxyTcpProfile;
+    use honk_config::node::{StreamTransportOptions, VlessUdpMux, VmessUdpPath};
+
+    let dmit_like = VmessConfig {
+        multiplex: VlessMultiplex::xray(8, 0, Udp443Policy::Allow),
+        ..Default::default()
+    };
+    let bwg_like = VmessConfig::default();
+    let reject_443 = VmessConfig {
+        multiplex: VlessMultiplex::Xray {
+            tcp: std::num::NonZeroU16::new(8),
+            udp: VlessUdpMux::SharedTcp,
+            udp443: Udp443Policy::Reject,
+        },
+        ..Default::default()
+    };
+    let xhttp_like = VmessConfig {
+        transport: StreamTransportOptions {
+            transport: "xhttp".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    assert_eq!(ProxyTcpProfile::Configured.vmess_tcp_mux_concurrency(&dmit_like), Some(8));
+    assert_eq!(ProxyTcpProfile::Configured.vmess_tcp_mux_concurrency(&bwg_like), None);
+    assert_eq!(ProxyTcpProfile::Configured.vmess_udp_path(&bwg_like, 443), None);
+    assert_eq!(ProxyTcpProfile::Configured.vmess_udp_mux_concurrency(4), 4);
+    assert_eq!(ProxyTcpProfile::Configured.vmess_cool_max_session_age(), Duration::from_secs(1800));
+    assert_eq!(ProxyTcpProfile::Configured.vmess_cool_idle_timeout(), Duration::from_secs(180));
+
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&dmit_like), Some(1));
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&bwg_like), Some(1));
+    assert_eq!(
+        ProxyTcpProfile::LossTolerant.vmess_udp_path(&dmit_like, 443),
+        Some(VmessUdpPath::CoolShared)
+    );
+    assert_eq!(
+        ProxyTcpProfile::LossTolerant.vmess_udp_path(&bwg_like, 443),
+        Some(VmessUdpPath::CoolShared)
+    );
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_path(&reject_443, 443), None);
+    assert_eq!(
+        ProxyTcpProfile::LossTolerant.vmess_udp_path(&reject_443, 80),
+        Some(VmessUdpPath::CoolShared)
+    );
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&xhttp_like), None);
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_path(&xhttp_like, 443), None);
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_mux_concurrency(4), 1);
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_cool_max_session_age(), Duration::from_secs(240));
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_cool_idle_timeout(), Duration::from_secs(40));
+}
+
+#[tokio::test]
+async fn dead_idle_vmess_cool_carrier_recovers_transparently() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut node = mux_node(addr);
+    if let OutboundConfig::Vmess(vmess) = &mut node.outbound {
+        vmess.multiplex = VlessMultiplex::xray(1, 0, Udp443Policy::Allow);
+    }
+    node.id = node.derive_id();
+
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let server = tokio::spawn(async move {
+        // Connection 1: hold briefly until deposited warm, then drop to simulate server idle close.
+        let (wire1, _) = listener.accept().await.unwrap();
+        accepted_srv.fetch_add(1, Ordering::SeqCst);
+        let _ = drop_rx.await;
+        drop(wire1);
+
+        // Connection 2: full replacement carrier that echoes one logical stream.
+        let (mut wire2, _) = listener.accept().await.unwrap();
+        accepted_srv.fetch_add(1, Ordering::SeqCst);
+        let header = read_request_header(&mut wire2).await;
+        assert_eq!(header[37], CMD_MUX);
+        let mut upload = upload_chunks(&header);
+        let resp_key: [u8; 16] = Sha256::digest(&header[17..33])[..16].try_into().unwrap();
+        let resp_iv: [u8; 16] = Sha256::digest(&header[1..17])[..16].try_into().unwrap();
+        let mut download = BodyChunks::new(&resp_key, &resp_iv).unwrap();
+        let mut frames = MuxFrameBuffer::new();
+        let (id, status, _opt, payload) = frames.read_frame(&mut wire2, &mut upload).await;
+        let data = if status == STATUS_NEW && !payload.is_empty() {
+            payload
+        } else {
+            frames.read_frame(&mut wire2, &mut upload).await.3
+        };
+        wire2.write_all(&seal_vmess_resp_header(&header)).await.unwrap();
+        let mut reply = b"echo:".to_vec();
+        reply.extend_from_slice(&data);
+        let mut mux_bytes = encode_mux_keep_frame(id, &reply);
+        mux_bytes.extend_from_slice(&encode_mux_end_frame(id));
+        wire2.write_all(&download.seal_chunk(&mux_bytes).unwrap()).await.unwrap();
+        wire2.flush().await.unwrap();
+    });
+
+    let registry = Arc::new(OutboundRuntimeRegistry::build(&[node.clone()]).unwrap());
+    let runtime = registry.get(&node.id).unwrap();
+    let pool = runtime.vmess_shared_cool_pool().unwrap();
+    let stale = VmessHandler::dial_cool_session(Arc::clone(&runtime), 1, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(pool.deposit_warm(stale));
+    let _ = drop_tx.send(());
+    // Let the background reader/writer tasks observe the idle EOF or catch it mid-open.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let mut stream = VmessHandler::new()
+        .dial_runtime(
+            Arc::clone(&runtime),
+            "93.184.216.34:80".parse().unwrap(),
+            Some("example.com"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    stream.stream.write_all(b"recover-ok").await.unwrap();
+    stream.stream.flush().await.unwrap();
+    let mut reply = vec![0u8; b"echo:recover-ok".len()];
+    tokio::time::timeout(Duration::from_secs(3), stream.stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"echo:recover-ok");
+
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    registry.shutdown().await;
+}

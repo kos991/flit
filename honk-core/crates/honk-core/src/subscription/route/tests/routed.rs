@@ -88,19 +88,8 @@ async fn a_fetch_through_a_chain_crosses_every_hop() {
             nodes,
             ..Default::default()
         };
-        let routing = SharedOutbounds {
-            router: Arc::new(RwLock::new(Router::new(&[], "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-                &config.groups,
-                &config.nodes,
-            )))),
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-                honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap(),
-            ))),
-            config: Arc::new(RwLock::new(Arc::new(config))),
-            proxy_registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        };
-        let fetched = manager(routing)
+        let fetched = SubscriptionManager::for_gateway(config)
+            .unwrap()
             .fetch(&subscription(address, "proxy"))
             .await
             .unwrap();

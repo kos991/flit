@@ -1,4 +1,45 @@
 use super::*;
+
+#[cfg(feature = "flow-observation")]
+#[tokio::test]
+async fn single_stream_open_reports_the_successful_carrier_source() {
+    use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, SessionEvent};
+
+    let pool = SessionPool::new(SessionPoolConfig {
+        max_streams_per_session: 1,
+        ..SessionPoolConfig::default()
+    });
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::nil(),
+            generation: 1,
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "test",
+        },
+        Arc::new({
+            let events = Arc::clone(&events);
+            move |_, event| {
+                if let FlowEvent::Session(event @ (SessionEvent::CarrierNewDial | SessionEvent::CarrierFromPool)) = event {
+                    events.lock().unwrap().push(event);
+                }
+            }
+        }),
+    ).with_carrier_source();
+    observer.scope(async {
+        pool.open_with(|| async { Ok(ReservedTestSession::new(1)) }, |_, _permit| async { Ok(()) })
+            .await.unwrap();
+        assert!(pool.open_with(
+            || async { anyhow::bail!("existing carrier expected") },
+            |_, _permit| async { Err::<(), _>(OpenError::Refused(anyhow::anyhow!("test refusal"))) },
+        ).await.is_err());
+        pool.open_with(|| async { anyhow::bail!("existing carrier expected") }, |_, _permit| async { Ok(()) })
+            .await.unwrap();
+    }).await;
+    assert_eq!(*events.lock().unwrap(), [SessionEvent::CarrierNewDial, SessionEvent::CarrierFromPool]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn offer_dials_once_and_reuses() {
     let pool = pool(SessionPoolConfig::default());
@@ -545,6 +586,143 @@ async fn offer_registers_before_checking_capacity() {
     assert_eq!(session.active_streams(), 0);
 }
 
+#[tokio::test]
+async fn concurrency_one_burst_reserves_distinct_warm_carriers_without_error() {
+    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
+        max_sessions: usize::MAX,
+        max_streams_per_session: 1,
+        spread_sessions: true,
+        ..Default::default()
+    }));
+    let sessions: Vec<_> = (0..6).map(|_| ReservedTestSession::new(1)).collect();
+    for s in &sessions {
+        pool.insert(s);
+    }
+
+    let dials = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Barrier::new(6));
+    let mut handles = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let pool = Arc::clone(&pool);
+        let dials = Arc::clone(&dials);
+        let gate = Arc::clone(&gate);
+        handles.push(tokio::spawn(async move {
+            pool.open_with(
+                move || async move {
+                    dials.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReservedTestSession::new(1))
+                },
+                |session, permit| {
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        gate.wait().await;
+                        drop(permit);
+                        Ok::<_, OpenError>(Arc::as_ptr(&session) as usize)
+                    }
+                },
+            )
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut used = std::collections::HashSet::new();
+    for h in handles {
+        used.insert(h.await.unwrap());
+    }
+    assert_eq!(used.len(), 6, "all 6 concurrent flows must get distinct warm carriers");
+    assert_eq!(dials.load(Ordering::Relaxed), 0, "warm pool burst must not dial extra carriers");
+}
+
+#[tokio::test]
+async fn concurrency_one_overflow_burst_dials_in_parallel() {
+    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
+        max_sessions: usize::MAX,
+        max_streams_per_session: 1,
+        spread_sessions: true,
+        ..Default::default()
+    }));
+    let dial_barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let pool = Arc::clone(&pool);
+        let barrier = Arc::clone(&dial_barrier);
+        let dials = Arc::clone(&dials);
+        handles.push(tokio::spawn(async move {
+            pool.open_with(
+                move || async move {
+                    dials.fetch_add(1, Ordering::Relaxed);
+                    barrier.wait().await;
+                    Ok(ReservedTestSession::new(1))
+                },
+                |session, permit| async move {
+                    drop(permit);
+                    Ok::<_, OpenError>(Arc::as_ptr(&session) as usize)
+                },
+            )
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut used = std::collections::HashSet::new();
+    for h in tokio::time::timeout(Duration::from_secs(2), futures_util::future::join_all(handles))
+        .await
+        .expect("parallel concurrency=1 dials must not serialize behind a single-flight lock")
+    {
+        used.insert(h.unwrap());
+    }
+    assert_eq!(used.len(), 4);
+    assert_eq!(dials.load(Ordering::Relaxed), 4);
+    assert_eq!(pool.metrics().sessions, 4);
+}
+
+#[tokio::test]
+async fn concurrency_one_sequential_flows_reuse_single_warm_carrier() {
+    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
+        max_sessions: usize::MAX,
+        max_streams_per_session: 1,
+        spread_sessions: true,
+        ..Default::default()
+    }));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let first = pool
+        .open_with(
+            {
+                let dials = Arc::clone(&dials);
+                move || async move {
+                    dials.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReservedTestSession::new(1))
+                }
+            },
+            |session, permit| async move {
+                drop(permit);
+                Ok::<_, OpenError>(session)
+            },
+        )
+        .await
+        .unwrap();
+    let second = pool
+        .open_with(
+            {
+                let dials = Arc::clone(&dials);
+                move || async move {
+                    dials.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReservedTestSession::new(1))
+                }
+            },
+            |session, permit| async move {
+                drop(permit);
+                Ok::<_, OpenError>(session)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(dials.load(Ordering::Relaxed), 1);
+}
+
 #[cfg(feature = "flow-observation")]
 mod observation {
     use super::*;
@@ -736,4 +914,176 @@ mod observation {
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn single_stream_warm_pool_replenishes_immediately_on_reservation() {
+    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
+        max_sessions: usize::MAX,
+        max_streams_per_session: 1,
+        spread_sessions: true,
+        // Long interval proves replenishment wakes from replenish_notify rather than timer tick.
+        janitor_interval: Duration::from_secs(3600),
+        ..Default::default()
+    }));
+    pool.set_warm_floor(4);
+    let dials = Arc::new(AtomicUsize::new(0));
+    for _ in 0..4 {
+        pool.deposit_warm(ReservedTestSession::new(1));
+    }
+    pool.ensure_janitor(0, Duration::from_secs(40), {
+        let dials = Arc::clone(&dials);
+        move || {
+            let dials = Arc::clone(&dials);
+            async move {
+                dials.fetch_add(1, Ordering::Relaxed);
+                Ok(ReservedTestSession::new(1))
+            }
+        }
+    });
+    assert_eq!(pool.pool_stats(), (4, 4, 4, 0));
+
+    let (_held_session, held_permit) = pool
+        .open_with(
+            || async { unreachable!("warm idle carrier should be reserved") },
+            |session, permit| async move { Ok::<_, OpenError>((session, permit)) },
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while pool.pool_stats() != (4, 5, 4, 1) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for event-driven replenishment: stats={:?}",
+            pool.pool_stats()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(dials.load(Ordering::Relaxed), 1);
+    drop(held_permit);
+    pool.shutdown();
+}
+
+#[tokio::test]
+async fn single_stream_pool_rotates_stale_idle_carriers_staggered_to_floor() {
+    let pool = Arc::new(SessionPool::new(SessionPoolConfig {
+        max_sessions: usize::MAX,
+        max_streams_per_session: 1,
+        spread_sessions: true,
+        janitor_interval: Duration::from_millis(15),
+        ..Default::default()
+    }));
+    pool.set_warm_floor(4);
+    let mut initial = Vec::new();
+    for _ in 0..4 {
+        let s = ReservedTestSession::new(1);
+        initial.push(Arc::clone(&s));
+        pool.deposit_warm(s);
+    }
+    let dials = Arc::new(AtomicUsize::new(0));
+    pool.ensure_janitor(0, Duration::from_millis(30), {
+        let dials = Arc::clone(&dials);
+        move || {
+            let dials = Arc::clone(&dials);
+            async move {
+                dials.fetch_add(1, Ordering::Relaxed);
+                Ok(ReservedTestSession::new(1))
+            }
+        }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while dials.load(Ordering::Relaxed) < 4 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for staggered rotation: dials={}, stats={:?}",
+            dials.load(Ordering::Relaxed),
+            pool.pool_stats()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(initial.iter().all(|s| s.is_closed()));
+    assert_eq!(pool.pool_stats(), (4, 4, 4, 0));
+    assert!(pool.rotation_count() >= 4);
+    pool.shutdown();
+}
+
+#[tokio::test]
+async fn background_dial_failures_arm_shared_backoff_and_respect_budget() {
+    let pool = Arc::new(SessionPool::<ReservedTestSession>::new(SessionPoolConfig {
+        max_sessions: 4,
+        max_streams_per_session: 1,
+        dial_backoff: Duration::from_secs(5),
+        max_dial_backoff: Duration::from_secs(5),
+        ..Default::default()
+    }));
+    let g1 = pool.reserve_background_dials(3);
+    assert_eq!(g1.granted(), 3);
+    let g2 = pool.reserve_background_dials(3);
+    assert_eq!(g2.granted(), 1, "shared max_sessions budget limits second batch");
+    g1.finish(0, true);
+    g2.finish(0, false);
+
+    // Backoff should now block immediate retries.
+    let g3 = pool.reserve_background_dials(2);
+    assert_eq!(g3.granted(), 0, "dial_failures backoff must block immediate background retry");
+    pool.shutdown();
+}
+
+#[tokio::test]
+async fn speculative_checkout_shares_single_stream_concurrent_dial_budget() {
+    let pool = Arc::new(SessionPool::<ReservedTestSession>::new(SessionPoolConfig {
+        max_sessions: usize::MAX,
+        max_streams_per_session: 1,
+        ..Default::default()
+    }));
+    let bg = pool.reserve_background_dials(crate::session::MAX_SINGLE_STREAM_CONCURRENT_DIALS - 1);
+    assert_eq!(bg.granted(), crate::session::MAX_SINGLE_STREAM_CONCURRENT_DIALS - 1);
+
+    let spec = pool.checkout_speculative().await.unwrap();
+    assert!(matches!(spec, SpeculativeCheckout::Detached(_)));
+
+    // All 8 slots are now occupied (7 background + 1 provisional), so an extra
+    // background reservation grants 0 and a second speculative checkout parks until drop.
+    assert_eq!(pool.reserve_background_dials(1).granted(), 0);
+    let waiter = tokio::spawn({
+        let pool = Arc::clone(&pool);
+        async move { pool.checkout_speculative().await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter.is_finished());
+
+    drop(spec);
+    let second = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(second, SpeculativeCheckout::Detached(_)));
+    drop(second);
+    bg.finish(0, false);
+    pool.shutdown();
+}
+
+#[tokio::test]
+async fn deselected_pool_rejects_janitor_reservation_and_closes_late_deposit() {
+    let pool = Arc::new(SessionPool::<ReservedTestSession>::new(SessionPoolConfig {
+        max_sessions: usize::MAX,
+        max_streams_per_session: 1,
+        ..Default::default()
+    }));
+    pool.set_warm_floor(2);
+    let g = pool.reserve_janitor_dials(4);
+    assert_eq!(g.granted(), 2);
+
+    // Selector clears floor while dial batch is in flight.
+    pool.set_warm_floor(0);
+    assert_eq!(pool.reserve_janitor_dials(4).granted(), 0);
+
+    let late = ReservedTestSession::new(1);
+    assert!(!pool.deposit_warm_if_floor(Arc::clone(&late)));
+    assert!(late.is_closed());
+    assert_eq!(pool.pool_stats(), (0, 0, 0, 0));
+
+    g.finish(0, false);
+    pool.shutdown();
 }

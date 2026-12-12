@@ -60,12 +60,18 @@ const READER_YIELD_INTERVAL: usize = 16;
 pub(crate) type VlessCoolPool = SessionPool<VlessCoolSession>;
 
 pub(crate) fn session_pool_config(max_streams_per_session: usize) -> SessionPoolConfig {
+    let janitor_interval = if max_streams_per_session == 1 {
+        std::time::Duration::from_secs(5)
+    } else {
+        SessionPoolConfig::default().janitor_interval
+    };
     SessionPoolConfig {
         // Node-local rollover stays adaptive; stagger graceful carrier rotation at ~4m (±10%)
         // so idle/long-lived carriers refresh cleanly before remote server idle timeouts hit.
         max_sessions: usize::MAX,
         max_streams_per_session,
-        spread_sessions: true,
+        spread_sessions: max_streams_per_session == 1,
+        janitor_interval,
         max_session_age: Some(std::time::Duration::from_secs(240)),
         ..SessionPoolConfig::default()
     }

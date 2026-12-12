@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -45,6 +45,16 @@ use parking_lot::{Mutex, RwLock};
 
 mod maintenance;
 mod speculative;
+
+/// Bounds parallel cold dials when `max_streams_per_session == 1` so concurrent
+/// bursts do not serialize behind single-flight nor flood the remote endpoint.
+const MAX_SINGLE_STREAM_CONCURRENT_DIALS: usize = 8;
+
+/// A caller-owned slot returned by `SessionPool::offer_reserved`.
+enum ReservedOffer<S: ManagedSession + 'static> {
+    Reserved(Arc<S>, SessionPermit<S>, Option<crate::runtime::flow_observation::SessionEvent>),
+    CapacityRace(Arc<S>),
+}
 
 /// Pool sizing and lifecycle policy.
 #[derive(Debug, Clone)]
@@ -386,6 +396,8 @@ struct KeyPool<S> {
     dial_done: Option<(u64, tokio::sync::watch::Sender<DialSignal>)>,
     /// Next inflight-dial id.
     next_inflight_id: u64,
+    /// In-flight parallel dials for `max_streams_per_session == 1` pools.
+    concurrent_dials: usize,
     /// Consecutive dial failures and when the next dial is allowed.
     dial_failures: u32,
     next_dial_at: Option<Instant>,
@@ -405,6 +417,7 @@ impl<S> Default for KeyPool<S> {
             next_provisional_id: 0,
             dial_done: None,
             next_inflight_id: 0,
+            concurrent_dials: 0,
             dial_failures: 0,
             next_dial_at: None,
             janitor_running: false,
@@ -439,6 +452,70 @@ impl<S> Drop for DialGuard<S> {
     }
 }
 
+/// RAII cleanup for a direct parallel dial slot (`max_streams_per_session == 1`).
+struct ConcurrentDialGuard<S> {
+    pool: Arc<Mutex<KeyPool<S>>>,
+    capacity_notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl<S> Drop for ConcurrentDialGuard<S> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut pool = self.pool.lock();
+            pool.concurrent_dials = pool.concurrent_dials.saturating_sub(1);
+        }
+        self.capacity_notify.notify_waiters();
+    }
+}
+
+/// RAII budget guard for background warm-up and janitor replenishment dials.
+/// Releases `concurrent_dials` on drop if the caller is cancelled mid-dial.
+pub(crate) struct BackgroundDialGuard<'a, S: ManagedSession + 'static> {
+    pool: &'a SessionPool<S>,
+    granted: usize,
+    finished: bool,
+}
+
+impl<'a, S: ManagedSession + 'static> BackgroundDialGuard<'a, S> {
+    pub(crate) fn granted(&self) -> usize {
+        self.granted
+    }
+
+    pub(crate) fn finish(mut self, ok_count: usize, had_error: bool) {
+        self.finished = true;
+        if self.granted == 0 {
+            return;
+        }
+        {
+            let mut pool = self.pool.pool.lock();
+            pool.concurrent_dials = pool.concurrent_dials.saturating_sub(self.granted);
+            if ok_count > 0 {
+                pool.dial_failures = 0;
+                pool.next_dial_at = None;
+            } else if had_error {
+                let _ = SessionPool::<S>::record_dial_failure(&mut pool, &self.pool.config);
+            }
+        }
+        self.pool.capacity_notify.notify_waiters();
+    }
+}
+
+impl<S: ManagedSession + 'static> Drop for BackgroundDialGuard<'_, S> {
+    fn drop(&mut self) {
+        if !self.finished && self.granted > 0 {
+            {
+                let mut pool = self.pool.pool.lock();
+                pool.concurrent_dials = pool.concurrent_dials.saturating_sub(self.granted);
+            }
+            self.pool.capacity_notify.notify_waiters();
+        }
+    }
+}
+
 /// Aggregate pool metrics used by behavioral tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Default)]
@@ -455,6 +532,8 @@ pub struct SessionPool<S: ManagedSession + 'static> {
     state: Arc<AtomicUsize>,
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
     capacity_notify: Arc<Notify>,
+    replenish_notify: Arc<Notify>,
+    rotations: AtomicU64,
     dial_admission: RwLock<Option<crate::runtime::CapturedDialAdmission>>,
     task_scope: crate::runtime::TaskScope,
 }
@@ -477,6 +556,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             state: Arc::new(AtomicUsize::new(PoolState::Running as usize)),
             shutdown_tx: Arc::new(shutdown_tx),
             capacity_notify: Arc::new(Notify::new()),
+            replenish_notify: Arc::new(Notify::new()),
+            rotations: AtomicU64::new(0),
             dial_admission: RwLock::new(None),
             task_scope: crate::runtime::TaskScope::capture(),
         }
@@ -523,7 +604,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             .iter()
             .filter(|session| session.state() == SessionState::Active)
             .count()
-            + pool.provisional.len()
+            .saturating_add(pool.provisional.len())
+            .saturating_add(pool.concurrent_dials)
     }
 
     pub(crate) fn try_reserve(&self, session: &Arc<S>) -> Option<SessionPermit<S>> {
@@ -577,21 +659,201 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             .count()
     }
 
+    /// Cumulative count of stale idle carriers proactively rotated by the janitor.
+    pub fn rotation_count(&self) -> u64 {
+        self.rotations.load(Ordering::Relaxed)
+    }
+
+    /// Reserve up to `wanted` background dial slots against the pool's shared
+    /// concurrency ceiling, `max_sessions`, and circuit-breaker backoff.
+    pub(crate) fn reserve_background_dials(&self, wanted: usize) -> BackgroundDialGuard<'_, S> {
+        if wanted == 0 || self.state() != PoolState::Running {
+            return BackgroundDialGuard {
+                pool: self,
+                granted: 0,
+                finished: true,
+            };
+        }
+        let mut pool = self.pool.lock();
+        if self.state() != PoolState::Running {
+            return BackgroundDialGuard {
+                pool: self,
+                granted: 0,
+                finished: true,
+            };
+        }
+        pool.sessions.retain(|s| !s.is_closed());
+        if pool.next_dial_at.is_some_and(|t| t > Instant::now()) {
+            return BackgroundDialGuard {
+                pool: self,
+                granted: 0,
+                finished: true,
+            };
+        }
+        let active_count = pool
+            .sessions
+            .iter()
+            .filter(|session| session.state() == SessionState::Active)
+            .count();
+        let occupied = active_count
+            .saturating_add(pool.concurrent_dials)
+            .saturating_add(pool.provisional.len())
+            .saturating_add(usize::from(pool.dial_done.is_some()));
+        let session_room = self.config.max_sessions.saturating_sub(occupied);
+        let in_flight = pool.concurrent_dials.saturating_add(pool.provisional.len());
+        let concurrency_room = MAX_SINGLE_STREAM_CONCURRENT_DIALS.saturating_sub(in_flight);
+        let granted = wanted.min(session_room).min(concurrency_room);
+        pool.concurrent_dials += granted;
+        BackgroundDialGuard {
+            pool: self,
+            granted,
+            finished: granted == 0,
+        }
+    }
+
+    /// Atomically inspect the janitor's effective warm floor, count idle carriers,
+    /// and reserve up to `max_batch` background dial slots under one lock hold.
+    pub(crate) fn reserve_janitor_dials(&self, max_batch: usize) -> BackgroundDialGuard<'_, S> {
+        if max_batch == 0 || self.state() != PoolState::Running {
+            return BackgroundDialGuard {
+                pool: self,
+                granted: 0,
+                finished: true,
+            };
+        }
+        let mut pool = self.pool.lock();
+        if self.state() != PoolState::Running {
+            return BackgroundDialGuard {
+                pool: self,
+                granted: 0,
+                finished: true,
+            };
+        }
+        pool.sessions.retain(|s| !s.is_closed());
+        if pool.next_dial_at.is_some_and(|t| t > Instant::now()) {
+            return BackgroundDialGuard {
+                pool: self,
+                granted: 0,
+                finished: true,
+            };
+        }
+        let min_idle = pool.base_min_idle.max(pool.warm_floor);
+        let idle = pool
+            .sessions
+            .iter()
+            .filter(|s| s.state() == SessionState::Active && s.active_streams() == 0)
+            .count();
+        let deficit = min_idle.saturating_sub(idle).min(max_batch);
+        if deficit == 0 {
+            return BackgroundDialGuard {
+                pool: self,
+                granted: 0,
+                finished: true,
+            };
+        }
+        let active_count = pool
+            .sessions
+            .iter()
+            .filter(|session| session.state() == SessionState::Active)
+            .count();
+        let occupied = active_count
+            .saturating_add(pool.concurrent_dials)
+            .saturating_add(pool.provisional.len())
+            .saturating_add(usize::from(pool.dial_done.is_some()));
+        let session_room = self.config.max_sessions.saturating_sub(occupied);
+        let in_flight = pool.concurrent_dials.saturating_add(pool.provisional.len());
+        let concurrency_room = MAX_SINGLE_STREAM_CONCURRENT_DIALS.saturating_sub(in_flight);
+        let granted = deficit.min(session_room).min(concurrency_room);
+        pool.concurrent_dials += granted;
+        BackgroundDialGuard {
+            pool: self,
+            granted,
+            finished: granted == 0,
+        }
+    }
+
     /// Runtime-pinned resident warm carrier floor (0 when unretained).
     pub fn warm_floor(&self) -> usize {
         self.pool.lock().warm_floor
     }
 
+    /// Snapshot warm carrier pool counters: `(floor, live, idle, busy)`.
+    pub fn pool_stats(&self) -> (usize, usize, usize, usize) {
+        let mut pool = self.pool.lock();
+        pool.sessions.retain(|session| !session.is_closed());
+        let floor = pool.base_min_idle.max(pool.warm_floor);
+        let mut live = 0usize;
+        let mut idle = 0usize;
+        let mut busy = 0usize;
+        for session in &pool.sessions {
+            if session.state() != SessionState::Active {
+                continue;
+            }
+            live += 1;
+            if session.active_streams() == 0 {
+                idle += 1;
+            } else {
+                busy += 1;
+            }
+        }
+        (floor, live, idle, busy)
+    }
+
+    fn idle_below_floor_locked(pool: &KeyPool<S>) -> bool {
+        let floor = pool.base_min_idle.max(pool.warm_floor);
+        if floor == 0 {
+            return false;
+        }
+        if pool.next_dial_at.is_some_and(|t| t > Instant::now()) {
+            return false;
+        }
+        let idle = pool
+            .sessions
+            .iter()
+            .filter(|s| s.state() == SessionState::Active && s.active_streams() == 0)
+            .count();
+        idle < floor
+    }
+
+    /// Wake the janitor immediately if a single-stream warm pool has fewer idle
+    /// carriers than its effective warm floor.
+    pub fn trigger_replenish(&self) {
+        if self.state() != PoolState::Running || self.config.max_streams_per_session != 1 {
+            return;
+        }
+        let should_notify = {
+            let mut pool = self.pool.lock();
+            pool.sessions.retain(|session| !session.is_closed());
+            Self::idle_below_floor_locked(&pool)
+        };
+        if should_notify {
+            self.replenish_notify.notify_one();
+        }
+    }
+
     /// Deposit a newly dialed warm carrier into the pool if still running and below capacity.
     /// Closes the session immediately if the pool was retired/closed in the meantime.
     pub fn deposit_warm(&self, session: Arc<S>) -> bool {
+        self.deposit_warm_inner(session, false)
+    }
+
+    /// Like [`Self::deposit_warm`], but also refuses publication when the warm floor
+    /// was cleared (e.g. selector deselected this node) while the dial was in flight.
+    pub fn deposit_warm_if_floor(&self, session: Arc<S>) -> bool {
+        self.deposit_warm_inner(session, true)
+    }
+
+    fn deposit_warm_inner(&self, session: Arc<S>, require_floor: bool) -> bool {
         if self.state() != PoolState::Running {
             session.close();
             return false;
         }
         let inserted = {
             let mut pool = self.pool.lock();
-            if self.state() != PoolState::Running || session.is_closed() {
+            if self.state() != PoolState::Running
+                || session.is_closed()
+                || (require_floor && pool.base_min_idle.max(pool.warm_floor) == 0)
+            {
                 false
             } else {
                 pool.sessions.retain(|s| !s.is_closed());
@@ -931,11 +1193,236 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     /// Drop a session from the pool and close it.
     pub fn invalidate(&self, session: &Arc<S>) {
         session.close();
-        {
+        let notify_replenish = {
             let mut pool = self.pool.lock();
             pool.sessions.retain(|s| !Arc::ptr_eq(s, session));
-        }
+            self.config.max_streams_per_session == 1 && Self::idle_below_floor_locked(&pool)
+        };
         self.capacity_notify.notify_waiters();
+        if notify_replenish {
+            self.replenish_notify.notify_one();
+        }
+    }
+
+    /// Atomically select and reserve an existing session slot or dial one.
+    /// When `max_streams_per_session == 1`, concurrent callers can dial in
+    /// parallel up to [`MAX_SINGLE_STREAM_CONCURRENT_DIALS`] instead of
+    /// serializing behind a single in-flight dial or racing on `try_reserve`.
+    async fn offer_reserved<F, Fut>(&self, dial: F) -> anyhow::Result<ReservedOffer<S>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
+    {
+        if self.config.max_streams_per_session > 1 {
+            let session = self.offer(dial).await?;
+            return Ok(match self.try_reserve(&session) {
+                Some(permit) => ReservedOffer::Reserved(session, permit, None),
+                None => ReservedOffer::CapacityRace(session),
+            });
+        }
+
+        let mut dial = Some(dial);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        loop {
+            let capacity_changed = self.capacity_notify.notified();
+            tokio::pin!(capacity_changed);
+            capacity_changed.as_mut().enable();
+            if self.state() != PoolState::Running {
+                return Err(Self::pool_closed_err());
+            }
+
+            enum Step<S: ManagedSession + 'static> {
+                Closed,
+                Have(ReservedOffer<S>),
+                DialDirect,
+                Wait(tokio::sync::watch::Receiver<DialSignal>),
+                Backoff(Duration, u32),
+                Capacity,
+            }
+
+            let (step, notify_replenish) = {
+                let mut pool = self.pool.lock();
+                if self.state() != PoolState::Running {
+                    (Step::Closed, false)
+                } else {
+                    pool.sessions.retain(|s| !s.is_closed());
+                    let candidate = pool
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            s.state() == SessionState::Active
+                                && s.active_streams() < self.config.max_streams_per_session
+                                && s.has_capacity()
+                        })
+                        .min_by_key(|s| s.active_streams())
+                        .cloned();
+                    if let Some(candidate) = candidate {
+                        let reserved = match self.try_reserve(&candidate) {
+                            Some(permit) => ReservedOffer::Reserved(candidate, permit, Some(
+                                crate::runtime::flow_observation::SessionEvent::CarrierFromPool,
+                            )),
+                            None => ReservedOffer::CapacityRace(candidate),
+                        };
+                        let notify = self.config.max_streams_per_session == 1
+                            && Self::idle_below_floor_locked(&pool);
+                        (Step::Have(reserved), notify)
+                    } else if let Some(wait) = pool
+                        .next_dial_at
+                        .and_then(|t| t.checked_duration_since(Instant::now()))
+                        .filter(|w| *w > Duration::ZERO)
+                    {
+                        (Step::Backoff(wait, pool.dial_failures), false)
+                    } else {
+                        let occupied_dials = pool
+                            .sessions
+                            .iter()
+                            .filter(|session| session.state() == SessionState::Active)
+                            .count()
+                            .saturating_add(pool.concurrent_dials)
+                            .saturating_add(pool.provisional.len())
+                            .saturating_add(usize::from(pool.dial_done.is_some()));
+                        let in_flight = pool.concurrent_dials.saturating_add(pool.provisional.len());
+                        if dial.is_some()
+                            && occupied_dials < self.config.max_sessions
+                            && in_flight < MAX_SINGLE_STREAM_CONCURRENT_DIALS
+                        {
+                            pool.concurrent_dials += 1;
+                            (Step::DialDirect, false)
+                        } else if let Some((_, done)) = &pool.dial_done {
+                            (Step::Wait(done.subscribe()), false)
+                        } else {
+                            (Step::Capacity, false)
+                        }
+                    }
+                }
+            };
+            if notify_replenish {
+                self.replenish_notify.notify_one();
+            }
+
+            match step {
+                Step::Closed => return Err(Self::pool_closed_err()),
+                Step::Have(reserved) => return Ok(reserved),
+                Step::Backoff(wait, failures) => {
+                    return Err(anyhow!(
+                        "session dial backing off ({failures} consecutive, {wait:?} remaining)"
+                    ));
+                }
+                Step::Capacity => {
+                    tokio::select! {
+                        _ = &mut capacity_changed => {}
+                        _ = shutdown_rx.changed() => {
+                            return Err(Self::pool_closed_err());
+                        }
+                    }
+                    continue;
+                }
+                Step::Wait(mut rx) => {
+                    let signal = tokio::select! {
+                        r = rx.wait_for(|s| !matches!(s, DialSignal::Pending)) => {
+                            match r {
+                                Ok(v) => v.clone(),
+                                Err(_) => DialSignal::Done,
+                            }
+                        }
+                        _ = shutdown_rx.changed() => {
+                            return Err(Self::pool_closed_err());
+                        }
+                    };
+                    match signal {
+                        DialSignal::Closed => return Err(Self::pool_closed_err()),
+                        DialSignal::Failed(e) => {
+                            return Err(anyhow::Error::new(e).context("session dial failed"));
+                        }
+                        DialSignal::Pending | DialSignal::Done => continue,
+                    }
+                }
+                Step::DialDirect => {
+                    let mut guard = ConcurrentDialGuard {
+                        pool: Arc::clone(&self.pool),
+                        capacity_notify: Arc::clone(&self.capacity_notify),
+                        armed: true,
+                    };
+                    let dial_fut = dial
+                        .take()
+                        .expect("Step::DialDirect checks dial.is_some()")();
+                    let outcome = tokio::select! {
+                        res = std::panic::AssertUnwindSafe(dial_fut).catch_unwind() => Some(res),
+                        _ = shutdown_rx.changed() => None,
+                    };
+                    let res = {
+                        let mut pool = self.pool.lock();
+                        pool.concurrent_dials = pool.concurrent_dials.saturating_sub(1);
+                        guard.armed = false;
+                        if self.state() != PoolState::Running || outcome.is_none() {
+                            if let Some(Ok(Ok(session))) = outcome {
+                                session.close();
+                            }
+                            Err(Self::pool_closed_err())
+                        } else {
+                            match outcome.expect("checked Some above") {
+                                Ok(Ok(session)) if session.is_closed() => {
+                                    let backoff = Self::record_dial_failure(&mut pool, &self.config);
+                                    Err(anyhow!(
+                                        "session established but immediately unusable (backoff {backoff:?})"
+                                    )
+                                    .context("session dial failed"))
+                                }
+                                Ok(Ok(session)) => {
+                                    session.bind_capacity_notify(Arc::clone(&self.capacity_notify));
+                                    if let Some(permit) = self.try_reserve(&session) {
+                                        pool.dial_failures = 0;
+                                        pool.next_dial_at = None;
+                                        pool.sessions.push(Arc::clone(&session));
+                                        Ok(ReservedOffer::Reserved(session, permit, Some(
+                                            crate::runtime::flow_observation::SessionEvent::CarrierNewDial,
+                                        )))
+                                    } else {
+                                        session.close();
+                                        let backoff =
+                                            Self::record_dial_failure(&mut pool, &self.config);
+                                        Err(anyhow!(
+                                            "session established but immediately unusable (backoff {backoff:?})"
+                                        )
+                                        .context("session dial failed"))
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    let backoff = if crate::proxy::is_packet_rejection(&e) {
+                                        None
+                                    } else {
+                                        Some(Self::record_dial_failure(&mut pool, &self.config))
+                                    };
+                                    let context = backoff.map_or_else(
+                                        || "session dial rejected".to_owned(),
+                                        |backoff| {
+                                            format!(
+                                                "session dial failed ({} consecutive, backoff {:?})",
+                                                pool.dial_failures, backoff
+                                            )
+                                        },
+                                    );
+                                    Err(e.context(context).context("session dial failed"))
+                                }
+                                Err(_panic) => {
+                                    tracing::error!("session dial panicked");
+                                    pool.dial_failures += 1;
+                                    pool.next_dial_at =
+                                        Some(Instant::now() + self.config.dial_backoff);
+                                    Err(anyhow!(
+                                        "session dial panicked (backoff {:?})",
+                                        self.config.dial_backoff
+                                    )
+                                    .context("session dial failed"))
+                                }
+                            }
+                        }
+                    };
+                    self.capacity_notify.notify_waiters();
+                    return res;
+                }
+            }
+        }
     }
 
     /// Open a logical channel on a pooled session: atomically reserve a
@@ -953,24 +1440,23 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     {
         let mut last_err: Option<anyhow::Error> = None;
         for _attempt in 0..2 {
-            let session = self.offer(dial.clone()).await?;
-            let Some(permit) = self.try_reserve(&session) else {
-                if let Some(observer) = crate::runtime::flow_observation::current() {
-                    observer.publish(crate::runtime::flow_observation::FlowEvent::Session(
-                        crate::runtime::flow_observation::SessionEvent::OpenCapacity,
-                    ));
+            let (session, permit, carrier_event) = match self.offer_reserved(dial.clone()).await? {
+                ReservedOffer::Reserved(session, permit, carrier_event) => (session, permit, carrier_event),
+                ReservedOffer::CapacityRace(session) => {
+                    if let Some(observer) = crate::runtime::flow_observation::current() {
+                        observer.publish(crate::runtime::flow_observation::FlowEvent::Session(
+                            crate::runtime::flow_observation::SessionEvent::OpenCapacity,
+                        ));
+                    }
+                    if session.state() == SessionState::Closed {
+                        self.invalidate(&session);
+                    }
+                    last_err = Some(
+                        anyhow::Error::new(crate::proxy::PacketRejection::Capacity)
+                            .context("session has no stream capacity"),
+                    );
+                    continue;
                 }
-                if session.state() == SessionState::Closed {
-                    self.invalidate(&session);
-                }
-                // Active means capacity raced us; Draining means GOAWAY or
-                // protocol exhaustion raced us. Both retain live streams and
-                // must stay tracked while the next attempt finds a carrier.
-                last_err = Some(
-                    anyhow::Error::new(crate::proxy::PacketRejection::Capacity)
-                        .context("session has no stream capacity"),
-                );
-                continue;
             };
             // A shared session is already physically admitted; time the
             // logical open before protocol negotiation can block or cancel.
@@ -989,7 +1475,14 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             let result = open(Arc::clone(&session), permit).await;
             observation.finish_open(&result);
             match result {
-                Ok(t) => return Ok(t),
+                Ok(t) => {
+                    if let Some(event) = carrier_event
+                        && let Some(observer) = crate::runtime::flow_observation::current()
+                    {
+                        observer.report_carrier_source(event);
+                    }
+                    return Ok(t);
+                }
                 Err(OpenError::Refused(e)) => return Err(e),
                 Err(OpenError::Draining(e)) => {
                     session.begin_drain();

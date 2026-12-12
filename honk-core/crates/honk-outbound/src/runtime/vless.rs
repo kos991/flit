@@ -25,33 +25,43 @@ pub struct VlessRuntime {
 
 impl VlessRuntime {
     pub(super) fn new(config: &VlessConfig) -> Self {
+        let profile = crate::util::proxy_tcp_profile();
         let (h2, shared_cool, separate_cool) = match &config.multiplex {
             VlessMultiplex::Off => (None, None, None),
             VlessMultiplex::H2 { .. } => (
-                Some(Arc::new(crate::session::SessionPool::new(
-                    crate::proxy::vless::mux::session_pool_config(),
-                ))),
+                (profile.vless_tcp_path(config) == VlessTcpPath::H2
+                    || config.udp_path(0) == Some(VlessUdpPath::H2))
+                    .then(|| {
+                        Arc::new(crate::session::SessionPool::new(
+                            crate::proxy::vless::mux::session_pool_config(),
+                        ))
+                    }),
                 None,
                 None,
             ),
             VlessMultiplex::Xray { tcp, udp, .. } => (
                 None,
                 tcp.map(|limit| {
+                    let concurrency = profile
+                        .vless_tcp_mux_concurrency(config)
+                        .unwrap_or_else(|| limit.get() as usize);
                     Arc::new(crate::session::SessionPool::new(
-                        crate::proxy::vless::cool::session_pool_config(limit.get() as usize),
+                        crate::proxy::vless::cool::session_pool_config(concurrency),
                     ))
                 }),
                 match udp {
                     VlessUdpMux::Separate(limit) => {
                         Some(Arc::new(crate::session::SessionPool::new(
-                            crate::proxy::vless::cool::session_pool_config(limit.get() as usize),
+                            crate::proxy::vless::cool::session_pool_config(
+                                profile.vless_udp_mux_concurrency(limit.get() as usize),
+                            ),
                         )))
                     }
                     VlessUdpMux::Protocol | VlessUdpMux::SharedTcp => None,
                 },
             ),
         };
-        let tcp_warm = match config.tcp_path() {
+        let tcp_warm = match profile.vless_tcp_path(config) {
             VlessTcpPath::Direct => None,
             VlessTcpPath::H2 => Some(PoolKind::H2),
             VlessTcpPath::Cool => Some(PoolKind::SharedCool),
@@ -108,7 +118,12 @@ impl VlessRuntime {
             let udp = retention & WarmRetention::Udp.bit() != 0
                 && self.udp_warm == Some(kind);
             if selector {
-                super::mux_warm_carriers()
+                let count = super::mux_warm_carriers();
+                if crate::util::proxy_tcp_profile() == crate::util::ProxyTcpProfile::LossTolerant {
+                    count.clamp(2, 12)
+                } else {
+                    count
+                }
             } else if udp {
                 1
             } else {
@@ -189,6 +204,33 @@ impl VlessRuntime {
                 .separate_cool
                 .as_ref()
                 .is_some_and(|pool| pool.has_usable_session()),
+        }
+    }
+
+    pub(super) fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        match self.tcp_warm {
+            Some(PoolKind::SharedCool) => self.shared_cool.as_ref().map(|pool| pool.pool_stats()),
+            Some(PoolKind::H2) => self.h2.as_ref().map(|pool| pool.pool_stats()),
+            Some(PoolKind::SeparateCool) | None => None,
+        }
+    }
+
+    pub(super) fn warm_pool_rotations(&self) -> u64 {
+        match self.tcp_warm {
+            Some(PoolKind::SharedCool) => self
+                .shared_cool
+                .as_ref()
+                .map_or(0, |pool| pool.rotation_count()),
+            Some(PoolKind::H2) => self.h2.as_ref().map_or(0, |pool| pool.rotation_count()),
+            Some(PoolKind::SeparateCool) | None => 0,
+        }
+    }
+
+    pub(super) fn hint_replenish(&self) {
+        if self.tcp_warm == Some(PoolKind::SharedCool)
+            && let Some(pool) = &self.shared_cool
+        {
+            pool.trigger_replenish();
         }
     }
 

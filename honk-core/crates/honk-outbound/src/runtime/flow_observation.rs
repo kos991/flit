@@ -100,6 +100,8 @@ wire_enum! {
         OpenFailed => "session_open_failed",
         OpenCancelled => "session_open_cancelled",
         OpenCapacity => "session_open_capacity",
+        CarrierFromPool => "session_carrier_from_pool",
+        CarrierNewDial => "session_carrier_new_dial",
         DnsResponseTruncatedTcpFallback => "dns_response_truncated_tcp_fallback",
         DnsSessionReadySucceeded => "dns_session_ready_succeeded",
         DnsSessionAcquired => "dns_session_acquired",
@@ -146,6 +148,7 @@ pub struct FlowObserver {
     milestones: Arc<std::sync::atomic::AtomicU8>,
     /// Milestones this view drops before they reach the shared once-state.
     dropped: u8,
+    report_carrier_source: bool,
     request_lifetime: Option<std::sync::Weak<QuicSubmissions>>,
 }
 
@@ -170,6 +173,7 @@ impl FlowObserver {
             callback,
             milestones: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             dropped: 0,
+            report_carrier_source: false,
             request_lifetime: None,
         }
     }
@@ -185,7 +189,19 @@ impl FlowObserver {
         Self {
             request_lifetime: self.request_lifetime.clone(),
             dropped: self.dropped,
+            report_carrier_source: self.report_carrier_source,
             ..Self::new(context, Arc::clone(&self.callback))
+        }
+    }
+
+    pub fn with_carrier_source(mut self) -> Self {
+        self.report_carrier_source = true;
+        self
+    }
+
+    pub(crate) fn report_carrier_source(&self, event: SessionEvent) {
+        if self.report_carrier_source {
+            self.publish(FlowEvent::Session(event));
         }
     }
 
@@ -497,6 +513,10 @@ mod inert {
 
         #[inline]
         pub fn publish(&self, _event: FlowEvent) {
+            match *self {}
+        }
+
+        pub(crate) fn report_carrier_source(&self, _event: super::SessionEvent) {
             match *self {}
         }
 

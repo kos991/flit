@@ -245,12 +245,12 @@ impl DnsController {
         use honk_outbound::alive::IpVersion;
 
         let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        if normalized.is_empty() || (v4.is_empty() && v6.is_empty()) {
+        if normalized.is_empty() || ttl.is_zero() || (v4.is_empty() && v6.is_empty()) {
             return 0;
         }
         let runtime = self.runtime_provider().current();
         let snapshot = runtime.routing_projection();
-        let ttl = ttl.clamp(Duration::from_secs(30), Duration::from_secs(7200));
+        let ttl = ttl.min(Duration::from_secs(7200));
         let expires_at = tokio::time::Instant::now() + ttl;
         let mut count = 0usize;
         if !v4.is_empty() {

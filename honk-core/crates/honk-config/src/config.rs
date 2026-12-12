@@ -234,6 +234,7 @@ pub fn is_auto_interface(name: &str) -> bool {
 /// `iface`. An auto entry (see [`is_auto_interface`]) resolves through the
 /// lowest-metric IPv4 default route. Missing or unresolved interfaces yield an
 /// empty list.
+#[cfg(unix)]
 fn interface_host_cidrs(iface: &str) -> Vec<String> {
     let iface = iface.trim();
     let owned;
@@ -287,6 +288,11 @@ fn interface_host_cidrs(iface: &str) -> Vec<String> {
         libc::freeifaddrs(head);
     }
     cidrs
+}
+
+#[cfg(not(unix))]
+fn interface_host_cidrs(_iface: &str) -> Vec<String> {
+    Vec::new()
 }
 
 /// Interface owning the lowest-metric IPv4 default route.
