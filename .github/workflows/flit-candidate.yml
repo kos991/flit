@@ -1,0 +1,65 @@
+name: Flit candidate
+on:
+  workflow_dispatch:
+    inputs:
+      assets_url:
+        description: HTTPS tar.gz containing {amd64,arm64}/{oxidns,geoip.dat,geosite.dat,vmlinux.h}
+        required: true
+      assets_sha256:
+        required: true
+        description: SHA256 for the complete offline asset bundle
+      version:
+        required: true
+        default: 0.1.0~alpha.2-9
+        description: Debian version
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.100.1-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Debian build dependencies
+        run: |
+          apt-get update
+          apt-get install -y clang llvm libclang-dev libbpf-dev liburing-dev libelf-dev cmake pkg-config curl libssl-dev
+      - name: Verify inputs and build
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          URL: ${{ inputs.assets_url }}
+          HASH: ${{ inputs.assets_sha256 }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ $HASH =~ ^[a-fA-F0-9]{64}$ && $VERSION =~ ^[0-9][a-zA-Z0-9.+~-]*$ ]]
+          curl --proto '=https' -fsSL "$URL" -o bundle.tar.gz
+          echo "$HASH  bundle.tar.gz" | sha256sum -c -
+          tar -xzf bundle.tar.gz "$ARCH"/{oxidns,geoip.dat,geosite.dat,vmlinux.h}
+          export CARGO_TARGET_DIR="$PWD/target" FLIT_VMLINUX_H="$PWD/$ARCH/vmlinux.h"
+          for project in crates/flit-auth crates/flit-config flit flit-core; do
+            cargo test --release --locked --no-default-features --manifest-path "$project/Cargo.toml"
+          done
+          for project in flit flit-core; do
+            cargo build --locked --release --no-default-features --manifest-path "$project/Cargo.toml"
+            cp "target/release/$project" "$ARCH/"
+          done
+          mkdir out
+          deb="flit-gateway_${VERSION}_$ARCH.deb"
+          "$ARCH/flit" package "$VERSION" "$ARCH" "$ARCH" "out/$deb"
+          "$ARCH/flit" wrap "$ARCH/flit" "out/$deb" "out/flit-installer-$ARCH"
+          cd out
+          dpkg-deb -c "$deb"
+          sha256sum "$deb" "flit-installer-$ARCH" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flit-candidate-${{ matrix.arch }}
+          path: out/
