@@ -103,7 +103,14 @@ fn main() {
     let c_shim = manifest_dir.join("csrc/core7_native.c");
     let c_obj = out_dir.join("core7_native.o");
     let c_lib = out_dir.join("libcore7_native.a");
-    let c_status = Command::new("gcc")
+    // Cross builds select target tools without changing the host clang BPF backend.
+    let target = env::var("TARGET").unwrap().replace('-', "_");
+    let tool = |name: &str, default: &str| {
+        let key = format!("{name}_{target}");
+        println!("cargo:rerun-if-env-changed={key}");
+        env::var_os(key).unwrap_or_else(|| default.into())
+    };
+    let c_status = Command::new(tool("CC", "gcc"))
         .args(["-O2", "-pthread", "-Wall", "-Wextra", "-c"])
         .arg(format!("-I{}", ebpf_inc.display()))
         .arg(&c_shim)
@@ -113,7 +120,7 @@ fn main() {
         .expect("failed to invoke gcc for core7_native.c");
     assert!(c_status.success(), "gcc failed compiling core7_native.c");
 
-    let ar_status = Command::new("ar")
+    let ar_status = Command::new(tool("AR", "ar"))
         .args(["rcs"])
         .arg(&c_lib)
         .arg(&c_obj)
