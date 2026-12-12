@@ -1,0 +1,16 @@
+[Unit]
+Description=Flit CAKE shaping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/flit qos /etc/flit/qos.yaml
+ExecStartPost=/bin/sleep 1
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

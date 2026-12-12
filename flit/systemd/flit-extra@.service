@@ -1,0 +1,19 @@
+[Unit]
+Description=Flit optional network setting (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=flit-extra-%i
+RuntimeDirectoryMode=0700
+ExecStart=/usr/lib/flit/extra start %i
+ExecStop=/usr/lib/flit/extra stop %i
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

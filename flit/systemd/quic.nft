@@ -1,0 +1,8 @@
+create table inet flit_quic
+table inet flit_quic {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 443 reject with icmpx type port-unreachable
+        ip6 daddr != { fc00::/7, fe80::/10 } udp dport 443 reject with icmpx type port-unreachable
+    }
+}

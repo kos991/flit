@@ -27,13 +27,24 @@ fi
 
 const PRERM: &[u8] = br#"#!/bin/sh
 set -eu
+if [ -d /run/systemd/system ] && { [ "$1" = remove ] || { [ "$1" = upgrade ] && dpkg --compare-versions "$2" lt '0.1.0~alpha.2-10'; }; }; then
+    systemctl disable --now flit-cake.service flit-extra@route.service flit-extra@packets.service flit-extra@quic.service
+fi
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     /usr/bin/flit network recover
     systemctl disable --now flit-netwatch.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service
 fi
 "#;
 
-const UNITS: [(&str, &str); 5] = [
+const UNITS: [(&str, &str); 7] = [
+    (
+        "flit-extra@.service",
+        include_str!("../systemd/flit-extra@.service"),
+    ),
+    (
+        "flit-cake.service",
+        include_str!("../systemd/flit-cake.service"),
+    ),
     (
         "flit-netwatch.service",
         include_str!("../contrib/netwatch/flit-netwatch.service"),
@@ -71,7 +82,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
     };
     let mut control = archive()?;
     let metadata = format!(
-        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, adduser, polkitd, ca-certificates, curl, bind9-dnsutils, iproute2, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g\nDescription: Flit transparent gateway with Rust management panel\n"
+        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSuggests: nftables\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, adduser, polkitd, ca-certificates, curl, bind9-dnsutils, iproute2, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g, libzstd1, libstdc++6\nDescription: Flit transparent gateway with Rust management panel\n"
     );
     entry(&mut control, "./control", metadata.as_bytes(), 0o644)?;
     entry(&mut control, "./postinst", POSTINST, 0o755)?;
@@ -137,6 +148,18 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
         include_bytes!("../systemd/49-flit-panel.rules"),
         0o644,
     )?;
+    for (file, text, mode) in [
+        ("extra", include_str!("../systemd/extra"), 0o755),
+        ("packets.nft", include_str!("../systemd/packets.nft"), 0o644),
+        ("quic.nft", include_str!("../systemd/quic.nft"), 0o644),
+    ] {
+        entry(
+            &mut payload,
+            &format!("./usr/lib/flit/{file}"),
+            text.replace("\r\n", "\n").as_bytes(),
+            mode,
+        )?;
+    }
     for (unit, text) in UNITS {
         entry(
             &mut payload,

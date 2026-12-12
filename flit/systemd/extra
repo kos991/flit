@@ -1,0 +1,28 @@
+#!/bin/sh
+set -efu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "$1/$2" in
+    start/route)
+        # Only touch an unambiguous IPv4 default. Do not override preexisting metrics.
+        route=$(ip -4 route show default)
+        test "$(printf '%s\n' "$route" | wc -l)" = 1
+        case "$route" in
+            ''|*nexthop*|*quickack*|*fastopen_no_cookie*|*expires*) exit 1 ;;
+        esac
+        printf '%s\n' "$route" > "$RUNTIME_DIRECTORY/original"
+        ip -4 route change $route quickack 1 fastopen_no_cookie 1
+        ip -4 route show default > "$RUNTIME_DIRECTORY/applied"
+        ;;
+    stop/route)
+        # Leave a replacement route installed by DHCP alone.
+        test "$(ip -4 route show default)" = "$(cat "$RUNTIME_DIRECTORY/applied")" || exit 0
+        ip -4 route change $(cat "$RUNTIME_DIRECTORY/original")
+        ;;
+    start/packets|start/quic)
+        exec nft -f "/usr/lib/flit/$2.nft"
+        ;;
+    stop/packets|stop/quic)
+        exec nft delete table inet "flit_$2"
+        ;;
+    *) exit 2 ;;
+esac

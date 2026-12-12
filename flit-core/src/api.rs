@@ -1535,7 +1535,13 @@ impl ControlPlane {
                 }
             }
             ("POST", "/api/v1/operations/restart") => self.queue_restart().await,
-            ("POST", "/api/v1/x-flit/admin-operation") => Self::admin_operation(body).await,
+            ("POST", "/api/v1/x-flit/admin-operation") => {
+                // The local guardian credential is for automation, not host administration.
+                if !token.is_some_and(|t| self.sessions.read().unwrap().get(t).is_some_and(|&expiry| expiry > now_unix())) {
+                    return api_error(403, "session_required", "interactive login required".into());
+                }
+                Self::admin_operation(body).await
+            }
             ("GET", "/api/v1/network") => self.network_request(None).await,
             ("POST", "/api/v1/network") => self.network_request(Some(body)).await,
             ("POST", "/api/v1/operations/suspend") => {

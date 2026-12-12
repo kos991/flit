@@ -23,6 +23,15 @@ enum Operation {
         qdisc: String,
     },
     Rollback {},
+    KernelNet {
+        enabled: bool,
+    },
+    Extras {
+        cake: Option<bool>,
+        route_tune: Option<bool>,
+        pkt_qos: Option<bool>,
+        quic_reject: Option<bool>,
+    },
     Kernel {
         flavor: String,
         branch: String,
@@ -206,6 +215,71 @@ fn netbird() -> Result<Command> {
     Ok(Command::new(path))
 }
 
+const EXTRA_UNITS: [&str; 4] = [
+    "flit-cake.service",
+    "flit-extra@route.service",
+    "flit-extra@packets.service",
+    "flit-extra@quic.service",
+];
+
+fn unit_state(unit: &str) -> Result<(bool, bool)> {
+    let read = |query: &str| -> Result<String> {
+        let output = Command::new("/usr/bin/systemctl")
+            .args([query, unit])
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    let enabled = read("is-enabled")?;
+    let active = read("is-active")?;
+    ensure!(
+        matches!(enabled.as_str(), "enabled" | "disabled")
+            && matches!(active.as_str(), "active" | "inactive" | "failed"),
+        "unmanaged or busy unit {unit}"
+    );
+    Ok((enabled == "enabled", active == "active"))
+}
+
+fn set_unit(unit: &str, enabled: bool, active: bool) -> Result<()> {
+    for verb in [
+        if enabled { "enable" } else { "disable" },
+        if active { "start" } else { "stop" },
+    ] {
+        checked(Command::new("/usr/bin/systemctl").args([verb, unit]))
+            .with_context(|| format!("{verb} {unit} failed"))?;
+    }
+    ensure!(
+        unit_state(unit)? == (enabled, active),
+        "unit state mismatch: {unit}"
+    );
+    Ok(())
+}
+
+fn extras(settings: [Option<bool>; 4]) -> Result<()> {
+    ensure!(settings.iter().any(Option::is_some), "no settings");
+    let mut changes = vec![];
+    for (unit, setting) in EXTRA_UNITS.into_iter().zip(settings) {
+        if let Some(on) = setting {
+            let old = unit_state(unit)?;
+            if old != (on, on) {
+                changes.push((unit, old, on));
+            }
+        }
+    }
+    for (i, &(unit, _, on)) in changes.iter().enumerate() {
+        if let Err(err) = set_unit(unit, on, on) {
+            let mut failed = vec![];
+            for &(name, (enabled, active), _) in changes[..=i].iter().rev() {
+                if set_unit(name, enabled, active).is_err() {
+                    failed.push(name);
+                }
+            }
+            ensure!(failed.is_empty(), "manual restore required for {failed:?}");
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run() -> Result<()> {
     let mut bytes = vec![];
     std::io::stdin().take(8193).read_to_end(&mut bytes)?;
@@ -240,6 +314,29 @@ pub(crate) fn run() -> Result<()> {
             apply(Some((params, content)))?;
         }
         Operation::Rollback {} => apply(None)?,
+        Operation::KernelNet { enabled } => {
+            let (enabled_before, active_before) = unit_state(EXTRA_UNITS[0])?;
+            if (enabled_before, active_before) != (enabled, enabled) {
+                extras([Some(enabled), None, None, None])?;
+                let target = if enabled {
+                    let (params, text, _, _) = render_sysctl_profile("auto", 0, 0, "bbr", "cake")
+                        .map_err(anyhow::Error::msg)?;
+                    Some((params, text))
+                } else {
+                    None
+                };
+                if let Err(err) = apply(target) {
+                    set_unit(EXTRA_UNITS[0], enabled_before, active_before)?;
+                    return Err(err);
+                }
+            }
+        }
+        Operation::Extras {
+            cake,
+            route_tune,
+            pkt_qos,
+            quic_reject,
+        } => extras([cake, route_tune, pkt_qos, quic_reject])?,
         Operation::Kernel {
             flavor,
             branch,
@@ -307,6 +404,8 @@ mod tests {
             r#"{"action":"shell"}"#,
             r#"{"action":"rollback","command":"x"}"#,
             r#"{"action":"kernel","yes":true}"#,
+            r#"{"action":"extras","unit":"ssh.service","cake":true}"#,
+            r#"{"action":"extras","route_tune":"true"}"#,
         ] {
             assert!(serde_json::from_str::<Operation>(raw).is_err());
         }

@@ -55,6 +55,10 @@ pub(super) struct BbrStatus {
 pub(super) struct StackExtrasStatus {
     pub cake_active: bool,
     pub quic_reject_rule: bool,
+    pub route_tune: Value,
+    pub pkt_qos: Value,
+    pub quic_reject: Value,
+    pub cake: Value,
     pub ip_forward: bool,
     pub tc_summary: String,
 }
@@ -114,7 +118,7 @@ fn active_sysctl_path() -> &'static str {
     }
 }
 
-fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
+pub(super) fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
     let tc_out = Command::new("tc")
         .args(["-j", "-s", "qdisc", "show"])
         .output();
@@ -136,16 +140,23 @@ fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
         }
         _ => (false, "tc 不可用".to_string()),
     };
-    let quic_reject_rule = [
-        "/etc/flit/config.d/30-routing.dae",
-        "/etc/honk/config.d/30-routing.dae",
-    ]
-    .into_iter()
-    .filter_map(|p| std::fs::read_to_string(p).ok())
-    .any(|s| s.contains("dport(443)") && s.contains("block"));
+    let unit = |name: &str| {
+        let state = Command::new("systemctl")
+            .args(["is-active", name])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        json!({"active":state=="active","service_state":state})
+    };
+    let quic_reject = unit("flit-extra@quic.service");
     StackExtrasStatus {
         cake_active,
-        quic_reject_rule,
+        quic_reject_rule: quic_reject["active"] == true,
+        route_tune: unit("flit-extra@route.service"),
+        pkt_qos: unit("flit-extra@packets.service"),
+        cake: unit("flit-cake.service"),
+        quic_reject,
         ip_forward,
         tc_summary,
     }
@@ -270,7 +281,7 @@ pub(in crate::panel) struct TuneApplyReq {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(in crate::panel) struct TuneExtrasReq {
     cake: Option<bool>,
     route_tune: Option<bool>,
@@ -433,26 +444,16 @@ pub(in crate::panel) async fn post_extras(
     headers: HeaderMap,
     Json(req): Json<TuneExtrasReq>,
 ) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
-        return resp;
+    let token = match require_auth(&panel, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let body = json!({"action":"extras","cake":req.cake,"route_tune":req.route_tune,"pkt_qos":req.pkt_qos,"quic_reject":req.quic_reject});
+    if let Err(e) = super::admin::request(&panel, &token, body).await {
+        return err_resp(StatusCode::CONFLICT, "tune_extras_failed", &e);
     }
-    let ip_fwd = read_sysctl("net.ipv4.ip_forward").as_deref() == Some("1");
-    let status = collect_stack_extras(ip_fwd);
-    let matches = req.cake.is_none_or(|v| v == status.cake_active)
-        && req.quic_reject.is_none_or(|v| v == status.quic_reject_rule)
-        && req.route_tune.is_none()
-        && req.pkt_qos.is_none();
-    if !matches {
-        return err_resp(
-            StatusCode::CONFLICT,
-            "external_tuning_required",
-            "请通过 flit qos 和路由规则管理这些设置，面板未修改系统状态",
-        );
-    }
-    json_resp(
-        StatusCode::OK,
-        json!({"ok":true,"changed":false,"status":status}),
-    )
+    let status = collect_stack_extras(read_sysctl("net.ipv4.ip_forward").as_deref() == Some("1"));
+    json_resp(StatusCode::OK, json!({"ok":true,"status":status}))
 }
 
 #[cfg(test)]

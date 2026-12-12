@@ -1,0 +1,32 @@
+create table inet flit_packets
+table inet flit_packets {
+    chain classify_small {
+        # DNS (port 53) -> fq highprio (TC_PRIO_CONTROL = 0:7 -> band 0 + internal highprio)
+        udp dport 53 counter meta priority set 0:7 accept
+        udp sport 53 counter meta priority set 0:7 accept
+        tcp dport 53 counter meta priority set 0:7 accept
+        tcp sport 53 counter meta priority set 0:7 accept
+
+        # ICMP / ICMPv6 -> fq highprio
+        meta l4proto { 1, 58 } counter meta priority set 0:7 accept
+
+        # TCP handshake & control (SYN/FIN/RST) -> fq highprio
+        tcp flags & (syn | fin | rst) != 0 counter meta priority set 0:7 accept
+
+        # Pure TCP ACKs & tiny interactive packets (<=128B) -> fq highprio
+        meta l4proto tcp meta length <= 128 counter meta priority set 0:7 accept
+
+        # Initial flow handshake burst (TLS/Reality ClientHello/ServerHello, first 16KB, <=512B) -> fq highprio
+        meta l4proto tcp ct bytes < 16384 meta length <= 512 counter meta priority set 0:7 accept
+    }
+
+    chain output {
+        type filter hook output priority mangle; policy accept;
+        jump classify_small
+    }
+
+    chain postrouting {
+        type filter hook postrouting priority mangle; policy accept;
+        jump classify_small
+    }
+}
