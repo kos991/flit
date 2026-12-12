@@ -58,8 +58,7 @@ static void *serve(void *ptr) {
         }
         unsigned char endframe[]={0,4,h[0],h[1],3,0};
         send(fd,endframe,sizeof endframe,MSG_NOSIGNAL);
-        usleep(200000);
-        break;
+        port = 0; continue;
     }
 end:
     close(fd);

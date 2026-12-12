@@ -1395,6 +1395,14 @@ async fn direct_connection(address: SocketAddr, mark: Option<u32>) -> Result<Tcp
     Ok(tokio::time::timeout(Duration::from_secs(8), socket.connect(address)).await??)
 }
 
+// A peer can send data between draining the sockets and installing both
+// sockhash entries. Use the pipe path until handoff and FIN ordering are proven.
+#[cfg(target_os = "linux")]
+pub(crate) fn experimental_sockmap() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FLIT_EXPERIMENTAL_SOCKMAP").as_deref() == Ok("1"))
+}
+
 async fn relay_direct(
     bpf: &Core7Bpf,
     mut client: TcpStream,
@@ -1405,7 +1413,7 @@ async fn relay_direct(
 ) {
     #[cfg(target_os = "linux")]
     {
-        if let Some((c_cookie, u_cookie)) = bpf
+        if experimental_sockmap() && let Some((c_cookie, u_cookie)) = bpf
             .socket_cookie(client.as_raw_fd())
             .zip(bpf.socket_cookie(upstream.as_raw_fd()))
         {
