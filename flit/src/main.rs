@@ -9,11 +9,12 @@ mod package;
 mod panel;
 #[cfg(target_os = "linux")]
 mod qos;
+mod reload;
 mod setup;
 mod upgrade;
 
 const CORE_UNIT: &str = "flit-core.service";
-const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart|reload> | panel [listen-address] | qos <config.yaml> | admin init <username> | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
+const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart> | service reload [--restart] | panel [listen-address] | qos <config.yaml> | admin init <username> | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
 
 fn run(program: &str, args: &[&str]) -> Result<ExitCode, String> {
     let status = Command::new(program)
@@ -32,7 +33,6 @@ fn service_args(action: &str) -> Result<Vec<&str>, String> {
     match action {
         "status" => Ok(vec!["--no-pager", "status", CORE_UNIT]),
         "start" | "stop" | "restart" => Ok(vec![action, CORE_UNIT]),
-        "reload" => Ok(vec!["restart", CORE_UNIT]),
         _ => Err(format!("unknown service action {action:?}\n{HELP}")),
     }
 }
@@ -52,15 +52,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         [arg] if arg == "doctor" => run("flit-core", &["probe"]),
-        [cmd, action] if cmd == "service" => {
-            if action == "reload" {
-                let check = run("flit-core", &["check-config", "/etc/flit/config.dae"])?;
-                if check != ExitCode::SUCCESS {
-                    return Ok(check);
-                }
-            }
-            run("systemctl", &service_args(action)?)
+        [cmd, action] if cmd == "service" && action == "reload" => reload::run(false),
+        [cmd, action, flag] if cmd == "service" && action == "reload" && flag == "--restart" => {
+            reload::run(true)
         }
+        [cmd, action] if cmd == "service" => run("systemctl", &service_args(action)?),
         [cmd] if cmd == "panel" => start_panel(None),
         [cmd, listen] if cmd == "panel" => start_panel(Some(listen)),
         #[cfg(target_os = "linux")]
@@ -168,9 +164,10 @@ mod tests {
 
     #[test]
     fn service_actions_are_bound_to_the_core_unit() {
-        for action in ["start", "stop", "restart", "reload", "status"] {
+        for action in ["start", "stop", "restart", "status"] {
             assert_eq!(service_args(action).unwrap().last(), Some(&CORE_UNIT));
         }
+        assert!(service_args("reload").is_err());
         assert!(service_args("enable").is_err());
     }
 }
