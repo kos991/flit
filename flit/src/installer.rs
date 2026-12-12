@@ -59,6 +59,7 @@ pub fn install(args: &[String]) -> Result<()> {
     let staging = tempfile::Builder::new().prefix("flit-install-").tempdir()?;
     let path = staging.path().join("flit-gateway.deb");
     extract(&mut executable, &mut File::create(&path)?)?;
+    ensure!(!Path::new("/var/lib/flit/packages/installed.deb").exists(), "existing installation detected, use flit upgrade apply");
     let status = Command::new("apt-get")
         .args(["install", "-y", "--no-install-recommends"])
         .arg(&path)

@@ -14,7 +14,7 @@ mod setup;
 mod upgrade;
 
 const CORE_UNIT: &str = "flit-core.service";
-const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart> | service reload [--restart] | panel [listen-address] | qos <config.yaml> | admin init <username> | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
+const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart> | service reload [--restart] | panel [listen-address] | qos <config.yaml> | admin init <username> | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | admin import <snapshot.db> | upgrade <status|apply package.deb sha256|rollback> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
 
 fn run(program: &str, args: &[&str]) -> Result<ExitCode, String> {
     let status = Command::new(program)

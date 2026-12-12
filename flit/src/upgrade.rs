@@ -15,10 +15,11 @@ const DIRECTORY: &str = "/var/lib/flit/packages";
 const INSTALLED: &str = "/var/lib/flit/packages/installed.deb";
 const PREVIOUS: &str = "/var/lib/flit/packages/previous.deb";
 const PACKAGE: &str = "flit-gateway";
-const SERVICES: [&str; 3] = [
+const SERVICES: [&str; 4] = [
     "flit-core.service",
     "flit-oxidns.service",
     "flit-panel.service",
+    "flit-netwatch.service",
 ];
 
 pub fn run(args: &[String]) -> Result<()> {

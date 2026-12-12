@@ -118,9 +118,9 @@ pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Res
 
 fn stage_config(source: &Path, stage: &Path) -> Result<Vec<PathBuf>> {
     let mut copied = Vec::new();
-    for name in ["config.dae", "oxidns.yaml", "config.d", "oxidns.d", "link-profile"] {
+    for name in ["config.dae", "oxidns.yaml", "config.d", "oxidns.d", "oxidns", "link-profile"] {
         let relative = Path::new(name);
-        if matches!(name, "config.d" | "oxidns.d" | "link-profile") && !source.join(relative).try_exists()? {
+        if matches!(name, "config.d" | "oxidns.d" | "oxidns" | "link-profile") && !source.join(relative).try_exists()? {
             continue;
         }
         copy_config(source, stage, relative, &mut copied)?;

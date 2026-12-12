@@ -28,7 +28,7 @@ probe() {
     R_NODE=$(printf '%s' "$R_STATS" | grep -o '"active_node":"[^"]*"' | cut -d'"' -f4)
     R_POOL=$(printf '%s' "$R_STATS" | grep -o '"warm_pool":{[^}]*}' | sed 's/"warm_pool"://')
     R_ROUTE=$(ip route show default 2>/dev/null | head -1)
-    R_SVC=$(systemctl is-active core7 honk-oxidns honkd 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+    R_SVC=$(systemctl is-active flit-core flit-oxidns flit-panel 2>/dev/null | tr '\n' ',' | sed 's/,$//')
 
     FAILS=""
     [ -n "$R_DNS_CN" ] || FAILS="$FAILS dns_cn"
@@ -67,8 +67,8 @@ snapshot() {
         section "probe summary"; summary_line
         section "default route"; echo "$R_ROUTE"
         section "/stats"; echo "$R_STATS"
-        section "journalctl core7 (-2min)"; journalctl -u core7 --since '-2min' --no-pager 2>&1 | tail -300
-        section "journalctl honk-oxidns (-2min)"; journalctl -u honk-oxidns --since '-2min' --no-pager 2>&1 | tail -200
+        section "journalctl flit-core (-2min)"; journalctl -u flit-core --since '-2min' --no-pager 2>&1 | tail -300
+        section "journalctl flit-oxidns (-2min)"; journalctl -u flit-oxidns --since '-2min' --no-pager 2>&1 | tail -200
         section "tc -s qdisc"; tc -s qdisc 2>&1
         section "ss -s"; ss -s 2>&1
         section "ip rule"; ip rule 2>&1

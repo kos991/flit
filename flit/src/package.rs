@@ -28,11 +28,12 @@ const PRERM: &[u8] = br#"#!/bin/sh
 set -eu
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     /usr/bin/flit network recover
-    systemctl disable --now flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service
+    systemctl disable --now flit-netwatch.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service
 fi
 "#;
 
-const UNITS: [(&str, &str); 4] = [
+const UNITS: [(&str, &str); 5] = [
+    ("flit-netwatch.service", include_str!("../contrib/netwatch/flit-netwatch.service")),
     (
         "flit-core.service",
         include_str!("../systemd/flit-core.service"),
@@ -66,7 +67,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
     };
     let mut control = archive()?;
     let metadata = format!(
-        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, iproute2, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g\nDescription: Flit transparent gateway with Rust management panel\n"
+        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, curl, bind9-dnsutils, iproute2, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g\nDescription: Flit transparent gateway with Rust management panel\n"
     );
     entry(&mut control, "./control", metadata.as_bytes(), 0o644)?;
     entry(&mut control, "./postinst", POSTINST, 0o755)?;
@@ -108,6 +109,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
             0o644,
         )?;
     }
+    entry(&mut payload, "./usr/bin/flit-netwatch", include_str!("../contrib/netwatch/flit-netwatch.sh").replace("\r\n", "\n").as_bytes(), 0o755)?;
     for (unit, text) in UNITS {
         entry(
             &mut payload,
