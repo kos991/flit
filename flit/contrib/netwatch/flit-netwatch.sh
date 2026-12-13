@@ -12,26 +12,32 @@ SNAP_MIN_GAP=60
 SNAP_KEEP=200
 HB_MAX_BYTES=$((5 * 1024 * 1024))
 
-# Auto-detect native Flit Rust services vs legacy .142 naming, with env overrides.
-if [ -n "${FLIT_NETWATCH_CORE_UNIT:-}" ]; then
-    CORE_UNIT="$FLIT_NETWATCH_CORE_UNIT"
-    DNS_UNIT="${FLIT_NETWATCH_DNS_UNIT:-flit-oxidns}"
-    PANEL_UNIT="${FLIT_NETWATCH_PANEL_UNIT:-flit-panel}"
-    STATS_URL="${FLIT_NETWATCH_STATS_URL:-http://127.0.0.1:9526/stats}"
+# Auto-detect active Flit Rust services vs legacy .142 naming, with independent env overrides.
+if systemctl is-active --quiet flit-core.service 2>/dev/null; then
+    DEF_CORE_UNIT=flit-core
+    DEF_DNS_UNIT=flit-oxidns
+    DEF_PANEL_UNIT=flit-panel
+elif systemctl is-active --quiet core7.service 2>/dev/null; then
+    DEF_CORE_UNIT=core7
+    DEF_DNS_UNIT=honk-oxidns
+    DEF_PANEL_UNIT=honkd
 elif systemctl list-unit-files flit-core.service --no-legend 2>/dev/null | grep -q 'flit-core\.service'; then
-    CORE_UNIT=flit-core
-    DNS_UNIT=flit-oxidns
-    PANEL_UNIT=flit-panel
-    STATS_URL="${FLIT_NETWATCH_STATS_URL:-http://127.0.0.1:9526/stats}"
+    DEF_CORE_UNIT=flit-core
+    DEF_DNS_UNIT=flit-oxidns
+    DEF_PANEL_UNIT=flit-panel
 else
-    CORE_UNIT=core7
-    DNS_UNIT=honk-oxidns
-    PANEL_UNIT=honkd
-    STATS_URL="${FLIT_NETWATCH_STATS_URL:-http://127.0.0.1:19529/stats}"
+    DEF_CORE_UNIT=core7
+    DEF_DNS_UNIT=honk-oxidns
+    DEF_PANEL_UNIT=honkd
 fi
+CORE_UNIT="${FLIT_NETWATCH_CORE_UNIT:-$DEF_CORE_UNIT}"
+DNS_UNIT="${FLIT_NETWATCH_DNS_UNIT:-$DEF_DNS_UNIT}"
+PANEL_UNIT="${FLIT_NETWATCH_PANEL_UNIT:-$DEF_PANEL_UNIT}"
+STATS_URL="${FLIT_NETWATCH_STATS_URL:-http://127.0.0.1:19529/stats}"
+PROJ_STATS_URL="${FLIT_NETWATCH_PROJ_STATS_URL:-http://127.0.0.1:9526/stats}"
 SERVICES="${FLIT_NETWATCH_SERVICES:-$CORE_UNIT $DNS_UNIT $PANEL_UNIT}"
 
-mkdir -p "$LOG_DIR"
+mkdir -p "$LOG_DIR" || echo "flit-netwatch: warn: failed to create $LOG_DIR" >&2
 
 ms_now() { date +%s%3N; }
 
@@ -42,21 +48,34 @@ probe() {
     t0=$(ms_now); R_DNS_GL=$(dig @127.0.0.1 www.google.com +time=2 +tries=1 +short 2>/dev/null | grep -Em1 '^[0-9.]+$'); T_DNS_GL=$(( $(ms_now) - t0 ))
     t0=$(ms_now); R_CAPTIVE=$(curl -s -m3 -o /dev/null -w '%{http_code}' http://captive.apple.com/hotspot-detect.html 2>/dev/null); T_CAPTIVE=$(( $(ms_now) - t0 ))
     t0=$(ms_now); R_PROXY=$(curl -s -m5 -o /dev/null -w '%{http_code}' https://www.google.com/generate_204 2>/dev/null); T_PROXY=$(( $(ms_now) - t0 ))
-    R_STATS=$(curl -s -m2 "$STATS_URL" 2>/dev/null)
+    R_STATS=$(curl -fsS -m2 "$STATS_URL" 2>/dev/null || true)
     R_NODE=$(printf '%s' "$R_STATS" | grep -o '"active_node":"[^"]*"' | cut -d'"' -f4)
     R_POOL=$(printf '%s' "$R_STATS" | grep -o '"warm_pool":{[^}]*}' | sed 's/"warm_pool"://')
     R_ROUTE=$(ip route show default 2>/dev/null | head -1)
-    # shellcheck disable=SC2086
-    R_SVC=$(systemctl is-active $SERVICES 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+
+    local svc_ok=1 svc_count=0 svc_states="" st=""
+    for svc in $SERVICES; do
+        svc_count=$((svc_count + 1))
+        st=$(systemctl is-active "$svc" 2>/dev/null || true)
+        [ -n "$st" ] || st="unknown"
+        svc_states="${svc_states:+$svc_states,}$st"
+        [ "$st" = "active" ] || svc_ok=0
+    done
+    [ "$svc_count" -gt 0 ] || svc_ok=0
+    R_SVC="$svc_states"
 
     FAILS=""
     [ -n "$R_DNS_CN" ] || FAILS="$FAILS dns_cn"
     [ -n "$R_DNS_GL" ] || FAILS="$FAILS dns_global"
     [ "$R_CAPTIVE" = "200" ] || FAILS="$FAILS captive"
     [ "$R_PROXY" = "204" ] || FAILS="$FAILS proxy"
-    [ -n "$R_STATS" ] || FAILS="$FAILS core_stats"
+    if [ -n "$R_STATS" ] && printf '%s' "$R_STATS" | grep -q '"datapath_ready":true' && [ -n "$R_NODE" ]; then
+        :
+    else
+        FAILS="$FAILS core_stats"
+    fi
     [ -n "$R_ROUTE" ] || FAILS="$FAILS default_route"
-    [ "$R_SVC" = "active,active,active" ] || FAILS="$FAILS services"
+    [ "$svc_ok" -eq 1 ] || FAILS="$FAILS services"
     FAILS="${FAILS# }"
 }
 
@@ -80,12 +99,14 @@ section() { printf '\n===== %s =====\n' "$1"; }
 
 snapshot() {
     local reason="$1" f
+    mkdir -p "$LOG_DIR" || return 1
     f="$LOG_DIR/incident-$(date +%Y%m%d-%H%M%S).txt"
-    {
+    if ! {
         echo "flit-netwatch incident  reason: $reason"
         section "probe summary"; summary_line
         section "default route"; echo "$R_ROUTE"
         section "/stats"; echo "$R_STATS"
+        section "/stats (projection)"; curl -fsS -m2 "$PROJ_STATS_URL" 2>/dev/null || echo "(unavailable)"
         section "journalctl $CORE_UNIT (-2min)"; journalctl -u "$CORE_UNIT" --since '-2min' --no-pager 2>&1 | tail -300
         section "journalctl $DNS_UNIT (-2min)"; journalctl -u "$DNS_UNIT" --since '-2min' --no-pager 2>&1 | tail -200
         section "tc -s qdisc"; tc -s qdisc 2>&1
@@ -95,7 +116,9 @@ snapshot() {
         section "bpftool net show"; bpftool net show 2>/dev/null
         section "loadavg"; cat /proc/loadavg
         section "free -m"; free -m
-    } > "$f" 2>&1
+    } > "$f" 2>&1; then
+        return 1
+    fi
     # retention
     ls -1t "$LOG_DIR"/incident-*.txt 2>/dev/null | tail -n +$((SNAP_KEEP + 1)) | xargs -r rm -f
     echo "$f"
@@ -103,8 +126,11 @@ snapshot() {
 
 if [ "${1:-}" = "--snapshot" ]; then
     probe
-    snapshot "manual${FAILS:+ (fails: $FAILS)}"
-    exit 0
+    if snapshot "manual${FAILS:+ (fails: $FAILS)}"; then
+        exit 0
+    fi
+    echo "flit-netwatch: failed to write snapshot in $LOG_DIR" >&2
+    exit 1
 fi
 
 last_hb=0
@@ -114,15 +140,17 @@ while true; do
     now=$(date +%s)
     if [ -n "$FAILS" ]; then
         rotate_hb
-        { printf 'FAIL '; summary_line; } >> "$HB"
+        { printf 'FAIL '; summary_line; } >> "$HB" 2>/dev/null || true
         if [ $((now - last_snap)) -ge "$SNAP_MIN_GAP" ]; then
-            snapshot "probe failed: $FAILS" >/dev/null
-            last_snap=$now
+            if snapshot "probe failed: $FAILS" >/dev/null; then
+                last_snap=$now
+            fi
         fi
     elif [ $((now - last_hb)) -ge "$HB_EVERY" ]; then
         rotate_hb
-        { printf 'OK   '; summary_line; } >> "$HB"
-        last_hb=$now
+        if { printf 'OK   '; summary_line; } >> "$HB" 2>/dev/null; then
+            last_hb=$now
+        fi
     fi
     sleep "$INTERVAL"
 done
