@@ -24,10 +24,13 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::arena::{
     ArenaView, CORE7_OUT_DIRECT, CORE7_OUT_PROXY_BASE, DomainRegistrySnapshot, SnapshotRecord,
 };
-use crate::contracts::ProjectionEventV2;
+use crate::contracts::{
+    DegradationEvent, DnsOverrideEntry, LocalDomainPolicy, ProjectionEventV2,
+};
 use crate::geodata::CnDomainMatcher;
 
 pub mod event;
+pub mod overrides;
 pub mod sink;
 pub mod uds;
 pub mod wire;
@@ -36,6 +39,10 @@ pub use event::{
     AppliedAnswer, CachedAnswer, EventOutcome, EventStats, IgnoreReason, Invalidation,
     InvalidateReason, ProducerCursor, ProjectionEventEngine, RcodeClass, StaleReason,
     classify_rcode, normalize_qname,
+};
+pub use overrides::{
+    DEGRADATION_LOG_CAPACITY, DegradationLog, LocalDomainGuard, NoSilentDowngradeGuard,
+    TempOverrideRegistry,
 };
 pub use sink::{ArenaL1Sink, ArenaViewL1Sink, NoopL1Sink};
 pub use uds::{serve_uds, serve_uds_listener};
@@ -135,6 +142,8 @@ pub struct ProjectionBridge {
     on_overseas_projection: Option<Arc<dyn Fn() + Send + Sync>>,
     records: Mutex<HashMap<IpAddr, DnsAssociations>>,
     events: Arc<ProjectionEventEngine>,
+    overrides: Mutex<TempOverrideRegistry>,
+    guard: Mutex<NoSilentDowngradeGuard>,
     requests: AtomicU64,
     injected_ips: AtomicU64,
     seeded_domains: AtomicU64,
@@ -163,6 +172,8 @@ impl ProjectionBridge {
             on_overseas_projection: None,
             records: Mutex::new(HashMap::new()),
             events,
+            overrides: Mutex::new(TempOverrideRegistry::new()),
+            guard: Mutex::new(NoSilentDowngradeGuard::new(LocalDomainPolicy::default())),
             requests: AtomicU64::new(0),
             injected_ips: AtomicU64::new(0),
             seeded_domains: AtomicU64::new(0),
@@ -195,8 +206,30 @@ impl ProjectionBridge {
 
     /// Apply one `ProjectionEventV2` and mirror it into the legacy
     /// IP -> domain registry so `/lookup` and the 168h snapshot keep working.
+    ///
+    /// The event is first screened by [`NoSilentDowngradeGuard`]: local-only
+    /// names sent to an upstream resolver and (for strict scopes) DNSSEC-bogus,
+    /// plaintext/downgraded or failed upstream answers are refused, audited in
+    /// the bounded degradation log and their L1 pin is revoked instead of being
+    /// applied silently.
     pub fn apply_event(&self, event: &ProjectionEventV2) -> EventOutcome {
         let started = Instant::now();
+        let blocked = {
+            let mut guard = self.guard.lock().unwrap();
+            guard.validate_event(event).err()
+        };
+        if let Some(degradation) = blocked {
+            let qname = normalize_qname(&event.qname);
+            self.events.invalidate_cached_domain(&qname);
+            self.errors.fetch_add(1, Ordering::Relaxed);
+            self.record_apply_latency(started.elapsed());
+            let _ = degradation;
+            return EventOutcome::Ignored {
+                qname,
+                reason: IgnoreReason::DegradationBlocked,
+            };
+        }
+
         let outcome = self.events.apply(event);
         match &outcome {
             EventOutcome::Applied(applied) => {
@@ -217,6 +250,90 @@ impl ProjectionBridge {
         }
         self.record_apply_latency(started.elapsed());
         outcome
+    }
+
+    /// Active temporary DNS override for `domain`, if any (evicts on read).
+    fn active_override(&self, domain: &str) -> Option<DnsOverrideEntry> {
+        self.overrides
+            .lock()
+            .unwrap()
+            .resolve(domain, Instant::now())
+    }
+
+    /// Install a temporary DNS answer override (Numa semantics) and pin the
+    /// in-kernel L1 A-record to its first IPv4.
+    pub fn add_override(
+        &self,
+        domain: &str,
+        ips: Vec<IpAddr>,
+        ttl_secs: u32,
+        reason: String,
+    ) -> anyhow::Result<DnsOverrideEntry> {
+        let now_mono = Instant::now();
+        let now_unix = unix_now();
+        let entry = self.overrides.lock().unwrap().upsert(
+            domain,
+            ips,
+            ttl_secs,
+            reason,
+            now_mono,
+            now_unix,
+        )?;
+        // Keep the existing CDN-safe L1 ceiling while the registry observes the
+        // full requested TTL (so a long override is not silently shortened).
+        let l1_ttl = entry.ttl_secs.min(60);
+        if let Some(IpAddr::V4(ip4)) = entry.ips.iter().find(|ip| ip.is_ipv4()) {
+            let expires = monotonic_now_ns().saturating_add(u64::from(l1_ttl) * 1_000_000_000);
+            self.arena.upsert_dns_l1(&entry.domain, *ip4, l1_ttl, expires);
+        } else {
+            // IPv6-only override cannot live in the A-record L1 slot; make sure
+            // a pin from a previous override does not linger.
+            self.arena.invalidate_l1_dns(&entry.domain);
+        }
+        Ok(entry)
+    }
+
+    /// Remove a temporary override and revoke its L1 pin.
+    pub fn remove_override(&self, domain: &str) -> bool {
+        let removed = self.overrides.lock().unwrap().remove(domain);
+        self.arena.invalidate_l1_dns(domain);
+        removed
+    }
+
+    /// Currently live overrides ordered by domain.
+    pub fn list_overrides(&self) -> Vec<DnsOverrideEntry> {
+        self.overrides
+            .lock()
+            .unwrap()
+            .list_active(Instant::now())
+    }
+
+    /// Evict expired overrides and revoke their L1 pins.
+    pub fn evict_expired_overrides(&self) -> Vec<String> {
+        let expired = self
+            .overrides
+            .lock()
+            .unwrap()
+            .evict_expired(Instant::now());
+        for domain in &expired {
+            self.arena.invalidate_l1_dns(domain);
+        }
+        expired
+    }
+
+    /// Bounded audit log of blocked downgrades / local-domain leaks.
+    pub fn list_degradations(&self) -> Vec<DegradationEvent> {
+        self.guard.lock().unwrap().degradations()
+    }
+
+    /// Replace the strict-DNS scope set (per-device `strict_dns`).
+    pub fn set_strict_dns_scopes<I: IntoIterator<Item = String>>(&self, scopes: I) {
+        self.guard.lock().unwrap().set_strict_scopes(scopes);
+    }
+
+    /// Replace the local-domain isolation policy.
+    pub fn set_local_domain_policy(&self, policy: LocalDomainPolicy) {
+        self.guard.lock().unwrap().set_local_policy(policy);
     }
 
     /// Accumulate the real per-event apply latency for one observation.
@@ -280,6 +397,8 @@ impl ProjectionBridge {
         let errs = self.errors.load(Ordering::Relaxed);
         let v2 = self.events.stats();
         let latency = self.latency_stats();
+        let override_count = self.overrides.lock().unwrap().len();
+        let degradation_count = self.guard.lock().unwrap().degradation_count();
         let avg_latency_ms = latency.avg_latency_ms().map(round3);
         let avg_apply_us = latency.avg_apply_us().map(round3);
         serde_json::json!({
@@ -299,6 +418,12 @@ impl ProjectionBridge {
                 "frames_err": latency.uds_frames_err,
                 "events_applied": latency.uds_events_applied,
                 "avg_apply_us": avg_apply_us,
+            },
+            "dns_overrides": {
+                "active": override_count,
+            },
+            "degradations": {
+                "count": degradation_count,
             },
             "projection_v2": {
                 "accepted": v2.accepted,
@@ -338,6 +463,9 @@ impl ProjectionBridge {
         let outbound_id = self.outbound_for(&applied.qname);
         let now_unix = unix_now();
         let ttl_secs = applied.remaining_ttl.min(7200);
+        // A live temporary override owns the L1 slot: a random upstream answer
+        // must not silently unpin an operator/Numa override.
+        let pinned = self.active_override(&applied.qname).is_some();
         let mut guard = self.records.lock().unwrap();
         for ip in &applied.rrset {
             let associations = guard.entry(*ip).or_default();
@@ -359,7 +487,8 @@ impl ProjectionBridge {
         }
         // The in-kernel L1 fast cache is A-record only; keep the first IPv4
         // with the same short CDN-safe TTL ceiling as the legacy ingest path.
-        if applied.scope_id == "global"
+        if !pinned
+            && applied.scope_id == "global"
             && let Some(IpAddr::V4(ip4)) = applied.rrset.iter().find(|ip| ip.is_ipv4())
         {
             let l1_ttl = ttl_secs.min(60);
@@ -1025,5 +1154,221 @@ mod tests {
         assert_eq!(stats["uds"]["frames_err"], 0);
         assert_eq!(stats["uds"]["events_applied"], 1);
         assert_eq!(stats["uds"]["avg_apply_us"].as_f64().unwrap(), 42.0);
+    }
+
+    fn v2_event(
+        sequence: u64,
+        scope: &str,
+        qname: &str,
+        ips: Vec<IpAddr>,
+        upstream: Option<&str>,
+    ) -> ProjectionEventV2 {
+        ProjectionEventV2 {
+            version: 2,
+            producer_id: "oxidns-main".to_string(),
+            epoch: 1,
+            sequence,
+            operation: crate::contracts::ProjectionOp::Upsert,
+            qname: qname.to_string(),
+            qtype: 1,
+            scope_id: scope.to_string(),
+            policy_generation: 1,
+            rrset: ips,
+            rcode: "NOERROR".to_string(),
+            remaining_ttl: 60,
+            dnssec_state: crate::contracts::DnssecState::Secure,
+            upstream_id: upstream.map(str::to_string),
+        }
+    }
+
+    fn l1_ip(view: &ArenaView, domain: &str) -> Option<Ipv4Addr> {
+        view.live_dns_l1(domain, monotonic_now_ns())
+            .map(|entry| Ipv4Addr::from(entry.ip4_be.to_ne_bytes()))
+    }
+
+    #[test]
+    fn bridge_override_pins_l1_and_survives_projection_events() {
+        let test = super::test_support::TestBridge::new();
+        let pinned = Ipv4Addr::new(203, 0, 113, 70);
+        let entry = test
+            .bridge
+            .add_override(
+                "PIN.Example.",
+                vec![IpAddr::V4(pinned)],
+                60,
+                "operator pin".to_string(),
+            )
+            .expect("override");
+        assert_eq!(entry.domain, "pin.example");
+        assert_eq!(l1_ip(&test.view, "pin.example"), Some(pinned));
+        assert_eq!(test.bridge.list_overrides().len(), 1);
+        assert_eq!(test.bridge.stats_json()["dns_overrides"]["active"], 1);
+
+        // A regular projection answer must not unpin the override.
+        let event = v2_event(
+            1,
+            "global",
+            "pin.example",
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 71))],
+            Some("dot-cn"),
+        );
+        assert!(matches!(
+            test.bridge.apply_event(&event),
+            EventOutcome::Applied(_)
+        ));
+        assert_eq!(l1_ip(&test.view, "pin.example"), Some(pinned));
+
+        assert!(test.bridge.remove_override("pin.example"));
+        assert_eq!(l1_ip(&test.view, "pin.example"), None);
+        assert!(test.bridge.list_overrides().is_empty());
+        assert!(!test.bridge.remove_override("pin.example"));
+    }
+
+    #[test]
+    fn bridge_override_expiry_invalidates_a_stale_l1_pin() {
+        let test = super::test_support::TestBridge::new();
+        let ip = Ipv4Addr::new(203, 0, 113, 72);
+        test.bridge
+            .add_override(
+                "short.example",
+                vec![IpAddr::V4(ip)],
+                1,
+                "one second".to_string(),
+            )
+            .expect("override");
+        // Simulate a long-lived L1 pin that outlives the override registry TTL.
+        let long_expiry = monotonic_now_ns() + 60_000_000_000;
+        assert!(test.view.upsert_dns_l1("short.example", ip, 60, long_expiry));
+
+        std::thread::sleep(Duration::from_millis(1_100));
+        let expired = test.bridge.evict_expired_overrides();
+        assert_eq!(expired, vec!["short.example".to_string()]);
+        assert_eq!(l1_ip(&test.view, "short.example"), None);
+        assert!(test.bridge.list_overrides().is_empty());
+    }
+
+    #[test]
+    fn bridge_strict_scope_blocks_downgrade_and_invalidates_l1() {
+        let test = super::test_support::TestBridge::new();
+        test.bridge
+            .set_strict_dns_scopes(vec!["strict-workstation".to_string()]);
+
+        let good = v2_event(
+            1,
+            "global",
+            "strict.example",
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 73))],
+            Some("dot-cn"),
+        );
+        assert!(matches!(
+            test.bridge.apply_event(&good),
+            EventOutcome::Applied(_)
+        ));
+        assert!(l1_ip(&test.view, "strict.example").is_some());
+
+        let mut downgraded = v2_event(
+            2,
+            "strict-workstation",
+            "strict.example",
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 74))],
+            Some("udp://1.1.1.1"),
+        );
+        downgraded.rcode = "NOERROR".to_string();
+        let outcome = test.bridge.apply_event(&downgraded);
+        assert_eq!(
+            outcome,
+            EventOutcome::Ignored {
+                qname: "strict.example".to_string(),
+                reason: IgnoreReason::DegradationBlocked,
+            }
+        );
+        assert!(l1_ip(&test.view, "strict.example").is_none());
+        assert!(test.bridge.event_engine().domain("strict.example").is_none());
+
+        let events = test.bridge.list_degradations();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].kind,
+            crate::contracts::DegradationKind::SilentDowngradeBlocked
+        );
+        assert!(events[0].blocked);
+        assert_eq!(events[0].scope_id, "strict-workstation");
+        assert_eq!(test.bridge.stats_json()["degradations"]["count"], 1);
+
+        let mut bogus = v2_event(
+            3,
+            "strict-workstation",
+            "bogus.example",
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 75))],
+            Some("dot-cn"),
+        );
+        bogus.dnssec_state = crate::contracts::DnssecState::Bogus;
+        assert!(matches!(
+            test.bridge.apply_event(&bogus),
+            EventOutcome::Ignored { .. }
+        ));
+        assert_eq!(
+            test.bridge.list_degradations().last().unwrap().kind,
+            crate::contracts::DegradationKind::DnssecBogusBlocked
+        );
+
+        let mut servfail = v2_event(
+            4,
+            "strict-workstation",
+            "fail.example",
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 76))],
+            Some("dot-cn"),
+        );
+        servfail.rcode = "SERVFAIL".to_string();
+        assert!(matches!(
+            test.bridge.apply_event(&servfail),
+            EventOutcome::Ignored { .. }
+        ));
+        assert_eq!(
+            test.bridge.list_degradations().last().unwrap().kind,
+            crate::contracts::DegradationKind::UpstreamFailure
+        );
+    }
+
+    #[test]
+    fn bridge_blocks_local_domain_upstream_but_allows_local_resolution() {
+        let test = super::test_support::TestBridge::new();
+        test.bridge
+            .set_local_domain_policy(LocalDomainPolicy::default());
+
+        let leak = v2_event(
+            1,
+            "global",
+            "NAS.LAN.",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
+            Some("dot-cn"),
+        );
+        assert_eq!(
+            test.bridge.apply_event(&leak),
+            EventOutcome::Ignored {
+                qname: "nas.lan".to_string(),
+                reason: IgnoreReason::DegradationBlocked,
+            }
+        );
+        let degradation = test.bridge.list_degradations().pop().unwrap();
+        assert_eq!(
+            degradation.kind,
+            crate::contracts::DegradationKind::LocalDomainLeakBlocked
+        );
+        assert!(!test.bridge.event_engine().domains().iter().any(|row| row.qname == "nas.lan"));
+
+        // Local resolution (no upstream) is allowed and cached normally.
+        let local_ok = v2_event(
+            2,
+            "global",
+            "router.flit",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))],
+            None,
+        );
+        assert!(matches!(
+            test.bridge.apply_event(&local_ok),
+            EventOutcome::Applied(_)
+        ));
+        assert_eq!(test.bridge.list_degradations().len(), 1);
     }
 }
