@@ -1,10 +1,81 @@
 #include <assert.h>
+#include <stddef.h>
 #include <arpa/inet.h>
 #include <string.h>
 #include "../ebpf/core7_shared.h"
 
+_Static_assert(CORE7_ARENA_VERSION == 5, "ABI v5");
+_Static_assert(sizeof(struct core7_arena_layout) == 406816, "ABI v5 size");
+_Static_assert(sizeof(struct core7_arena_header) == 272, "header size");
+_Static_assert(offsetof(struct core7_arena_header, heartbeat_ns) == 240, "heartbeat offset");
+_Static_assert(offsetof(struct core7_arena_layout, devices) == 405792, "device offset");
+
+static void protection(void)
+{
+    static struct core7_arena_layout a;
+    unsigned char mac[] = {2,0,0,0,0,1}, open[] = {2,0,0,0,0,2};
+    unsigned int src = inet_addr("192.168.1.7"), dst = inet_addr("203.0.113.10");
+    struct core7_device *d = &a.devices[CORE7_DEVICE_MAX - 1];
+    d->has_mac = 1;
+    memcpy(d->mac, mac, sizeof(mac));
+    d->action = DEVICE_FLAG_FAIL_CLOSED;
+    d->network = inet_addr("192.168.1.0");
+    d->mask = inet_addr("255.255.255.0");
+    a.hdr.gw_ip4_be = inet_addr("198.51.100.1");
+    a.hdr.protection_flags = CORE7_PROT_ALLOW_LAN_MGMT;
+    a.hdr.datapath_ready = 1;
+    a.hdr.heartbeat_ns = 100;
+    a.hdr.heartbeat_timeout_ns = 50;
+    a.hdr.fail_closed_count = 1;
+
+    assert(!core7_is_unhealthy(&a.hdr, 99));
+    assert(!core7_is_unhealthy(&a.hdr, 150));
+    assert(!core7_fail_closed_verdict_v4(&a, 0, src, mac, dst, 6, 443));
+    assert(!core7_fail_closed_verdict_v6(&a, 0, mac, 0x20));
+    assert(core7_is_unhealthy(&a.hdr, 151));
+    assert(core7_fail_closed_verdict_v4(&a, core7_is_unhealthy(&a.hdr, 151),
+                                        src, mac, dst, 6, 443));
+    a.hdr.heartbeat_timeout_ns = 0;
+    assert(!core7_is_unhealthy(&a.hdr, 151));
+    a.hdr.exit_guard_triggered_ns = 110;
+    int bad = core7_is_unhealthy(&a.hdr, 111);
+    assert(bad);
+    assert(core7_account_fail_closed(&a, core7_fail_closed_verdict_v4(&a, bad, src, mac, dst, 6, 443)));
+    assert(core7_account_fail_closed(&a, core7_fail_closed_verdict_v6(&a, bad, mac, 0x3f)));
+    assert(!core7_account_fail_closed(&a, core7_fail_closed_verdict_v4(&a, bad, src, open, dst, 6, 443)));
+    assert(!core7_fail_closed_verdict_v6(&a, bad, open, 0x20));
+    assert(a.hdr.fail_closed_drops == 2);
+    assert(!core7_fail_closed_verdict_v4(&a, bad, inet_addr("192.168.9.7"), mac, dst, 6, 443));
+    const char *lan[] = {"10.0.0.1","127.0.0.1","172.31.255.254","192.168.0.1","169.254.0.1","198.51.100.1"};
+    for (unsigned i = 0; i < sizeof(lan)/sizeof(*lan); i++)
+        assert(!core7_fail_closed_verdict_v4(&a, bad, src, mac, inet_addr(lan[i]), 6, 80));
+    assert(!core7_fail_closed_verdict_v4(&a, bad, src, mac, dst, 17, 67));
+    assert(!core7_fail_closed_verdict_v4(&a, bad, src, mac, dst, 17, 68));
+    assert(core7_fail_closed_verdict_v4(&a, bad, src, mac, dst, 6, 67));
+    assert(core7_fail_closed_verdict_v4(&a, bad, src, mac, dst, 17, 53));
+    a.hdr.protection_flags = 0;
+    assert(core7_fail_closed_verdict_v4(&a, bad, src, mac, a.hdr.gw_ip4_be, 17, 67));
+    assert(!core7_fail_closed_verdict_v6(&a, bad, mac, 0xfe));
+    assert(!core7_fail_closed_verdict_v6(&a, bad, mac, 0xff));
+    assert(!core7_fail_closed_verdict_v6(&a, bad, mac, 0xfc));
+    assert(!core7_fail_closed_verdict_v6(&a, bad, mac, 0xfd));
+    a.hdr.datapath_ready = 0;
+    a.hdr.exit_guard_triggered_ns = 0;
+    a.policy_seq = 1; /* A dead writer must not disable protection. */
+    assert(core7_is_unhealthy(&a.hdr, 111));
+    assert(core7_fail_closed_verdict_v6(&a, 1, mac, 0x20));
+    d->has_mac = 0;
+    assert(core7_fail_closed_verdict_v4(&a, 1, src, open, dst, 17, 443));
+    assert(!core7_fail_closed_verdict_v6(&a, 1, open, 0x20));
+    d->has_mac = 1;
+    a.hdr.fail_closed_count = 0;
+    assert(!core7_fail_closed_verdict_v4(&a, 1, src, mac, dst, 6, 443));
+    assert(!core7_fail_closed_verdict_v6(&a, 1, mac, 0x20));
+}
+
 int main(void)
 {
+    protection();
     assert(core7_tproxy_mark(0x80030001U) == 0x80030201U);
     assert(core7_tproxy_mark(0x200U) == 0x200U);
     assert(core7_remaining_ttl(0, 0) == 0);

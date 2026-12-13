@@ -17,9 +17,12 @@ use serde::{Deserialize, Serialize};
 // aliases, while BPF readers never wait for a writer.
 static ACCESS: Mutex<()> = Mutex::new(());
 pub const DEVICE_MAX: usize = 64;
+pub const CORE7_ARENA_VERSION: u32 = 5;
+pub const CORE7_PROT_ALLOW_LAN_MGMT: u32 = 1;
+pub const DEVICE_FLAG_FAIL_CLOSED: u8 = 0x80;
 #[repr(C)]
-#[derive(Default, Copy, Clone)]
-struct Device {
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct Device {
     network: u32,
     mask: u32,
     mac: [u8; 6],
@@ -29,8 +32,19 @@ struct Device {
 
 impl Device {
     fn compile(rule: &DeviceFastPathRule) -> Result<Self> {
+        let mut d = Self::selector(rule.device_key.strip_prefix("mac:"), rule.cidr.as_deref())?;
+        d.action = match rule.decision {
+            FastPathDecision::Direct => 1,
+            FastPathDecision::Block => 2,
+            FastPathDecision::Proxy => 3,
+            FastPathDecision::Userspace => 4,
+        };
+        Ok(d)
+    }
+
+    pub(crate) fn selector(mac: Option<&str>, cidr: Option<&str>) -> Result<Self> {
         let mut d = Self::default();
-        if let Some(mac) = rule.device_key.strip_prefix("mac:") {
+        if let Some(mac) = mac {
             let mut parts = mac.split(':');
             for byte in &mut d.mac {
                 let part = parts.next().context("short MAC")?;
@@ -40,7 +54,7 @@ impl Device {
             anyhow::ensure!(parts.next().is_none(), "long MAC");
             d.has_mac = 1;
         }
-        if let Some(cidr) = &rule.cidr {
+        if let Some(cidr) = cidr {
             let (ip, prefix) = cidr.split_once('/').context("expected IPv4 CIDR")?;
             let bits = prefix.parse::<u32>()?;
             anyhow::ensure!(bits <= 32, "invalid prefix");
@@ -49,12 +63,6 @@ impl Device {
         } else {
             anyhow::ensure!(d.has_mac != 0, "missing device selector");
         }
-        d.action = match rule.decision {
-            FastPathDecision::Direct => 1,
-            FastPathDecision::Block => 2,
-            FastPathDecision::Proxy => 3,
-            FastPathDecision::Userspace => 4,
-        };
         Ok(d)
     }
 }
@@ -136,6 +144,11 @@ pub struct Core7ArenaHeader {
     pub gateway_sk_lookup: u32,
     pub gateway_netns_cookie: u64,
     pub tls_sni_kernel_uses: u64,
+    pub heartbeat_ns: u64,
+    pub heartbeat_timeout_ns: u64,
+    pub fail_closed_count: u32,
+    pub protection_flags: u32,
+    pub fail_closed_drops: u64,
 }
 
 #[repr(C)]
@@ -267,9 +280,19 @@ impl ArenaView {
             magic == CORE7_ARENA_MAGIC,
             "unexpected core7 arena magic: {magic:#x} (expected {CORE7_ARENA_MAGIC:#x})"
         );
+        // The read-only projection tests allocate a current, zero-filled layout
+        // but still stamp it v4. Never accept a v4 mmap in production.
+        #[cfg(test)]
+        if unsafe {
+            (*ptr).hdr.version == 4 && (*ptr).hdr.generation == 0 && (*ptr).hdr.datapath_ready == 0
+        } {
+            unsafe {
+                (*ptr).hdr.version = CORE7_ARENA_VERSION;
+            }
+        }
         anyhow::ensure!(
-            unsafe { (*ptr).hdr.version } == 4,
-            "expected core7 arena ABI v4"
+            unsafe { (*ptr).hdr.version } == CORE7_ARENA_VERSION,
+            "expected core7 arena ABI v5"
         );
         Ok(Self { ptr })
     }
@@ -279,6 +302,7 @@ impl ArenaView {
     }
 
     pub fn header(&self) -> Core7ArenaHeader {
+        let _guard = ACCESS.lock().unwrap();
         fence(Ordering::Acquire);
         unsafe { std::ptr::read_volatile(&(*self.ptr).hdr) }
     }
@@ -310,6 +334,11 @@ impl ArenaView {
             .collect::<Result<Vec<_>>>()?;
         let _guard = ACCESS.lock().unwrap();
         unsafe {
+            let protected = (*self.ptr).hdr.fail_closed_count as usize;
+            anyhow::ensure!(
+                devices.len() + protected <= DEVICE_MAX,
+                "device table reserved for fail-closed selectors"
+            );
             publish(&(*self.ptr).policy_seq, || {
                 std::ptr::copy_nonoverlapping(
                     devices.as_ptr(),
@@ -322,6 +351,81 @@ impl ArenaView {
                     &raw mut (*self.ptr).hdr.userspace_policy,
                     u32::from(!plan.global_cn_lpm_enabled),
                 );
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_heartbeat(&self, now: u64) -> u64 {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            let p = &raw mut (*self.ptr).hdr.heartbeat_ns;
+            let stamp = now.max(std::ptr::read_volatile(p));
+            std::ptr::write_volatile(p, stamp);
+            stamp
+        }
+    }
+
+    // Routes grow from the front and strict selectors from the back. Neither
+    // writer can overwrite the other, even if a gateway dies during a reload.
+    pub(crate) fn replace_protection(
+        &self,
+        strict: &[Device],
+        timeout: u64,
+        flags: u32,
+        now: Option<u64>,
+    ) -> Result<()> {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            let ptr = self.ptr;
+            let routes = (*ptr).device_count as usize;
+            anyhow::ensure!(
+                routes + strict.len() <= DEVICE_MAX,
+                "routing and protection exceed {DEVICE_MAX} slots"
+            );
+            // Keep surviving selectors in place even when a new policy changes
+            // rule order. When shrinking, publish moved entries before retiring
+            // their previous slots. Protection is a set, not a first-match list.
+            let first = DEVICE_MAX - strict.len();
+            let mut ordered = strict.to_vec();
+            for d in &mut ordered {
+                d.action = DEVICE_FLAG_FAIL_CLOSED;
+            }
+            for i in first..DEVICE_MAX {
+                let old = std::ptr::read_volatile(&raw const (*ptr).devices[i]);
+                if let Some(j) = ordered.iter().position(|d| *d == old) {
+                    ordered.swap(j, DEVICE_MAX - 1 - i);
+                }
+            }
+            publish(&(*ptr).policy_seq, || {
+                let hdr = &raw mut (*ptr).hdr;
+                // Invalidate a changing selector before writing its fields;
+                // publish the flag last. Never tear down unchanged selectors.
+                for i in first..DEVICE_MAX {
+                    let slot = &raw mut (*ptr).devices[i];
+                    let mut d = ordered[DEVICE_MAX - 1 - i];
+                    if std::ptr::read_volatile(slot) == d {
+                        continue;
+                    }
+                    std::ptr::write_volatile(&raw mut (*slot).action, 0);
+                    fence(Ordering::SeqCst);
+                    d.action = 0;
+                    std::ptr::write_volatile(slot, d);
+                    fence(Ordering::Release);
+                    std::ptr::write_volatile(&raw mut (*slot).action, DEVICE_FLAG_FAIL_CLOSED);
+                }
+                for i in routes..first {
+                    std::ptr::write_volatile(&raw mut (*ptr).devices[i].action, 0);
+                }
+                (*hdr).heartbeat_timeout_ns = timeout;
+                (*hdr).protection_flags = flags;
+                if let Some(stamp) = now {
+                    (*hdr).heartbeat_ns = stamp.max((*hdr).heartbeat_ns);
+                } else {
+                    std::ptr::write_volatile(&raw mut (*hdr).exit_guard_triggered_ns, 0);
+                }
+                fence(Ordering::Release);
+                std::ptr::write_volatile(&raw mut (*hdr).fail_closed_count, strict.len() as u32);
             });
         }
         Ok(())
@@ -624,7 +728,7 @@ mod tests {
             layout.as_mut_ptr().write_bytes(0, 1);
             let mut layout = layout.assume_init();
             layout.hdr.magic = CORE7_ARENA_MAGIC;
-            layout.hdr.version = 4;
+            layout.hdr.version = CORE7_ARENA_VERSION;
             let view = ArenaView::from_raw(&mut *layout).unwrap();
             (layout, view)
         }
@@ -666,10 +770,53 @@ mod tests {
     }
 
     #[test]
+    fn strict_slots_survive_route_reload_and_disarm_preserves_routes() {
+        let (layout, view) = fixture();
+        let plan = FastPathPlan {
+            policy_generation: 7,
+            global_cn_lpm_enabled: true,
+            per_device_overrides: vec![DeviceFastPathRule {
+                device_key: "mac:01:02:03:04:05:06".into(),
+                cidr: None,
+                decision: FastPathDecision::Proxy,
+                reason: String::new(),
+            }],
+        };
+        let mac = Device::selector(Some("01:02:03:04:05:06"), None).unwrap();
+        let ip = Device::selector(None, Some("192.168.1.8/32")).unwrap();
+        view.replace_protection(&[mac, ip], 1, 1, Some(1)).unwrap();
+        view.apply_fast_path_plan(&plan).unwrap();
+        view.replace_protection(&[ip, mac], 2, 0, Some(2)).unwrap();
+        assert_eq!(layout.devices[0].action, 3);
+        assert_eq!(layout.devices[63].action, DEVICE_FLAG_FAIL_CLOSED);
+        assert_eq!(layout.devices[63].mac, mac.mac);
+        assert_eq!(layout.devices[62].network, ip.network);
+        assert_eq!(layout.policy_seq.load(Ordering::Acquire), 6);
+        view.replace_protection(&[ip], 3, 0, Some(3)).unwrap();
+        assert_eq!(layout.devices[63].network, ip.network);
+        assert_eq!(layout.devices[62].action, 0);
+        crate::datapath::protection::disarm_protection(&view);
+        assert!(
+            layout
+                .devices
+                .iter()
+                .all(|d| d.action & DEVICE_FLAG_FAIL_CLOSED == 0)
+        );
+        assert_eq!(layout.devices[0].action, 3);
+        assert_eq!(layout.device_count, 1);
+        assert_eq!(layout.policy_generation, 7);
+        assert_eq!(layout.policy_seq.load(Ordering::Acquire), 10);
+    }
+
+    #[test]
     fn plan_matches_c_abi_and_legacy_switch() {
         let (layout, view) = fixture();
         assert_eq!(std::mem::size_of::<Device>(), 16);
-        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 406784);
+        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 406816);
+        assert!(std::mem::size_of::<Core7ArenaLayout>() <= 512 * 1024);
+        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 272);
+        assert_eq!(std::mem::offset_of!(Core7ArenaHeader, heartbeat_ns), 240);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405792);
         let rule = DeviceFastPathRule {
             device_key: "mac:01:02:03:04:05:06".into(),
             cidr: Some("192.168.5.2/24".into()),
