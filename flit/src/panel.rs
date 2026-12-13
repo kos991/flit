@@ -1155,28 +1155,7 @@ async fn feiorg_stylesheet() -> impl IntoResponse {
 }
 
 fn router(panel: Panel) -> Router {
-    Router::new()
-        // Authentic FeiOrg Vue SPA hosted directly from Rust binary
-        .route("/", get(webui::index))
-        .route("/index.html", get(webui::index))
-        .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
-        .route("/ui/", get(webui::index))
-        .route("/login", get(webui::index))
-        .route("/overview", get(webui::index))
-        .route("/nodes", get(webui::index))
-        .route("/rules", get(webui::index))
-        .route("/settings", get(webui::index))
-        .route("/dns", get(webui::index))
-        .route("/assets/{name}", get(webui::asset))
-        .route("/ui/assets/{name}", get(webui::asset))
-        .route("/icons/{name}", get(webui::icon))
-        .route("/ui/icons/{name}", get(webui::icon))
-        // Transparent /api & /api/v1/* reverse proxy to flit-core (with live SSE)
-        .route("/api", any(proxy::forward_api))
-        .route("/api/", any(proxy::forward_api))
-        .route("/api/{*rest}", any(proxy::forward_api))
-        // Native Rust /sys/* control plane (full parity replacing Go honkd)
-        .route("/sys/health", get(sysapi::health))
+    let protected_sys = Router::new()
         .route("/sys/metrics", get(sysapi::metrics))
         .route("/sys/doctor", get(sysapi::doctor::get_doctor))
         .route("/sys/interfaces", get(sysapi::doctor::get_interfaces))
@@ -1193,6 +1172,7 @@ fn router(panel: Panel) -> Router {
             get(sysapi::get_ui_meta).post(sysapi::save_ui_meta),
         )
         .route("/sys/updater/check", get(sysapi::updater_check))
+        .route("/sys/updater/upgrade", post(sysapi::updater_upgrade))
         .route("/sys/components", get(sysapi::get_components))
         .route("/sys/components/toggle", post(sysapi::toggle_component))
         .route("/sys/components/repair", post(sysapi::repair_component))
@@ -1229,9 +1209,9 @@ fn router(panel: Panel) -> Router {
         )
         .route("/sys/network", get(sysapi::network_status))
         .route("/sys/network/apply", post(sysapi::network_apply))
-        .route("/sys/network/confirm", post(sysapi::network_confirm))
         .route("/sys/network/rollback", post(sysapi::network_rollback))
         .route("/sys/logs", get(sysapi::system_logs))
+        .route("/sys/service/status", get(sysapi::service_status))
         .route("/sys/service/{action}", post(sysapi::service_action))
         .route("/sys/backup", get(sysapi::dns::backup_archive))
         .route("/sys/netbird", get(sysapi::netbird::get_status))
@@ -1240,6 +1220,39 @@ fn router(panel: Panel) -> Router {
         .route("/sys/netbird/down", post(sysapi::netbird::post_down))
         .route("/sys/netbird/config", post(sysapi::netbird::post_config))
         .route("/sys/subscription/fetch", post(sysapi::dns::subscription_fetch))
+        .route_layer(axum::middleware::from_fn_with_state(
+            panel.clone(),
+            sysapi::require_auth_middleware,
+        ));
+
+    Router::new()
+        // Authentic FeiOrg Vue SPA hosted directly from Rust binary
+        .route("/", get(webui::index))
+        .route("/index.html", get(webui::index))
+        .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
+        .route("/ui/", get(webui::index))
+        .route("/login", get(webui::index))
+        .route("/overview", get(webui::index))
+        .route("/nodes", get(webui::index))
+        .route("/rules", get(webui::index))
+        .route("/settings", get(webui::index))
+        .route("/dns", get(webui::index))
+        .route("/assets/{name}", get(webui::asset))
+        .route("/ui/assets/{name}", get(webui::asset))
+        .route("/icons/{name}", get(webui::icon))
+        .route("/ui/icons/{name}", get(webui::icon))
+        // Transparent /api & /api/v1/* reverse proxy to flit-core (with live SSE)
+        .route("/api", any(proxy::forward_api))
+        .route("/api/", any(proxy::forward_api))
+        .route("/api/{*rest}", any(proxy::forward_api))
+        // Public health + dual-auth (Bearer or one-time confirm nonce) network confirmation
+        .route("/sys/health", get(sysapi::health))
+        .route("/sys/updater/healthz", get(sysapi::updater_healthz))
+        .route(
+            "/sys/network/confirm",
+            post(sysapi::network_confirm).layer(DefaultBodyLimit::max(4096)),
+        )
+        .merge(protected_sys)
         // Emergency zero-JS SSR fallback routes under /ssr/*
         .route(
             "/ssr/login",
@@ -1317,10 +1330,12 @@ mod router_tests {
         });
 
         let base = format!("http://{addr}");
-        let health = client.get(format!("{base}/sys/health")).send().await.unwrap();
-        assert_eq!(health.status(), StatusCode::OK);
-        let hjson: Value = health.json().await.unwrap();
-        assert_eq!(hjson["engine"], "flit-panel");
+        for public_path in ["/sys/health", "/sys/updater/healthz"] {
+            let resp = client.get(format!("{base}{public_path}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {public_path}");
+            let hjson: Value = resp.json().await.unwrap();
+            assert_eq!(hjson["engine"], "flit-panel");
+        }
 
         let get_routes = [
             "/sys/doctor",
@@ -1330,6 +1345,7 @@ mod router_tests {
             "/sys/tune",
             "/sys/dns-engine",
             "/sys/dns-engine/rules",
+            "/sys/service/status",
             "/sys/netbird",
             "/sys/trace/target?node_id=test",
             "/sys/trace/route?node_id=test",
@@ -1344,6 +1360,10 @@ mod router_tests {
             "/sys/kernel/upgrade",
             "/sys/tune/probe",
             "/sys/tune/apply",
+            "/sys/updater/upgrade",
+            "/sys/service/start",
+            "/sys/service/stop",
+            "/sys/components/toggle",
             "/sys/dns-engine/warmup",
             "/sys/dns-engine/update-cn-ip",
             "/sys/dns-engine/learned/clear",
@@ -1352,6 +1372,7 @@ mod router_tests {
             "/sys/dns-engine/config",
             "/sys/dns-engine/adblock-subscriptions",
             "/sys/dns-engine/adblock-subscriptions/refresh",
+            "/sys/network/confirm",
             "/sys/netbird/install",
             "/sys/netbird/up",
             "/sys/netbird/down",
@@ -1361,6 +1382,14 @@ mod router_tests {
         for path in post_routes {
             let resp = client.post(format!("{base}{path}")).json(&json!({})).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "POST {path}");
+            let bad = client
+                .post(format!("{base}{path}"))
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body("{malformed")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::UNAUTHORIZED, "POST malformed {path}");
         }
 
         server.abort();

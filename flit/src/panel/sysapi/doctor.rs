@@ -194,7 +194,7 @@ pub(super) fn collect_interfaces() -> Result<Vec<InterfaceInfo>, StatusCode> {
     Ok(parse_ip_addr_json(&out.stdout))
 }
 
-fn service_summary(unit: &str) -> ServiceSummary {
+pub(super) fn service_summary(unit: &str) -> ServiceSummary {
     let out = Command::new("systemctl")
         .args([
             "show",

@@ -20,14 +20,17 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, State},
+    body::Bytes,
+    extract::{Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
+use uuid::Uuid;
 use std::io::{self, Write};
 
 use super::{PROJECTION_STATS, Panel, host, routing};
@@ -36,6 +39,14 @@ const UI_META_PATH: &str = "/var/lib/flit-panel/ui-meta.json";
 const ALIAS_PATH: &str = "/var/lib/flit-panel/device-aliases.json";
 const ADGUARD_CUSTOM_PATH: &str = "/etc/flit/oxidns/adguard_custom.txt";
 const CUSTOM_ALLOW_PATH: &str = "/etc/flit/oxidns/custom_allow.txt";
+
+#[derive(Clone)]
+struct PendingNetworkConfirm {
+    nonce: String,
+    id: String,
+    token: String,
+    expires_at: SystemTime,
+}
 
 #[derive(Clone)]
 pub(super) struct SysState {
@@ -48,6 +59,7 @@ pub(super) struct SysState {
     kernel_job: Arc<Mutex<kernel::KernelUpgradeJobStatus>>,
     trace_slots: Arc<tokio::sync::Semaphore>,
     route_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    pending_network_confirm: Arc<Mutex<Option<PendingNetworkConfirm>>>,
 }
 
 impl Default for SysState {
@@ -87,6 +99,7 @@ impl SysState {
             kernel_job: Arc::default(),
             trace_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             route_cache: Arc::default(),
+            pending_network_confirm: Arc::default(),
         }
     }
 }
@@ -143,11 +156,31 @@ async fn require_auth(panel: &Panel, headers: &HeaderMap) -> Result<String, Resp
     }
 }
 
-fn iso_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+pub(super) async fn require_auth_middleware(
+    State(panel): State<Panel>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, request.headers()).await {
+        return resp;
+    }
+    next.run(request).await
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn iso_from_unix(secs: u64) -> String {
     // Simple civil UTC timestamp without extra crates.
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -165,6 +198,71 @@ fn iso_now() -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let yr = if mo <= 2 { y + 1 } else { y };
     format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+fn iso_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    iso_from_unix(secs)
+}
+
+fn normalize_network_pending(raw: &Value, now_secs: u64) -> Option<Value> {
+    if raw.is_null() {
+        return None;
+    }
+    let id = raw["id"].as_str()?;
+    let iface = raw["interface"].as_str().unwrap_or("");
+    let prev_addr = raw["previous"]["address"]
+        .as_str()
+        .or_else(|| raw["previous_address"].as_str())
+        .unwrap_or("");
+    let prev_gw = raw["previous"]["gateway"]
+        .as_str()
+        .or_else(|| raw["previous_gateway"].as_str())
+        .unwrap_or("");
+    let app_addr = raw["applied"]["address"]
+        .as_str()
+        .or_else(|| raw["address"].as_str())
+        .unwrap_or("");
+    let app_gw = raw["applied"]["gateway"]
+        .as_str()
+        .or_else(|| raw["gateway"].as_str())
+        .unwrap_or("");
+
+    let (deadline_iso, remaining_sec) = match raw["deadline"].as_u64() {
+        Some(ts) => (iso_from_unix(ts), ts.saturating_sub(now_secs)),
+        None => match raw["deadline"].as_str() {
+            Some(s) if !s.is_empty() => (
+                s.to_string(),
+                raw["remaining_sec"].as_u64().unwrap_or(120),
+            ),
+            _ => {
+                let ts = now_secs.saturating_add(120);
+                (iso_from_unix(ts), 120)
+            }
+        },
+    };
+
+    Some(json!({
+        "id": id,
+        "interface": iface,
+        "previous": {
+            "address": prev_addr,
+            "gateway": prev_gw,
+        },
+        "applied": {
+            "address": app_addr,
+            "gateway": app_gw,
+        },
+        "address": app_addr,
+        "gateway": app_gw,
+        "previous_address": prev_addr,
+        "previous_gateway": prev_gw,
+        "deadline": deadline_iso,
+        "remaining_sec": remaining_sec,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +326,25 @@ pub(super) async fn save_ui_meta(
     }
     *current=title;
     json_resp(StatusCode::OK, payload)
+}
+
+pub(super) async fn updater_healthz() -> Response {
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "engine": "flit-panel",
+            "managed_by_bundle": true,
+        }),
+    )
+}
+
+pub(super) async fn updater_upgrade() -> Response {
+    err_resp(
+        StatusCode::CONFLICT,
+        "managed_by_bundle",
+        "当前版本由 Flit 离线安装包统一管理，请使用 flit upgrade apply 升级",
+    )
 }
 
 pub(super) async fn updater_check(State(panel): State<Panel>, headers: HeaderMap) -> Response {
@@ -1366,7 +1483,13 @@ pub(super) async fn network_status(State(panel): State<Panel>, headers: HeaderMa
     }
 
     let supported = mgmt["ifupdown"].as_bool().unwrap_or(false);
-    let pending = mgmt.get("pending").cloned().filter(|v| !v.is_null());
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let pending = mgmt
+        .get("pending")
+        .and_then(|v| normalize_network_pending(v, now_secs));
 
     json_resp(
         StatusCode::OK,
@@ -1398,6 +1521,12 @@ pub(super) struct NetworkApplyReq {
     dry_run: bool,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NetworkConfirmReq {
+    nonce: String,
+}
+
 pub(super) async fn network_apply(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -1422,23 +1551,85 @@ pub(super) async fn network_apply(
         )
         .await
     {
-        Ok(body) => json_resp(StatusCode::OK, body),
+        Ok(body) => {
+            if req.dry_run {
+                return json_resp(StatusCode::OK, body);
+            }
+            let now = SystemTime::now();
+            let now_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let pending_raw = if body["id"].is_string() {
+                &body
+            } else {
+                &body["pending"]
+            };
+            let Some(pending) = normalize_network_pending(pending_raw, now_secs) else {
+                return json_resp(StatusCode::OK, body);
+            };
+            let id = pending["id"].as_str().unwrap_or("").to_string();
+            let ttl = pending["remaining_sec"].as_u64().unwrap_or(120).max(5);
+            let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            *panel.sys.pending_network_confirm.lock().unwrap() = Some(PendingNetworkConfirm {
+                nonce: nonce.clone(),
+                id,
+                token,
+                expires_at: now + Duration::from_secs(ttl),
+            });
+            json_resp(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "interface": pending["interface"],
+                    "address": pending["applied"]["address"],
+                    "gateway": pending["applied"]["gateway"],
+                    "pending": pending,
+                    "confirm_nonce": nonce,
+                }),
+            )
+        }
         Err(st) => err_resp(st, "network_apply_failed", "网络配置应用失败"),
     }
 }
 
-pub(super) async fn network_confirm(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    let token = match require_auth(&panel, &headers).await {
-        Ok(t) => t,
-        Err(r) => return r,
+pub(super) async fn network_confirm(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut matched_nonce = false;
+    let (token, known_id) = if headers.contains_key(header::AUTHORIZATION) {
+        match require_auth(&panel, &headers).await {
+            Ok(t) => (t, None),
+            Err(r) => return r,
+        }
+    } else {
+        let Ok(req) = serde_json::from_slice::<NetworkConfirmReq>(&body) else {
+            return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "missing bearer token or confirm nonce");
+        };
+        let supplied = req.nonce.trim();
+        let guard = panel.sys.pending_network_confirm.lock().unwrap();
+        let Some(stored) = guard.as_ref() else {
+            return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "invalid or expired confirm nonce");
+        };
+        if SystemTime::now() > stored.expires_at || !ct_eq(supplied, &stored.nonce) {
+            return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "invalid or expired confirm nonce");
+        }
+        matched_nonce = true;
+        (stored.token.clone(), Some(stored.id.clone()))
     };
-    let status = panel
-        .request(Method::GET, "/api/v1/network", Some(&token), None)
-        .await
-        .unwrap_or_else(|_| json!({}));
-    let Some(id) = status["pending"]["id"].as_str() else {
-        return err_resp(StatusCode::CONFLICT, "no_pending", "当前无待确认的网络变更");
+
+    let id = if let Some(id) = known_id {
+        id
+    } else {
+        let status = panel
+            .request(Method::GET, "/api/v1/network", Some(&token), None)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let Some(id) = status["pending"]["id"].as_str() else {
+            return err_resp(StatusCode::CONFLICT, "no_pending", "当前无待确认的网络变更");
+        };
+        id.to_string()
     };
+
     match panel
         .request(
             Method::POST,
@@ -1448,7 +1639,10 @@ pub(super) async fn network_confirm(State(panel): State<Panel>, headers: HeaderM
         )
         .await
     {
-        Ok(_) => json_resp(StatusCode::OK, json!({ "ok": true })),
+        Ok(_) => {
+            *panel.sys.pending_network_confirm.lock().unwrap() = None;
+            json_resp(StatusCode::OK, json!({ "ok": true, "via_nonce": matched_nonce }))
+        }
         Err(st) => err_resp(st, "network_confirm_failed", "确认网络变更失败"),
     }
 }
@@ -1474,7 +1668,10 @@ pub(super) async fn network_rollback(State(panel): State<Panel>, headers: Header
         )
         .await
     {
-        Ok(_) => json_resp(StatusCode::OK, json!({ "ok": true })),
+        Ok(_) => {
+            *panel.sys.pending_network_confirm.lock().unwrap() = None;
+            json_resp(StatusCode::OK, json!({ "ok": true }))
+        }
         Err(st) => err_resp(st, "network_rollback_failed", "回退网络变更失败"),
     }
 }
@@ -1529,6 +1726,44 @@ pub(super) async fn system_logs(
     )
 }
 
+async fn query_service_status(panel: &Panel, token: &str) -> Response {
+    let rt = panel.request(Method::GET, "/api/v1/runtime", Some(token), None).await;
+    let svc = doctor::service_summary("flit-core.service");
+    let svc = if svc.available || svc.active {
+        svc
+    } else {
+        let legacy = doctor::service_summary("core7.service");
+        if legacy.available || legacy.active { legacy } else { svc }
+    };
+    let (active, sub_state, state_label) = match &rt {
+        Ok(v) if v["running"].as_bool() == Some(true) && v["state"].as_str() != Some("suspended") => {
+            (true, "running", "active")
+        }
+        Ok(v) if v["state"].as_str() == Some("suspended") => (false, "suspended", "suspended"),
+        _ if svc.active => (true, "running", "active"),
+        _ => (false, svc.sub_state.as_str(), if svc.active_state.is_empty() { "inactive" } else { svc.active_state.as_str() }),
+    };
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": active,
+            "active": active,
+            "status": state_label,
+            "sub_state": sub_state,
+            "unit": svc.unit,
+            "runtime_reachable": rt.is_ok(),
+        }),
+    )
+}
+
+pub(super) async fn service_status(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    query_service_status(&panel, &token).await
+}
+
 pub(super) async fn service_action(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -1563,7 +1798,31 @@ pub(super) async fn service_action(
             Ok(v) => json_resp(StatusCode::OK, v),
             Err(st) => err_resp(st, "restart_failed", "重启提交失败"),
         },
-        "status" => json_resp(StatusCode::OK, json!({ "ok": true, "status": "active" })),
+        "start" => match panel
+            .request(
+                Method::POST,
+                "/api/v1/operations/resume",
+                Some(&token),
+                Some(json!({})),
+            )
+            .await
+        {
+            Ok(v) => json_resp(StatusCode::OK, v),
+            Err(st) => err_resp(st, "start_failed", "启动服务失败"),
+        },
+        "stop" => match panel
+            .request(
+                Method::POST,
+                "/api/v1/operations/suspend",
+                Some(&token),
+                Some(json!({})),
+            )
+            .await
+        {
+            Ok(v) => json_resp(StatusCode::OK, v),
+            Err(st) => err_resp(st, "stop_failed", "停止服务失败"),
+        },
+        "status" => query_service_status(&panel, &token).await,
         _ => err_resp(StatusCode::BAD_REQUEST, "invalid_action", "不支持的服务操作"),
     }
 }
@@ -1674,5 +1933,32 @@ mod dns_rule_tests {
         assert!(rollback_dns_rules(vec![(&old, old_state), (&new, new_state)]));
         assert_eq!(std::fs::read(old).unwrap(), b"previous");
         assert!(!new.exists());
+    }
+
+    #[test]
+    fn normalizes_network_pending_contract_and_ct_eq() {
+        use super::{ct_eq, normalize_network_pending};
+        use serde_json::json;
+
+        assert!(ct_eq("abc123", "abc123"));
+        assert!(!ct_eq("abc123", "abc124"));
+        assert!(!ct_eq("", ""));
+
+        let raw = json!({
+            "id": "job-42",
+            "interface": "eth0",
+            "address": "192.168.10.2/24",
+            "gateway": "192.168.10.1",
+            "previous_address": "192.168.0.142/24",
+            "previous_gateway": "192.168.0.1",
+            "deadline": 1_800_000_120u64,
+        });
+        let norm = normalize_network_pending(&raw, 1_800_000_000u64).unwrap();
+        assert_eq!(norm["previous"]["address"], "192.168.0.142/24");
+        assert_eq!(norm["previous"]["gateway"], "192.168.0.1");
+        assert_eq!(norm["applied"]["address"], "192.168.10.2/24");
+        assert_eq!(norm["applied"]["gateway"], "192.168.10.1");
+        assert_eq!(norm["remaining_sec"], 120);
+        assert!(norm["deadline"].as_str().unwrap().ends_with('Z'));
     }
 }

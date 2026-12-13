@@ -2,6 +2,7 @@ use axum::{http::StatusCode, response::Response};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 use super::{feiorg, geo};
@@ -423,7 +424,23 @@ fn feiorg_overview(data: &Value, csrf: Uuid) -> String {
     format!("{stage}{conn_dialog}{nodes_dialog}{settings_dialog}")
 }
 
+fn nodes_scope_attr() -> &'static str {
+    static SCOPE: OnceLock<String> = OnceLock::new();
+    SCOPE
+        .get_or_init(|| {
+            if let Some(idx) = feiorg::STYLES.find(".nrow[data-v-") {
+                let rest = &feiorg::STYLES[idx + ".nrow[".len()..];
+                if let Some(end) = rest.find(']') {
+                    return rest[..end].to_string();
+                }
+            }
+            "data-v-6d459d25".to_string()
+        })
+        .as_str()
+}
+
 fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
+    let scope = nodes_scope_attr();
     let nodes_arr = data["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let providers_cnt = data["providers"].as_array().map_or(0, Vec::len);
     let active_name = data["runtime"]["active_node"].as_str().unwrap_or("");
@@ -458,34 +475,34 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
             .or_else(|| node["status"].as_str())
             .unwrap_or("");
         let (lat_cls, lat_val) = match latency {
-            Some(ms) if ms < 120.0 => ("ok", format!(r#"{ms:.0}<span class="u" data-v-3cb907d6>ms</span>"#)),
-            Some(ms) if ms < 280.0 => ("warn", format!(r#"{ms:.0}<span class="u" data-v-3cb907d6>ms</span>"#)),
-            Some(ms) => ("bad", format!(r#"{ms:.0}<span class="u" data-v-3cb907d6>ms</span>"#)),
-            None if alive => ("ok", "在线".into()),
+            Some(ms) if ms < 120.0 => ("ok", format!(r#"{ms:.0}<span class="u" {scope}>ms</span>"#)),
+            Some(ms) if ms < 280.0 => ("warn", format!(r#"{ms:.0}<span class="u" {scope}>ms</span>"#)),
+            Some(ms) => ("bad", format!(r#"{ms:.0}<span class="u" {scope}>ms</span>"#)),
             None if probe_status == "not_probed" => ("", "未测".into()),
             None if probe_status == "probe_failed" => ("warn", "探测失败".into()),
             None if matches!(probe_status, "node_unreachable" | "unavailable") => ("bad", "不可用".into()),
+            None if alive => ("ok", "在线".into()),
             None => ("bad", "超时".into()),
         };
         let active_cls = if is_active { " active" } else { " clickable" };
         let flow_fx = if is_active {
-            r#"<span class="active-flow-border" data-v-3cb907d6 aria-hidden="true"></span><span class="active-sheen" data-v-3cb907d6 aria-hidden="true"></span>"#
+            format!(r#"<span class="active-flow-border" {scope} aria-hidden="true"></span><span class="active-sheen" {scope} aria-hidden="true"></span>"#)
         } else {
-            ""
+            String::new()
         };
         let active_pill = if is_active {
-            r#"<span class="active-pill" data-v-3cb907d6>主出口</span>"#
+            format!(r#"<span class="active-pill" {scope}>主出口</span>"#)
         } else {
-            ""
+            String::new()
         };
-        let status_pill = if alive {
-            r#"<span class="carrier-pill" data-v-3cb907d6><i class="cp-dot" data-v-3cb907d6></i><span>健康</span></span>"#
-        } else if probe_status == "not_probed" {
-            r#"<span class="carrier-pill" data-v-3cb907d6><span>待测速</span></span>"#
+        let status_pill = if probe_status == "not_probed" {
+            format!(r#"<span class="carrier-pill" {scope}><span>待测速</span></span>"#)
         } else if probe_status == "probe_failed" {
-            r#"<span class="carrier-pill" data-v-3cb907d6><span>探测异常</span></span>"#
+            format!(r#"<span class="carrier-pill" {scope}><span>探测异常</span></span>"#)
+        } else if alive {
+            format!(r#"<span class="carrier-pill" {scope}><i class="cp-dot" {scope}></i><span>健康</span></span>"#)
         } else {
-            r#"<span class="carrier-pill" data-v-3cb907d6><span>离线</span></span>"#
+            format!(r#"<span class="carrier-pill" {scope}><span>离线</span></span>"#)
         };
         let traffic_line = if is_active {
             format!("↑ {} / ↓ {}", format_bytes(active_up), format_bytes(active_dn))
@@ -494,10 +511,10 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
         };
 
         let switch_btn = if is_active {
-            r#"<button type="button" class="swbtn on" disabled title="当前主出口使用中" data-v-3cb907d6><svg class="swring" viewBox="0 0 36 36" data-v-3cb907d6><circle class="swring-bg" cx="18" cy="18" r="16" data-v-3cb907d6/><circle class="swring-fg" cx="18" cy="18" r="16" data-v-3cb907d6/></svg><svg class="swbtn-ico" viewBox="0 0 24 24" data-v-3cb907d6><path d="M12 3v8" data-v-3cb907d6/><path d="M6.4 6.4a8 8 0 1 0 11.2 0" data-v-3cb907d6/></svg></button>"#.to_string()
+            format!(r#"<button type="button" class="swbtn on" disabled title="当前主出口使用中" {scope}><svg class="swring" viewBox="0 0 36 36" {scope}><circle class="swring-bg" cx="18" cy="18" r="16" {scope}/><circle class="swring-fg" cx="18" cy="18" r="16" {scope}/></svg><svg class="swbtn-ico" viewBox="0 0 24 24" {scope}><path d="M12 3v8" {scope}/><path d="M6.4 6.4a8 8 0 1 0 11.2 0" {scope}/></svg></button>"#)
         } else if !id.is_empty() {
             format!(
-                r#"<form action="/action/select" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" name="value" value="{}" class="swbtn" title="切换主出口至 {}" data-v-3cb907d6><svg class="swring" viewBox="0 0 36 36" data-v-3cb907d6><circle class="swring-bg" cx="18" cy="18" r="16" data-v-3cb907d6/><circle class="swring-fg" cx="18" cy="18" r="16" data-v-3cb907d6/></svg><svg class="swbtn-ico" viewBox="0 0 24 24" data-v-3cb907d6><path d="M12 3v8" data-v-3cb907d6/><path d="M6.4 6.4a8 8 0 1 0 11.2 0" data-v-3cb907d6/></svg></button></form>"#,
+                r#"<form action="/action/select" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" name="value" value="{}" class="swbtn" title="切换主出口至 {}" {scope}><svg class="swring" viewBox="0 0 36 36" {scope}><circle class="swring-bg" cx="18" cy="18" r="16" {scope}/><circle class="swring-fg" cx="18" cy="18" r="16" {scope}/></svg><svg class="swbtn-ico" viewBox="0 0 24 24" {scope}><path d="M12 3v8" {scope}/><path d="M6.4 6.4a8 8 0 1 0 11.2 0" {scope}/></svg></button></form>"#,
                 escape(id),
                 escape(name)
             )
@@ -506,7 +523,7 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
         };
         let probe_btn = if !id.is_empty() {
             format!(
-                r#"<form action="/action/probe" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" name="value" value="{}" class="act-btn" data-v-3cb907d6>测速</button></form>"#,
+                r#"<form action="/action/probe" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" name="value" value="{}" class="act-btn" {scope}>测速</button></form>"#,
                 escape(id)
             )
         } else {
@@ -514,7 +531,7 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
         };
         let delete_btn = if id.parse::<Uuid>().is_ok() {
             format!(
-                r#"<form action="/action/node-delete" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" name="value" value="{}" class="act-btn del" data-v-3cb907d6>删除</button></form>"#,
+                r#"<form action="/action/node-delete" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" name="value" value="{}" class="act-btn del" {scope}>删除</button></form>"#,
                 escape(id)
             )
         } else {
@@ -523,32 +540,32 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
 
         write!(
             cards,
-            r#"<article class="nrow{active_cls}" data-v-3cb907d6>{flow_fx}
-            <div class="nbody" data-v-3cb907d6>
-                <div class="nc-ident" data-v-3cb907d6>
-                    <div class="hostrow" data-v-3cb907d6>
-                        <span class="host" data-v-3cb907d6>{}</span>{active_pill}{status_pill}
+            r#"<article class="nrow{active_cls}" {scope}>{flow_fx}
+            <div class="nbody" {scope}>
+                <div class="nc-ident" {scope}>
+                    <div class="hostrow" {scope}>
+                        <span class="host" {scope}>{}</span>{active_pill}{status_pill}
                     </div>
-                    <div class="metarow" data-v-3cb907d6>
-                        <span class="iata-tag mono" data-v-3cb907d6>{}</span>
-                        <span class="loc" data-v-3cb907d6>{}</span>
-                        <span class="meta-sep" data-v-3cb907d6>·</span>
-                        <span class="proto" data-v-3cb907d6><b data-v-3cb907d6>{}</b><em data-v-3cb907d6>{}</em></span>
-                        <span class="meta-sep" data-v-3cb907d6>·</span>
-                        <span class="source-lbl mono" data-v-3cb907d6>{}</span>
-                    </div>
-                </div>
-                <div class="rfigs" data-v-3cb907d6>
-                    <div class="fig lat-fig" data-v-3cb907d6>
-                        <div class="k" data-v-3cb907d6>延迟</div>
-                        <div class="v mono {lat_cls}" data-v-3cb907d6>{lat_val}</div>
-                    </div>
-                    <div class="fig quota-fig" data-v-3cb907d6>
-                        <div class="k" data-v-3cb907d6>节点流量</div>
-                        <div class="q-val mono" data-v-3cb907d6>{}</div>
+                    <div class="metarow" {scope}>
+                        <span class="iata-tag mono" {scope}>{}</span>
+                        <span class="loc" {scope}>{}</span>
+                        <span class="meta-sep" {scope}>·</span>
+                        <span class="proto" {scope}><b {scope}>{}</b><em {scope}>{}</em></span>
+                        <span class="meta-sep" {scope}>·</span>
+                        <span class="source-lbl mono" {scope}>{}</span>
                     </div>
                 </div>
-                <div class="acts" data-v-3cb907d6>{switch_btn}{probe_btn}{delete_btn}</div>
+                <div class="rfigs" {scope}>
+                    <div class="fig lat-fig" {scope}>
+                        <div class="k" {scope}>延迟</div>
+                        <div class="v mono {lat_cls}" {scope}>{lat_val}</div>
+                    </div>
+                    <div class="fig quota-fig" {scope}>
+                        <div class="k" {scope}>节点流量</div>
+                        <div class="q-val mono" {scope}>{}</div>
+                    </div>
+                </div>
+                <div class="acts" {scope}>{switch_btn}{probe_btn}{delete_btn}</div>
             </div>
             </article>"#,
             escape(name),
@@ -563,44 +580,44 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
     }
 
     let list_html = if cards.is_empty() {
-        r#"<div class="empty-nodes-banner" role="status" data-v-3cb907d6><div class="enb-body" data-v-3cb907d6><span class="enb-dot" data-v-3cb907d6></span><span class="enb-text" data-v-3cb907d6>尚未配置代理节点：可点击右上角「+ 添加节点」或前往订阅管理导入。</span></div></div>"#.to_string()
+        format!(r#"<div class="empty-nodes-banner" role="status" {scope}><div class="enb-body" {scope}><span class="enb-dot" {scope}></span><span class="enb-text" {scope}>尚未配置代理节点：可点击右上角「+ 添加节点」或前往订阅管理导入。</span></div></div>"#)
     } else {
-        format!(r#"<section class="nlist" aria-label="代理节点列表" data-v-3cb907d6>{cards}</section>"#)
+        format!(r#"<section class="nlist" aria-label="代理节点列表" {scope}>{cards}</section>"#)
     };
 
     let mode_pill = if is_manual {
-        r#"<span class="gd-mode-pill manual" data-v-3cb907d6>手动锁定</span>"#
+        format!(r#"<span class="gd-mode-pill manual" {scope}>手动锁定</span>"#)
     } else {
-        r#"<span class="gd-mode-pill auto" data-v-3cb907d6>自动调度</span>"#
+        format!(r#"<span class="gd-mode-pill auto" {scope}>自动调度</span>"#)
     };
     let clear_manual = if is_manual {
         format!(
-            r#"<div class="gd-actions" data-v-3cb907d6><form action="/action/auto" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="gd-clear-btn is-manual" data-v-3cb907d6>恢复自动调度</button></form></div>"#
+            r#"<div class="gd-actions" {scope}><form action="/action/auto" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="gd-clear-btn is-manual" {scope}>恢复自动调度</button></form></div>"#
         )
     } else {
         String::new()
     };
 
     format!(
-        r#"<div class="nodes-page" data-v-3cb907d6>
-        <header class="nodes-head" data-v-3cb907d6>
-            <div class="nh-title-wrap" data-v-3cb907d6>
-                <div class="nh-title-row" data-v-3cb907d6>
-                    <h1 class="page-title" data-v-3cb907d6>节点管理</h1>
-                    <span class="nh-count mono" data-v-3cb907d6>{}</span>
+        r#"<div class="nodes-page" {scope}>
+        <header class="nodes-head" {scope}>
+            <div class="nh-title-wrap" {scope}>
+                <div class="nh-title-row" {scope}>
+                    <h1 class="page-title" {scope}>节点管理</h1>
+                    <span class="nh-count mono" {scope}>{}</span>
                 </div>
             </div>
-            <div class="nh-actions" data-v-3cb907d6>
-                <a class="nh-btn" href="/ssr/overview" data-v-3cb907d6>航线图</a>
-                <a class="nh-btn" href="/ssr/providers" data-v-3cb907d6>订阅管理 ({providers_cnt})</a>
-                <form action="/action/auto" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="nh-btn" data-v-3cb907d6>恢复自动选择</button></form>
-                <button type="button" class="primary nh-primary-btn" popovertarget="add-node-dialog" data-v-3cb907d6>+ 添加节点</button>
+            <div class="nh-actions" {scope}>
+                <a class="nh-btn" href="/ssr/overview" {scope}>航线图</a>
+                <a class="nh-btn" href="/ssr/providers" {scope}>订阅管理 ({providers_cnt})</a>
+                <form action="/action/auto" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="nh-btn" {scope}>恢复自动选择</button></form>
+                <button type="button" class="primary nh-primary-btn" popovertarget="add-node-dialog" {scope}>+ 添加节点</button>
             </div>
         </header>
-        <section class="control-surface" data-v-3cb907d6>
-            <div class="cs-row" data-v-3cb907d6>
-                <div class="gd-segment" data-v-3cb907d6><span class="gd-label" data-v-3cb907d6>分组</span><span class="gd-chip mono" data-v-3cb907d6>Proxy</span></div>
-                <div class="gd-segment gd-selection" data-v-3cb907d6>{mode_pill}<span class="gd-sel-text mono" data-v-3cb907d6><b>主出口</b> {}</span></div>
+        <section class="control-surface" {scope}>
+            <div class="cs-row" {scope}>
+                <div class="gd-segment" {scope}><span class="gd-label" {scope}>分组</span><span class="gd-chip mono" {scope}>Proxy</span></div>
+                <div class="gd-segment gd-selection" {scope}>{mode_pill}<span class="gd-sel-text mono" {scope}><b>主出口</b> {}</span></div>
                 {clear_manual}
             </div>
         </section>
@@ -1788,14 +1805,33 @@ mod tests {
             "runtime": overview_data,
             "groups": [{ "name": "Proxy", "selection": { "manual": true, "member_id": "n1" } }]
         });
+        let scope = nodes_scope_attr();
+        assert!(
+            feiorg::STYLES.contains(&format!(".nrow[{scope}]")),
+            "nodes_scope_attr()={scope} not found on .nrow in compiled CSS"
+        );
         let nd = feiorg_nodes(&nodes_data, csrf);
-        assert_strict_csp_html(&nd, "data-v-3cb907d6");
+        assert_strict_csp_html(&nd, scope);
         assert!(nd.contains("hk_node"));
         assert!(nd.contains("探测失败"));
         assert!(nd.contains("不可用"));
         assert!(nd.contains("未测"));
         assert!(nd.contains("add-node-dialog"));
         assert!(nd.contains("手动锁定"));
+
+        let pending_active_data = json!({
+            "nodes": [
+                { "id": "p1", "name": "fresh_active", "host": "fresh.example.com", "port": 443, "protocol": "vless", "alive": true, "probe_status": "not_probed", "latency_ms": null }
+            ],
+            "providers": [],
+            "runtime": { "active_node": "fresh_active", "upload_bytes": 0, "download_bytes": 0 },
+            "groups": [{ "name": "Proxy", "selection": { "manual": false, "member_id": "p1" } }]
+        });
+        let pnd = feiorg_nodes(&pending_active_data, csrf);
+        assert!(pnd.contains("未测"));
+        assert!(pnd.contains("待测速"));
+        assert!(!pnd.contains("<span>健康</span>"));
+        assert!(!pnd.contains(">在线<"));
 
         let rules_data = json!({
             "mode": "rule",
