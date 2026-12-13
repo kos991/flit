@@ -6,7 +6,14 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 const RULE: [&str; 8] = [
-    "fwmark", "0x200", "lookup", "177", "pref", "177", "protocol", "242",
+    "fwmark",
+    "0x200/0x200",
+    "lookup",
+    "177",
+    "pref",
+    "177",
+    "protocol",
+    "242",
 ];
 const ROUTE: [&str; 8] = [
     "local", "default", "dev", "lo", "table", "177", "proto", "242",
@@ -102,4 +109,10 @@ fn ip<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(output.stdout)
+}
+
+#[test]
+fn gateway_selector_only_tests_tproxy_bit() {
+    let bit = crate::contracts::QOS_ROUTING_MARK_TPROXY;
+    assert_eq!(RULE[1], format!("{bit:#x}/{bit:#x}"));
 }

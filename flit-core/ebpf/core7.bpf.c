@@ -813,7 +813,7 @@ static __always_inline int deliver_lan(struct __sk_buff *skb,
         if (err)
             return TCX_DROP;
     }
-    skb->mark = 0x200;
+    skb->mark = core7_tproxy_mark(skb->mark);
     __sync_fetch_and_add(&a->hdr.lan_tproxy_marks, 1);
     return TCX_PASS;
 }
@@ -1054,7 +1054,7 @@ int core7_netkit_peer(struct __sk_buff *skb)
             if (syn && a->hdr.gateway_sk_lookup) {
                 __u64 expires = bpf_ktime_get_ns() + 1000000000ULL;
                 if (!bpf_map_update_elem(&core7_lookup_syn_map, &flow, &expires, BPF_ANY)) {
-                    skb->mark = 0x200;
+                    skb->mark = core7_tproxy_mark(skb->mark);
                     __sync_fetch_and_add(&a->hdr.lan_tproxy_marks, 1);
                     return TCX_PASS;
                 }
