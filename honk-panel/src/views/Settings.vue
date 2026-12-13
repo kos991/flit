@@ -111,7 +111,11 @@ const effectivenessCards = computed(() => {
   const qTotal = Number(m?.query_total || m?.total_lookups || 0)
   const hitRate = Number(m?.hit_rate_pct || 0)
   const l1Hits = Number(c7?.dns_l1_hits || 0) + Number(c7?.netkit_dns_l1_replies || 0)
-  const avgLat = Number(m?.avg_latency_ms || 0)
+  const rawAvgLat = m?.avg_latency_ms
+  const avgLatText =
+    rawAvgLat === null || rawAvgLat === undefined || !Number.isFinite(Number(rawAvgLat))
+      ? '待采样'
+      : `${Number(rawAvgLat).toFixed(1)}ms`
 
   const cnFwd = Number(m?.forward_cn_queries || 0)
   const remoteFwd = Number(m?.forward_remote_queries || 0)
@@ -159,7 +163,7 @@ const effectivenessCards = computed(() => {
       badgeCls: hitRate >= 80 ? 'ok' : '',
       barPct: Math.min(100, Math.max(0, hitRate)),
       barTone: 'ok',
-      line1: `总查 ${fmtCompact(qTotal)} · 缓存 ${fmtCompact(m?.main_entries || 0)} 条 · 均耗 ${avgLat.toFixed(1)}ms${dnsMem ? ' · ' + dnsMem : ''}`,
+      line1: `总查 ${fmtCompact(qTotal)} · 缓存 ${fmtCompact(m?.main_entries || 0)} 条 · 均耗 ${avgLatText}${dnsMem ? ' · ' + dnsMem : ''}`,
       line2: `L1 内核直回 ${fmtCompact(l1Hits)} · :53 接管生效 · 静默预热 ${fmtCompact(m?.cache_lazy_refreshes || 0)}`,
     },
     {

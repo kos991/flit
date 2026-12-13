@@ -1122,30 +1122,15 @@ impl ControlPlane {
                     "api_version": "v1"
                 }),
             ),
-            ("GET", "/api/v1/capabilities") => (
-                200,
-                json!({
-                    "engine": "flit-core",
-                    "config_write": true,
-                    "connections": true,
-                    "flows": true,
-                    "rules": true,
-                    "features": [
-                        "ebpf_arena",
-                        "netkit",
-                        "sk_lookup",
-                        "bpf_sockhash",
-                        "bpf_qdisc",
-                        "udp_tproxy",
-                        "mac_routing",
-                        "hot_reload",
-                        "connections",
-                        "flows",
-                        "sse",
-                        "probes"
-                    ]
-                }),
-            ),
+            ("GET", "/api/v1/capabilities") => {
+                let arena_ready = self.bpf.is_some() && self.arena.header().datapath_ready != 0;
+                let sockhash_enabled =
+                    std::env::var_os("FLIT_EXPERIMENTAL_SOCKMAP").is_some_and(|v| v == "1");
+                (
+                    200,
+                    build_capabilities_json(&crate::kernel7::probe(), arena_ready, sockhash_enabled),
+                )
+            }
             ("GET", "/api/v1/status") | ("GET", "/api/v1/runtime") => {
                 (200, self.build_runtime_json())
             }
@@ -1948,6 +1933,96 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+pub fn build_capabilities_json(
+    kernel: &crate::kernel7::Kernel7Capabilities,
+    arena_ready: bool,
+    sockhash_enabled: bool,
+) -> Value {
+    use crate::contracts::CapabilityState;
+
+    let mut features = Vec::new();
+    if arena_ready && kernel.bpf_arena {
+        features.push("ebpf_arena");
+    }
+    if arena_ready {
+        features.push("sk_lookup");
+        features.push("udp_tproxy");
+    }
+    if sockhash_enabled {
+        features.push("bpf_sockhash");
+    }
+    features.extend(["mac_routing", "hot_reload", "connections", "flows", "sse", "probes"]);
+
+    let capability_states = vec![
+        CapabilityState {
+            name: "ebpf_arena".to_string(),
+            supported: kernel.bpf_arena,
+            compiled: true,
+            attached: arena_ready,
+            active: arena_ready && kernel.bpf_arena,
+            note: None,
+        },
+        CapabilityState {
+            name: "sk_lookup".to_string(),
+            supported: true,
+            compiled: true,
+            attached: arena_ready,
+            active: arena_ready,
+            note: None,
+        },
+        CapabilityState {
+            name: "udp_tproxy".to_string(),
+            supported: true,
+            compiled: true,
+            attached: arena_ready,
+            active: arena_ready,
+            note: None,
+        },
+        CapabilityState {
+            name: "netkit".to_string(),
+            supported: kernel.netkit,
+            compiled: true,
+            attached: false,
+            active: false,
+            note: Some("skipped in host gateway mode".to_string()),
+        },
+        CapabilityState {
+            name: "bpf_qdisc".to_string(),
+            supported: kernel.bpf_qdisc,
+            compiled: cfg!(feature = "bpf-qdisc"),
+            attached: false,
+            active: false,
+            note: Some("CAKE active; Core7Qdisc not loaded in gateway mode".to_string()),
+        },
+        CapabilityState {
+            name: "bpf_sockhash".to_string(),
+            supported: true,
+            compiled: true,
+            attached: sockhash_enabled,
+            active: sockhash_enabled,
+            note: (!sockhash_enabled).then(|| "requires FLIT_EXPERIMENTAL_SOCKMAP=1".to_string()),
+        },
+        CapabilityState {
+            name: "io_uring".to_string(),
+            supported: kernel.io_uring,
+            compiled: true,
+            attached: false,
+            active: false,
+            note: Some("bench-only in current release".to_string()),
+        },
+    ];
+
+    json!({
+        "engine": "flit-core",
+        "config_write": true,
+        "connections": true,
+        "flows": true,
+        "rules": true,
+        "features": features,
+        "capability_states": capability_states,
+    })
+}
+
 fn api_error(status: u16, code: &'static str, message: String) -> (u16, Value) {
     (status, json!({ "error": { "code": code, "message": message } }))
 }
@@ -2012,5 +2087,55 @@ mod probe_status_tests {
         assert_eq!(result["probe_status"], "succeeded");
         assert_eq!(result["probe_kind"], "tcp_connect");
         assert!(result["latency_ms"].as_u64().is_some());
+    }
+
+    #[test]
+    fn capabilities_never_claim_bpf_qdisc_or_netkit_active_in_gateway_mode() {
+        let kernel = crate::kernel7::Kernel7Capabilities {
+            release: "6.12.117+deb13-amd64".to_string(),
+            major: 6,
+            minor: 12,
+            is_linux_7: false,
+            btf_vmlinux: true,
+            bpf_arena: true,
+            bpf_arena_non_sleepable: false,
+            bpf_global_percpu: true,
+            bpf_dynptr_from_skb: true,
+            bpf_crypto: false,
+            bpf_sock_destroy: true,
+            bpf_wq: true,
+            bpf_qdisc: false,
+            netkit: true,
+            io_uring: true,
+            io_uring_zcrx: false,
+            io_uring_bpf_ops: false,
+            netfilter_bpf_link: true,
+            sched_ext: true,
+            tcp_congestion: "bbr".to_string(),
+            default_qdisc: "cake".to_string(),
+        };
+
+        let off = build_capabilities_json(&kernel, true, false);
+        let features = off["features"].as_array().unwrap();
+        assert!(!features.iter().any(|v| v == "bpf_qdisc"));
+        assert!(!features.iter().any(|v| v == "netkit"));
+        assert!(!features.iter().any(|v| v == "bpf_sockhash"));
+        assert!(features.iter().any(|v| v == "ebpf_arena"));
+
+        let states = off["capability_states"].as_array().unwrap();
+        for name in ["bpf_qdisc", "netkit", "io_uring", "bpf_sockhash"] {
+            let st = states.iter().find(|s| s["name"] == name).unwrap();
+            assert_eq!(st["active"], false, "{name} must not report active");
+        }
+
+        let on = build_capabilities_json(&kernel, true, true);
+        assert!(on["features"].as_array().unwrap().iter().any(|v| v == "bpf_sockhash"));
+        let sockhash_st = on["capability_states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "bpf_sockhash")
+            .unwrap();
+        assert_eq!(sockhash_st["active"], true);
     }
 }

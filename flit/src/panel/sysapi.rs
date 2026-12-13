@@ -426,13 +426,47 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
     let rt = runtime_res.unwrap_or_else(|_| json!({}));
     let nodes_val = nodes_res.unwrap_or_else(|_| json!({"nodes": []}));
     let proj = proj_res.unwrap_or_else(|_| json!({}));
-    let diag = diag_res.unwrap_or_else(|_| json!({"kernel": "6.12.117+deb13-amd64", "units": []}));
+    let diag = diag_res.unwrap_or_else(|_| json!({"kernel": "unknown", "units": []}));
     let dns_records_arr = dns_audit_res
         .ok()
         .and_then(|v| v["records"].as_array().cloned())
         .unwrap_or_default();
+    let extras = tune::collect_stack_extras(false);
+    let adblock_subs = dns::load_adblock_subs();
+    let sub_enabled = adblock_subs.iter().filter(|s| s.enabled).count();
+    let sub_rules: usize = adblock_subs.iter().filter(|s| s.enabled).map(|s| s.rule_count).sum();
+    let adguard_custom_count = count_non_empty_lines(ADGUARD_CUSTOM_PATH);
 
-    let running = rt["running"].as_bool().unwrap_or(true)
+    build_components_snapshot(
+        &rt,
+        &nodes_val,
+        &proj,
+        &diag,
+        &dns_records_arr,
+        dns_config.ok().as_ref(),
+        extras.quic_reject_rule,
+        extras.cake_active,
+        sub_enabled,
+        sub_rules,
+        adguard_custom_count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_components_snapshot(
+    rt: &Value,
+    nodes_val: &Value,
+    proj: &Value,
+    diag: &Value,
+    dns_records_arr: &[Value],
+    dns_config: Option<&Value>,
+    quic_reject_rule: bool,
+    cake_active: bool,
+    sub_enabled: usize,
+    sub_rules: usize,
+    adguard_custom_count: usize,
+) -> Value {
+    let running = rt["running"].as_bool().unwrap_or(false)
         && rt["state"].as_str() != Some("suspended");
     let arena = &rt["core7_arena"];
     let active_node = rt["active_node"].as_str().unwrap_or("").to_string();
@@ -480,21 +514,22 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
     let kernel_rel = diag["kernel"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != "—")
-        .unwrap_or("6.12.117+deb13-amd64")
+        .unwrap_or("unknown")
         .to_string();
     let tier = if kernel_rel.starts_with("7.") {
         "enhanced_7x"
     } else if kernel_rel.starts_with("6.12") {
         "baseline_6_12_lts"
+    } else if kernel_rel == "unknown" {
+        "unknown"
     } else {
         "enhanced_6_13_plus"
     };
 
-    let dns_running = dns_config.is_ok();
-    let actual = dns_config.ok().and_then(|v| engine::form(v["content"].as_str()?)).unwrap_or(Value::Null);
+    let dns_running = dns_config.is_some();
+    let actual = dns_config.and_then(|v| engine::form(v["content"].as_str()?)).unwrap_or(Value::Null);
     let adblock_on = actual["adblock_enabled"] == true;
     let ip_sel_on = actual["ip_selector_enabled"] == true;
-    let extras = tune::collect_stack_extras(false);
     let core_status = if running { "ok" } else { "warn" };
     let core_summary = if rss_mb > 0.1 {
         format!("flit-core 运行中 · {rss_mb:.1} MB")
@@ -503,6 +538,22 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
     } else {
         "已暂停直通".to_string()
     };
+
+    let btf_available = diag
+        .get("btf_available")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| std::path::Path::new("/sys/kernel/btf/vmlinux").exists());
+    let avg_latency_ms = proj.get("avg_latency_ms").and_then(Value::as_f64);
+    let exit_bypass_guard = rt
+        .get("exit_bypass_guard")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .unwrap_or(Value::Null);
+    let quadrant_health_lease = rt
+        .get("quadrant_health_lease")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .unwrap_or(Value::Null);
 
     let components = vec![
         json!({
@@ -516,7 +567,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         json!({
             "id": "honk-oxidns",
             "name": "OxiDNS 前置引擎",
-            "status": "ok",
+            "status": if dns_running { "ok" } else { "warn" },
             "summary": format!("监听 :53 · 投影 {proj_records} 条"),
             "detail": format!("L1 命中 {dns_l1_hits}"),
             "repair_action": "restart_oxidns",
@@ -547,9 +598,6 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         "warn"
     };
 
-    let adblock_subs = dns::load_adblock_subs();
-    let sub_enabled = adblock_subs.iter().filter(|s| s.enabled).count();
-    let sub_rules: usize = adblock_subs.iter().filter(|s| s.enabled).map(|s| s.rule_count).sum();
     let warm_pool = rt.get("warm_pool").cloned().unwrap_or(Value::Null);
 
     json!({
@@ -567,8 +615,8 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
             "learn_domain_enabled": actual["learn_domain_enabled"] == true,
             "block_aaaa_https": actual["block_aaaa_https"] == true,
             "cn_ip_auto_update": actual["cn_ip_auto_update"] == true,
-            "quic_reject_enabled": extras.quic_reject_rule,
-            "kernel_net_enabled": extras.cake_active,
+            "quic_reject_enabled": quic_reject_rule,
+            "kernel_net_enabled": cake_active,
         },
         "nodes": {
             "total": nodes_arr.len(),
@@ -581,15 +629,15 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
             "enabled": true,
             "mode": "autonomous",
             "state": overall,
-            "level": "ok",
+            "level": overall,
             "summary": format!("Flit {} 自治托管", env!("CARGO_PKG_VERSION")),
         },
         "dual_core": {
-            "enabled": true,
+            "enabled": dns_running && proj_errors == 0,
             "learned_cn_count": proj_records,
             "adblock_sub_enabled": sub_enabled,
             "adblock_sub_rules": sub_rules,
-            "adguard_custom_count": count_non_empty_lines(ADGUARD_CUSTOM_PATH),
+            "adguard_custom_count": adguard_custom_count,
             "projection_bridge": {
                 "injected_ips": proj_records,
                 "requests": proj_hits.max(proj_records),
@@ -600,7 +648,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
             "query_total": query_total,
             "total_lookups": query_total,
             "hit_rate_pct": (hit_rate * 10.0).round() / 10.0,
-            "avg_latency_ms": 0.8,
+            "avg_latency_ms": avg_latency_ms,
             "main_entries": proj_records,
             "forward_cn_queries": cn_lpm_hits.max(direct_cnt),
             "forward_remote_queries": proxy_cnt.saturating_add(lan_marks),
@@ -616,13 +664,13 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
             "release": kernel_rel,
             "arch": std::env::consts::ARCH,
             "tier": tier,
-            "btf_available": true,
-            "exit_bypass_guard": true,
-            "quadrant_health_lease": true,
+            "btf_available": btf_available,
+            "exit_bypass_guard": exit_bypass_guard,
+            "quadrant_health_lease": quadrant_health_lease,
             "recommend_xanmod_7x": false,
         },
         "core7": {
-            "active": true,
+            "active": running,
             "active_node": active_node,
             "datapath_ready": running,
             "tx_bytes": tx_bytes,
@@ -2108,5 +2156,29 @@ mod dns_rule_tests {
         });
         assert!(take_matching_network_nonce(&slot, "secret-nonce-3", now).is_none());
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn no_fake_metrics_in_sysapi() {
+        let snap = super::build_components_snapshot(
+            &serde_json::json!({}),
+            &serde_json::json!({"nodes": []}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+            &[],
+            None,
+            false,
+            false,
+            0,
+            0,
+            0,
+        );
+        assert!(snap["metrics"]["avg_latency_ms"].is_null());
+        assert_eq!(snap["kernel_profile"]["release"], "unknown");
+        assert_eq!(snap["kernel_profile"]["tier"], "unknown");
+        assert!(snap["kernel_profile"]["exit_bypass_guard"].is_null());
+        assert!(snap["kernel_profile"]["quadrant_health_lease"].is_null());
+        assert_eq!(snap["core7"]["active"], false);
+        assert_eq!(snap["dual_core"]["enabled"], false);
     }
 }
