@@ -122,7 +122,7 @@ a.icon-btn, a.rl-btn-sm, a.ife-metric {
 .st-ops-acts { flex-shrink: 0; }
 .st-btn-sm.primary, .rl-btn-sm.primary, button.primary { font-weight: 500; }
 @media (min-width: 640px) {
-  .fig.quota-fig[data-v-3cb907d6] { width: 13.5rem; min-width: 13.5rem; }
+  .fig.quota-fig { width: 13.5rem; min-width: 13.5rem; }
 }
 
 .inline { display: inline-flex; margin: 0 .25rem .15rem 0; }

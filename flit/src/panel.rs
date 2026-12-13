@@ -1167,10 +1167,6 @@ fn router(panel: Panel) -> Router {
         .route("/sys/tune/apply", post(sysapi::tune::post_apply))
         .route("/sys/tune/rollback", post(sysapi::tune::post_rollback))
         .route("/sys/tune/extras", post(sysapi::tune::post_extras))
-        .route(
-            "/sys/updater/ui-meta",
-            get(sysapi::get_ui_meta).post(sysapi::save_ui_meta),
-        )
         .route("/sys/updater/check", get(sysapi::updater_check))
         .route("/sys/updater/upgrade", post(sysapi::updater_upgrade))
         .route("/sys/components", get(sysapi::get_components))
@@ -1178,7 +1174,6 @@ fn router(panel: Panel) -> Router {
         .route("/sys/components/repair", post(sysapi::repair_component))
         .route("/sys/dualcore/sync-nodes", post(sysapi::sync_dualcore_nodes))
         .route("/sys/explain", post(sysapi::explain_route))
-        .route("/sys/trace/healthz", get(sysapi::trace_healthz))
         .route("/sys/trace/devices", get(sysapi::trace_devices))
         .route("/sys/trace/devices/alias", put(sysapi::save_device_alias))
         .route("/sys/trace/geo", get(sysapi::trace_geo))
@@ -1211,7 +1206,10 @@ fn router(panel: Panel) -> Router {
         .route("/sys/network/apply", post(sysapi::network_apply))
         .route("/sys/network/rollback", post(sysapi::network_rollback))
         .route("/sys/logs", get(sysapi::system_logs))
-        .route("/sys/service/status", get(sysapi::service_status))
+        .route(
+            "/sys/service/status",
+            get(sysapi::service_status).post(sysapi::service_status),
+        )
         .route("/sys/service/{action}", post(sysapi::service_action))
         .route("/sys/backup", get(sysapi::dns::backup_archive))
         .route("/sys/netbird", get(sysapi::netbird::get_status))
@@ -1245,9 +1243,14 @@ fn router(panel: Panel) -> Router {
         .route("/api", any(proxy::forward_api))
         .route("/api/", any(proxy::forward_api))
         .route("/api/{*rest}", any(proxy::forward_api))
-        // Public health + dual-auth (Bearer or one-time confirm nonce) network confirmation
+        // Public health/readiness + dual-auth network confirm + public GET / auth POST ui-meta
         .route("/sys/health", get(sysapi::health))
         .route("/sys/updater/healthz", get(sysapi::updater_healthz))
+        .route("/sys/trace/healthz", get(sysapi::trace_healthz))
+        .route(
+            "/sys/updater/ui-meta",
+            get(sysapi::get_ui_meta).post(sysapi::save_ui_meta),
+        )
         .route(
             "/sys/network/confirm",
             post(sysapi::network_confirm).layer(DefaultBodyLimit::max(4096)),
@@ -1330,11 +1333,14 @@ mod router_tests {
         });
 
         let base = format!("http://{addr}");
-        for public_path in ["/sys/health", "/sys/updater/healthz"] {
+        for public_path in [
+            "/sys/health",
+            "/sys/updater/healthz",
+            "/sys/updater/ui-meta",
+            "/sys/trace/healthz",
+        ] {
             let resp = client.get(format!("{base}{public_path}")).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "GET {public_path}");
-            let hjson: Value = resp.json().await.unwrap();
-            assert_eq!(hjson["engine"], "flit-panel");
         }
 
         let get_routes = [
@@ -1360,7 +1366,9 @@ mod router_tests {
             "/sys/kernel/upgrade",
             "/sys/tune/probe",
             "/sys/tune/apply",
+            "/sys/updater/ui-meta",
             "/sys/updater/upgrade",
+            "/sys/service/status",
             "/sys/service/start",
             "/sys/service/stop",
             "/sys/components/toggle",

@@ -993,7 +993,23 @@ fn pct_class(num: u64, den: u64, fallback: &'static str) -> &'static str {
     }
 }
 
+fn settings_scope_attr() -> &'static str {
+    static SCOPE: OnceLock<String> = OnceLock::new();
+    SCOPE
+        .get_or_init(|| {
+            if let Some(idx) = feiorg::STYLES.find(".st-card[data-v-") {
+                let rest = &feiorg::STYLES[idx + ".st-card[".len()..];
+                if let Some(end) = rest.find(']') {
+                    return rest[..end].to_string();
+                }
+            }
+            "data-v-7e8c041e".to_string()
+        })
+        .as_str()
+}
+
 fn feiorg_settings(data: &Value, csrf: Uuid) -> String {
+    let scope = settings_scope_attr();
     let kernel = data["kernel"].as_str().unwrap_or("—");
     let short_kernel = kernel.split('-').next().unwrap_or(kernel);
     let version = data["panel_version"].as_str().unwrap_or("—");
@@ -1071,141 +1087,141 @@ fn feiorg_settings(data: &Value, csrf: Uuid) -> String {
     let traffic_pct = pct_class(dn_b, up_b.saturating_add(dn_b), "pct-0");
 
     format!(
-        r#"<div class="st-shell" data-v-bd5bc905>
-        <header class="st-header" data-v-bd5bc905>
-            <div class="st-head-left" data-v-bd5bc905>
-                <h1 class="st-title" data-v-bd5bc905>系统设置</h1>
-                <span class="st-pill ok mono" data-v-bd5bc905><i class="dot" data-v-bd5bc905></i>flit-core · Linux {}</span>
-                <span class="st-pill mono" data-v-bd5bc905>{} 节点{}</span>
+        r#"<div class="st-shell" {scope}>
+        <header class="st-header" {scope}>
+            <div class="st-head-left" {scope}>
+                <h1 class="st-title" {scope}>系统设置</h1>
+                <span class="st-pill ok mono" {scope}><i class="dot" {scope}></i>flit-core · Linux {}</span>
+                <span class="st-pill mono" {scope}>{} 节点{}</span>
             </div>
-            <div class="st-head-right" data-v-bd5bc905>
-                <span class="st-pill st-autopilot-pill ok" data-v-bd5bc905><i class="dot" data-v-bd5bc905></i>Flit {}</span>
-                <a class="st-btn" href="/ssr/settings" data-v-bd5bc905>刷新状态</a>
+            <div class="st-head-right" {scope}>
+                <span class="st-pill st-autopilot-pill ok" {scope}><i class="dot" {scope}></i>Flit {}</span>
+                <a class="st-btn" href="/ssr/settings" {scope}>刷新状态</a>
             </div>
         </header>
 
-        <section class="st-card" data-v-bd5bc905>
-            <div class="st-card-head" data-v-bd5bc905>
-                <div data-v-bd5bc905>
-                    <h2 class="st-card-title" data-v-bd5bc905>组件运行状态</h2>
-                    <p class="st-card-sub" data-v-bd5bc905>Flit 双栈 eBPF 数据面、OxiDNS 投影、服务单元与流量实效</p>
+        <section class="st-card" {scope}>
+            <div class="st-card-head" {scope}>
+                <div {scope}>
+                    <h2 class="st-card-title" {scope}>组件运行状态</h2>
+                    <p class="st-card-sub" {scope}>Flit 双栈 eBPF 数据面、OxiDNS 投影、服务单元与流量实效</p>
                 </div>
             </div>
-            <div class="st-eff-grid" data-v-bd5bc905>
-                <div class="st-eff-tile {}" data-v-bd5bc905>
-                    <div class="st-eff-top" data-v-bd5bc905><span class="st-light {}" data-v-bd5bc905></span><span class="st-eff-title" data-v-bd5bc905>Flit eBPF 数据面</span><span class="st-eff-val mono ok" data-v-bd5bc905>{}</span></div>
-                    <div class="st-eff-bar split" data-v-bd5bc905><span class="st-eff-fill {core_pct}" data-v-bd5bc905></span></div>
-                    <div class="st-eff-line mono" data-v-bd5bc905>主出口 {} · 活跃 {} / 累计 {}</div>
-                    <div class="st-eff-line muted mono" data-v-bd5bc905>直通 {} · 透明标记 {} · {}</div>
+            <div class="st-eff-grid" {scope}>
+                <div class="st-eff-tile {}" {scope}>
+                    <div class="st-eff-top" {scope}><span class="st-light {}" {scope}></span><span class="st-eff-title" {scope}>Flit eBPF 数据面</span><span class="st-eff-val mono ok" {scope}>{}</span></div>
+                    <div class="st-eff-bar split" {scope}><span class="st-eff-fill {core_pct}" {scope}></span></div>
+                    <div class="st-eff-line mono" {scope}>主出口 {} · 活跃 {} / 累计 {}</div>
+                    <div class="st-eff-line muted mono" {scope}>直通 {} · 透明标记 {} · {}</div>
                 </div>
-                <div class="st-eff-tile ok" data-v-bd5bc905>
-                    <div class="st-eff-top" data-v-bd5bc905><span class="st-light ok" data-v-bd5bc905></span><span class="st-eff-title" data-v-bd5bc905>OxiDNS + L1 缓存</span><span class="st-eff-val mono ok" data-v-bd5bc905>{dns_records} 记录</span></div>
-                    <div class="st-eff-bar ok" data-v-bd5bc905><span class="st-eff-fill {dns_pct}" data-v-bd5bc905></span></div>
-                    <div class="st-eff-line mono" data-v-bd5bc905>L1 命中 {l1_hits} · 未命中 {l1_misses}</div>
-                    <div class="st-eff-line muted mono" data-v-bd5bc905>投影命中 {proj_hits} · 错误 {proj_errs}</div>
+                <div class="st-eff-tile ok" {scope}>
+                    <div class="st-eff-top" {scope}><span class="st-light ok" {scope}></span><span class="st-eff-title" {scope}>OxiDNS + L1 缓存</span><span class="st-eff-val mono ok" {scope}>{dns_records} 记录</span></div>
+                    <div class="st-eff-bar ok" {scope}><span class="st-eff-fill {dns_pct}" {scope}></span></div>
+                    <div class="st-eff-line mono" {scope}>L1 命中 {l1_hits} · 未命中 {l1_misses}</div>
+                    <div class="st-eff-line muted mono" {scope}>投影命中 {proj_hits} · 错误 {proj_errs}</div>
                 </div>
-                <div class="st-eff-tile {}" data-v-bd5bc905>
-                    <div class="st-eff-top" data-v-bd5bc905><span class="st-light {}" data-v-bd5bc905></span><span class="st-eff-title" data-v-bd5bc905>系统服务单元</span><span class="st-eff-val mono {}" data-v-bd5bc905>{units_active}/{units_total}</span></div>
-                    <div class="st-eff-bar ok" data-v-bd5bc905><span class="st-eff-fill {unit_pct}" data-v-bd5bc905></span></div>
-                    <div class="st-eff-line mono" data-v-bd5bc905>flit-core · flit-panel · flit-oxidns</div>
-                    <div class="st-eff-line muted mono" data-v-bd5bc905>内核 {}</div>
+                <div class="st-eff-tile {}" {scope}>
+                    <div class="st-eff-top" {scope}><span class="st-light {}" {scope}></span><span class="st-eff-title" {scope}>系统服务单元</span><span class="st-eff-val mono {}" {scope}>{units_active}/{units_total}</span></div>
+                    <div class="st-eff-bar ok" {scope}><span class="st-eff-fill {unit_pct}" {scope}></span></div>
+                    <div class="st-eff-line mono" {scope}>flit-core · flit-panel · flit-oxidns</div>
+                    <div class="st-eff-line muted mono" {scope}>内核 {}</div>
                 </div>
-                <div class="st-eff-tile ok" data-v-bd5bc905>
-                    <div class="st-eff-top" data-v-bd5bc905><span class="st-light ok" data-v-bd5bc905></span><span class="st-eff-title" data-v-bd5bc905>累计转发流量</span><span class="st-eff-val mono accent" data-v-bd5bc905>{}</span></div>
-                    <div class="st-eff-bar accent" data-v-bd5bc905><span class="st-eff-fill {traffic_pct}" data-v-bd5bc905></span></div>
-                    <div class="st-eff-line mono" data-v-bd5bc905>累计上传 {}</div>
-                    <div class="st-eff-line muted mono" data-v-bd5bc905>累计下载 {}</div>
+                <div class="st-eff-tile ok" {scope}>
+                    <div class="st-eff-top" {scope}><span class="st-light ok" {scope}></span><span class="st-eff-title" {scope}>累计转发流量</span><span class="st-eff-val mono accent" {scope}>{}</span></div>
+                    <div class="st-eff-bar accent" {scope}><span class="st-eff-fill {traffic_pct}" {scope}></span></div>
+                    <div class="st-eff-line mono" {scope}>累计上传 {}</div>
+                    <div class="st-eff-line muted mono" {scope}>累计下载 {}</div>
                 </div>
             </div>
         </section>
 
-        <section class="st-card" data-v-bd5bc905>
-            <div class="st-card-head" data-v-bd5bc905>
-                <div data-v-bd5bc905>
-                    <h2 class="st-card-title" data-v-bd5bc905>核心开关与日常管理</h2>
-                    <p class="st-card-sub" data-v-bd5bc905>零 nftables 双栈 TCX、OxiDNS 防污染投影与无重启热重载均已接入</p>
+        <section class="st-card" {scope}>
+            <div class="st-card-head" {scope}>
+                <div {scope}>
+                    <h2 class="st-card-title" {scope}>核心开关与日常管理</h2>
+                    <p class="st-card-sub" {scope}>零 nftables 双栈 TCX、OxiDNS 防污染投影与无重启热重载均已接入</p>
                 </div>
             </div>
-            <div class="st-toggle-grid" data-v-bd5bc905>
-                <div class="st-toggle-row" data-v-bd5bc905>
-                    <div class="st-toggle-meta" data-v-bd5bc905>
-                        <div class="st-toggle-title-row" data-v-bd5bc905><span class="st-toggle-title" data-v-bd5bc905>透明代理数据面</span></div>
-                        <span class="st-toggle-desc" data-v-bd5bc905>暂停后全部流量直接内核放行，可用于快速排障对比</span>
-                        <span class="st-toggle-live mono" data-v-bd5bc905>当前状态：{} · 主出口 {}</span>
+            <div class="st-toggle-grid" {scope}>
+                <div class="st-toggle-row" {scope}>
+                    <div class="st-toggle-meta" {scope}>
+                        <div class="st-toggle-title-row" {scope}><span class="st-toggle-title" {scope}>透明代理数据面</span></div>
+                        <span class="st-toggle-desc" {scope}>暂停后全部流量直接内核放行，可用于快速排障对比</span>
+                        <span class="st-toggle-live mono" {scope}>当前状态：{} · 主出口 {}</span>
                     </div>
                     <form class="st-toggle-control" action="{toggle_action}" method="post">
                         <input type="hidden" name="csrf" value="{csrf}">
                         <input type="hidden" name="target" value="settings">
-                        <button type="submit" class="gw-switch{toggle_cls}" role="switch" aria-label="切换透明代理数据面" aria-checked="{running}" data-v-bd5bc905></button>
+                        <button type="submit" class="gw-switch{toggle_cls}" role="switch" aria-label="切换透明代理数据面" aria-checked="{running}" {scope}></button>
                     </form>
                 </div>
-                <div class="st-toggle-row" data-v-bd5bc905>
-                    <div class="st-toggle-meta" data-v-bd5bc905>
-                        <div class="st-toggle-title-row" data-v-bd5bc905>
-                            <span class="st-toggle-title" data-v-bd5bc905>OxiDNS 解析与投影</span>
+                <div class="st-toggle-row" {scope}>
+                    <div class="st-toggle-meta" {scope}>
+                        <div class="st-toggle-title-row" {scope}>
+                            <span class="st-toggle-title" {scope}>OxiDNS 解析与投影</span>
                         </div>
-                        <span class="st-toggle-desc" data-v-bd5bc905>OxiDNS 监听 :53 并向 :9526 写入短 TTL 零拷贝域名投影</span>
+                        <span class="st-toggle-desc" {scope}>OxiDNS 监听 :53 并向 :9526 写入短 TTL 零拷贝域名投影</span>
                         <div class="st-inline-links">
-                            <a class="st-inline-btn" href="/ssr/dns" data-v-bd5bc905>投影状态</a>
-                            <a class="st-inline-btn" href="/ssr/dns-config" data-v-bd5bc905>编辑 YAML</a>
-                            <a class="st-inline-btn" href="/ssr/dns-audit" data-v-bd5bc905>查询审计</a>
-                            <a class="st-inline-btn" href="/ssr/dns-cache" data-v-bd5bc905>缓存条目</a>
+                            <a class="st-inline-btn" href="/ssr/dns" {scope}>投影状态</a>
+                            <a class="st-inline-btn" href="/ssr/dns-config" {scope}>编辑 YAML</a>
+                            <a class="st-inline-btn" href="/ssr/dns-audit" {scope}>查询审计</a>
+                            <a class="st-inline-btn" href="/ssr/dns-cache" {scope}>缓存条目</a>
                         </div>
                     </div>
-                    <div class="st-ops-acts" data-v-bd5bc905>
-                        <form action="/action/dns-flush" method="post"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="target" value="settings"><button type="submit" class="st-btn-sm" data-v-bd5bc905>清缓存</button></form>
-                        <form action="/action/dns-reload" method="post"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="target" value="settings"><button type="submit" class="st-btn-sm" data-v-bd5bc905>重载 DNS</button></form>
+                    <div class="st-ops-acts" {scope}>
+                        <form action="/action/dns-flush" method="post"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="target" value="settings"><button type="submit" class="st-btn-sm" {scope}>清缓存</button></form>
+                        <form action="/action/dns-reload" method="post"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="target" value="settings"><button type="submit" class="st-btn-sm" {scope}>重载 DNS</button></form>
                     </div>
                 </div>
-                <div class="st-toggle-row" data-v-bd5bc905>
-                    <div class="st-toggle-meta" data-v-bd5bc905>
-                        <div class="st-toggle-title-row" data-v-bd5bc905>
-                            <span class="st-toggle-title" data-v-bd5bc905>配置源、备份与网络</span>
+                <div class="st-toggle-row" {scope}>
+                    <div class="st-toggle-meta" {scope}>
+                        <div class="st-toggle-title-row" {scope}>
+                            <span class="st-toggle-title" {scope}>配置源、备份与网络</span>
                         </div>
-                        <span class="st-toggle-desc" data-v-bd5bc905>配置修改采用先预览编译校验、再原子落盘热重载的安全流程</span>
+                        <span class="st-toggle-desc" {scope}>配置修改采用先预览编译校验、再原子落盘热重载的安全流程</span>
                         <div class="st-inline-links">
-                            <a class="st-inline-btn" href="/ssr/config" data-v-bd5bc905>配置编辑</a>
-                            <a class="st-inline-btn" href="/ssr/network" data-v-bd5bc905>网关 IP</a>
-                            <a class="st-inline-btn" href="/ssr/logs" data-v-bd5bc905>运行日志</a>
+                            <a class="st-inline-btn" href="/ssr/config" {scope}>配置编辑</a>
+                            <a class="st-inline-btn" href="/ssr/network" {scope}>网关 IP</a>
+                            <a class="st-inline-btn" href="/ssr/logs" {scope}>运行日志</a>
                         </div>
                     </div>
-                    <div class="st-ops-acts" data-v-bd5bc905>
-                        <form action="/action/config-apply" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="st-btn-sm primary" data-v-bd5bc905>热重载配置</button></form>
-                        <a class="st-btn-sm" href="/config/backup" data-v-bd5bc905>导出备份</a>
+                    <div class="st-ops-acts" {scope}>
+                        <form action="/action/config-apply" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="st-btn-sm primary" {scope}>热重载配置</button></form>
+                        <a class="st-btn-sm" href="/config/backup" {scope}>导出备份</a>
                     </div>
                 </div>
             </div>
-            <div class="st-foundation-strip" data-v-bd5bc905>
+            <div class="st-foundation-strip" {scope}>
                 <span>纯 Rust 服务端渲染（零 JS 严格 CSP）· eBPF 双栈 TCX + 内核 splice 直连 · 支持 de-gwd 丢包恢复模式与双向 CAKE 整形</span>
             </div>
         </section>
 
-        <section class="st-card ops-card" data-v-bd5bc905>
+        <section class="st-card ops-card" {scope}>
             <details open>
-                <summary class="st-ops-trigger" data-v-bd5bc905>
+                <summary class="st-ops-trigger" {scope}>
                     <span>高级与系统维护</span>
-                    <span class="st-ops-hint" data-v-bd5bc905>快捷维护 · 子页面入口 · systemd 服务状态</span>
+                    <span class="st-ops-hint" {scope}>快捷维护 · 子页面入口 · systemd 服务状态</span>
                 </summary>
-                <div class="st-ops-body" data-v-bd5bc905>
-                    <div class="st-ops-row" data-v-bd5bc905>
-                        <div class="st-ops-lbl" data-v-bd5bc905>快捷维护</div>
-                        <div class="st-ops-acts" data-v-bd5bc905>
-                            <form action="/action/config-apply" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="st-btn-sm" data-v-bd5bc905>热重载配置</button></form>
-                            <form action="/action/config-restart" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="st-btn-sm" data-v-bd5bc905>重启代理核心</button></form>
-                            <form action="/action/connection-flush" method="post"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="target" value="settings"><button type="submit" name="value" value="all" class="st-btn-sm danger" data-v-bd5bc905>断开全部连接</button></form>
-                            <a class="st-btn-sm" href="/config/backup" data-v-bd5bc905>下载配置备份</a>
+                <div class="st-ops-body" {scope}>
+                    <div class="st-ops-row" {scope}>
+                        <div class="st-ops-lbl" {scope}>快捷维护</div>
+                        <div class="st-ops-acts" {scope}>
+                            <form action="/action/config-apply" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="st-btn-sm" {scope}>热重载配置</button></form>
+                            <form action="/action/config-restart" method="post"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="st-btn-sm" {scope}>重启代理核心</button></form>
+                            <form action="/action/connection-flush" method="post"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="target" value="settings"><button type="submit" name="value" value="all" class="st-btn-sm danger" {scope}>断开全部连接</button></form>
+                            <a class="st-btn-sm" href="/config/backup" {scope}>下载配置备份</a>
                         </div>
                     </div>
                     <div class="feiorg-ops">
-                        <a class="st-btn-sm" href="/ssr/config" data-v-bd5bc905>配置编辑与恢复</a>
-                        <a class="st-btn-sm" href="/ssr/providers" data-v-bd5bc905>订阅管理</a>
-                        <a class="st-btn-sm" href="/ssr/connections" data-v-bd5bc905>活跃连接与流记录</a>
-                        <a class="st-btn-sm" href="/ssr/dns" data-v-bd5bc905>DNS 投影</a>
-                        <a class="st-btn-sm" href="/ssr/dns-config" data-v-bd5bc905>OxiDNS YAML</a>
-                        <a class="st-btn-sm" href="/ssr/dns-audit" data-v-bd5bc905>DNS 查询审计</a>
-                        <a class="st-btn-sm" href="/ssr/dns-cache" data-v-bd5bc905>DNS 缓存</a>
-                        <a class="st-btn-sm" href="/ssr/network" data-v-bd5bc905>网络与 IP 管理</a>
-                        <a class="st-btn-sm" href="/ssr/logs" data-v-bd5bc905>系统日志</a>
+                        <a class="st-btn-sm" href="/ssr/config" {scope}>配置编辑与恢复</a>
+                        <a class="st-btn-sm" href="/ssr/providers" {scope}>订阅管理</a>
+                        <a class="st-btn-sm" href="/ssr/connections" {scope}>活跃连接与流记录</a>
+                        <a class="st-btn-sm" href="/ssr/dns" {scope}>DNS 投影</a>
+                        <a class="st-btn-sm" href="/ssr/dns-config" {scope}>OxiDNS YAML</a>
+                        <a class="st-btn-sm" href="/ssr/dns-audit" {scope}>DNS 查询审计</a>
+                        <a class="st-btn-sm" href="/ssr/dns-cache" {scope}>DNS 缓存</a>
+                        <a class="st-btn-sm" href="/ssr/network" {scope}>网络与 IP 管理</a>
+                        <a class="st-btn-sm" href="/ssr/logs" {scope}>系统日志</a>
                     </div>
                     {}
                 </div>
@@ -1879,8 +1895,13 @@ mod tests {
                 { "Id": "flit-oxidns.service", "LoadState": "loaded", "ActiveState": "active", "SubState": "running" }
             ]
         });
+        let st_scope = settings_scope_attr();
+        assert!(
+            feiorg::STYLES.contains(&format!(".st-card[{st_scope}]")),
+            "settings_scope_attr()={st_scope} not found on .st-card in compiled CSS"
+        );
         let st = feiorg_settings(&settings_data, csrf);
-        assert_strict_csp_html(&st, "data-v-bd5bc905");
+        assert_strict_csp_html(&st, st_scope);
         assert!(st.contains("pct-80"));
         assert!(st.contains("flit-core.service"));
         assert!(st.contains("gw-switch on"));

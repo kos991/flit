@@ -130,7 +130,11 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_owned())
 }
 
-async fn require_auth(panel: &Panel, headers: &HeaderMap) -> Result<String, Response> {
+tokio::task_local! {
+    static VERIFIED_TOKEN: String;
+}
+
+async fn verify_bearer(panel: &Panel, headers: &HeaderMap) -> Result<String, Response> {
     let Some(token) = extract_bearer(headers) else {
         return Err(err_resp(
             StatusCode::UNAUTHORIZED,
@@ -156,15 +160,22 @@ async fn require_auth(panel: &Panel, headers: &HeaderMap) -> Result<String, Resp
     }
 }
 
+async fn require_auth(panel: &Panel, headers: &HeaderMap) -> Result<String, Response> {
+    if let Ok(token) = VERIFIED_TOKEN.try_with(Clone::clone) {
+        return Ok(token);
+    }
+    verify_bearer(panel, headers).await
+}
+
 pub(super) async fn require_auth_middleware(
     State(panel): State<Panel>,
     request: Request,
     next: Next,
 ) -> Response {
-    if let Err(resp) = require_auth(&panel, request.headers()).await {
-        return resp;
+    match verify_bearer(&panel, request.headers()).await {
+        Ok(token) => VERIFIED_TOKEN.scope(token, next.run(request)).await,
+        Err(resp) => resp,
     }
-    next.run(request).await
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -299,11 +310,30 @@ pub(super) struct UiMetaPost {
 pub(super) async fn save_ui_meta(
     State(panel): State<Panel>,
     headers: HeaderMap,
-    Json(body): Json<UiMetaPost>,
+    body: Bytes,
 ) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|m| m.eq_ignore_ascii_case("application/json"))
+        });
+    if !is_json {
+        return err_resp(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "请求头 Content-Type 必须是 application/json",
+        );
+    }
+    let Ok(body) = serde_json::from_slice::<UiMetaPost>(&body) else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_json", "请求体必须是合法 JSON");
+    };
     let clean: String = body
         .console_title
         .trim()
@@ -340,10 +370,16 @@ pub(super) async fn updater_healthz() -> Response {
 }
 
 pub(super) async fn updater_upgrade() -> Response {
-    err_resp(
-        StatusCode::CONFLICT,
-        "managed_by_bundle",
-        "当前版本由 Flit 离线安装包统一管理，请使用 flit upgrade apply 升级",
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "managed_by_bundle": true,
+            "has_update": false,
+            "status": "up_to_date",
+            "current": ver,
+            "message": "当前版本由 Flit 离线安装包统一管理，请使用 flit upgrade apply 升级",
+        }),
     )
 }
 
@@ -1590,6 +1626,30 @@ pub(super) async fn network_apply(
     }
 }
 
+fn take_matching_network_nonce(
+    slot: &Mutex<Option<PendingNetworkConfirm>>,
+    supplied: &str,
+    now: SystemTime,
+) -> Option<PendingNetworkConfirm> {
+    let mut guard = slot.lock().unwrap();
+    let stored = guard.as_ref()?;
+    if now > stored.expires_at {
+        *guard = None;
+        return None;
+    }
+    if !ct_eq(supplied, &stored.nonce) {
+        return None;
+    }
+    guard.take()
+}
+
+fn clear_network_confirm_if_id(slot: &Mutex<Option<PendingNetworkConfirm>>, id: &str) {
+    let mut guard = slot.lock().unwrap();
+    if guard.as_ref().is_some_and(|entry| entry.id == id) {
+        *guard = None;
+    }
+}
+
 pub(super) async fn network_confirm(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -1606,15 +1666,15 @@ pub(super) async fn network_confirm(
             return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "missing bearer token or confirm nonce");
         };
         let supplied = req.nonce.trim();
-        let guard = panel.sys.pending_network_confirm.lock().unwrap();
-        let Some(stored) = guard.as_ref() else {
+        let Some(taken) = take_matching_network_nonce(
+            &panel.sys.pending_network_confirm,
+            supplied,
+            SystemTime::now(),
+        ) else {
             return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "invalid or expired confirm nonce");
         };
-        if SystemTime::now() > stored.expires_at || !ct_eq(supplied, &stored.nonce) {
-            return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "invalid or expired confirm nonce");
-        }
         matched_nonce = true;
-        (stored.token.clone(), Some(stored.id.clone()))
+        (taken.token, Some(taken.id))
     };
 
     let id = if let Some(id) = known_id {
@@ -1639,10 +1699,24 @@ pub(super) async fn network_confirm(
         )
         .await
     {
-        Ok(_) => {
-            *panel.sys.pending_network_confirm.lock().unwrap() = None;
-            json_resp(StatusCode::OK, json!({ "ok": true, "via_nonce": matched_nonce }))
-        }
+        Ok(res) => match res["state"].as_str() {
+            Some("confirmed") => {
+                clear_network_confirm_if_id(&panel.sys.pending_network_confirm, &id);
+                json_resp(
+                    StatusCode::OK,
+                    json!({ "ok": true, "state": "confirmed", "via_nonce": matched_nonce }),
+                )
+            }
+            Some("idle") => {
+                clear_network_confirm_if_id(&panel.sys.pending_network_confirm, &id);
+                err_resp(StatusCode::CONFLICT, "no_pending", "当前无待确认的网络变更")
+            }
+            _ => err_resp(
+                StatusCode::BAD_GATEWAY,
+                "network_confirm_failed",
+                "确认网络变更返回异常状态",
+            ),
+        },
         Err(st) => err_resp(st, "network_confirm_failed", "确认网络变更失败"),
     }
 }
@@ -1668,10 +1742,21 @@ pub(super) async fn network_rollback(State(panel): State<Panel>, headers: Header
         )
         .await
     {
-        Ok(_) => {
-            *panel.sys.pending_network_confirm.lock().unwrap() = None;
-            json_resp(StatusCode::OK, json!({ "ok": true }))
-        }
+        Ok(res) => match res["state"].as_str() {
+            Some("rolled_back") => {
+                clear_network_confirm_if_id(&panel.sys.pending_network_confirm, id);
+                json_resp(StatusCode::OK, json!({ "ok": true, "state": "rolled_back" }))
+            }
+            Some("idle") => {
+                clear_network_confirm_if_id(&panel.sys.pending_network_confirm, id);
+                err_resp(StatusCode::CONFLICT, "no_pending", "当前无待回退的网络变更")
+            }
+            _ => err_resp(
+                StatusCode::BAD_GATEWAY,
+                "network_rollback_failed",
+                "回退网络变更返回异常状态",
+            ),
+        },
         Err(st) => err_resp(st, "network_rollback_failed", "回退网络变更失败"),
     }
 }
@@ -1960,5 +2045,55 @@ mod dns_rule_tests {
         assert_eq!(norm["applied"]["gateway"], "192.168.10.1");
         assert_eq!(norm["remaining_sec"], 120);
         assert!(norm["deadline"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn takes_network_nonce_atomically_and_clears_only_matching_id() {
+        use super::{
+            PendingNetworkConfirm, clear_network_confirm_if_id, take_matching_network_nonce,
+        };
+        use std::{
+            sync::Mutex,
+            time::{Duration, SystemTime},
+        };
+
+        let now = SystemTime::now();
+        let slot = Mutex::new(Some(PendingNetworkConfirm {
+            nonce: "secret-nonce-1".into(),
+            id: "job-1".into(),
+            token: "tok-1".into(),
+            expires_at: now + Duration::from_secs(60),
+        }));
+
+        // Wrong nonce does not consume or erase the valid pending entry.
+        assert!(take_matching_network_nonce(&slot, "wrong", now).is_none());
+        assert!(slot.lock().unwrap().is_some());
+
+        // Matching nonce consumes atomically; concurrent/second caller sees None.
+        let taken = take_matching_network_nonce(&slot, "secret-nonce-1", now).unwrap();
+        assert_eq!(taken.id, "job-1");
+        assert!(take_matching_network_nonce(&slot, "secret-nonce-1", now).is_none());
+
+        // clear_network_confirm_if_id ignores mismatched IDs and clears matching ID.
+        *slot.lock().unwrap() = Some(PendingNetworkConfirm {
+            nonce: "secret-nonce-2".into(),
+            id: "job-2".into(),
+            token: "tok-2".into(),
+            expires_at: now + Duration::from_secs(60),
+        });
+        clear_network_confirm_if_id(&slot, "job-1");
+        assert!(slot.lock().unwrap().is_some());
+        clear_network_confirm_if_id(&slot, "job-2");
+        assert!(slot.lock().unwrap().is_none());
+
+        // Expired entry is cleared and rejected.
+        *slot.lock().unwrap() = Some(PendingNetworkConfirm {
+            nonce: "secret-nonce-3".into(),
+            id: "job-3".into(),
+            token: "tok-3".into(),
+            expires_at: now - Duration::from_secs(1),
+        });
+        assert!(take_matching_network_nonce(&slot, "secret-nonce-3", now).is_none());
+        assert!(slot.lock().unwrap().is_none());
     }
 }
