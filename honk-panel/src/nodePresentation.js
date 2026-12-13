@@ -1165,12 +1165,14 @@ export function probeResults(operation, nodeIds, options = {}) {
         },
       ]
     }
+    const failStates = ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed', 'node_unreachable']
+    const explicitFailed = failStates.includes(probeStatus) || failStates.includes(stateVal)
+    const legacyStatusFailed = !probeStatus && !stateVal && failStates.includes(statusVal)
     const failed =
       !succeeded ||
       !!row?.error ||
-      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed', 'node_unreachable'].includes(probeStatus) ||
-      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed', 'node_unreachable'].includes(stateVal) ||
-      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed', 'node_unreachable'].includes(statusVal)
+      explicitFailed ||
+      legacyStatusFailed
     const raw = row?.latency_ms
     const usable = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
     const ms = !failed && usable ? Math.max(1, Math.round(raw)) : null

@@ -77,11 +77,13 @@ probe() {
     local stats_valid=0
     if [ "$R_STATS_OK" -eq 1 ] && [ -n "$R_STATS" ] && [ -n "$R_NODE" ]; then
         if command -v python3 >/dev/null 2>&1; then
-            if printf '%s' "$R_STATS" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,dict) and d.get("datapath_ready") in (1,True) and bool(d.get("active_node"))' 2>/dev/null; then
+            if printf '%s' "$R_STATS" | python3 -c 'import json,sys; d=json.load(sys.stdin); v=isinstance(d,dict) and d.get("datapath_ready"); sys.exit(0 if (v is True or (type(v) is int and v==1)) and isinstance(d.get("active_node"),str) and bool(d.get("active_node")) else 1)' 2>/dev/null; then
                 stats_valid=1
             fi
-        elif printf '%s' "$R_STATS" | tr -d '\r\n' | grep -Eq '^\{.*\}$' && printf '%s' "$R_STATS" | grep -Eq '"datapath_ready"[[:space:]]*:[[:space:]]*(1|true)([,}[:space:]]|$)'; then
-            stats_valid=1
+        elif command -v jq >/dev/null 2>&1; then
+            if printf '%s' "$R_STATS" | jq -e 'type == "object" and (.datapath_ready == 1 or .datapath_ready == true) and ((.active_node // "") | (type == "string" and length > 0))' >/dev/null 2>&1; then
+                stats_valid=1
+            fi
         fi
     fi
     if [ "$stats_valid" -eq 1 ]; then
