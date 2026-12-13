@@ -136,7 +136,7 @@ static inline unsigned int core7_tproxy_mark(unsigned int mark)
 }
 
 #define CORE7_PROT_ALLOW_LAN_MGMT (1U << 0)
-#define DEVICE_FLAG_FAIL_CLOSED 0x80U /* high bit of action */
+#define DEVICE_FLAG_FAIL_CLOSED 0x40U /* bit 6 of action (avoids BPF_MEMSX on bit 7) */
 #define CORE7_DEVICE_MAX 64
 #define DEVICE_DIRECT 1
 #define DEVICE_BLOCK 2

@@ -19,7 +19,7 @@ static ACCESS: Mutex<()> = Mutex::new(());
 pub const DEVICE_MAX: usize = 64;
 pub const CORE7_ARENA_VERSION: u32 = 5;
 pub const CORE7_PROT_ALLOW_LAN_MGMT: u32 = 1;
-pub const DEVICE_FLAG_FAIL_CLOSED: u8 = 0x80;
+pub const DEVICE_FLAG_FAIL_CLOSED: u8 = 0x40;
 #[repr(C)]
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct Device {
