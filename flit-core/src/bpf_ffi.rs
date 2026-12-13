@@ -59,6 +59,13 @@ unsafe extern "C" {
     fn core7_bpf_attach_netkit(h: *mut Core7BpfHandle, ifindex: i32) -> i32;
     fn core7_bpf_detach_netkit(h: *mut Core7BpfHandle);
     fn core7_bpf_attach_netkit_peer(h: *mut Core7BpfHandle, ifindex: i32) -> i32;
+    fn core7_bpf_attach_netkit_peer_pinned(
+        h: *mut Core7BpfHandle,
+        ifindex: i32,
+        pin_path: *const std::ffi::c_char,
+    ) -> i32;
+    fn core7_bpf_unpin_netkit_peer(h: *mut Core7BpfHandle);
+    fn core7_bpf_is_netkit_peer_pinned(h: *mut Core7BpfHandle) -> i32;
     fn core7_bpf_detach_netkit_peer(h: *mut Core7BpfHandle);
     fn core7_bpf_attach_sockmap(h: *mut Core7BpfHandle) -> i32;
     fn core7_bpf_take_lan_sni(
@@ -403,6 +410,35 @@ impl Core7Bpf {
             bail!("bpf_program__attach_netkit(peer, ifindex={ifindex}) failed: {err}");
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_netkit_peer_pinned(&self, ifindex: i32, pin_path: &std::path::Path) -> Result<bool> {
+        let c_pin = std::ffi::CString::new(pin_path.as_os_str().to_string_lossy().as_bytes())?;
+        let err = unsafe { core7_bpf_attach_netkit_peer_pinned(self.raw, ifindex, c_pin.as_ptr()) };
+        if err != 0 {
+            bail!(
+                "bpf_program__attach_netkit_pinned(peer, ifindex={ifindex}, pin={}) failed: {err}",
+                pin_path.display()
+            );
+        }
+        Ok(self.is_netkit_peer_pinned())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn unpin_netkit_peer(&self) {
+        unsafe { core7_bpf_unpin_netkit_peer(self.raw) };
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_netkit_peer_pinned(&self) -> bool {
+        unsafe { core7_bpf_is_netkit_peer_pinned(self.raw) != 0 }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn is_netkit_peer_pinned(&self) -> bool {
+        false
     }
 
     #[cfg(target_os = "linux")]

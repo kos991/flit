@@ -940,6 +940,91 @@ test('explainSysRoute posts normalized payload to /sys/explain with Bearer auth 
   }
 })
 
+test('M3 protection, DNS override/degradation, and egress hygiene API wrappers target exact paths and methods', async () => {
+  const env = installMockEnv((url, init) => {
+    const u = String(url)
+    if (u.endsWith('/sys/protection') && init.method === 'GET') {
+      return {
+        status: 200,
+        body: {
+          policy: { policy_generation: 1, heartbeat_timeout_ms: 5000, allow_lan_management: true, devices: [] },
+          snapshot: { fail_closed_count: 0, fail_closed_drops: 0, tcx_link_pinned: true },
+        },
+      }
+    }
+    if (u.endsWith('/sys/protection') && init.method === 'PUT') {
+      return { status: 200, body: { ok: true, snapshot: { fail_closed_count: 1, tcx_link_pinned: true } } }
+    }
+    if (u.endsWith('/sys/protection/disarm') && init.method === 'POST') {
+      return { status: 200, body: { ok: true, snapshot: { fail_closed_count: 0 } } }
+    }
+    if (u.endsWith('/sys/dns/overrides') && init.method === 'GET') {
+      return { status: 200, body: { overrides: [{ domain: 'api.example.com', ips: ['1.1.1.1'], ttl_secs: 60 }] } }
+    }
+    if (u.endsWith('/sys/dns/overrides') && init.method === 'POST') {
+      return { status: 200, body: { ok: true, override: { domain: 'api.example.com' } } }
+    }
+    if (u.includes('/sys/dns/overrides/api.example.com') && init.method === 'DELETE') {
+      return { status: 200, body: { ok: true, removed: true } }
+    }
+    if (u.endsWith('/sys/dns/degradations') && init.method === 'GET') {
+      return { status: 200, body: { degradations: [{ domain: 'nas.lan', kind: 'local_domain_leak_blocked', blocked: true }] } }
+    }
+    if (u.endsWith('/sys/diagnostics/egress') && init.method === 'GET') {
+      return { status: 200, body: { report: { dual_stack: 'consistent', auto_ban_allowed: false } } }
+    }
+    if (u.endsWith('/sys/diagnostics/egress/evaluate') && init.method === 'POST') {
+      return { status: 200, body: { dual_stack: 'ipv6_leak', conflict_degraded: true, auto_ban_allowed: false } }
+    }
+    return { status: 404, body: {} }
+  })
+
+  try {
+    const prot = await sys.getSysProtection()
+    assert.equal(prot.snapshot.tcx_link_pinned, true)
+
+    await sys.saveSysProtection({
+      policy_generation: 2,
+      heartbeat_timeout_ms: 2500,
+      allow_lan_management: true,
+      devices: [{ device_key: 'mac:02:00:00:00:00:10', mac: '02:00:00:00:00:10', fail_mode: 'fail_closed', strict_dns: true, reason: 'workstation' }],
+    })
+    assert.equal(env.calls[1].init.method, 'PUT')
+    assert.equal(JSON.parse(env.calls[1].init.body).devices[0].fail_mode, 'fail_closed')
+
+    await sys.disarmSysProtection()
+    assert.equal(env.calls[2].url, 'http://127.0.0.1:9528/sys/protection/disarm')
+    assert.equal(env.calls[2].init.method, 'POST')
+
+    const ovList = await sys.getSysDnsOverrides()
+    assert.equal(ovList.overrides.length, 1)
+
+    await sys.upsertSysDnsOverride({ domain: ' api.example.com ', ips: '1.1.1.1, 8.8.8.8', ttl_secs: 45, reason: 'pin' })
+    assert.deepEqual(JSON.parse(env.calls[4].init.body), {
+      domain: 'api.example.com',
+      ips: ['1.1.1.1', '8.8.8.8'],
+      ttl_secs: 45,
+      reason: 'pin',
+    })
+
+    const del = await sys.deleteSysDnsOverride('api.example.com')
+    assert.equal(del.removed, true)
+    assert.equal(env.calls[5].init.method, 'DELETE')
+
+    const deg = await sys.getSysDnsDegradations()
+    assert.equal(deg.degradations[0].kind, 'local_domain_leak_blocked')
+
+    const latest = await sys.getSysEgressDiagnostics()
+    assert.equal(latest.report.auto_ban_allowed, false)
+
+    const evalRes = await sys.evaluateSysEgressDiagnostics({ expected_proxy_country: 'HK' })
+    assert.equal(evalRes.auto_ban_allowed, false)
+    assert.equal(evalRes.dual_stack, 'ipv6_leak')
+  } finally {
+    env.restore()
+  }
+})
+
 
 
 

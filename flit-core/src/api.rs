@@ -425,6 +425,15 @@ impl ControlPlane {
         })
     }
 
+    fn protection_status_snapshot(&self) -> Value {
+        let mut snap = crate::datapath::protection::protection_snapshot(&self.arena);
+        let pinned = self.bpf.as_ref().is_some_and(|b| b.is_netkit_peer_pinned());
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("tcx_link_pinned".into(), json!(pinned));
+        }
+        snap
+    }
+
     fn build_nodes_json(&self) -> Value {
         let health = self.node_health.read().unwrap();
         let candidates = self.outbound.candidate_nodes_snapshot();
@@ -614,7 +623,7 @@ impl ControlPlane {
             "udp_datapath": crate::datapath::udp_snapshot(),
             "qos_datapath": crate::datapath::qos_snapshot(),
             "quadrant_health": self.quadrant_health.snapshot(&active_id.to_string()),
-            "protection": crate::datapath::protection::protection_snapshot(&self.arena)
+            "protection": self.protection_status_snapshot()
         })
     }
 
@@ -1649,7 +1658,7 @@ impl ControlPlane {
             }
             ("GET", "/api/v1/protection") => {
                 let policy = self.protection_policy.read().unwrap().clone();
-                let snapshot = crate::datapath::protection::protection_snapshot(&self.arena);
+                let snapshot = self.protection_status_snapshot();
                 (200, json!({ "policy": policy, "snapshot": snapshot }))
             }
             ("PUT", "/api/v1/protection") => {
@@ -1659,26 +1668,27 @@ impl ControlPlane {
                 if let Err(msg) = validate_protection_policy(&policy) {
                     return api_error(422, "invalid_protection_policy", msg);
                 }
-                let snap = match crate::datapath::protection::apply_protection_policy(&self.arena, &policy) {
-                    Ok(snap) => snap,
-                    Err(err) => return api_error(422, "protection_apply_failed", format!("{err:#}")),
-                };
+                if let Err(err) = crate::datapath::protection::apply_protection_policy(&self.arena, &policy) {
+                    return api_error(422, "protection_apply_failed", format!("{err:#}"));
+                }
                 if let Err(err) = save_persisted_protection_policy(&policy) {
                     return api_error(503, "protection_persist_failed", format!("{err:#}"));
                 }
                 self.projection
                     .set_strict_dns_scopes(strict_dns_scopes_from_policy(&policy));
                 *self.protection_policy.write().unwrap() = policy.clone();
+                let snap = self.protection_status_snapshot();
                 (200, json!({ "ok": true, "policy": policy, "snapshot": snap }))
             }
             ("POST", "/api/v1/protection/disarm") => {
-                let snap = crate::datapath::protection::disarm_protection(&self.arena);
+                let _ = crate::datapath::protection::disarm_protection(&self.arena);
                 let mut policy = self.protection_policy.write().unwrap();
                 policy.policy_generation = policy.policy_generation.saturating_add(1);
                 for dev in &mut policy.devices {
                     dev.fail_mode = crate::contracts::FailMode::FailOpen;
                 }
                 let persisted = save_persisted_protection_policy(&policy).is_ok();
+                let snap = self.protection_status_snapshot();
                 (200, json!({ "ok": true, "persisted": persisted, "policy": *policy, "snapshot": snap }))
             }
             ("GET", "/api/v1/dns/overrides") => {

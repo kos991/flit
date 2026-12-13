@@ -188,6 +188,9 @@ pub struct FlowQosSummary {
 /// Default on-disk path for persisted per-device Fail-Closed protection policies.
 pub const PROTECTION_POLICY_DEFAULT_PATH: &str = "/var/lib/flit/state/protection-policy.json";
 
+/// Default bpffs pin path keeping the Fail-Closed LAN TCX link attached across SIGKILL restarts.
+pub const BPF_TCX_PIN_DEFAULT_PATH: &str = "/sys/fs/bpf/flit/netkit_peer_link";
+
 /// Failure posture when the userspace gateway core is unhealthy or stops heartbeating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

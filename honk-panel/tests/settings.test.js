@@ -220,8 +220,16 @@ test('Settings.vue and App.vue preserve 4 top-level pages, remove manual sync bu
   assert.ok(settingsSfc.includes('高级与系统维护'))
   assert.ok(settingsSfc.includes('立即更新规则库'))
   assert.ok(settingsSfc.includes('NetbirdDrawer'))
+  assert.ok(settingsSfc.includes('M3SecurityPanel'))
   assert.ok(settingsSfc.includes('OxiDnsAuditPanel'))
   assert.ok(settingsSfc.includes('安全修改 IP'))
+
+  const m3Sfc = fs.readFileSync(path.join(__dirname, '../src/components/M3SecurityPanel.vue'), 'utf8')
+  assert.ok(m3Sfc.includes('getSysProtection'))
+  assert.ok(m3Sfc.includes('disarmSysProtection'))
+  assert.ok(m3Sfc.includes('upsertSysDnsOverride'))
+  assert.ok(m3Sfc.includes('getSysDnsDegradations'))
+  assert.ok(m3Sfc.includes('evaluateSysEgressDiagnostics'))
 
   // Strictly 4 top-level nav pages in App.vue
   const navMatch = appSfc.match(/const nav = \[([\s\S]*?)\]/)

@@ -561,3 +561,94 @@ export async function downloadSysBackup() {
 
   return { filename, size: blob.size }
 }
+
+export function getSysProtection() {
+  return sysRequest('/sys/protection', { method: 'GET', auth: true, timeoutMs: 10_000 })
+}
+
+export function saveSysProtection(policy = {}) {
+  const payload = {
+    policy_generation: Number(policy.policy_generation || 0),
+    heartbeat_timeout_ms: Number(policy.heartbeat_timeout_ms ?? 5000),
+    allow_lan_management: policy.allow_lan_management !== false,
+    devices: Array.isArray(policy.devices)
+      ? policy.devices.map((d) => ({
+          device_key: String(d?.device_key || '').trim(),
+          cidr: d?.cidr ? String(d.cidr).trim() : null,
+          mac: d?.mac ? String(d.mac).trim() : null,
+          fail_mode: d?.fail_mode === 'fail_closed' ? 'fail_closed' : 'fail_open',
+          strict_dns: Boolean(d?.strict_dns),
+          reason: String(d?.reason || '').trim(),
+        }))
+      : [],
+  }
+  return sysRequest('/sys/protection', {
+    method: 'PUT',
+    body: payload,
+    auth: true,
+    timeoutMs: 15_000,
+  })
+}
+
+export function disarmSysProtection() {
+  return sysRequest('/sys/protection/disarm', {
+    method: 'POST',
+    body: {},
+    auth: true,
+    timeoutMs: 15_000,
+  })
+}
+
+export function getSysDnsOverrides() {
+  return sysRequest('/sys/dns/overrides', { method: 'GET', auth: true, timeoutMs: 10_000 })
+}
+
+export function upsertSysDnsOverride({ domain, ips, ttl_secs = 60, reason = '' } = {}) {
+  const cleanDomain = String(domain || '').trim()
+  const ipList = Array.isArray(ips)
+    ? ips.map((x) => String(x || '').trim()).filter(Boolean)
+    : String(ips || '')
+        .split(/[\s,]+/)
+        .map((x) => x.trim())
+        .filter(Boolean)
+  return sysRequest('/sys/dns/overrides', {
+    method: 'POST',
+    body: {
+      domain: cleanDomain,
+      ips: ipList,
+      ttl_secs: Math.max(1, Math.trunc(Number(ttl_secs) || 60)),
+      reason: String(reason || '').trim(),
+    },
+    auth: true,
+    timeoutMs: 15_000,
+  })
+}
+
+export function deleteSysDnsOverride(domain) {
+  const cleanDomain = String(domain || '').trim()
+  if (!cleanDomain) {
+    return Promise.reject(new ApiError(400, 'invalid_domain', '缺少目标域名'))
+  }
+  return sysRequest(`/sys/dns/overrides/${encodeURIComponent(cleanDomain)}`, {
+    method: 'DELETE',
+    auth: true,
+    timeoutMs: 15_000,
+  })
+}
+
+export function getSysDnsDegradations() {
+  return sysRequest('/sys/dns/degradations', { method: 'GET', auth: true, timeoutMs: 10_000 })
+}
+
+export function getSysEgressDiagnostics() {
+  return sysRequest('/sys/diagnostics/egress', { method: 'GET', auth: true, timeoutMs: 10_000 })
+}
+
+export function evaluateSysEgressDiagnostics(payload = {}) {
+  return sysRequest('/sys/diagnostics/egress/evaluate', {
+    method: 'POST',
+    body: payload,
+    auth: true,
+    timeoutMs: 20_000,
+  })
+}

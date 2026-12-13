@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const DEFAULT_POLICY_PATH: &str = "/var/lib/flit/state/protection-policy.json";
+pub const DEFAULT_TCX_PIN_PATH: &str = "/sys/fs/bpf/flit/netkit_peer_link";
 const GUARDIAN_TOKEN_PATH: &str = "/var/lib/flit/state/guardian.token";
 const CORE_API_BASE: &str = "http://127.0.0.1:9527";
 
@@ -58,6 +59,21 @@ pub fn policy_path() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_POLICY_PATH))
+}
+
+pub fn tcx_pin_path() -> PathBuf {
+    std::env::var_os("FLIT_BPF_TCX_PIN_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_TCX_PIN_PATH))
+}
+
+pub fn remove_tcx_pin_at(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("remove pinned TCX link {}", path.display())),
+    }
 }
 
 pub fn validate_policy(policy: &ProtectionPolicy) -> Result<()> {
@@ -185,6 +201,7 @@ fn core_api_request(method: reqwest::Method, endpoint: &str) -> Result<Value> {
 
 pub fn run(args: &[String]) -> Result<()> {
     let path = policy_path();
+    let pin = tcx_pin_path();
     match args {
         [cmd] if cmd == "status" => {
             let disk = load_policy_at(&path)?;
@@ -193,6 +210,8 @@ pub fn run(args: &[String]) -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "policy_path": path.display().to_string(),
+                    "tcx_pin_path": pin.display().to_string(),
+                    "tcx_pin_exists": pin.exists(),
                     "disk_policy": disk,
                     "live": live,
                     "core_reachable": live.is_some(),
@@ -203,11 +222,18 @@ pub fn run(args: &[String]) -> Result<()> {
         [cmd] if cmd == "disarm" => {
             let disarmed = disarm_policy_at(&path)?;
             let live = core_api_request(reqwest::Method::POST, "/api/v1/protection/disarm").ok();
+            let unpinned_tcx_link = if live.is_none() {
+                remove_tcx_pin_at(&pin)?
+            } else {
+                false
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "ok": true,
                     "policy_path": path.display().to_string(),
+                    "tcx_pin_path": pin.display().to_string(),
+                    "unpinned_tcx_link": unpinned_tcx_link,
                     "disk_policy": disarmed,
                     "live": live,
                     "core_reachable": live.is_some(),
@@ -272,5 +298,15 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_policy(&bad_timeout).is_err());
+    }
+
+    #[test]
+    fn offline_disarm_removes_tcx_pin_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("netkit_peer_link");
+        fs::write(&pin, b"pin").unwrap();
+        assert!(remove_tcx_pin_at(&pin).unwrap());
+        assert!(!pin.exists());
+        assert!(!remove_tcx_pin_at(&pin).unwrap());
     }
 }

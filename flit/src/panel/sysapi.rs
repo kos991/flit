@@ -2143,15 +2143,22 @@ pub(super) async fn protection_disarm(State(panel): State<Panel>, headers: Heade
     {
         Ok(val) => json_resp(StatusCode::OK, val),
         Err(st) => match disk_res {
-            Ok(policy) => json_resp(
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "disk_disarmed": true,
-                    "core_reachable": false,
-                    "policy": policy,
-                }),
-            ),
+            Ok(policy) => {
+                let unpinned = crate::protection::remove_tcx_pin_at(
+                    &crate::protection::tcx_pin_path(),
+                )
+                .unwrap_or(false);
+                json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "disk_disarmed": true,
+                        "unpinned_tcx_link": unpinned,
+                        "core_reachable": false,
+                        "policy": policy,
+                    }),
+                )
+            }
             Err(_) => err_resp(st, "protection_disarm_failed", "解除保护策略失败"),
         },
     }

@@ -6,6 +6,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -16,6 +18,9 @@
 
 #ifndef SO_COOKIE
 #define SO_COOKIE 57
+#endif
+#ifndef BPF_FS_MAGIC
+#define BPF_FS_MAGIC 0xcafe4a11U
 #endif
 
 #include <bpf/bpf.h>
@@ -56,6 +61,7 @@ struct core7_bpf_handle {
     int crypto_key_map_fd;
     int bss_map_fd;
     int sockmap_attached;
+    char netkit_peer_pin_path[256];
 };
 
 static int libbpf_quiet_print(enum libbpf_print_level level, const char *fmt, va_list args)
@@ -328,33 +334,107 @@ void core7_bpf_detach_netkit(struct core7_bpf_handle *h)
     }
 }
 
-/* Attach core7_netkit_peer (TCX_INGRESS L1 UDP:53 fast-reply) on gateway netkit ifindex. */
-int core7_bpf_attach_netkit_peer(struct core7_bpf_handle *h, int ifindex)
+/* Attach core7_netkit_peer (TCX_INGRESS L1 UDP:53 + Fail-Closed guard) on gateway ifindex,
+ * optionally pinning the TCX link into bpffs so Fail-Closed devices stay protected across SIGKILL. */
+int core7_bpf_attach_netkit_peer_pinned(struct core7_bpf_handle *h, int ifindex, const char *pin_path)
 {
     if (!h || h->netkit_peer_prog_fd < 0 || ifindex <= 0)
         return -EINVAL;
-    if (h->netkit_peer_link) {
-        bpf_link__destroy(h->netkit_peer_link);
-        h->netkit_peer_link = NULL;
-    }
     struct bpf_program *nkp = bpf_object__find_program_by_name(h->obj, "core7_netkit_peer");
     if (!nkp)
         return -ENOENT;
+
     LIBBPF_OPTS(bpf_tcx_opts, tcx_opts);
-    h->netkit_peer_link = bpf_program__attach_tcx(nkp, ifindex, &tcx_opts);
-    if (libbpf_get_error(h->netkit_peer_link)) {
-        int err = (int)libbpf_get_error(h->netkit_peer_link);
-        h->netkit_peer_link = NULL;
-        return err;
+    struct bpf_link *new_link = bpf_program__attach_tcx(nkp, ifindex, &tcx_opts);
+    if (libbpf_get_error(new_link)) {
+        return (int)libbpf_get_error(new_link);
     }
+
+    int old_pinned_fd = -1;
+    char new_pin_path[256] = {0};
+    if (pin_path && pin_path[0] && strlen(pin_path) < sizeof(new_pin_path)) {
+        const char *slash = strrchr(pin_path, '/');
+        char parent[256];
+        int parent_ok = 0;
+        if (slash && slash > pin_path && (size_t)(slash - pin_path) < sizeof(parent)) {
+            size_t plen = (size_t)(slash - pin_path);
+            memcpy(parent, pin_path, plen);
+            parent[plen] = '\0';
+            if (mkdir(parent, 0700) == 0 || errno == EEXIST) {
+                struct statfs sfs;
+                if (statfs(parent, &sfs) == 0 && (unsigned long)sfs.f_type == BPF_FS_MAGIC) {
+                    parent_ok = 1;
+                } else {
+                    fprintf(stderr, "core7: warn: %s is not bpffs (magic=%#lx); continuing TCX link unpinned\n",
+                            parent, (unsigned long)sfs.f_type);
+                }
+            } else {
+                fprintf(stderr, "core7: warn: mkdir(%s) failed: %s; continuing TCX link unpinned\n",
+                        parent, strerror(errno));
+            }
+        }
+        if (parent_ok) {
+            old_pinned_fd = bpf_obj_get(pin_path);
+            if (unlink(pin_path) != 0 && errno != ENOENT) {
+                fprintf(stderr, "core7: warn: unlink(%s) failed: %s\n", pin_path, strerror(errno));
+            }
+            int pin_err = bpf_link__pin(new_link, pin_path);
+            if (pin_err == 0) {
+                snprintf(new_pin_path, sizeof(new_pin_path), "%s", pin_path);
+                if (old_pinned_fd >= 0) {
+                    close(old_pinned_fd);
+                    old_pinned_fd = -1;
+                }
+            } else {
+                fprintf(stderr, "core7: warn: bpf_link__pin(%s) failed: %d (%s); continuing unpinned\n",
+                        pin_path, pin_err, strerror(-pin_err));
+                if (old_pinned_fd >= 0) {
+                    close(old_pinned_fd);
+                    old_pinned_fd = -1;
+                }
+            }
+        }
+    }
+
+    if (h->netkit_peer_link) {
+        if (h->netkit_peer_pin_path[0] &&
+            (!new_pin_path[0] || strcmp(h->netkit_peer_pin_path, new_pin_path) != 0)) {
+            unlink(h->netkit_peer_pin_path);
+        }
+        bpf_link__destroy(h->netkit_peer_link);
+        h->netkit_peer_link = NULL;
+    }
+    h->netkit_peer_link = new_link;
+    snprintf(h->netkit_peer_pin_path, sizeof(h->netkit_peer_pin_path), "%s", new_pin_path);
     return 0;
+}
+
+int core7_bpf_attach_netkit_peer(struct core7_bpf_handle *h, int ifindex)
+{
+    return core7_bpf_attach_netkit_peer_pinned(h, ifindex, NULL);
+}
+
+void core7_bpf_unpin_netkit_peer(struct core7_bpf_handle *h)
+{
+    if (h && h->netkit_peer_pin_path[0]) {
+        unlink(h->netkit_peer_pin_path);
+        h->netkit_peer_pin_path[0] = '\0';
+    }
+}
+
+int core7_bpf_is_netkit_peer_pinned(struct core7_bpf_handle *h)
+{
+    return (h && h->netkit_peer_pin_path[0] != '\0') ? 1 : 0;
 }
 
 void core7_bpf_detach_netkit_peer(struct core7_bpf_handle *h)
 {
-    if (h && h->netkit_peer_link) {
-        bpf_link__destroy(h->netkit_peer_link);
-        h->netkit_peer_link = NULL;
+    if (h) {
+        core7_bpf_unpin_netkit_peer(h);
+        if (h->netkit_peer_link) {
+            bpf_link__destroy(h->netkit_peer_link);
+            h->netkit_peer_link = NULL;
+        }
     }
 }
 
@@ -712,9 +792,11 @@ void core7_bpf_close(struct core7_bpf_handle *h)
 {
     if (!h)
         return;
+    unsigned int keep_pinned = 0;
     if (h->arena_mmap) {
-        /* Disarm exit guard cleanly on graceful close */
+        /* Disarm exit guard cleanly on graceful close; keep TCX pinned only if Fail-Closed armed */
         struct core7_arena_layout *a = (struct core7_arena_layout *)h->arena_mmap;
+        keep_pinned = (a->hdr.fail_closed_count > 0);
         a->hdr.armed_pid = 0;
         a->hdr.datapath_ready = 0;
         if (!h->arena_owned_by_libbpf)
@@ -732,6 +814,10 @@ void core7_bpf_close(struct core7_bpf_handle *h)
         bpf_link__destroy(h->cgroup_sockops_link);
     if (h->sk_lookup_link)
         bpf_link__destroy(h->sk_lookup_link);
+    if (!keep_pinned && h->netkit_peer_pin_path[0]) {
+        unlink(h->netkit_peer_pin_path);
+        h->netkit_peer_pin_path[0] = '\0';
+    }
     if (h->netkit_peer_link)
         bpf_link__destroy(h->netkit_peer_link);
     if (h->netkit_link)

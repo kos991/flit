@@ -1084,14 +1084,18 @@ async fn main() -> Result<()> {
             }
 
             // TCX assigns sockets only on LAN ingress. Host cgroup hooks are separate.
-            bpf.attach_netkit_peer(ifidx)?;
+            let tcx_pin_path = std::env::var_os("FLIT_BPF_TCX_PIN_PATH")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(contracts::BPF_TCX_PIN_DEFAULT_PATH));
+            let tcx_pinned = bpf.attach_netkit_peer_pinned(ifidx, &tcx_pin_path)?;
             let cg_file = std::fs::File::open("/sys/fs/cgroup")?;
             bpf.attach_cgroup(cg_file.as_raw_fd())?;
             bpf.arena.set_datapath_ready(true);
 
             let (_, aname, aproto) = ob.active_node();
             println!(
-                "flit-core GATEWAY ACTIVE in {:.1} ms (bpf={:.1}ms, geo={:.1}ms) | if={lan_if}(idx={ifidx}) gw={gw_ip} | node={} ({:?}, warm={}) | geoip_cn={} CIDRs geosite_cn={} | hydrated={} | :9526=ON :9527=ON | LAN TCX=TCP+UDP | exit_guard=ARMED",
+                "flit-core GATEWAY ACTIVE in {:.1} ms (bpf={:.1}ms, geo={:.1}ms) | if={lan_if}(idx={ifidx}) gw={gw_ip} | node={} ({:?}, warm={}) | geoip_cn={} CIDRs geosite_cn={} | hydrated={} | :9526=ON :9527=ON | LAN TCX=TCP+UDP(pinned={tcx_pinned}) | exit_guard=ARMED",
                 t_boot.elapsed().as_secs_f64() * 1000.0,
                 bpf_ms,
                 geo_ms,

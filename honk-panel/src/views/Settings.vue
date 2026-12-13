@@ -15,6 +15,7 @@ import { consoleTitle, setConsoleTitle } from '../theme'
 import { validateNetworkInput, buildNewUiUrl, extractIpFromCidrOrIp } from '../networkConfig'
 import OxiDnsAuditPanel from '../components/OxiDnsAuditPanel.vue'
 import NetbirdDrawer from '../components/NetbirdDrawer.vue'
+import M3SecurityPanel from '../components/M3SecurityPanel.vue'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -1119,6 +1120,9 @@ onBeforeUnmount(() => {
         <NetbirdDrawer @changed="onNetbirdChanged" />
       </div>
     </section>
+
+    <!-- 3b. M3 内核级按设备 Fail-Closed · Numa DNS 守卫 · Opusetta 出口卫生诊断 -->
+    <M3SecurityPanel @notify="notify" />
 
     <!-- 4. 折叠高级与系统维护（默认完全收起，不干扰日常） -->
     <section class="st-card ops-card">
