@@ -1445,7 +1445,7 @@ onBeforeUnmount(() => {
 
           <!-- 中区：延迟与流量占比 -->
           <div class="rfigs">
-            <div class="fig lat-fig">
+            <div class="fig lat-fig" :title="healthOf(node).reason || ''">
               <div class="k">{{ latencyLabelOf(node) }}</div>
               <div class="v mono" :class="healthOf(node).cls">
                 {{ healthOf(node).ms == null ? healthOf(node).label : fmtMs(healthOf(node).ms) }}<span class="u" v-if="healthOf(node).ms != null">ms</span>

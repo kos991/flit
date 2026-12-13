@@ -1024,6 +1024,44 @@ export function mapTiles(geo, rangeX = 2) {
   return tiles
 }
 
+function formatFailedHealth(entry, source = '实时延迟') {
+  const state = String(entry?.state || '')
+  const err = String(entry?.error || '')
+  const status = String(entry?.probe_status || '')
+  const reason = typeof entry?.reason === 'string' ? entry.reason : ''
+  if (state === 'not_probed' || status === 'not_probed') {
+    return { label: '未测', cls: '', ms: null, reason: '', source }
+  }
+  if (state === 'probe_failed' || err === 'probe_failed' || status === 'probe_failed') {
+    return {
+      label: '探测失败',
+      cls: 'warn',
+      ms: null,
+      reason,
+      at: entry?.observed_at,
+      source,
+    }
+  }
+  if (state === 'unavailable' || err === 'node_unreachable' || status === 'node_unreachable') {
+    return {
+      label: '不可用',
+      cls: 'bad',
+      ms: null,
+      reason,
+      at: entry?.observed_at,
+      source,
+    }
+  }
+  return {
+    label: state === 'unhealthy' || err === 'deadline' ? '超时' : '不可用',
+    cls: 'bad',
+    ms: null,
+    reason,
+    at: entry?.observed_at,
+    source,
+  }
+}
+
 /**
  * 后台实时延迟状态
  */
@@ -1035,25 +1073,23 @@ export function backgroundHealth(node) {
   if (latestWarm) {
     const raw = latestWarm.latency_ms
     const ok = latestWarm.state === 'healthy' && !latestWarm.error && typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
-    return {
-      label: ok ? '正常' : latestWarm.state === 'unhealthy' ? '超时' : '不可用',
-      cls: ok ? 'ok' : 'bad',
-      ms: ok ? Math.max(1, Math.round(raw)) : null,
-      at: latestWarm.observed_at,
-      source: '实时延迟',
+    if (ok) {
+      return {
+        label: '正常',
+        cls: 'ok',
+        ms: Math.max(1, Math.round(raw)),
+        reason: '',
+        at: latestWarm.observed_at,
+        source: '实时延迟',
+      }
     }
+    return formatFailedHealth(latestWarm, '实时延迟')
   }
   const latestAny = sortLatest(allData)
   if (latestAny && (latestAny.state !== 'healthy' || !!latestAny.error)) {
-    return {
-      label: latestAny.state === 'unhealthy' ? '超时' : '不可用',
-      cls: 'bad',
-      ms: null,
-      at: latestAny.observed_at,
-      source: '实时延迟',
-    }
+    return formatFailedHealth(latestAny, '实时延迟')
   }
-  return { label: '未测', cls: '', ms: null, source: '实时延迟' }
+  return { label: '未测', cls: '', ms: null, reason: '', source: '实时延迟' }
 }
 
 export const PROBE_PROTOCOLS = [
@@ -1080,7 +1116,8 @@ const PROBE_ERROR_LABELS = {
   cancelled: '已取消',
   address_unavailable: '地址不可达',
   local_refusal: '本地拒绝',
-  probe_failed: '不可用',
+  probe_failed: '探测失败',
+  node_unreachable: '不可用',
   no_node_address: '无节点地址',
   no_eligible_leaf: '无可用出口',
 }
@@ -1106,10 +1143,26 @@ export function probeResults(operation, nodeIds, options = {}) {
 
   return Object.fromEntries(nodeIds.map(id => {
     const row = rows.find(r => rowMatchesNodeId(r, id)) || (nodeIds.length === 1 && rows.length === 1 ? rows[0] : null)
+    const statusOrState = row?.status || row?.state
+    if (succeeded && statusOrState === 'not_probed' && !row?.error) {
+      return [
+        id,
+        {
+          ms: null,
+          cls: '',
+          label: '未测',
+          reason: '',
+          kind,
+          protocol: protoLabel,
+          source: `手动 ${protoLabel} 测速`,
+          at: row?.observed_at || operation?.finished_at || new Date().toISOString(),
+        },
+      ]
+    }
     const failed =
       !succeeded ||
       !!row?.error ||
-      ['failed', 'cancelled', 'unhealthy', 'unavailable'].includes(row?.status || row?.state)
+      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed'].includes(statusOrState)
     const raw = row?.latency_ms
     const usable = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
     const ms = !failed && usable ? Math.max(1, Math.round(raw)) : null
@@ -1117,17 +1170,22 @@ export function probeResults(operation, nodeIds, options = {}) {
     const failLabel =
       operation?.status === 'cancelled'
         ? '已取消'
-        : PROBE_ERROR_LABELS[errCode] || (row?.state === 'unavailable' ? '不可用' : '失败')
+        : PROBE_ERROR_LABELS[errCode] || (statusOrState === 'probe_failed' ? '探测失败' : statusOrState === 'unavailable' ? '不可用' : '失败')
+    const failCls =
+      (errCode === 'probe_failed' || statusOrState === 'probe_failed') && operation?.status !== 'cancelled'
+        ? 'warn'
+        : 'bad'
     return [
       id,
       {
         ms,
-        cls: failed ? 'bad' : ms == null ? '' : 'ok',
+        cls: failed ? failCls : ms == null ? '' : 'ok',
         label: failed
           ? failLabel
           : ms == null
             ? '暂无数据'
             : '完成',
+        reason: typeof row?.reason === 'string' ? row.reason : '',
         kind,
         protocol: protoLabel,
         source: `手动 ${protoLabel} 测速`,

@@ -28,6 +28,43 @@ test('successful manual TCP results are independent of HTTP health', () => {
   assert.equal(deadCold.label, '超时')
   assert.equal(deadCold.ms, null)
   assert.equal(probeResults({ status: 'succeeded' }, ['fixture']).fixture.ms, null)
+
+  // C1 status distinction: not_probed vs probe_failed vs node_unreachable
+  const pending = backgroundHealth({ health: [
+    { purpose: 'data', state: 'not_probed', probe_status: 'not_probed', error: null, latency_ms: null },
+  ] })
+  assert.equal(pending.label, '未测')
+  assert.equal(pending.cls, '')
+
+  const probeFailed = backgroundHealth({ health: [
+    { purpose: 'data', state: 'probe_failed', probe_status: 'probe_failed', error: 'probe_failed', reason: 'timeout', latency_ms: null, observed_at: '2026-12-12T00:00:00Z' },
+  ] })
+  assert.equal(probeFailed.label, '探测失败')
+  assert.equal(probeFailed.cls, 'warn')
+  assert.equal(probeFailed.reason, 'timeout')
+
+  const unreachable = backgroundHealth({ health: [
+    { purpose: 'data', state: 'unavailable', probe_status: 'node_unreachable', error: 'node_unreachable', reason: 'connection_refused', latency_ms: null, observed_at: '2026-12-12T00:00:00Z' },
+  ] })
+  assert.equal(unreachable.label, '不可用')
+  assert.equal(unreachable.cls, 'bad')
+  assert.equal(unreachable.reason, 'connection_refused')
+
+  const manualProbeFailed = probeResults({
+    status: 'succeeded',
+    result: { results: [{ node_id: 'n1', state: 'probe_failed', error: 'probe_failed', reason: 'timeout', latency_ms: null }] },
+  }, ['n1'], { kind: 'http' }).n1
+  assert.equal(manualProbeFailed.label, '探测失败')
+  assert.equal(manualProbeFailed.cls, 'warn')
+  assert.equal(manualProbeFailed.reason, 'timeout')
+
+  const manualUnreachable = probeResults({
+    status: 'succeeded',
+    result: { results: [{ node_id: 'n2', state: 'unavailable', error: 'node_unreachable', reason: 'connection_refused', latency_ms: null }] },
+  }, ['n2'], { kind: 'tcp_connect' }).n2
+  assert.equal(manualUnreachable.label, '不可用')
+  assert.equal(manualUnreachable.cls, 'bad')
+  assert.equal(manualUnreachable.reason, 'connection_refused')
 })
 test('Mercator tiles retain 256px spacing and place the coordinate at the center', () => {
   const geo = { lat: 22.356, lon: 114.13, z: 11 }
