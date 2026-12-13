@@ -249,18 +249,39 @@ pub(super) fn render_sysctl_profile(
         "aggressive" => (bdp_bytes * 4).clamp(16 * 1024 * 1024, 64 * 1024 * 1024),
         _ => (bdp_bytes * 3).clamp(8 * 1024 * 1024, 32 * 1024 * 1024),
     };
+    let (default_rmem, default_wmem) = if resolved == "low-mem" {
+        ("131072", "65536")
+    } else {
+        ("524288", "524288")
+    };
 
     let mut params = BTreeMap::new();
     params.insert("net.ipv4.tcp_congestion_control".into(), cc.into());
     params.insert("net.core.default_qdisc".into(), qdisc.into());
+    params.insert("net.core.rmem_default".into(), default_rmem.into());
+    params.insert("net.core.wmem_default".into(), default_wmem.into());
     params.insert("net.core.rmem_max".into(), max_buf.to_string());
     params.insert("net.core.wmem_max".into(), max_buf.to_string());
-    params.insert("net.ipv4.tcp_rmem".into(), format!("4096 131072 {max_buf}"));
-    params.insert("net.ipv4.tcp_wmem".into(), format!("4096 65536 {max_buf}"));
+    params.insert(
+        "net.ipv4.tcp_rmem".into(),
+        format!("4096 {default_rmem} {max_buf}"),
+    );
+    params.insert(
+        "net.ipv4.tcp_wmem".into(),
+        format!("4096 {default_wmem} {max_buf}"),
+    );
+    params.insert("net.ipv4.tcp_notsent_lowat".into(), "131072".into());
+    params.insert("net.ipv4.tcp_autocorking".into(), "0".into());
+    params.insert("net.ipv4.tcp_tw_reuse".into(), "2".into());
+    params.insert("net.ipv4.tcp_retries2".into(), "8".into());
     params.insert("net.ipv4.tcp_slow_start_after_idle".into(), "0".into());
-    params.insert("net.ipv4.tcp_mtu_probing".into(), "1".into());
+    params.insert("net.ipv4.tcp_mtu_probing".into(), "0".into());
     params.insert("net.ipv4.tcp_fastopen".into(), "3".into());
     params.insert("net.ipv4.ip_forward".into(), "1".into());
+    params.insert("net.ipv4.conf.all.rp_filter".into(), "0".into());
+    params.insert("net.ipv4.conf.default.rp_filter".into(), "0".into());
+    params.insert("net.ipv4.conf.all.send_redirects".into(), "0".into());
+    params.insert("net.ipv4.conf.default.send_redirects".into(), "0".into());
 
     let mut content = format!("# Managed by Flit gateway ({resolved}, {bw}Mbps, {rtt}ms RTT)\n");
     for (k, v) in &params {
@@ -470,7 +491,20 @@ mod tests {
             params.get("net.ipv4.tcp_congestion_control").unwrap(),
             "bbr"
         );
+        assert_eq!(params.get("net.core.rmem_default").unwrap(), "524288");
+        assert_eq!(
+            params.get("net.ipv4.tcp_notsent_lowat").unwrap(),
+            "131072"
+        );
+        assert_eq!(params.get("net.ipv4.conf.all.rp_filter").unwrap(), "0");
         assert!(content.contains("net.ipv4.ip_forward = 1"));
+        assert!(content.contains("net.ipv4.tcp_autocorking = 0"));
+
+        let (low_params, _, _, low_buf) =
+            render_sysctl_profile("low-mem", 100, 50, "bbr", "cake").unwrap();
+        assert!(low_buf <= 8 * 1024 * 1024);
+        assert_eq!(low_params.get("net.core.rmem_default").unwrap(), "131072");
+        assert_eq!(low_params.get("net.core.wmem_default").unwrap(), "65536");
         assert!(render_sysctl_profile("bogus", 500, 100, "bbr", "fq").is_err());
     }
 }

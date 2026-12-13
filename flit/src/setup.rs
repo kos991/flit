@@ -76,6 +76,10 @@ pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Res
         }
     } else {
         fs::rename(stage.path(), config).context("install Flit configuration")?;
+        if !config.join("link-profile").try_exists()? {
+            fs::write(config.join("link-profile"), "de-gwd\n")
+                .context("write default link-profile")?;
+        }
     }
     if !flit_auth::is_initialized(Path::new("/var/lib/flit/state/flit.db"))? {
         crate::init_admin(username)?;

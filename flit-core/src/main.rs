@@ -1137,11 +1137,11 @@ fn read_link_profile(config: &std::path::Path) -> Result<honk_outbound::util::Pr
     let path = config.with_file_name("link-profile");
     match std::fs::read_to_string(&path) {
         Ok(contents) => match contents.trim() {
+            "" | "de-gwd" => Ok(ProxyTcpProfile::LossTolerant),
             "configured" => Ok(ProxyTcpProfile::Configured),
-            "de-gwd" => Ok(ProxyTcpProfile::LossTolerant),
             _ => bail!("{} must contain configured or de-gwd", path.display()),
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ProxyTcpProfile::Configured),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ProxyTcpProfile::LossTolerant),
         Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
     }
 }
@@ -1152,4 +1152,31 @@ fn activate_link_profile(config: &std::path::Path) -> Result<()> {
     honk_outbound::bootstrap::enable_endpoint_dns_cache();
     println!("Flit proxy TCP profile: {profile:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod link_profile_tests {
+    use super::read_link_profile;
+    use honk_outbound::util::ProxyTcpProfile;
+
+    #[test]
+    fn read_link_profile_defaults_to_loss_tolerant_and_honors_explicit_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        let lp = dir.path().join("link-profile");
+
+        assert_eq!(read_link_profile(&cfg).unwrap(), ProxyTcpProfile::LossTolerant);
+
+        std::fs::write(&lp, "\n").unwrap();
+        assert_eq!(read_link_profile(&cfg).unwrap(), ProxyTcpProfile::LossTolerant);
+
+        std::fs::write(&lp, "de-gwd\n").unwrap();
+        assert_eq!(read_link_profile(&cfg).unwrap(), ProxyTcpProfile::LossTolerant);
+
+        std::fs::write(&lp, "configured\n").unwrap();
+        assert_eq!(read_link_profile(&cfg).unwrap(), ProxyTcpProfile::Configured);
+
+        std::fs::write(&lp, "unknown-mode\n").unwrap();
+        assert!(read_link_profile(&cfg).is_err());
+    }
 }
