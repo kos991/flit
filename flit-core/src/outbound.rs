@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use honk_config::parser::LoadedConfig;
 use honk_config::types::NodeProtocol;
-use honk_core::routing::{ConnectionInfo, RouteAction, Router};
+use honk_core::routing::{CompiledPredicate, ConnectionInfo, RouteAction, Router};
 use honk_outbound::group::GroupManager;
 use honk_outbound::alive::{IpVersion, ProbeDomain};
 use honk_outbound::proxy::ProxyRegistry;
@@ -26,7 +26,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::arena::{ArenaView, CORE7_OUT_PROXY_BASE};
+use crate::arena::{ArenaView, CORE7_OUT_PROXY_BASE, DEVICE_MAX};
+use crate::contracts::{DeviceFastPathRule, FastPathDecision, FastPathPlan};
 use crate::bpf_ffi::Core7Bpf;
 use crate::connections::{ConnectionGuard, Connections};
 use crate::geodata::CnDomainMatcher;
@@ -280,11 +281,11 @@ impl Core7Outbound {
         self.router.read().unwrap().is_some() || self.mode.load(Ordering::Acquire) != 0
     }
 
-    pub fn userspace_policy(&self) -> bool {
+    pub fn userspace_policy(&self) -> FastPathPlan {
         let guard = self.router.read().unwrap();
         let exprs = self.rule_expressions.read().unwrap();
         let mode = self.mode.load(Ordering::Acquire);
-        !kernel_direct_fastpath_allowed(guard.as_deref(), &exprs, mode)
+        compile_fast_path(guard.as_deref(), &exprs, mode, self.config_generation())
     }
 
     pub fn compiled_rules_snapshot(&self) -> (Vec<(u32, String, String, bool)>, Option<RouteAction>) {
@@ -1038,7 +1039,7 @@ pub async fn serve_lan_transparent(
 }
 
 async fn handle_gateway_tcp(
-    mut client: TcpStream,
+    client: TcpStream,
     orig_dst: SocketAddr,
     bpf: Arc<Core7Bpf>,
     outbound: Arc<Core7Outbound>,
@@ -1049,43 +1050,15 @@ async fn handle_gateway_tcp(
     let _ = client.set_nodelay(true);
 
     let peer = client.peer_addr()?;
-    let mut peek_buf = [0u8; 4096];
-    let sniffed = match tokio::time::timeout(
-        Duration::from_millis(150),
-        client.peek(&mut peek_buf),
-    ).await {
-        Ok(Ok(n)) if n > 0 => {
-            let data = &peek_buf[..n];
-            #[cfg(target_os = "linux")]
-            let cached = if process_name.is_none() && n >= 44 && data[0] == 0x16 && data[5] == 1 {
-                // Match the admitted TCP stream against the bounded kernel prefix.
-                bpf.take_lan_sni(peer, orig_dst, data)
-            } else {
-                None
-            };
-            #[cfg(not(target_os = "linux"))]
-            let cached: Option<String> = None;
-            let tls_sni = cached.or_else(|| extract_tls_sni(data));
-            tls_sni.or_else(|| http_host(data))
-        }
-        _ => None,
-    };
-
     let is_fake_ip = is_fake_ip_v4(orig_dst.ip());
-    if is_fake_ip && sniffed.is_none() {
-        bail!("ignoring unroutable Fake-IP {orig_dst} without a domain");
-    }
-
-    let domain = sniffed.or_else(|| projection.lookup_domain_by_ip(orig_dst.ip()));
-
     let (mac, dscp) = if process_name.is_none() {
         outbound.resolve_lan_mac(peer.ip(), &bpf)
     } else {
         (None, None)
     };
 
-    let connection = ConnectionInfo {
-        domain: domain.clone(),
+    let mut connection = ConnectionInfo {
+        domain: projection.lookup_domain_by_ip(orig_dst.ip()),
         dst_ip: orig_dst.ip(),
         dst_port: orig_dst.port(),
         src_ip: peer.ip(),
@@ -1095,6 +1068,47 @@ async fn handle_gateway_tcp(
         mac,
         dscp,
     };
+
+    let need_peek = connection.domain.is_none()
+        && (is_fake_ip
+            || needs_domain(
+                outbound.router.read().unwrap().as_deref(),
+                outbound.mode.load(Ordering::Acquire),
+                &connection,
+            ));
+    if need_peek {
+        let mut peek_buf = [0u8; 4096];
+        connection.domain = match tokio::time::timeout(
+            Duration::from_millis(150),
+            client.peek(&mut peek_buf),
+        )
+        .await
+        {
+            Ok(Ok(n)) if n > 0 => {
+                let data = &peek_buf[..n];
+                #[cfg(target_os = "linux")]
+                let cached = if connection.process_name.is_none()
+                    && n >= 44
+                    && data[0] == 0x16
+                    && data[5] == 1
+                {
+                    // Match the admitted TCP stream against the bounded kernel prefix.
+                    bpf.take_lan_sni(peer, orig_dst, data)
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "linux"))]
+                let cached: Option<String> = None;
+                let tls_sni = cached.or_else(|| extract_tls_sni(data));
+                tls_sni.or_else(|| http_host(data))
+            }
+            _ => None,
+        };
+    }
+    let domain = connection.domain.clone();
+    if is_fake_ip && domain.is_none() {
+        bail!("ignoring unroutable Fake-IP {orig_dst} without a domain");
+    }
 
     let (target, matched_rule, mark) = if outbound.has_router() {
         outbound.route(&connection)
@@ -1230,7 +1244,7 @@ async fn handle_gateway_tcp(
     let rtt_us = elapsed.as_micros().min(u32::MAX as u128) as u32;
     bpf.arena
         .set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, rtt_us);
-    if !outbound.userspace_policy()
+    if bpf.arena.header().userspace_policy == 0
         && !is_fake_ip
         && projection.lookup_domain_by_ip(orig_dst.ip()).is_none()
         && let (Some(dom), IpAddr::V4(v4)) = (domain.as_deref(), orig_dst.ip())
@@ -1669,201 +1683,203 @@ pub async fn serve_lan_udp_transparent(
 
     std_udp.set_nonblocking(true)?;
     // The loop owns this socket and uses the stable descriptor only through AsyncFd.
-    let async_fd = unsafe { AsyncFd::register_with_interest(std_udp, tokio::io::Interest::READABLE)? };
+    let async_fd =
+        unsafe { AsyncFd::register_with_interest(std_udp, tokio::io::Interest::READABLE)? };
 
     type SessionKey = (SocketAddr, SocketAddr);
     let mut next_session_id: u64 = 1;
 
     let sessions: Arc<Mutex<HashMap<SessionKey, UdpSessionEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let mut recv_buf = vec![0u8; 65536];
+    let mut batch = crate::datapath::udp_batch::ReceiveBatch::new();
 
     loop {
         let mut guard = async_fd.readable().await?;
         loop {
-            let res = guard.try_io(|inner| {
-                crate::transparent::recv_udp(inner.get_ref().as_raw_fd(), &mut recv_buf)
-            });
-            match res {
-                Ok(Ok(Some((n, client_addr, orig_dst)))) => {
-                    if n == 0 || client_addr.port() == 0 || orig_dst.port() == 0 {
-                        continue;
-                    }
-                    let payload = recv_buf[..n].to_vec();
-                    let (active_id, _, _) = outbound.active_node();
-                    let cur_gen = outbound.config_generation();
-                    let key = (client_addr, orig_dst);
-
-                    let mut need_spawn = false;
-                    {
-                        let map = sessions.lock().unwrap();
-                        if let Some(ent) = map.get(&key) {
-                            let still_valid = ent.config_gen == cur_gen
-                                && (!ent.uses_active_proxy || ent.node_id == Some(active_id));
-                            if still_valid && ent.tx.try_send(payload.clone()).is_ok() {
-                                continue;
-                            }
-                            need_spawn = true;
-                        } else if map.len() < 4096 {
-                            need_spawn = true;
-                        }
-                    }
-
-                    if need_spawn {
-                        let (mac, dscp) = outbound.resolve_lan_mac(client_addr.ip(), &bpf);
-                        let domain = projection.lookup_domain_by_ip(orig_dst.ip());
-                        let conn_info = ConnectionInfo {
-                            domain,
-                            dst_ip: orig_dst.ip(),
-                            dst_port: orig_dst.port(),
-                            src_ip: client_addr.ip(),
-                            src_port: client_addr.port(),
-                            protocol: "udp",
-                            process_name: None,
-                            mac,
-                            dscp,
-                        };
-                        let (target, matched_rule, mark) = outbound.route(&conn_info);
-                        let target_low = target.to_ascii_lowercase();
-                        if matches!(
-                            target_low.as_str(),
-                            "block"
-                                | "reject"
-                                | "reject_rst"
-                                | "reject_icmp"
-                                | "reject(rst)"
-                                | "reject(icmp)"
-                        ) {
-                            outbound
-                                .connections
-                                .record_rejected(&conn_info, &target, &matched_rule);
-                            continue;
-                        }
-
-                        let session_id = next_session_id;
-                        next_session_id = next_session_id.wrapping_add(1);
-                        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-                        let _ = tx.try_send(payload);
-
-                        if target_low == "direct" {
-                            {
-                                let mut map = sessions.lock().unwrap();
-                                map.insert(
-                                    key,
-                                    UdpSessionEntry {
-                                        session_id,
-                                        config_gen: cur_gen,
-                                        uses_active_proxy: false,
-                                        node_id: None,
-                                        tx,
-                                    },
-                                );
-                            }
-                            let sessions_c = Arc::clone(&sessions);
-                            let ob_c = Arc::clone(&outbound);
-                            tokio::spawn(async move {
-                                run_lan_udp_direct_session(
-                                    key,
-                                    session_id,
-                                    conn_info,
-                                    matched_rule,
-                                    mark,
-                                    rx,
-                                    ob_c,
-                                    sessions_c,
-                                )
-                                .await;
-                            });
-                            continue;
-                        }
-
-                        let uses_active_proxy = target.eq_ignore_ascii_case("Proxy");
-                        let (node_id, node_name, proto) = if uses_active_proxy {
-                            outbound.active_node()
-                        } else {
-                            outbound
-                                .route_node(&target)
-                                .unwrap_or_else(|| outbound.active_node())
-                        };
-                        if proto == NodeProtocol::Block {
-                            outbound
-                                .connections
-                                .record_rejected(&conn_info, &target, &matched_rule);
-                            continue;
-                        }
-                        if proto == NodeProtocol::Direct {
-                            {
-                                let mut map = sessions.lock().unwrap();
-                                map.insert(
-                                    key,
-                                    UdpSessionEntry {
-                                        session_id,
-                                        config_gen: cur_gen,
-                                        uses_active_proxy: false,
-                                        node_id: None,
-                                        tx,
-                                    },
-                                );
-                            }
-                            let sessions_c = Arc::clone(&sessions);
-                            let ob_c = Arc::clone(&outbound);
-                            tokio::spawn(async move {
-                                run_lan_udp_direct_session(
-                                    key,
-                                    session_id,
-                                    conn_info,
-                                    matched_rule,
-                                    mark,
-                                    rx,
-                                    ob_c,
-                                    sessions_c,
-                                )
-                                .await;
-                            });
-                            continue;
-                        }
-
-                        {
-                            let mut map = sessions.lock().unwrap();
-                            map.insert(
-                                key,
-                                UdpSessionEntry {
-                                    session_id,
-                                    config_gen: cur_gen,
-                                    uses_active_proxy,
-                                    node_id: Some(node_id),
-                                    tx,
-                                },
-                            );
-                        }
-
-                        let sessions_c = Arc::clone(&sessions);
-                        let ob_c = Arc::clone(&outbound);
-                        tokio::spawn(async move {
-                            run_lan_udp_proxy_session(
-                                key,
-                                session_id,
-                                conn_info,
-                                target,
-                                matched_rule,
-                                uses_active_proxy,
-                                node_id,
-                                node_name,
-                                rx,
-                                ob_c,
-                                sessions_c,
-                            )
-                            .await;
-                        });
-                    }
-                }
-                Ok(Ok(None)) => continue,
+            let res = guard.try_io(|inner| batch.receive(inner.get_ref().as_raw_fd()));
+            let count = match res {
+                Ok(Ok(count)) => count,
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(Err(e)) => {
-                    eprintln!("flit-core lan udp recvmsg err: {e}");
+                    eprintln!("flit-core lan udp recvmmsg err: {e}");
                     break;
                 }
                 Err(_would_block) => break,
+            };
+            for index in 0..count {
+                let Some((recv_buf, client_addr, orig_dst)) = batch.packet(index) else {
+                    continue;
+                };
+                if recv_buf.is_empty() || client_addr.port() == 0 || orig_dst.port() == 0 {
+                    continue;
+                }
+                let mut payload = recv_buf.to_vec();
+                let active_id = outbound.active.read().unwrap().0;
+                let cur_gen = outbound.config_generation();
+                let key = (client_addr, orig_dst);
+
+                {
+                    let mut map = sessions.lock().unwrap();
+                    if let Some(ent) = map.get(&key) {
+                        let still_valid = ent.config_gen == cur_gen
+                            && (!ent.uses_active_proxy || ent.node_id == Some(active_id));
+                        if still_valid {
+                            let Some(retry) = crate::datapath::enqueue(&ent.tx, payload) else {
+                                continue;
+                            };
+                            payload = retry;
+                        }
+                        map.remove(&key);
+                    } else if map.len() >= 4096 {
+                        continue;
+                    }
+                }
+
+                let (mac, dscp) = outbound.resolve_lan_mac(client_addr.ip(), &bpf);
+                let domain = projection.lookup_domain_by_ip(orig_dst.ip());
+                let conn_info = ConnectionInfo {
+                    domain,
+                    dst_ip: orig_dst.ip(),
+                    dst_port: orig_dst.port(),
+                    src_ip: client_addr.ip(),
+                    src_port: client_addr.port(),
+                    protocol: "udp",
+                    process_name: None,
+                    mac,
+                    dscp,
+                };
+                let (target, matched_rule, mark) = outbound.route(&conn_info);
+                let target_low = target.to_ascii_lowercase();
+                if matches!(
+                    target_low.as_str(),
+                    "block"
+                        | "reject"
+                        | "reject_rst"
+                        | "reject_icmp"
+                        | "reject(rst)"
+                        | "reject(icmp)"
+                ) {
+                    outbound
+                        .connections
+                        .record_rejected(&conn_info, &target, &matched_rule);
+                    continue;
+                }
+
+                let session_id = next_session_id;
+                next_session_id = next_session_id.wrapping_add(1);
+                let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+                let _ = tx.try_send(payload);
+
+                if target_low == "direct" {
+                    {
+                        let mut map = sessions.lock().unwrap();
+                        map.insert(
+                            key,
+                            UdpSessionEntry {
+                                session_id,
+                                config_gen: cur_gen,
+                                uses_active_proxy: false,
+                                node_id: None,
+                                tx,
+                            },
+                        );
+                    }
+                    let sessions_c = Arc::clone(&sessions);
+                    let ob_c = Arc::clone(&outbound);
+                    tokio::spawn(async move {
+                        run_lan_udp_direct_session(
+                            key,
+                            session_id,
+                            conn_info,
+                            matched_rule,
+                            mark,
+                            rx,
+                            ob_c,
+                            sessions_c,
+                        )
+                        .await;
+                    });
+                    continue;
+                }
+
+                let uses_active_proxy = target.eq_ignore_ascii_case("Proxy");
+                let (node_id, node_name, proto) = if uses_active_proxy {
+                    outbound.active_node()
+                } else {
+                    outbound
+                        .route_node(&target)
+                        .unwrap_or_else(|| outbound.active_node())
+                };
+                if proto == NodeProtocol::Block {
+                    outbound
+                        .connections
+                        .record_rejected(&conn_info, &target, &matched_rule);
+                    continue;
+                }
+                if proto == NodeProtocol::Direct {
+                    {
+                        let mut map = sessions.lock().unwrap();
+                        map.insert(
+                            key,
+                            UdpSessionEntry {
+                                session_id,
+                                config_gen: cur_gen,
+                                uses_active_proxy: false,
+                                node_id: None,
+                                tx,
+                            },
+                        );
+                    }
+                    let sessions_c = Arc::clone(&sessions);
+                    let ob_c = Arc::clone(&outbound);
+                    tokio::spawn(async move {
+                        run_lan_udp_direct_session(
+                            key,
+                            session_id,
+                            conn_info,
+                            matched_rule,
+                            mark,
+                            rx,
+                            ob_c,
+                            sessions_c,
+                        )
+                        .await;
+                    });
+                    continue;
+                }
+
+                {
+                    let mut map = sessions.lock().unwrap();
+                    map.insert(
+                        key,
+                        UdpSessionEntry {
+                            session_id,
+                            config_gen: cur_gen,
+                            uses_active_proxy,
+                            node_id: Some(node_id),
+                            tx,
+                        },
+                    );
+                }
+
+                let sessions_c = Arc::clone(&sessions);
+                let ob_c = Arc::clone(&outbound);
+                tokio::spawn(async move {
+                    run_lan_udp_proxy_session(
+                        key,
+                        session_id,
+                        conn_info,
+                        target,
+                        matched_rule,
+                        uses_active_proxy,
+                        node_id,
+                        node_name,
+                        rx,
+                        ob_c,
+                        sessions_c,
+                    )
+                    .await;
+                });
             }
         }
     }
@@ -1923,6 +1939,7 @@ async fn run_lan_udp_direct_session(
         None,
     );
 
+    let mut packets = Vec::with_capacity(crate::datapath::udp_batch::LIMIT);
     let mut rbuf = vec![0u8; 65536];
     let idle_dur = Duration::from_secs(60);
     let sleep = tokio::time::sleep(idle_dur);
@@ -1935,11 +1952,18 @@ async fn run_lan_udp_direct_session(
             }
             maybe_pkt = rx.recv() => {
                 let Some(pkt) = maybe_pkt else { break; };
-                if let Err(e) = sock.send_to(&pkt, orig_dst).await {
+                packets.clear();
+                packets.push(pkt);
+                while packets.len() < crate::datapath::udp_batch::LIMIT {
+                    let Ok(next) = rx.try_recv() else { break };
+                    packets.push(next);
+                }
+                if let Err(e) = crate::datapath::udp_batch::send(&sock, &packets, orig_dst).await {
                     eprintln!("flit-core lan udp direct send err ({orig_dst}): {e}");
                     break;
                 }
-                let n = pkt.len() as u64;
+                let n = packets.iter().map(|p| p.len() as u64).sum();
+                packets.clear();
                 conn_guard.add_upload(n);
                 outbound.direct_tx_bytes.fetch_add(n, Ordering::Relaxed);
                 sleep.as_mut().reset(tokio::time::Instant::now() + idle_dur);
@@ -1954,7 +1978,7 @@ async fn run_lan_udp_direct_session(
                         } else {
                             orig_dst
                         };
-                        if let Err(e) = crate::transparent::udp_reply(&rbuf[..n], client_addr, reply_src) {
+                        if let Err(e) = crate::datapath::udp_reply_pool::reply(&rbuf[..n], client_addr, reply_src) {
                             eprintln!("flit-core lan udp direct reply err ({reply_src} -> {client_addr}): {e}");
                         }
                         conn_guard.add_download(n as u64);
@@ -2091,7 +2115,7 @@ async fn run_lan_udp_proxy_session(
                         } else {
                             orig_dst
                         };
-                        if let Err(e) = crate::transparent::udp_reply(&rbuf[..n], client_addr, reply_src) {
+                        if let Err(e) = crate::datapath::udp_reply_pool::reply(&rbuf[..n], client_addr, reply_src) {
                             eprintln!("flit-core lan udp reply err ({reply_src} -> {client_addr}): {e}");
                         }
                         conn_guard.add_download(n as u64);
@@ -2164,25 +2188,122 @@ fn normalized_expr_tokens(expr: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn kernel_direct_fastpath_allowed(
-    router: Option<&Router>,
-    rule_expressions: &[String],
-    mode: u32,
-) -> bool {
-    if mode != 0 {
+// A domain matcher before the first known match could change first-match
+// routing. Global proxy mode still honors earlier must rules.
+fn needs_domain(router: Option<&Router>, mode: u32, flow: &ConnectionInfo) -> bool {
+    if mode == 1 {
         return false;
     }
     let Some(router) = router else {
-        return true;
+        return mode == 0;
     };
-    if !router.fallback().outbound.eq_ignore_ascii_case("Proxy") {
+    if mode == 2
+        && !router.fallback().must
+        && !router.compiled_routes().iter().any(|r| r.action.must)
+    {
         return false;
     }
+    let hit = router.route_full(flow).map(|r| r.rule_id);
+    for rule in router.compiled_routes() {
+        if rule.has_domain_conditions() {
+            return true;
+        }
+        if Some(rule.id) == hit {
+            break;
+        }
+    }
+    false
+}
+
+fn compile_fast_path(
+    router: Option<&Router>,
+    rule_expressions: &[String],
+    mode: u32,
+    generation: u64,
+) -> FastPathPlan {
+    let disabled = FastPathPlan {
+        policy_generation: generation,
+        ..true.into()
+    };
+    if mode != 0 {
+        return disabled;
+    }
+    let Some(router) = router else {
+        return FastPathPlan {
+            global_cn_lpm_enabled: true,
+            ..disabled
+        };
+    };
+    if !router.fallback().outbound.eq_ignore_ascii_case("Proxy") || router.fallback().mark.is_some()
+    {
+        return disabled;
+    }
+    let mut overrides = Vec::new();
     let mut has_geoip_cn = false;
     let mut has_geosite_cn = false;
     for (idx, r) in router.compiled_routes().iter().enumerate() {
         if !r.action.outbound.eq_ignore_ascii_case("direct") || r.action.mark.is_some() {
-            return false;
+            // A positive source predicate safely bounds the exception even
+            // for composite rules. Let Honk evaluate the remaining conditions.
+            let selector = r.conditions.iter().find(|c| {
+                !c.not
+                    && matches!(
+                        c.predicate,
+                        CompiledPredicate::Mac(_) | CompiledPredicate::SourceIp(_)
+                    )
+            });
+            let Some(selector) = selector else {
+                return disabled;
+            };
+            let decision = if idx == 0
+                && r.conditions.len() == 1
+                && r.action.mark.is_none()
+                && r.action.outbound.eq_ignore_ascii_case("proxy")
+            {
+                FastPathDecision::Proxy
+            } else {
+                FastPathDecision::Userspace
+            };
+            let mut add = |device_key: String, cidr: Option<String>| {
+                if overrides.len() >= DEVICE_MAX {
+                    return false;
+                }
+                overrides.push(DeviceFastPathRule {
+                    device_key,
+                    cidr,
+                    decision,
+                    reason: r.name.clone(),
+                });
+                true
+            };
+            match &selector.predicate {
+                CompiledPredicate::Mac(macs) => {
+                    if macs.is_empty() {
+                        return disabled;
+                    }
+                    for [a, b, c, d, e, f] in macs {
+                        if !add(
+                            format!("mac:{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
+                            None,
+                        ) {
+                            return disabled;
+                        }
+                    }
+                }
+                CompiledPredicate::SourceIp(ips) => {
+                    if ips.nets().is_empty() {
+                        return disabled;
+                    }
+                    for net in ips.nets() {
+                        if net.addr().is_ipv4() && !add(format!("ip:{net}"), Some(net.to_string()))
+                        {
+                            return disabled;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            continue;
         }
         let expr = if !r.expression.is_empty() {
             r.expression.as_str()
@@ -2193,14 +2314,30 @@ fn kernel_direct_fastpath_allowed(
                 .unwrap_or(r.name.as_str())
         };
         let norm = normalized_expr_tokens(expr);
-        if norm.contains("dip(geoip:cn)") && !norm.contains("!dip(geoip:cn)") {
+        if norm == "dip(geoip:cn)" {
             has_geoip_cn = true;
         }
-        if norm.contains("domain(geosite:cn)") && !norm.contains("!domain(geosite:cn)") {
+        if norm == "domain(geosite:cn)" {
             has_geosite_cn = true;
         }
     }
-    has_geoip_cn && has_geosite_cn
+    if !has_geoip_cn || !has_geosite_cn {
+        return disabled;
+    }
+    FastPathPlan {
+        global_cn_lpm_enabled: true,
+        per_device_overrides: overrides,
+        ..disabled
+    }
+}
+
+#[cfg(test)]
+fn kernel_direct_fastpath_allowed(
+    router: Option<&Router>,
+    expressions: &[String],
+    mode: u32,
+) -> bool {
+    compile_fast_path(router, expressions, mode, 0).global_cn_lpm_enabled
 }
 
 #[cfg(test)]
@@ -2245,7 +2382,18 @@ routing {
 }
 "#;
         let (r1, e1) = compile_test_router(with_mac_proxy);
-        assert!(!kernel_direct_fastpath_allowed(Some(&r1), &e1, 0));
+        let plan = compile_fast_path(Some(&r1), &e1, 0, 7);
+        assert!(plan.global_cn_lpm_enabled);
+        assert_eq!(plan.per_device_overrides.len(), 1);
+        assert_eq!(
+            plan.per_device_overrides[0].device_key,
+            "mac:aa:bb:cc:dd:ee:ff"
+        );
+        assert_eq!(
+            plan.per_device_overrides[0].decision,
+            FastPathDecision::Proxy
+        );
+        assert_eq!(plan.policy_generation, 7);
 
         let with_group = r#"
 routing {
@@ -2297,5 +2445,57 @@ routing {
 "#;
         let (r6, e6) = compile_test_router(non_proxy_fallback);
         assert!(!kernel_direct_fastpath_allowed(Some(&r6), &e6, 0));
+    }
+
+    #[test]
+    fn peek_only_for_unresolved_domain_precedence() {
+        let flow = ConnectionInfo {
+            domain: None,
+            dst_ip: "203.0.113.1".parse().unwrap(),
+            dst_port: 443,
+            src_ip: "192.168.1.8".parse().unwrap(),
+            src_port: 1234,
+            protocol: "tcp",
+            process_name: None,
+            mac: None,
+            dscp: None,
+        };
+        for (first, second, expected) in [
+            (
+                "dport(443) -> direct",
+                "domain(suffix:test.org) -> block",
+                false,
+            ),
+            (
+                "domain(suffix:test.org) -> block",
+                "dport(443) -> direct",
+                true,
+            ),
+            ("dport(80) -> direct", "dport(22) -> block", false),
+        ] {
+            let (router, _) = compile_test_router(&format!(
+                "routing {{\n {first}\n {second}\n fallback: Proxy\n}}"
+            ));
+            assert_eq!(needs_domain(Some(&router), 0, &flow), expected);
+            assert!(!needs_domain(Some(&router), 1, &flow));
+            assert!(!needs_domain(Some(&router), 2, &flow));
+        }
+    }
+
+    #[test]
+    fn composite_device_rule_defers_only_source_subnet() {
+        let (router, e) = compile_test_router(
+            "routing {\n sip(192.168.1.0/24) && dport(443) -> block\n domain(geosite:cn) -> direct\n dip(geoip:cn) -> direct\n fallback: Proxy\n}",
+        );
+        let p = compile_fast_path(Some(&router), &e, 0, 1);
+        assert!(p.global_cn_lpm_enabled);
+        assert_eq!(
+            p.per_device_overrides[0].cidr.as_deref(),
+            Some("192.168.1.0/24")
+        );
+        assert_eq!(
+            p.per_device_overrides[0].decision,
+            FastPathDecision::Userspace
+        );
     }
 }

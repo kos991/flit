@@ -4,7 +4,7 @@
 /* Shared Linux 7.x zero-copy bpf_arena ABI between core7.bpf.c and Rust userspace. */
 
 #define CORE7_ARENA_MAGIC       0x37434F52U /* "COR7" */
-#define CORE7_ARENA_VERSION     3U
+#define CORE7_ARENA_VERSION     4U
 #define CORE7_ARENA_PAGES       256U        /* 1 MiB shared virtual memory */
 #define CORE7_ARENA_ALLOC_PAGES 128U        /* 512 KiB initial layout allocation */
 
@@ -101,8 +101,8 @@ struct core7_proj_entry {
 struct core7_dns_l1_entry {
     unsigned long long qname_hash;        /* FNV-1a 64-bit of lowercased wire qname; 0 = empty */
     unsigned int ip4_be;                  /* Cached IPv4 A record in network byte order */
-    unsigned int ttl_secs;                /* TTL encoded into kernel DNS reply */
-    unsigned long long expires_ns;        /* 0 = no expiry check (bench/hydrated) */
+    unsigned int ttl_secs;                /* original TTL for diagnostics only */
+    unsigned long long expires_ns;        /* monotonic deadline, zero is a miss */
     unsigned long long hits;
     unsigned char qname_wire_len;         /* Exact wire qname byte length incl. trailing 0 */
     unsigned char valid;
@@ -123,13 +123,105 @@ struct core7_health_entry {
     unsigned long long last_ok_ns;
 };
 
-/* Complete zero-copy shared layout (~376 KiB < 512 KiB) */
+#define CORE7_DEVICE_MAX 64
+#define DEVICE_DIRECT 1
+#define DEVICE_BLOCK 2
+#define DEVICE_PROXY 3
+#define DEVICE_USER 4
+struct core7_device {
+    unsigned int network, mask;
+    unsigned char mac[6], has_mac, action;
+};
 struct core7_arena_layout {
     struct core7_arena_header hdr;
     struct core7_proj_entry proj[CORE7_PROJ_SLOTS];
     struct core7_dns_l1_entry dns_l1[CORE7_DNS_L1_SLOTS];
     struct core7_health_entry health[CORE7_HEALTH_MAX];
+    unsigned int proj_seq[CORE7_PROJ_SLOTS];
+    unsigned int dns_seq[CORE7_DNS_L1_SLOTS];
+    unsigned int policy_seq, device_count;
+    unsigned long long policy_generation;
+    struct core7_device devices[CORE7_DEVICE_MAX];
 };
+
+_Static_assert(sizeof(struct core7_arena_layout) == 406784, "arena ABI v4 size");
+_Static_assert(sizeof(struct core7_arena_layout) <= CORE7_ARENA_ALLOC_PAGES * 4096, "arena overflow");
+
+/* Shared by the BPF program and the native ABI tests. */
+static inline __attribute__((always_inline)) unsigned int
+core7_remaining_ttl(unsigned long long expires, unsigned long long now)
+{
+    if (expires <= now)
+        return 0;
+    unsigned long long seconds = (expires - now) / 1000000000ULL;
+    return seconds <= 0xffffffffULL ? (unsigned int)seconds : 0;
+}
+
+/* TCX must settle the route before creating an sk_lookup admission token.
+ * Zero device action means the shared projection is applicable. */
+static inline __attribute__((always_inline)) int
+core7_lan_action(int device, int projection)
+{
+    if (device)
+        return device;
+    return projection == CORE7_OUT_DIRECT ? DEVICE_DIRECT : DEVICE_USER;
+}
+
+#ifndef __arena
+#define __arena
+#define CORE7_NATIVE_ARENA
+#endif
+
+/* TSO needs only compiler barriers. On weaker architectures use a full
+ * atomic RMW, as v4 BPF has no portable acquire-load instruction. */
+static inline __attribute__((always_inline)) unsigned int
+sequence(volatile unsigned int __arena *p)
+{
+#if defined(__TARGET_ARCH_x86) || defined(CORE7_NATIVE_ARENA)
+    asm volatile("" ::: "memory");
+    unsigned int value = *p;
+    asm volatile("" ::: "memory");
+    return value;
+#else
+    return __sync_fetch_and_add(p, 0);
+#endif
+}
+
+static inline __attribute__((always_inline)) int device_action(struct core7_arena_layout __arena *a,
+                                         unsigned int src, const unsigned char *mac)
+{
+    unsigned int seq = sequence(&a->policy_seq);
+    unsigned int count = a->device_count;
+    if ((seq & 1) || count > CORE7_DEVICE_MAX)
+        return DEVICE_USER;
+    int action = a->hdr.userspace_policy ? DEVICE_USER : 0;
+#ifdef __clang__
+    #pragma clang loop unroll(disable)
+#endif
+    for (int i = 0; i < CORE7_DEVICE_MAX; i++) {
+        if (i >= count)
+            break;
+        struct core7_device __arena *d = &a->devices[i];
+        if ((src & d->mask) != d->network)
+            continue;
+        if (d->has_mac) {
+            if (!mac)
+                return DEVICE_USER;
+            if (d->mac[0] != mac[0] || d->mac[1] != mac[1] ||
+                d->mac[2] != mac[2] || d->mac[3] != mac[3] ||
+                d->mac[4] != mac[4] || d->mac[5] != mac[5])
+                continue;
+        }
+        action = d->action;
+        break;
+    }
+    return sequence(&a->policy_seq) == seq ? action : DEVICE_USER;
+}
+
+#ifdef CORE7_NATIVE_ARENA
+#undef __arena
+#undef CORE7_NATIVE_ARENA
+#endif
 
 struct flit_lan_metadata {
     unsigned char mac[6];

@@ -3,13 +3,77 @@
 //! All reads/writes operate directly on shared virtual memory pages visible to
 //! eBPF programs in nanoseconds — zero `bpf_map_update_elem` syscalls!
 
+use crate::contracts::{DeviceFastPathRule, FastPathDecision, FastPathPlan};
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+// Multiple ArenaViews can point at the same mmap. Serialize Rust access across
+// aliases, while BPF readers never wait for a writer.
+static ACCESS: Mutex<()> = Mutex::new(());
+pub const DEVICE_MAX: usize = 64;
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct Device {
+    network: u32,
+    mask: u32,
+    mac: [u8; 6],
+    has_mac: u8,
+    action: u8,
+}
+
+impl Device {
+    fn compile(rule: &DeviceFastPathRule) -> Result<Self> {
+        let mut d = Self::default();
+        if let Some(mac) = rule.device_key.strip_prefix("mac:") {
+            let mut parts = mac.split(':');
+            for byte in &mut d.mac {
+                let part = parts.next().context("short MAC")?;
+                anyhow::ensure!(part.len() == 2, "invalid MAC");
+                *byte = u8::from_str_radix(part, 16)?;
+            }
+            anyhow::ensure!(parts.next().is_none(), "long MAC");
+            d.has_mac = 1;
+        }
+        if let Some(cidr) = &rule.cidr {
+            let (ip, prefix) = cidr.split_once('/').context("expected IPv4 CIDR")?;
+            let bits = prefix.parse::<u32>()?;
+            anyhow::ensure!(bits <= 32, "invalid prefix");
+            d.mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0).to_be();
+            d.network = u32::from_ne_bytes(ip.parse::<Ipv4Addr>()?.octets()) & d.mask;
+        } else {
+            anyhow::ensure!(d.has_mac != 0, "missing device selector");
+        }
+        d.action = match rule.decision {
+            FastPathDecision::Direct => 1,
+            FastPathDecision::Block => 2,
+            FastPathDecision::Proxy => 3,
+            FastPathDecision::Userspace => 4,
+        };
+        Ok(d)
+    }
+}
+
+impl From<bool> for FastPathPlan {
+    fn from(userspace: bool) -> Self {
+        Self {
+            policy_generation: 0,
+            global_cn_lpm_enabled: !userspace,
+            per_device_overrides: vec![],
+        }
+    }
+}
+
+fn publish(seq: &AtomicU32, update: impl FnOnce()) {
+    seq.fetch_add(1, Ordering::AcqRel);
+    update();
+    seq.fetch_add(1, Ordering::Release);
+}
 
 pub const CORE7_ARENA_MAGIC: u32 = 0x3743_4F52; // "COR7"
 pub const CORE7_PROJ_SLOTS: usize = 8192;
@@ -120,6 +184,12 @@ pub struct Core7ArenaLayout {
     pub proj: [Core7ProjEntry; CORE7_PROJ_SLOTS],
     pub dns_l1: [Core7DnsL1Entry; CORE7_DNS_L1_SLOTS],
     pub health: [Core7HealthEntry; CORE7_HEALTH_MAX],
+    proj_seq: [AtomicU32; CORE7_PROJ_SLOTS],
+    dns_seq: [AtomicU32; CORE7_DNS_L1_SLOTS],
+    policy_seq: AtomicU32,
+    device_count: u32,
+    policy_generation: u64,
+    devices: [Device; DEVICE_MAX],
 }
 
 pub fn hash_ipv4(ip4_be: u32) -> u32 {
@@ -197,6 +267,10 @@ impl ArenaView {
             magic == CORE7_ARENA_MAGIC,
             "unexpected core7 arena magic: {magic:#x} (expected {CORE7_ARENA_MAGIC:#x})"
         );
+        anyhow::ensure!(
+            unsafe { (*ptr).hdr.version } == 4,
+            "expected core7 arena ABI v4"
+        );
         Ok(Self { ptr })
     }
 
@@ -216,11 +290,41 @@ impl ArenaView {
         fence(Ordering::Release);
     }
 
-    pub fn set_userspace_policy(&self, enabled: bool) {
-        unsafe {
-            std::ptr::write_volatile(&mut (*self.ptr).hdr.userspace_policy, u32::from(enabled));
+    pub fn set_userspace_policy(&self, policy: impl Into<FastPathPlan>) {
+        if let Err(e) = self.apply_fast_path_plan(&policy.into()) {
+            eprintln!("fast path disabled: {e}");
+            self.apply_fast_path_plan(&true.into()).unwrap();
         }
-        fence(Ordering::Release);
+    }
+
+    /// First match wins. MAC and source CIDR, when both present, must both match.
+    pub fn apply_fast_path_plan(&self, plan: &FastPathPlan) -> Result<()> {
+        anyhow::ensure!(
+            plan.per_device_overrides.len() <= DEVICE_MAX,
+            "too many device rules"
+        );
+        let devices = plan
+            .per_device_overrides
+            .iter()
+            .map(Device::compile)
+            .collect::<Result<Vec<_>>>()?;
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            publish(&(*self.ptr).policy_seq, || {
+                std::ptr::copy_nonoverlapping(
+                    devices.as_ptr(),
+                    (&raw mut (*self.ptr).devices).cast(),
+                    devices.len(),
+                );
+                (*self.ptr).device_count = devices.len() as u32;
+                (*self.ptr).policy_generation = plan.policy_generation;
+                std::ptr::write_volatile(
+                    &raw mut (*self.ptr).hdr.userspace_policy,
+                    u32::from(!plan.global_cn_lpm_enabled),
+                );
+            });
+        }
+        Ok(())
     }
 
     pub fn set_gw_ip4(&self, ip: Ipv4Addr) {
@@ -294,35 +398,65 @@ impl ArenaView {
             flags: 1,
             hit_count: 0,
         };
+        let _guard = ACCESS.lock().unwrap();
         unsafe {
-            std::ptr::write_volatile(&mut (*self.ptr).proj[slot], entry);
+            publish(&(*self.ptr).proj_seq[slot], || {
+                std::ptr::write_volatile(&raw mut (*self.ptr).proj[slot], entry)
+            });
         }
-        fence(Ordering::Release);
     }
 
     pub fn live_projection(&self, ip: Ipv4Addr, now_ns: u64) -> Option<Core7ProjEntry> {
         let ip4_be = u32::from_ne_bytes(ip.octets());
         let slot = (hash_ipv4(ip4_be) as usize) & CORE7_PROJ_MASK;
+        let _guard = ACCESS.lock().unwrap();
+        if unsafe { (*self.ptr).proj_seq[slot].load(Ordering::Acquire) } & 1 != 0 {
+            return None;
+        }
         let entry = unsafe { std::ptr::read_volatile(&(*self.ptr).proj[slot]) };
-        (entry.flags & 1 != 0 && entry.ip4_be == ip4_be
-            && (entry.expires_ns == 0 || now_ns < entry.expires_ns)).then_some(entry)
+        (entry.flags & 1 != 0
+            && entry.ip4_be == ip4_be
+            && (entry.expires_ns == 0 || now_ns < entry.expires_ns))
+            .then_some(entry)
     }
 
     pub fn live_dns_l1(&self, domain: &str, now_ns: u64) -> Option<Core7DnsL1Entry> {
         let wire = encode_dns_wire_qname(domain)?;
         let hash = fnv1a_64_lower(&wire);
         let slot = (hash as usize) & CORE7_DNS_L1_MASK;
+        let _guard = ACCESS.lock().unwrap();
+        if unsafe { (*self.ptr).dns_seq[slot].load(Ordering::Acquire) } & 1 != 0 {
+            return None;
+        }
         let entry = unsafe { std::ptr::read_volatile(&(*self.ptr).dns_l1[slot]) };
-        (entry.valid != 0 && entry.qname_hash == hash
+        (entry.valid != 0
+            && entry.qname_hash == hash
             && entry.qname_wire_len as usize == wire.len()
             && entry.qname_wire[..wire.len()] == wire[..]
-            && (entry.expires_ns == 0 || now_ns < entry.expires_ns)).then_some(entry)
+            && now_ns < entry.expires_ns)
+            .then_some(entry)
     }
 
     /// Zero-copy write of an L1 in-kernel UDP:53 DNS A-record directly into bpf_arena.
-    pub fn upsert_dns_l1(&self, domain: &str, ip4: Ipv4Addr, ttl_secs: u32, expires_ns: u64) -> bool {
+    pub fn upsert_dns_l1(
+        &self,
+        domain: &str,
+        ip4: Ipv4Addr,
+        ttl_secs: u32,
+        expires_ns: u64,
+    ) -> bool {
         let Some(wire) = encode_dns_wire_qname(domain) else {
             return false;
+        };
+        if ttl_secs == 0 {
+            self.invalidate_l1_dns(domain);
+            return false;
+        }
+        let expires_ns = if expires_ns == 0 {
+            crate::projection::monotonic_now_ns()
+                .saturating_add(u64::from(ttl_secs) * 1_000_000_000)
+        } else {
+            expires_ns
         };
         let h = fnv1a_64_lower(&wire);
         let slot = (h as usize) & CORE7_DNS_L1_MASK;
@@ -340,10 +474,35 @@ impl ArenaView {
             flags: 0,
             qname_wire,
         };
+        let _guard = ACCESS.lock().unwrap();
         unsafe {
-            std::ptr::write_volatile(&mut (*self.ptr).dns_l1[slot], entry);
+            publish(&(*self.ptr).dns_seq[slot], || {
+                std::ptr::write_volatile(&raw mut (*self.ptr).dns_l1[slot], entry)
+            });
         }
-        fence(Ordering::Release);
+        true
+    }
+
+    pub fn invalidate_l1_dns(&self, domain: &str) -> bool {
+        let Some(wire) = encode_dns_wire_qname(domain) else {
+            return false;
+        };
+        let hash = fnv1a_64_lower(&wire);
+        let slot = hash as usize & CORE7_DNS_L1_MASK;
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            let ent = &raw mut (*self.ptr).dns_l1[slot];
+            if (*ent).valid == 0
+                || (*ent).qname_hash != hash
+                || (*ent).qname_wire_len as usize != wire.len()
+                || (&(*ent).qname_wire)[..wire.len()] != wire[..]
+            {
+                return false;
+            }
+            publish(&(*self.ptr).dns_seq[slot], || {
+                std::ptr::write_volatile(&raw mut (*ent).valid, 0)
+            });
+        }
         true
     }
 
@@ -421,11 +580,105 @@ impl ArenaView {
                 } else {
                     (fnv1a_64_lower(rec.scope.as_bytes()) as u16).max(1)
                 };
-                self.upsert_projection(ip4, &rec.domain, rec.outbound_id, scope_id, 0);
-                self.upsert_dns_l1(&rec.domain, ip4, rec.ttl_secs.max(60), 0);
+                let left = u64::from(rec.ttl_secs)
+                    .saturating_sub(now.saturating_sub(rec.observed_unix_secs));
+                if left == 0 {
+                    continue;
+                }
+                let deadline =
+                    crate::projection::monotonic_now_ns().saturating_add(left * 1_000_000_000);
+                self.upsert_projection(ip4, &rec.domain, rec.outbound_id, scope_id, deadline);
+                self.upsert_dns_l1(&rec.domain, ip4, left as u32, deadline);
                 count += 1;
             }
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Box<Core7ArenaLayout>, ArenaView) {
+        // Keep the large, all-integer layout off the test thread stack.
+        let mut layout = Box::<Core7ArenaLayout>::new_uninit();
+        unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = CORE7_ARENA_MAGIC;
+            layout.hdr.version = 4;
+            let view = ArenaView::from_raw(&mut *layout).unwrap();
+            (layout, view)
+        }
+    }
+
+    #[test]
+    fn publication_and_collision_safe_invalidation() {
+        let (layout, view) = fixture();
+        let ip = Ipv4Addr::LOCALHOST;
+        let name = "example.com";
+        let slot = |s: &str| {
+            fnv1a_64_lower(&encode_dns_wire_qname(s).unwrap()) as usize & CORE7_DNS_L1_MASK
+        };
+        let collision = (0..100000)
+            .map(|i| format!("host{i}.com"))
+            .find(|n| slot(n) == slot(name))
+            .unwrap();
+        assert!(view.upsert_dns_l1(name, ip, 30, 100));
+        assert!(!view.invalidate_l1_dns(&collision));
+        assert!(view.live_dns_l1(name, 99).is_some());
+        assert!(view.live_dns_l1(name, 100).is_none());
+        let seq = &layout.dns_seq[slot(name)];
+        assert_eq!(seq.load(Ordering::Acquire), 2);
+        seq.store(3, Ordering::Release);
+        assert!(view.live_dns_l1(name, 99).is_none());
+        seq.store(4, Ordering::Release);
+        assert!(view.invalidate_l1_dns("EXAMPLE.COM."));
+        assert!(!view.invalidate_l1_dns(name));
+        assert!(view.live_dns_l1(name, 99).is_none());
+        assert_eq!(seq.load(Ordering::Acquire), 6);
+        view.upsert_projection(ip, name, CORE7_OUT_DIRECT, 0, 200);
+        assert!(view.live_projection(ip, 199).is_some());
+        assert!(view.live_projection(ip, 200).is_none());
+        let seq =
+            &layout.proj_seq[hash_ipv4(u32::from_ne_bytes(ip.octets())) as usize & CORE7_PROJ_MASK];
+        assert_eq!(seq.load(Ordering::Acquire), 2);
+        seq.store(3, Ordering::Release);
+        assert!(view.live_projection(ip, 199).is_none());
+    }
+
+    #[test]
+    fn plan_matches_c_abi_and_legacy_switch() {
+        let (layout, view) = fixture();
+        assert_eq!(std::mem::size_of::<Device>(), 16);
+        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 406784);
+        let rule = DeviceFastPathRule {
+            device_key: "mac:01:02:03:04:05:06".into(),
+            cidr: Some("192.168.5.2/24".into()),
+            decision: FastPathDecision::Block,
+            reason: String::new(),
+        };
+        let mut plan = FastPathPlan {
+            policy_generation: 42,
+            global_cn_lpm_enabled: true,
+            per_device_overrides: vec![rule.clone()],
+        };
+        view.apply_fast_path_plan(&plan).unwrap();
+        assert_eq!(layout.device_count, 1);
+        assert_eq!(layout.policy_generation, 42);
+        assert_eq!(layout.devices[0].network.to_ne_bytes(), [192, 168, 5, 0]);
+        assert_eq!(layout.devices[0].mask.to_ne_bytes(), [255, 255, 255, 0]);
+        assert_eq!(layout.devices[0].mac, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(layout.devices[0].action, 2);
+        plan.per_device_overrides[0].cidr = Some("1.1.1.1/33".into());
+        assert!(view.apply_fast_path_plan(&plan).is_err());
+        assert_eq!(layout.policy_seq.load(Ordering::Acquire), 2);
+        plan.per_device_overrides = vec![rule; DEVICE_MAX + 1];
+        view.set_userspace_policy(plan);
+        assert_eq!(layout.hdr.userspace_policy, 1);
+        assert_eq!(layout.device_count, 0);
+        view.set_userspace_policy(false);
+        assert_eq!(layout.hdr.userspace_policy, 0);
     }
 }
