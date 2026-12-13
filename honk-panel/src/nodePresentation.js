@@ -1149,7 +1149,9 @@ export function probeResults(operation, nodeIds, options = {}) {
     const effectiveStatus = probeStatus || stateVal || statusVal
     if (
       succeeded &&
-      (probeStatus === 'not_probed' || stateVal === 'not_probed' || (statusVal === 'not_probed' && !row?.error))
+      (probeStatus === 'not_probed' ||
+        stateVal === 'not_probed' ||
+        (!probeStatus && !stateVal && statusVal === 'not_probed' && !row?.error))
     ) {
       return [
         id,

@@ -81,7 +81,7 @@ probe() {
                 stats_valid=1
             fi
         elif command -v jq >/dev/null 2>&1; then
-            if printf '%s' "$R_STATS" | jq -e 'type == "object" and (.datapath_ready == 1 or .datapath_ready == true) and ((.active_node // "") | (type == "string" and length > 0))' >/dev/null 2>&1; then
+            if printf '%s' "$R_STATS" | jq -se 'length == 1 and (.[0] | type == "object" and (.datapath_ready == 1 or .datapath_ready == true) and ((.active_node // "") | (type == "string" and length > 0)))' >/dev/null 2>&1; then
                 stats_valid=1
             fi
         fi

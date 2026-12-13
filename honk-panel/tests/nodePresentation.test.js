@@ -537,10 +537,11 @@ test('probeResults prioritizes probe_status independently when error is omitted'
           { node_id: 'n6', status: 'succeeded', probe_status: 'not_probed', error: 'deadline' },
           { node_id: 'n7', status: 'probe_failed' },
           { node_id: 'n8', probe_status: 'succeeded', state: 'healthy', status: 'probe_failed', latency_ms: 23 },
+          { node_id: 'n9', probe_status: 'succeeded', state: 'healthy', status: 'not_probed', latency_ms: 23 },
         ],
       },
     },
-    ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8'],
+    ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9'],
   )
   assert.equal(res.n1.label, '探测失败')
   assert.equal(res.n1.cls, 'warn')
@@ -558,4 +559,6 @@ test('probeResults prioritizes probe_status independently when error is omitted'
   assert.equal(res.n7.cls, 'warn')
   assert.equal(res.n8.ms, 23)
   assert.equal(res.n8.cls, 'ok')
+  assert.equal(res.n9.ms, 23)
+  assert.equal(res.n9.cls, 'ok')
 })
