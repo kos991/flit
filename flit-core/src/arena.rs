@@ -506,6 +506,23 @@ impl ArenaView {
         true
     }
 
+    pub fn flush_l1_dns(&self) -> usize {
+        let _guard = ACCESS.lock().unwrap();
+        let mut removed = 0usize;
+        unsafe {
+            for slot in 0..CORE7_DNS_L1_SLOTS {
+                let ent = &raw mut (*self.ptr).dns_l1[slot];
+                if (*ent).valid != 0 {
+                    publish(&(*self.ptr).dns_seq[slot], || {
+                        std::ptr::write_volatile(&raw mut (*ent).valid, 0)
+                    });
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     /// Update 4-quadrant kernel health table directly in bpf_arena (sub-microsecond visibility).
     pub fn set_health_quadrant(
         &self,
@@ -680,5 +697,34 @@ mod tests {
         assert_eq!(layout.device_count, 0);
         view.set_userspace_policy(false);
         assert_eq!(layout.hdr.userspace_policy, 0);
+    }
+
+    #[test]
+    fn m1_honk_ir_fastpath_plan_applies_to_arena_v4() {
+        let (layout, view) = fixture();
+        let plan = FastPathPlan {
+            policy_generation: 88,
+            global_cn_lpm_enabled: true,
+            per_device_overrides: vec![
+                DeviceFastPathRule {
+                    device_key: "mac:aa:bb:cc:dd:ee:01".into(),
+                    cidr: None,
+                    decision: FastPathDecision::Proxy,
+                    reason: "device_proxy".into(),
+                },
+                DeviceFastPathRule {
+                    device_key: "source_cidr".into(),
+                    cidr: Some("192.168.1.50/32".into()),
+                    decision: FastPathDecision::Userspace,
+                    reason: "device_fallback".into(),
+                },
+            ],
+        };
+        view.apply_fast_path_plan(&plan).unwrap();
+        assert_eq!(layout.policy_generation, 88);
+        assert_eq!(layout.hdr.userspace_policy, 0);
+        assert_eq!(layout.device_count, 2);
+        assert_eq!(layout.devices[0].action, 3);
+        assert_eq!(layout.devices[1].action, 4);
     }
 }

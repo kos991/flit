@@ -18,11 +18,8 @@
 //! ```
 
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, fence};
 
-use crate::arena::{
-    ArenaView, CORE7_DNS_L1_MASK, CORE7_DNS_L1_SLOTS, encode_dns_wire_qname, fnv1a_64_lower,
-};
+use crate::arena::ArenaView;
 
 /// Active invalidation channel from the projection layer into the L1 DNS cache.
 ///
@@ -80,48 +77,11 @@ impl ArenaViewL1Sink {
 
 impl ArenaL1Sink for ArenaViewL1Sink {
     fn invalidate_l1_dns(&self, domain: &str) -> bool {
-        let Some(wire) = encode_dns_wire_qname(domain) else {
-            return false;
-        };
-        let hash = fnv1a_64_lower(&wire);
-        let slot = (hash as usize) & CORE7_DNS_L1_MASK;
-        let ptr = self.arena.raw_ptr();
-        // SAFETY: `raw_ptr` points at a live `MAP_SHARED` arena mapping and
-        // `slot` is masked into `[0, CORE7_DNS_L1_SLOTS)`.  The volatile write
-        // matches `ArenaView::upsert_dns_l1` and is ordered by the release
-        // fence so the eBPF datapath observes the cleared `valid` byte.
-        unsafe {
-            let entry = &mut (*ptr).dns_l1[slot];
-            let live = entry.valid != 0
-                && entry.qname_hash == hash
-                && entry.qname_wire_len as usize == wire.len()
-                && entry.qname_wire[..wire.len()] == wire[..];
-            if live {
-                std::ptr::write_volatile(&mut entry.valid, 0u8);
-                fence(Ordering::Release);
-            }
-            live
-        }
+        self.arena.invalidate_l1_dns(domain)
     }
 
     fn flush_l1_dns(&self) -> usize {
-        let ptr = self.arena.raw_ptr();
-        let mut removed = 0usize;
-        // SAFETY: same invariants as `invalidate_l1_dns`; the loop stays inside
-        // the fixed-size L1 slot array.
-        unsafe {
-            for slot in 0..CORE7_DNS_L1_SLOTS {
-                let entry = &mut (*ptr).dns_l1[slot];
-                if entry.valid != 0 {
-                    std::ptr::write_volatile(&mut entry.valid, 0u8);
-                    removed += 1;
-                }
-            }
-        }
-        if removed > 0 {
-            fence(Ordering::Release);
-        }
-        removed
+        self.arena.flush_l1_dns()
     }
 }
 

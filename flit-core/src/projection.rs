@@ -733,4 +733,43 @@ mod tests {
         assert_eq!(json["outcome"], "applied");
         assert_eq!(json["qname"], "www.example.cn");
     }
+
+    #[test]
+    fn m1_projection_v2_invalidation_clears_seqlock_arena_l1() {
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (_layout_keep, view) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut init = layout.assume_init();
+            init.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            init.hdr.version = 4;
+            let raw: *mut crate::arena::Core7ArenaLayout = &mut *init;
+            let view = Arc::new(crate::arena::ArenaView::from_raw(raw).unwrap());
+            (init, view)
+        };
+        assert!(view.upsert_dns_l1("www.m1test.cn", "203.0.113.11".parse().unwrap(), 60, 1_000));
+        assert!(view.live_dns_l1("www.m1test.cn", 500).is_some());
+
+        let sink: Arc<dyn crate::projection::sink::ArenaL1Sink> =
+            Arc::new(crate::projection::sink::ArenaViewL1Sink::new(Arc::clone(&view)));
+        let engine = ProjectionEventEngine::new(sink);
+        let ev = ProjectionEventV2 {
+            version: 2,
+            producer_id: "oxidns-main".to_string(),
+            epoch: 1,
+            sequence: 1,
+            operation: crate::contracts::ProjectionOp::Invalidate,
+            qname: "WWW.M1TEST.CN.".to_string(),
+            qtype: 1,
+            scope_id: "global".to_string(),
+            policy_generation: 1,
+            rrset: vec![],
+            rcode: "NOERROR".to_string(),
+            remaining_ttl: 0,
+            dnssec_state: crate::contracts::DnssecState::Unknown,
+            upstream_id: None,
+        };
+        let outcome = engine.apply(&ev);
+        assert_eq!(serde_json::to_value(&outcome).unwrap()["outcome"], "invalidated");
+        assert!(view.live_dns_l1("www.m1test.cn", 500).is_none());
+    }
 }

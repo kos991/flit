@@ -148,6 +148,7 @@ pub struct ControlPlane {
     sessions: RwLock<HashMap<String, u64>>,
     idempotency: std::sync::Mutex<HashMap<(String, String), Arc<IdempotentRequest>>>,
     pub node_health: RwLock<HashMap<Uuid, NodeHealth>>,
+    pub quadrant_health: crate::health::SharedQuadrantHealthRegistry,
     pub operations: RwLock<HashMap<String, Value>>,
     pub history: RwLock<VecDeque<TrafficSample>>,
     pub runtime_mode: RwLock<String>,
@@ -229,6 +230,7 @@ impl ControlPlane {
             sessions: RwLock::new(HashMap::new()),
             idempotency: Default::default(),
             node_health: RwLock::new(health),
+            quadrant_health: crate::health::SharedQuadrantHealthRegistry::default(),
             operations: RwLock::new(HashMap::new()),
             history: RwLock::new(VecDeque::with_capacity(300)),
             runtime_mode: RwLock::new("rule".to_string()),
@@ -300,12 +302,20 @@ impl ControlPlane {
                 // Backup nodes use lightweight TCP probe to avoid burning idle proxy connections.
                 let tcp = probe_tcp_endpoint(&host, port, proto).await;
                 let tcp_latency = tcp.latency_ms;
+                let tcp_alive = tcp.alive;
+                let tcp_quadrant = if host.trim().starts_with('[')
+                    || host.trim().parse::<std::net::Ipv6Addr>().is_ok()
+                {
+                    crate::health::Quadrant::Tcp6
+                } else {
+                    crate::health::Quadrant::Tcp4
+                };
                 let health = if is_active {
                     probe_http_target(reg, gen_reg, id).await
                 } else {
                     tcp
                 };
-                (id, health, tcp_latency)
+                (id, health, tcp_latency, tcp_quadrant, tcp_alive)
             });
         }
         let mut handles = Vec::with_capacity(futs.len());
@@ -314,8 +324,16 @@ impl ControlPlane {
         }
         let mut results = Vec::new();
         let mut tcp_latencies = HashMap::new();
+        let observed_at = now_unix();
         for h in handles {
-            if let Ok((id, health, tcp_latency)) = h.await {
+            if let Ok((id, health, tcp_latency, tcp_quadrant, tcp_alive)) = h.await {
+                let outcome = if tcp_alive {
+                    crate::health::ProbeOutcome::Success
+                } else {
+                    crate::health::ProbeOutcome::Failure
+                };
+                self.quadrant_health
+                    .observe(&id.to_string(), tcp_quadrant, outcome, observed_at);
                 tcp_latencies.insert(id, tcp_latency);
                 results.push((id, health));
             }
@@ -489,7 +507,7 @@ impl ControlPlane {
 
     fn build_runtime_json(&self) -> Value {
         let h = self.arena.header();
-        let (_, active_name, active_proto) = self.outbound.active_node();
+        let (active_id, active_name, active_proto) = self.outbound.active_node();
         let (tx, rx, active_c, total_c) = self.outbound.traffic_snapshot();
         let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode) =
             self.outbound.warm_pool_snapshot();
@@ -581,7 +599,9 @@ impl ControlPlane {
                 "sockmap_redirect_bytes": h.sockmap_redirect_bytes,
                 "sock_destroyed_count": h.sock_destroyed_count,
                 "userspace_policy": h.userspace_policy
-            }
+            },
+            "udp_datapath": crate::datapath::udp_snapshot(),
+            "quadrant_health": self.quadrant_health.snapshot(&active_id.to_string())
         })
     }
 
@@ -960,12 +980,29 @@ impl ControlPlane {
                     ProbeKind::Http => probe_http_target(reg, gen_c, id).await,
                     ProbeKind::TcpConnect => probe_tcp_endpoint(&host, port, proto).await,
                 };
-                (id, name, nh)
+                let tcp_quadrant = if host.trim().starts_with('[')
+                    || host.trim().parse::<std::net::Ipv6Addr>().is_ok()
+                {
+                    crate::health::Quadrant::Tcp6
+                } else {
+                    crate::health::Quadrant::Tcp4
+                };
+                (id, name, nh, tcp_quadrant)
             }));
         }
         let mut rows = Vec::new();
+        let observed_at = now_unix();
         for f in futs {
-            if let Ok((id, name, nh)) = f.await {
+            if let Ok((id, name, nh, tcp_quadrant)) = f.await {
+                if kind == ProbeKind::TcpConnect {
+                    let outcome = if nh.alive {
+                        crate::health::ProbeOutcome::Success
+                    } else {
+                        crate::health::ProbeOutcome::Failure
+                    };
+                    self.quadrant_health
+                        .observe(&id.to_string(), tcp_quadrant, outcome, observed_at);
+                }
                 self.node_health.write().unwrap().insert(id, nh.clone());
                 let mut row = nh.result();
                 row["node_id"] = json!(id);

@@ -686,7 +686,9 @@ fn build_components_snapshot(
             "netkit_dns_l1_replies": netkit_l1,
             "lan_tproxy_marks": lan_marks,
             "sk_lookup_assigns": sk_lookup,
+            "udp_datapath": rt.get("udp_datapath").cloned().unwrap_or(Value::Null),
         },
+        "quadrant_health": rt.get("quadrant_health").cloned().unwrap_or(Value::Null),
         "nft_counters": {
             "quic_reject_packets": 0,
             "quic_reject_bytes": 0,
@@ -2179,6 +2181,8 @@ mod dns_rule_tests {
         assert!(snap["kernel_profile"]["exit_bypass_guard"].is_null());
         assert!(snap["kernel_profile"]["quadrant_health_lease"].is_null());
         assert_eq!(snap["core7"]["active"], false);
+        assert!(snap["core7"]["udp_datapath"].is_null());
+        assert!(snap["quadrant_health"].is_null());
         assert_eq!(snap["dual_core"]["enabled"], false);
     }
 }
