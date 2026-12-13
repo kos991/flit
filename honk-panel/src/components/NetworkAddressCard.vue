@@ -195,7 +195,7 @@ async function confirmAndApply() {
     draftTouched.value = false
     feedback.value = {
       kind: 'ok',
-      text: `配置已下发，请在 ${res?.rollback_after_sec || 60} 秒内确认保留，超时将自动回滚`,
+      text: `配置已下发，请在 ${res?.rollback_after_sec || res?.pending?.remaining_sec || 120} 秒内确认保留，超时将自动回滚`,
     }
     emit('applied', res)
   } catch (err) {

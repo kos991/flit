@@ -533,10 +533,12 @@ test('probeResults prioritizes probe_status independently when error is omitted'
           { node_id: 'n2', status: 'succeeded', state: 'not_probed' },
           { node_id: 'n3', status: 'failed', probe_status: 'node_unreachable' },
           { node_id: 'n4', status: 'failed', probe_status: 'probe_failed', error: 'deadline' },
+          { node_id: 'n5', status: 'failed', probe_status: 'node_unreachable', error: 'probe_failed' },
+          { node_id: 'n6', status: 'succeeded', probe_status: 'not_probed', error: 'deadline' },
         ],
       },
     },
-    ['n1', 'n2', 'n3', 'n4'],
+    ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'],
   )
   assert.equal(res.n1.label, '探测失败')
   assert.equal(res.n1.cls, 'warn')
@@ -546,4 +548,8 @@ test('probeResults prioritizes probe_status independently when error is omitted'
   assert.equal(res.n3.cls, 'bad')
   assert.equal(res.n4.label, '探测失败')
   assert.equal(res.n4.cls, 'warn')
+  assert.equal(res.n5.label, '不可用')
+  assert.equal(res.n5.cls, 'bad')
+  assert.equal(res.n6.label, '未测')
+  assert.equal(res.n6.cls, '')
 })

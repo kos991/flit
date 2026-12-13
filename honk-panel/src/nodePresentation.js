@@ -1149,8 +1149,7 @@ export function probeResults(operation, nodeIds, options = {}) {
     const effectiveStatus = probeStatus || stateVal || statusVal
     if (
       succeeded &&
-      !row?.error &&
-      (probeStatus === 'not_probed' || stateVal === 'not_probed' || statusVal === 'not_probed')
+      (probeStatus === 'not_probed' || stateVal === 'not_probed' || (statusVal === 'not_probed' && !row?.error))
     ) {
       return [
         id,
@@ -1176,24 +1175,24 @@ export function probeResults(operation, nodeIds, options = {}) {
     const usable = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
     const ms = !failed && usable ? Math.max(1, Math.round(raw)) : null
     const errCode = typeof row?.error === 'string' ? row.error : ''
-    const statusLabel =
-      probeStatus === 'probe_failed' || stateVal === 'probe_failed'
-        ? '探测失败'
-        : probeStatus === 'node_unreachable' || stateVal === 'node_unreachable'
-          ? '不可用'
-          : null
+    const isExplicitUnreachable =
+      probeStatus === 'node_unreachable' || stateVal === 'node_unreachable'
+    const isExplicitProbeFailed =
+      !isExplicitUnreachable && (probeStatus === 'probe_failed' || stateVal === 'probe_failed')
+    const statusLabel = isExplicitProbeFailed
+      ? '探测失败'
+      : isExplicitUnreachable
+        ? '不可用'
+        : null
     const failLabel =
       operation?.status === 'cancelled'
         ? '已取消'
         : statusLabel ||
           PROBE_ERROR_LABELS[errCode] ||
-          (effectiveStatus === 'unavailable' ? '不可用' : '失败')
+          (effectiveStatus === 'unavailable' || stateVal === 'unavailable' ? '不可用' : '失败')
     const failCls =
-      (effectiveStatus === 'probe_failed' ||
-        probeStatus === 'probe_failed' ||
-        stateVal === 'probe_failed' ||
-        errCode === 'probe_failed') &&
-      operation?.status !== 'cancelled'
+      operation?.status !== 'cancelled' &&
+      (isExplicitProbeFailed || (!isExplicitUnreachable && errCode === 'probe_failed'))
         ? 'warn'
         : 'bad'
     return [

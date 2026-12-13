@@ -839,14 +839,12 @@ async function probeAll() {
         }
       } catch (e) {
         const timedOut = e?.code === 'timeout' || e?.status === 408
-        const isProbeCtrlErr = !timedOut && (e?.status === 429 || (e?.status >= 400) || e?.code === 'network_error' || e?.name === 'AbortError' || !e?.status)
-        if (isProbeCtrlErr) probeFailCount++
-        else unreachableCount++
+        probeFailCount++
         data.manualProbes[node.id] = {
           ms: null,
-          cls: isProbeCtrlErr ? 'warn' : 'bad',
-          label: timedOut ? '超时' : isProbeCtrlErr ? '探测失败' : '不可用',
-          reason: e?.message || '',
+          cls: 'warn',
+          label: '探测失败',
+          reason: timedOut ? `探测任务轮询超时：${e?.message || '请求超时'}` : e?.message || '控制面或轮询异常',
           kind: 'http',
           protocol: 'HTTP',
           source: '手动测速',
@@ -910,19 +908,18 @@ async function probeOne(node) {
     }
   } catch (e) {
     const timedOut = e?.code === 'timeout' || e?.status === 408
-    const isProbeCtrlErr = !timedOut && (e?.status === 429 || (e?.status >= 400) || e?.code === 'network_error' || e?.name === 'AbortError' || !e?.status)
+    const reasonText = timedOut ? `探测任务轮询超时：${e?.message || '请求超时'}` : e?.message || '控制面或轮询异常'
     data.manualProbes[node.id] = {
       ms: null,
-      cls: isProbeCtrlErr ? 'warn' : 'bad',
-      label: timedOut ? '超时' : isProbeCtrlErr ? '探测失败' : '不可用',
-      reason: e?.message || '',
+      cls: 'warn',
+      label: '探测失败',
+      reason: reasonText,
       kind: 'http',
       protocol: 'HTTP',
       source: '手动测速',
       at: new Date().toISOString(),
     }
-    const prefix = timedOut ? '超时' : isProbeCtrlErr ? '探测失败：' + (e.message || '控制面或轮询异常') : '失败：' + (e.message || '不可用')
-    showFlash(`${node.name} 测速${prefix}`, 'bad', 4500)
+    showFlash(`${node.name} 测速${timedOut ? '探测超时' : '探测失败'}：${reasonText}`, 'bad', 4500)
   } finally {
     busy.value = ''
   }
