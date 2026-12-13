@@ -220,3 +220,91 @@ fn command(program: &str, args: &[&str]) -> Result<Vec<u8>> {
     );
     Ok(output.stdout)
 }
+
+const CAKE_DIFFSERV4_TIN_NAMES: [&str; 4] = ["Bulk", "Best Effort", "Video", "Voice"];
+
+pub fn parse_cake_qdisc_stats(raw: &[Value]) -> Vec<Value> {
+    raw.iter()
+        .filter(|q| q["kind"].as_str() == Some("cake"))
+        .map(|q| {
+            let raw_tins = q["tins"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let tins: Vec<Value> = raw_tins
+                .iter()
+                .enumerate()
+                .map(|(idx, tin)| {
+                    let name = match raw_tins.len() {
+                        4 => CAKE_DIFFSERV4_TIN_NAMES[idx].to_string(),
+                        1 if idx == 0 => "Best Effort".to_string(),
+                        _ => tin["name"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("Tin {idx}")),
+                    };
+                    serde_json::json!({
+                        "name": name,
+                        "pkts": tin["sent_packets"].as_u64().unwrap_or(0),
+                        "bytes": tin["sent_bytes"].as_u64().unwrap_or(0),
+                        "drops": tin["dropped_packets"].as_u64().unwrap_or(0),
+                        "peak_delay_us": tin["peak_delay_us"].as_u64().unwrap_or(0),
+                        "avg_delay_us": tin["avg_delay_us"].as_u64().unwrap_or(0),
+                        "sparse_flows": tin["sparse_flows"].as_u64().unwrap_or(0),
+                        "bulk_flows": tin["bulk_flows"].as_u64().unwrap_or(0),
+                    })
+                })
+                .collect();
+
+            serde_json::json!({
+                "dev": q["dev"],
+                "handle": q["handle"],
+                "bandwidth": q["options"]["bandwidth"],
+                "diffserv": q["options"]["diffserv"],
+                "tins": tins,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cake_qdisc_stats;
+    use serde_json::json;
+
+    #[test]
+    fn parses_cake_diffserv4_tins_and_skips_non_cake_qdiscs() {
+        let raw = vec![
+            json!({
+                "kind": "ingress",
+                "dev": "eth0",
+                "handle": "ffff:"
+            }),
+            json!({
+                "kind": "cake",
+                "dev": "eth0",
+                "handle": "f110:",
+                "options": {
+                    "bandwidth": "100Mbit",
+                    "diffserv": "diffserv4"
+                },
+                "tins": [
+                    { "sent_packets": 100, "sent_bytes": 150000, "dropped_packets": 2, "peak_delay_us": 4200, "avg_delay_us": 800, "sparse_flows": 0, "bulk_flows": 1 },
+                    { "sent_packets": 240, "sent_bytes": 48000, "dropped_packets": 0, "peak_delay_us": 900, "avg_delay_us": 200, "sparse_flows": 4, "bulk_flows": 0 },
+                    { "sent_packets": 12, "sent_bytes": 6000, "dropped_packets": 0, "peak_delay_us": 400, "avg_delay_us": 120, "sparse_flows": 1, "bulk_flows": 0 },
+                    { "sent_packets": 44, "sent_bytes": 4400, "dropped_packets": 0, "peak_delay_us": 180, "avg_delay_us": 50, "sparse_flows": 2, "bulk_flows": 0 }
+                ]
+            }),
+        ];
+
+        let parsed = parse_cake_qdisc_stats(&raw);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["dev"], "eth0");
+        assert_eq!(parsed[0]["diffserv"], "diffserv4");
+        let tins = parsed[0]["tins"].as_array().unwrap();
+        assert_eq!(tins.len(), 4);
+        assert_eq!(tins[0]["name"], "Bulk");
+        assert_eq!(tins[0]["drops"], 2);
+        assert_eq!(tins[1]["name"], "Best Effort");
+        assert_eq!(tins[2]["name"], "Video");
+        assert_eq!(tins[3]["name"], "Voice");
+        assert_eq!(tins[3]["pkts"], 44);
+    }
+}

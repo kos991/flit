@@ -215,11 +215,30 @@ pub(in crate::panel) async fn explain_route(
         }
         _ => json!({ "available": false, "records": [], "error": "连接观测不可用" }),
     };
+    let matched_flow_tin = flows["records"]
+        .as_array()
+        .and_then(|rows| extract_flow_tin(rows));
     let cake = match cake {
         Ok(qdiscs) => {
-            json!({ "available": true, "scope": "qdisc", "qdiscs": qdiscs, "flow_tin": null })
+            #[cfg(target_os = "linux")]
+            let tin_summaries = crate::qos::parse_cake_qdisc_stats(&qdiscs);
+            #[cfg(not(target_os = "linux"))]
+            let tin_summaries: Vec<Value> = Vec::new();
+            json!({
+                "available": true,
+                "scope": "qdisc",
+                "qdiscs": qdiscs,
+                "tin_summaries": tin_summaries,
+                "flow_tin": matched_flow_tin,
+            })
         }
-        Err(_) => json!({ "available": false, "scope": "qdisc", "qdiscs": [], "flow_tin": null }),
+        Err(_) => json!({
+            "available": false,
+            "scope": "qdisc",
+            "qdiscs": [],
+            "tin_summaries": [],
+            "flow_tin": matched_flow_tin,
+        }),
     };
     json_resp(
         StatusCode::OK,
@@ -231,6 +250,25 @@ pub(in crate::panel) async fn explain_route(
             "flows": flows, "cake": cake,
         }),
     )
+}
+
+fn extract_flow_tin(records: &[Value]) -> Option<String> {
+    for row in records {
+        if let Some(tin) = row["cake_tin"].as_str().filter(|s| !s.is_empty()) {
+            return Some(tin.to_string());
+        }
+        if let Some(cls) = row["qos_class"].as_str() {
+            let mapped = match cls {
+                "voice" => "Voice",
+                "video" => "Video",
+                "bulk" => "Bulk",
+                "best_effort" => "Best Effort",
+                _ => continue,
+            };
+            return Some(mapped.to_string());
+        }
+    }
+    None
 }
 
 fn route_evidence(trace: Result<Value, StatusCode>, dst_ip: Option<&str>) -> Value {
@@ -433,5 +471,19 @@ mod tests {
         );
         assert_eq!(result["outbound_group"]["selected_node"], "bwg");
         assert!(result["outbound_group"].get("alive").is_none());
+    }
+
+    #[test]
+    fn extract_flow_tin_uses_live_classification_and_stays_null_without_it() {
+        assert_eq!(extract_flow_tin(&[]), None);
+        assert_eq!(extract_flow_tin(&[json!({"network": "tcp"})]), None);
+        assert_eq!(
+            extract_flow_tin(&[json!({"cake_tin": "Voice", "qos_class": "voice"})]),
+            Some("Voice".to_string())
+        );
+        assert_eq!(
+            extract_flow_tin(&[json!({"qos_class": "bulk"})]),
+            Some("Bulk".to_string())
+        );
     }
 }
