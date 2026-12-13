@@ -210,7 +210,13 @@ async fn execute_nexttrace(
         target.to_string(),
     ]);
 
-    let fut = Command::new(bin).args(&args).kill_on_drop(true).output();
+    let mut cmd = Command::new(bin);
+    cmd.args(&args).kill_on_drop(true);
+    if std::path::Path::new("/var/lib/flit-panel").is_dir() {
+        cmd.current_dir("/var/lib/flit-panel")
+            .env("HOME", "/var/lib/flit-panel");
+    }
+    let fut = cmd.output();
     let out = tokio::time::timeout(TRACE_TIMEOUT, fut)
         .await
         .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "trace_timeout", "路由追踪超过 75 秒".to_string()))?

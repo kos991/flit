@@ -39,6 +39,9 @@ const UI_META_PATH: &str = "/var/lib/flit-panel/ui-meta.json";
 const ALIAS_PATH: &str = "/var/lib/flit-panel/device-aliases.json";
 const ADGUARD_CUSTOM_PATH: &str = "/etc/flit/oxidns/adguard_custom.txt";
 const CUSTOM_ALLOW_PATH: &str = "/etc/flit/oxidns/custom_allow.txt";
+const LEARNED_CN_PATH: &str = "/etc/flit/oxidns/learned_cn.txt";
+const CN_IP_PATH: &str = "/etc/flit/oxidns/cn_ip.txt";
+const QUERIES_DB_PATH: &str = "/var/lib/flit/oxidns/queries.db";
 
 #[derive(Clone)]
 struct PendingNetworkConfirm {
@@ -53,6 +56,7 @@ pub(super) struct SysState {
     console_title: Arc<Mutex<String>>,
     aliases: Arc<Mutex<HashMap<String, String>>>,
     wan_cache: Arc<Mutex<Option<(Instant, Value)>>>,
+    geo_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
     dns_rules_lock: Arc<tokio::sync::Mutex<()>>,
     adblock_enabled: Arc<Mutex<bool>>,
     ip_selector_enabled: Arc<Mutex<bool>>,
@@ -93,6 +97,7 @@ impl SysState {
             console_title: Arc::new(Mutex::new(title)),
             aliases: Arc::new(Mutex::new(aliases)),
             wan_cache: Arc::default(),
+            geo_cache: Arc::default(),
             dns_rules_lock: Arc::default(),
             adblock_enabled: Arc::new(Mutex::new(prefs.adblock_enabled)),
             ip_selector_enabled: Arc::new(Mutex::new(prefs.ip_selector_enabled)),
@@ -408,8 +413,153 @@ pub(super) async fn updater_check(State(panel): State<Panel>, headers: HeaderMap
 // Components, Toggles & Repair (Settings.vue + Overview.vue)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default, Clone)]
+struct PromMetrics {
+    has_data: bool,
+    server_requests: u64,
+    server_latency_count: u64,
+    server_latency_sum_ms: f64,
+    cache_lookups: u64,
+    cache_hits: u64,
+    cache_entries: u64,
+    cache_lazy_refreshes: u64,
+    forward_cn: u64,
+    forward_remote: u64,
+    fallback_primary: u64,
+    fallback_secondary: u64,
+    adblock_hits: u64,
+    nodata_hits: u64,
+    ip_selector_selected: u64,
+    ip_selector_cache_entries: u64,
+    ip_selector_probe_count: u64,
+    ip_selector_probe_sum_ms: f64,
+    projection_dispatches: u64,
+}
+
+fn prom_label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = labels;
+    while let Some(pos) = rest.find(key) {
+        let before_ok = pos == 0 || matches!(rest.as_bytes()[pos - 1], b',' | b' ');
+        let after = &rest[pos + key.len()..];
+        if before_ok && let Some(quoted) = after.strip_prefix("=\"")
+            && let Some(end) = quoted.find('"')
+        {
+            return Some(&quoted[..end]);
+        }
+        rest = &rest[pos + key.len()..];
+    }
+    None
+}
+
+fn parse_oxidns_prom_metrics(text: &str) -> PromMetrics {
+    let mut out = PromMetrics::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (head, val_str) = if let Some(brace) = line.find('{') {
+            let Some(end_brace) = line[brace..].find('}') else {
+                continue;
+            };
+            let abs_end = brace + end_brace;
+            let name = line[..brace].trim();
+            let labels = &line[brace + 1..abs_end];
+            let val = line[abs_end + 1..].trim();
+            ((name, labels), val)
+        } else {
+            let mut parts = line.split_whitespace();
+            let Some(name) = parts.next() else { continue };
+            let Some(val) = parts.next() else { continue };
+            ((name, ""), val)
+        };
+        let Ok(val_f) = val_str.parse::<f64>() else {
+            continue;
+        };
+        if !val_f.is_finite() || val_f < 0.0 {
+            continue;
+        }
+        out.has_data = true;
+        let val_u = val_f.round() as u64;
+        let (name, labels) = head;
+        let plugin = prom_label(labels, "plugin_tag").unwrap_or("");
+        match name {
+            "server_request_total" => out.server_requests = out.server_requests.saturating_add(val_u),
+            "server_latency_count" => out.server_latency_count = out.server_latency_count.saturating_add(val_u),
+            "server_latency_sum_ms" => out.server_latency_sum_ms += val_f,
+            "cache_lookup_total" if plugin == "main_cache" => {
+                out.cache_lookups = out.cache_lookups.saturating_add(val_u);
+            }
+            "cache_hit_total" if plugin == "main_cache" => {
+                out.cache_hits = out.cache_hits.saturating_add(val_u);
+            }
+            "cache_entry_count" if plugin == "main_cache" => {
+                out.cache_entries = out.cache_entries.saturating_add(val_u);
+            }
+            "cache_lazy_refresh_total"
+                if plugin == "main_cache" && prom_label(labels, "result") == Some("success") =>
+            {
+                out.cache_lazy_refreshes = out.cache_lazy_refreshes.saturating_add(val_u);
+            }
+            "forward_query_total" if plugin == "forward_cn" => {
+                out.forward_cn = out.forward_cn.saturating_add(val_u);
+            }
+            "forward_query_total" if plugin == "forward_remote" => {
+                out.forward_remote = out.forward_remote.saturating_add(val_u);
+            }
+            "fallback_primary_total" if plugin == "fallback_cn" => {
+                out.fallback_primary = out.fallback_primary.saturating_add(val_u);
+            }
+            "fallback_secondary_total" if plugin == "fallback_cn" => {
+                out.fallback_secondary = out.fallback_secondary.saturating_add(val_u);
+            }
+            "blackhole_block_total" if plugin == "block_ads" => {
+                out.adblock_hits = out.adblock_hits.saturating_add(val_u);
+            }
+            "blackhole_block_total" if plugin == "block_nodata" => {
+                out.nodata_hits = out.nodata_hits.saturating_add(val_u);
+            }
+            "ip_selector_selected_total" if plugin == "cn_ip_selector" => {
+                out.ip_selector_selected = out.ip_selector_selected.saturating_add(val_u);
+            }
+            "ip_selector_cache_entries" if plugin == "cn_ip_selector" => {
+                out.ip_selector_cache_entries = out.ip_selector_cache_entries.saturating_add(val_u);
+            }
+            "ip_selector_probe_latency_count" => {
+                out.ip_selector_probe_count = out.ip_selector_probe_count.saturating_add(val_u);
+            }
+            "ip_selector_probe_latency_sum_ms" => {
+                out.ip_selector_probe_sum_ms += val_f;
+            }
+            "http_request_dispatch_total" if plugin == "push_honk_projection" => {
+                out.projection_dispatches = out.projection_dispatches.saturating_add(val_u);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+async fn fetch_oxidns_prom_metrics(client: &reqwest::Client) -> PromMetrics {
+    let Ok(resp) = client
+        .get("http://127.0.0.1:9099/api/metrics")
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return PromMetrics::default();
+    };
+    if !resp.status().is_success() {
+        return PromMetrics::default();
+    }
+    match resp.text().await {
+        Ok(body) => parse_oxidns_prom_metrics(&body),
+        Err(_) => PromMetrics::default(),
+    }
+}
+
 async fn collect_components(panel: &Panel, token: &str) -> Value {
-    let (runtime_res, nodes_res, proj_res, diag_res, dns_audit_res, dns_config) = tokio::join!(
+    let (runtime_res, nodes_res, proj_res, diag_res, dns_audit_res, dns_config, prom) = tokio::join!(
         panel.request(Method::GET, "/api/v1/runtime", Some(token), None),
         panel.request(Method::GET, "/api/v1/nodes", Some(token), None),
         Panel::response_json(panel.client.get(PROJECTION_STATS)),
@@ -421,6 +571,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
             None
         ),
         host::dns_json(&panel.client, Method::GET, "/api/config", None),
+        fetch_oxidns_prom_metrics(&panel.client),
     );
 
     let rt = runtime_res.unwrap_or_else(|_| json!({}));
@@ -436,6 +587,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
     let sub_enabled = adblock_subs.iter().filter(|s| s.enabled).count();
     let sub_rules: usize = adblock_subs.iter().filter(|s| s.enabled).map(|s| s.rule_count).sum();
     let adguard_custom_count = count_non_empty_lines(ADGUARD_CUSTOM_PATH);
+    let learned_cn_count = count_non_empty_lines(LEARNED_CN_PATH);
 
     build_components_snapshot(
         &rt,
@@ -449,6 +601,8 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         sub_enabled,
         sub_rules,
         adguard_custom_count,
+        &prom,
+        learned_cn_count,
     )
 }
 
@@ -465,6 +619,8 @@ fn build_components_snapshot(
     sub_enabled: usize,
     sub_rules: usize,
     adguard_custom_count: usize,
+    prom: &PromMetrics,
+    learned_cn_count: usize,
 ) -> Value {
     let running = rt["running"].as_bool().unwrap_or(false)
         && rt["state"].as_str() != Some("suspended");
@@ -485,9 +641,19 @@ fn build_components_snapshot(
         .as_u64()
         .unwrap_or_else(|| arena["dns_l1_hits"].as_u64().unwrap_or(0));
     let dns_l1_misses = proj["dns_l1_misses"].as_u64().unwrap_or(0);
-    let netkit_l1 = arena["netkit_dns_l1_replies"].as_u64().unwrap_or(0);
+    let netkit_active = arena["netkit_active"].as_bool() == Some(true);
+    let netkit_l1 = if netkit_active {
+        arena["netkit_dns_l1_replies"].as_u64().unwrap_or(0)
+    } else {
+        0
+    };
     let sk_lookup = arena["sk_lookup_assigns"].as_u64().unwrap_or(0);
     let proj_records = proj["records"].as_u64().unwrap_or(0);
+    let proj_injected = proj["injected_ips"].as_u64().unwrap_or(proj_records);
+    let proj_requests = proj["requests"]
+        .as_u64()
+        .filter(|&v| v > 0)
+        .unwrap_or(prom.projection_dispatches);
     let proj_errors = proj["errors"].as_u64().unwrap_or(0);
 
     let nodes_arr = nodes_val["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -502,10 +668,17 @@ fn build_components_snapshot(
         }
     }
 
-    let query_total = dns_l1_hits
-        .saturating_add(dns_l1_misses)
-        .max(dns_records_arr.len() as u64);
-    let hit_rate = if query_total > 0 {
+    let query_total = if prom.has_data && prom.server_requests > 0 {
+        prom.server_requests.saturating_add(dns_l1_hits)
+    } else {
+        dns_l1_hits
+            .saturating_add(dns_l1_misses)
+            .max(dns_records_arr.len() as u64)
+    };
+    let hit_rate = if prom.has_data && prom.cache_lookups.saturating_add(dns_l1_hits) > 0 {
+        let total = prom.cache_lookups.saturating_add(dns_l1_hits) as f64;
+        ((prom.cache_hits.saturating_add(dns_l1_hits) as f64) * 100.0 / total).min(100.0)
+    } else if query_total > 0 {
         ((dns_l1_hits as f64) * 100.0 / (query_total as f64)).min(100.0)
     } else {
         0.0
@@ -543,7 +716,27 @@ fn build_components_snapshot(
         .get("btf_available")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| std::path::Path::new("/sys/kernel/btf/vmlinux").exists());
-    let avg_latency_ms = proj.get("avg_latency_ms").and_then(Value::as_f64);
+    let avg_latency_ms = if prom.server_latency_count > 0 {
+        Some(((prom.server_latency_sum_ms / (prom.server_latency_count as f64)) * 100.0).round() / 100.0)
+    } else {
+        proj.get("avg_latency_ms").and_then(Value::as_f64)
+    };
+    let main_entries = if prom.has_data {
+        prom.cache_entries
+    } else {
+        proj_records
+    };
+    let cn_guard_checks = if prom.fallback_primary > 0 {
+        prom.fallback_primary
+    } else {
+        prom.forward_cn
+    };
+    let ip_selector_avg_probe_ms = if prom.ip_selector_probe_count > 0 {
+        ((prom.ip_selector_probe_sum_ms / (prom.ip_selector_probe_count as f64)) * 10.0).round()
+            / 10.0
+    } else {
+        0.0
+    };
     let exit_bypass_guard = rt
         .get("exit_bypass_guard")
         .cloned()
@@ -634,13 +827,13 @@ fn build_components_snapshot(
         },
         "dual_core": {
             "enabled": dns_running && proj_errors == 0,
-            "learned_cn_count": proj_records,
+            "learned_cn_count": learned_cn_count,
             "adblock_sub_enabled": sub_enabled,
             "adblock_sub_rules": sub_rules,
             "adguard_custom_count": adguard_custom_count,
             "projection_bridge": {
-                "injected_ips": proj_records,
-                "requests": proj_hits.max(proj_records),
+                "injected_ips": proj_injected,
+                "requests": proj_requests,
                 "errors": proj_errors,
                 "uds": proj.get("uds").cloned().unwrap_or(Value::Null),
             },
@@ -650,16 +843,16 @@ fn build_components_snapshot(
             "total_lookups": query_total,
             "hit_rate_pct": (hit_rate * 10.0).round() / 10.0,
             "avg_latency_ms": avg_latency_ms,
-            "main_entries": proj_records,
-            "forward_cn_queries": cn_lpm_hits.max(direct_cnt),
-            "forward_remote_queries": proxy_cnt.saturating_add(lan_marks),
-            "cn_guard_checks": cn_lpm_hits.max(direct_cnt),
-            "cn_guard_rescues": 0,
-            "adblock_hits": 0,
-            "cache_lazy_refreshes": 0,
-            "ip_selector_selected": 0,
-            "ip_selector_avg_probe_ms": 0.0,
-            "ip_selector_cache_entries": 0,
+            "main_entries": main_entries,
+            "forward_cn_queries": prom.forward_cn,
+            "forward_remote_queries": prom.forward_remote,
+            "cn_guard_checks": cn_guard_checks,
+            "cn_guard_rescues": prom.fallback_secondary,
+            "adblock_hits": prom.adblock_hits,
+            "cache_lazy_refreshes": prom.cache_lazy_refreshes,
+            "ip_selector_selected": prom.ip_selector_selected,
+            "ip_selector_avg_probe_ms": ip_selector_avg_probe_ms,
+            "ip_selector_cache_entries": prom.ip_selector_cache_entries,
         },
         "kernel_profile": {
             "release": kernel_rel,
@@ -1123,7 +1316,7 @@ struct GeoSpec {
 }
 
 const GEO_SPECS: &[GeoSpec] = &[
-    GeoSpec { keywords: &["hkg", "hk", "hongkong", "hong kong", "香港", "葵涌"], country: "中国香港", prov: "香港", city: "香港", region: "香港", flag: "HK", lat: 22.3193, lon: 114.1694 },
+    GeoSpec { keywords: &["hkg", "hk", "hongkong", "hong kong", "cao", "香港", "葵涌"], country: "中国香港", prov: "香港", city: "香港", region: "香港", flag: "HK", lat: 22.3193, lon: 114.1694 },
     GeoSpec { keywords: &["tpe", "tw", "taiwan", "taipei", "台湾", "台北", "彰化", "高雄"], country: "中国台湾", prov: "台湾", city: "台北", region: "台湾 · 台北", flag: "TW", lat: 25.0330, lon: 121.5654 },
     GeoSpec { keywords: &["nrt", "tyo", "jp", "tokyo", "japan", "东京", "日本"], country: "日本", prov: "东京", city: "东京", region: "日本 · 东京", flag: "JP", lat: 35.6762, lon: 139.6503 },
     GeoSpec { keywords: &["kix", "osaka", "大阪"], country: "日本", prov: "大阪", city: "大阪", region: "日本 · 大阪", flag: "JP", lat: 34.6937, lon: 135.5023 },
@@ -1139,40 +1332,326 @@ const GEO_SPECS: &[GeoSpec] = &[
     GeoSpec { keywords: &["cdg", "fr", "paris", "巴黎", "法国"], country: "法国", prov: "法兰西岛", city: "巴黎", region: "法国 · 巴黎", flag: "FR", lat: 48.8566, lon: 2.3522 },
     GeoSpec { keywords: &["syd", "au", "sydney", "悉尼", "澳大利亚"], country: "澳大利亚", prov: "新南威尔士", city: "悉尼", region: "澳大利亚 · 悉尼", flag: "AU", lat: -33.8688, lon: 151.2093 },
     GeoSpec { keywords: &["yvr", "yyz", "ca", "canada", "温哥华", "多伦多", "加拿大"], country: "加拿大", prov: "不列颠哥伦比亚", city: "温哥华", region: "加拿大 · 温哥华", flag: "CA", lat: 49.2827, lon: -123.1207 },
-    GeoSpec { keywords: &["lax", "la", "los angeles", "洛杉矶", "dmit", "bwg", "cao", "us", "usa", "美"], country: "美国", prov: "加利福尼亚", city: "洛杉矶", region: "美国 · 洛杉矶", flag: "US", lat: 34.0522, lon: -118.2437 },
+    GeoSpec { keywords: &["lax", "la", "los angeles", "洛杉矶", "dmit", "bwg", "us", "usa", "美"], country: "美国", prov: "加利福尼亚", city: "洛杉矶", region: "美国 · 洛杉矶", flag: "US", lat: 34.0522, lon: -118.2437 },
 ];
 
 fn match_geo(name: &str, host: &str) -> &'static GeoSpec {
     let hay = format!("{} {}", name.to_ascii_lowercase(), host.to_ascii_lowercase());
+    let tokens: Vec<&str> = hay
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
     for spec in GEO_SPECS {
-        if spec.keywords.iter().any(|kw| hay.contains(kw)) {
+        if spec.keywords.iter().any(|&kw| {
+            if kw.len() <= 2 && kw.is_ascii() {
+                tokens.contains(&kw)
+            } else {
+                hay.contains(kw)
+            }
+        }) {
             return spec;
         }
     }
     &GEO_SPECS[GEO_SPECS.len() - 1]
 }
 
-pub(super) async fn trace_geo(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+fn infer_geo_flag(country: &str, prov: &str, city: &str) -> &'static str {
+    let hay = format!("{country} {prov} {city}").to_ascii_lowercase();
+    if hay.contains("香港") || hay.contains("hong kong") {
+        return "HK";
+    }
+    if hay.contains("台湾") || hay.contains("taiwan") {
+        return "TW";
+    }
+    if hay.contains("澳门") || hay.contains("macau") {
+        return "MO";
+    }
+    if hay.contains("中国") || hay.contains("china") {
+        return "CN";
+    }
+    if hay.contains("日本") || hay.contains("japan") {
+        return "JP";
+    }
+    if hay.contains("新加坡") || hay.contains("singapore") {
+        return "SG";
+    }
+    if hay.contains("韩国") || hay.contains("korea") {
+        return "KR";
+    }
+    if hay.contains("德国") || hay.contains("germany") {
+        return "DE";
+    }
+    if hay.contains("荷兰") || hay.contains("netherlands") {
+        return "NL";
+    }
+    if hay.contains("英国") || hay.contains("united kingdom") {
+        return "GB";
+    }
+    if hay.contains("法国") || hay.contains("france") {
+        return "FR";
+    }
+    if hay.contains("加拿大") || hay.contains("canada") {
+        return "CA";
+    }
+    if hay.contains("澳大利亚") || hay.contains("australia") {
+        return "AU";
+    }
+    "US"
+}
+
+fn infer_geo_coords(flag: &str, prov: &str, city: &str) -> (f64, f64, u8) {
+    let place = format!("{prov} {city}").to_ascii_lowercase();
+    for (kw, lat, lon, z) in [
+        ("洛杉矶", 34.0522, -118.2437, 10u8),
+        ("los angeles", 34.0522, -118.2437, 10),
+        ("圣何塞", 37.3382, -121.8863, 10),
+        ("san jose", 37.3382, -121.8863, 10),
+        ("旧金山", 37.7749, -122.4194, 10),
+        ("西雅图", 47.6062, -122.3321, 10),
+        ("纽约", 40.7128, -74.0060, 10),
+        ("香港", 22.3193, 114.1694, 11),
+        ("台北", 25.0330, 121.5654, 11),
+        ("新加坡", 1.3521, 103.8198, 11),
+        ("东京", 35.6762, 139.6503, 10),
+        ("大阪", 34.6937, 135.5023, 10),
+        ("首尔", 37.5665, 126.9780, 10),
+        ("法兰克福", 50.1109, 8.6821, 10),
+        ("阿姆斯特丹", 52.3676, 4.9041, 10),
+        ("伦敦", 51.5072, -0.1276, 10),
+        ("温哥华", 49.2827, -123.1207, 10),
+        ("多伦多", 43.6532, -79.3832, 10),
+    ] {
+        if place.contains(kw) {
+            return (lat, lon, z);
+        }
+    }
+    match flag {
+        "HK" => (22.3193, 114.1694, 11),
+        "TW" => (25.0330, 121.5654, 11),
+        "SG" => (1.3521, 103.8198, 11),
+        "JP" => (35.6762, 139.6503, 10),
+        "KR" => (37.5665, 126.9780, 10),
+        "DE" => (50.1109, 8.6821, 10),
+        "NL" => (52.3676, 4.9041, 10),
+        "GB" => (51.5072, -0.1276, 10),
+        "FR" => (48.8566, 2.3522, 10),
+        "CA" => (43.6532, -79.3832, 10),
+        "AU" => (-33.8688, 151.2093, 10),
+        "CN" => (31.2304, 121.4737, 10),
+        _ => (37.7749, -122.4194, 10),
+    }
+}
+
+fn parse_nali_line(line: &str) -> Option<(String, Value)> {
+    let trimmed = line.trim();
+    let lb = trimmed.find('[')?;
+    let rb = trimmed[lb..].find(']')? + lb;
+    let ip_str = trimmed[..lb].trim();
+    if ip_str.parse::<std::net::Ipv4Addr>().is_err() {
+        return None;
+    }
+    let mut tokens: Vec<&str> = trimmed[lb + 1..rb]
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut asn = None;
+    if let Some(first) = tokens.first()
+        && first.len() > 2
+        && first[..2].eq_ignore_ascii_case("AS")
+        && first[2..].bytes().all(|b| b.is_ascii_digit())
+    {
+        asn = Some(first.to_ascii_uppercase());
+        tokens.remove(0);
+    }
+    let mut owner = None;
+    if tokens.len() >= 2 {
+        let last = *tokens.last().unwrap();
+        if last.contains('.')
+            || last.bytes().filter(|b| b.is_ascii_alphabetic()).count() >= 2
+            || last.contains("公司")
+            || last.contains("电信")
+            || last.contains("联通")
+            || last.contains("移动")
+        {
+            owner = Some(last.to_string());
+            tokens.pop();
+        }
+    }
+    let mut country = tokens.first().copied().unwrap_or("").to_string();
+    let mut prov = tokens.get(1).copied().unwrap_or("").to_string();
+    let mut city = tokens.get(2).copied().unwrap_or("").to_string();
+    if country == "中国" && matches!(prov.as_str(), "香港" | "台湾" | "澳门") {
+        country = format!("中国{prov}");
+        prov = city;
+        city = String::new();
+    }
+    let flag = infer_geo_flag(&country, &prov, &city);
+    let (lat, lon, z) = infer_geo_coords(flag, &prov, &city);
+    let place = if !city.is_empty() {
+        city.as_str()
+    } else {
+        prov.as_str()
+    };
+    let mut parts = Vec::new();
+    if !country.is_empty() {
+        parts.push(country.as_str());
+    }
+    if !place.is_empty() && place != country && !country.contains(place) {
+        parts.push(place);
+    }
+    let region = if !parts.is_empty() {
+        parts.join(" · ")
+    } else {
+        owner.clone().unwrap_or_else(|| ip_str.to_string())
+    };
+    Some((
+        ip_str.to_string(),
+        json!({
+            "ip": ip_str,
+            "as": asn,
+            "country": (!country.is_empty()).then_some(country),
+            "prov": (!prov.is_empty()).then_some(prov),
+            "city": (!city.is_empty()).then_some(city),
+            "owner": owner,
+            "region": region,
+            "flag": flag,
+            "kind": "datacenter",
+            "lat": lat,
+            "lon": lon,
+            "z": z,
+            "source": "nexttrace",
+        }),
+    ))
+}
+
+async fn lookup_node_geo_via_nali(ips: &[String]) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    if ips.is_empty() {
+        return out;
+    }
+    let Some(bin) = find_nexttrace() else {
+        return out;
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["--nali", "--no-color", "-g", "cn"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if Path::new("/var/lib/flit-panel").is_dir() {
+        cmd.current_dir("/var/lib/flit-panel")
+            .env("HOME", "/var/lib/flit-panel");
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return out;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let payload = format!("{}\n", ips.join("\n"));
+        let _ = stdin.write_all(payload.as_bytes()).await;
+    }
+    let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await
+    else {
+        return out;
+    };
+    let text = String::from_utf8_lossy(&res.stdout);
+    for line in text.lines() {
+        if let Some((ip, info)) = parse_nali_line(line) {
+            out.insert(ip, info);
+        }
+    }
+    out
+}
+
+pub(super) async fn trace_geo(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Query(q): Query<RefreshQuery>,
+) -> Response {
     let token = match require_auth(&panel, &headers).await {
         Ok(t) => t,
         Err(r) => return r,
     };
+    let force = matches!(q.refresh.as_deref(), Some("1" | "true" | "yes"));
     let nodes_val = panel
         .request(Method::GET, "/api/v1/nodes", Some(&token), None)
         .await
         .unwrap_or_else(|_| json!({"nodes": []}));
-    let mut map = serde_json::Map::new();
+
+    let mut items: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut resolved_ips: Vec<String> = Vec::new();
     for n in nodes_val["nodes"].as_array().into_iter().flatten() {
+        let proto = n["protocol"].as_str().unwrap_or("");
+        if proto.eq_ignore_ascii_case("direct") || proto.eq_ignore_ascii_case("block") {
+            continue;
+        }
         let Some(id) = n["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let name = n["name"].as_str().unwrap_or("");
-        let host = n["host"].as_str().unwrap_or("");
-        let spec = match_geo(name, host);
-        map.insert(
-            id.to_string(),
+        let name = n["name"].as_str().unwrap_or("").to_string();
+        let host = n["host"].as_str().unwrap_or("").trim().to_string();
+        if host.is_empty() {
+            continue;
+        }
+        let ip = if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+            Some(v4.to_string())
+        } else if let Ok(Ok(mut addrs)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::lookup_host((host.as_str(), 443)),
+        )
+        .await
+        {
+            addrs.find_map(|sa| match sa.ip() {
+                std::net::IpAddr::V4(v4) => Some(v4.to_string()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if let Some(ref ip_s) = ip
+            && !resolved_ips.contains(ip_s)
+        {
+            resolved_ips.push(ip_s.clone());
+        }
+        items.push((id.to_string(), name, host, ip));
+    }
+
+    let mut geo_by_ip: HashMap<String, Value> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    {
+        let cache = panel.sys.geo_cache.lock().unwrap();
+        for ip in &resolved_ips {
+            if !force
+                && let Some((ts, val)) = cache.get(ip)
+                && ts.elapsed() < Duration::from_secs(1800)
+            {
+                geo_by_ip.insert(ip.clone(), val.clone());
+            } else {
+                missing.push(ip.clone());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let fetched = lookup_node_geo_via_nali(&missing).await;
+        if !fetched.is_empty() {
+            let mut cache = panel.sys.geo_cache.lock().unwrap();
+            let now = Instant::now();
+            for (ip, val) in fetched {
+                cache.insert(ip.clone(), (now, val.clone()));
+                geo_by_ip.insert(ip, val);
+            }
+        }
+    }
+
+    let mut map = serde_json::Map::new();
+    for (id, name, host, ip) in items {
+        let mut entry = if let Some(info) = ip.as_ref().and_then(|s| geo_by_ip.get(s)) {
+            info.clone()
+        } else {
+            let spec = match_geo(&name, &host);
             json!({
-                "ip": host,
+                "ip": ip.unwrap_or_else(|| host.clone()),
                 "as": null,
                 "country": spec.country,
                 "prov": spec.prov,
@@ -1185,10 +1664,13 @@ pub(super) async fn trace_geo(State(panel): State<Panel>, headers: HeaderMap) ->
                 "lon": spec.lon,
                 "z": 5,
                 "source": "flit-geo",
-                "name": name,
-                "host": host,
-            }),
-        );
+            })
+        };
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("name".to_string(), json!(name));
+            obj.insert("host".to_string(), json!(host));
+        }
+        map.insert(id, entry);
     }
     json_resp(StatusCode::OK, json!({ "nodes": map }))
 }
@@ -1296,6 +1778,270 @@ pub(super) struct AuditQuery {
     hours: Option<u32>,
 }
 
+fn load_cn_cidrs(path: &str) -> Vec<(u32, u32)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let Some((ip_s, pfx_s)) = s.split_once('/') else {
+            continue;
+        };
+        let (Ok(ip), Ok(pfx)) = (
+            ip_s.parse::<std::net::Ipv4Addr>(),
+            pfx_s.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if pfx > 32 {
+            continue;
+        }
+        let mask = if pfx == 0 {
+            0
+        } else {
+            u32::MAX.checked_shl(32 - pfx).unwrap_or(0)
+        };
+        out.push((u32::from(ip) & mask, mask));
+    }
+    out
+}
+
+fn is_cn_or_private_ip(ans: &str, cn_cidrs: &[(u32, u32)]) -> bool {
+    let Ok(ip) = ans.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    if ip.is_private() || ip.is_loopback() || ip.is_link_local() {
+        return true;
+    }
+    let addr = u32::from(ip);
+    cn_cidrs.iter().any(|&(net, mask)| (addr & mask) == net)
+}
+
+fn read_non_empty_lines(path: &str) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn summarize_recorder_rows(
+    raw_records: &[Value],
+    query: &AuditQuery,
+    cn_cidrs: &[(u32, u32)],
+    now_ms: i64,
+    db_size_bytes: u64,
+) -> Value {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let hours = query.hours.unwrap_or(24).clamp(1, 168);
+    let cutoff_ms = now_ms.saturating_sub(i64::from(hours) * 3_600_000);
+    let needle = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let client_filter = query.client_ip.as_deref().unwrap_or("").trim().to_string();
+    let status_filter = query
+        .status
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut records = Vec::new();
+    let mut cache_hits = 0u64;
+    let mut blocked = 0u64;
+    let mut nodata = 0u64;
+    let mut cn_cnt = 0u64;
+    let mut remote_cnt = 0u64;
+    let mut error_cnt = 0u64;
+    let mut elapsed_sum = 0i64;
+    let mut parsed_total = 0u64;
+    let mut clients: HashMap<String, u64> = HashMap::new();
+    let mut domain_counts: HashMap<String, u64> = HashMap::new();
+    let mut blocked_counts: HashMap<String, u64> = HashMap::new();
+
+    for (idx, r) in raw_records.iter().enumerate() {
+        let ts_ms = r["created_at_ms"]
+            .as_i64()
+            .or_else(|| r["ts_ms"].as_i64())
+            .or_else(|| r["timestamp_ms"].as_i64())
+            .unwrap_or(0);
+        if ts_ms > 0 && cutoff_ms > 0 && ts_ms < cutoff_ms {
+            continue;
+        }
+        let first_q = r["questions_json"]
+            .as_array()
+            .and_then(|a| a.first());
+        let domain_raw = r["domain"]
+            .as_str()
+            .or_else(|| r["qname"].as_str())
+            .or_else(|| first_q.and_then(|q| q["name"].as_str()))
+            .unwrap_or("");
+        let domain = domain_raw.trim_end_matches('.').to_string();
+        let qtype = first_q
+            .and_then(|q| q["qtype"].as_str())
+            .or_else(|| r["qtype"].as_str())
+            .unwrap_or("A")
+            .to_string();
+        let client_ip = r["client_ip"]
+            .as_str()
+            .or_else(|| r["client"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let rcode = r["rcode"].as_str().unwrap_or("No Error").to_string();
+        let err_str = r["error"].as_str().unwrap_or("").trim().to_string();
+        let elapsed_ms = r["elapsed_ms"].as_i64().unwrap_or(0);
+        let answers: Vec<String> = r["answers_json"]
+            .as_array()
+            .or_else(|| r["answers"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item["payload_text"].as_str())
+                    .or_else(|| item["payload"]["ip"].as_str())
+                    .map(|s| s.trim_end_matches('.').to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let act_hint = r["action"]
+            .as_str()
+            .or_else(|| r["tag"].as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rcode_u = rcode.to_ascii_uppercase();
+        let action = if !err_str.is_empty()
+            || rcode_u.contains("SERVFAIL")
+            || rcode_u.contains("REFUSED")
+            || rcode_u.contains("FORMERR")
+        {
+            "error"
+        } else if act_hint.contains("block")
+            || act_hint.contains("reject")
+            || act_hint.contains("ad")
+            || (answers.is_empty()
+                && elapsed_ms <= 2
+                && (rcode_u.contains("NXDOMAIN") || rcode_u.contains("NAME ERROR")))
+        {
+            "adblock"
+        } else if act_hint.contains("nodata")
+            || (matches!(qtype.as_str(), "AAAA" | "HTTPS" | "SVCB")
+                && answers.is_empty()
+                && elapsed_ms <= 2)
+        {
+            "nodata"
+        } else if act_hint.contains("cache") || (!answers.is_empty() && elapsed_ms <= 2) {
+            "cache"
+        } else if act_hint.contains("cn")
+            || act_hint.contains("local")
+            || answers.iter().any(|a| is_cn_or_private_ip(a, cn_cidrs))
+        {
+            "cn"
+        } else {
+            "remote"
+        };
+
+        parsed_total += 1;
+        elapsed_sum += elapsed_ms.max(0);
+        match action {
+            "error" => error_cnt += 1,
+            "adblock" => {
+                blocked += 1;
+                if !domain.is_empty() {
+                    *blocked_counts.entry(domain.clone()).or_insert(0) += 1;
+                }
+            }
+            "nodata" => nodata += 1,
+            "cache" => cache_hits += 1,
+            "cn" => cn_cnt += 1,
+            _ => remote_cnt += 1,
+        }
+        if !client_ip.is_empty() {
+            *clients.entry(client_ip.clone()).or_insert(0) += 1;
+        }
+        if !domain.is_empty() {
+            *domain_counts.entry(domain.clone()).or_insert(0) += 1;
+        }
+
+        if !needle.is_empty()
+            && !domain.to_ascii_lowercase().contains(&needle)
+            && !client_ip.to_ascii_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        if !client_filter.is_empty() && client_ip != client_filter {
+            continue;
+        }
+        if status_filter != "all" {
+            let matched = if status_filter == "blocked" {
+                action == "adblock"
+            } else {
+                action == status_filter
+            };
+            if !matched {
+                continue;
+            }
+        }
+        if records.len() < limit {
+            records.push(json!({
+                "id": r["id"].as_i64().unwrap_or(idx as i64 + 1),
+                "ts_ms": ts_ms,
+                "client_ip": client_ip,
+                "domain": domain,
+                "qtype": qtype,
+                "rcode": rcode,
+                "action": action,
+                "elapsed_ms": elapsed_ms,
+                "answers": answers,
+                "error": (!err_str.is_empty()).then_some(err_str),
+            }));
+        }
+    }
+
+    let top_list = |map: HashMap<String, u64>| -> Vec<Value> {
+        let mut pairs: Vec<(String, u64)> = map.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs
+            .into_iter()
+            .take(8)
+            .map(|(name, count)| json!({ "name": name, "count": count }))
+            .collect()
+    };
+
+    json!({
+        "available": true,
+        "db_path": if db_size_bytes > 0 { QUERIES_DB_PATH } else { "oxidns-live" },
+        "db_size_bytes": db_size_bytes,
+        "summary": {
+            "window_hours": hours,
+            "total_queries": parsed_total,
+            "adblock_count": blocked,
+            "nodata_count": nodata,
+            "cache_hit_count": cache_hits,
+            "cn_count": cn_cnt,
+            "remote_count": remote_cnt,
+            "error_count": error_cnt,
+            "block_rate_pct": if parsed_total > 0 { (blocked as f64) * 100.0 / (parsed_total as f64) } else { 0.0 },
+            "cache_rate_pct": if parsed_total > 0 { (cache_hits as f64) * 100.0 / (parsed_total as f64) } else { 0.0 },
+            "avg_elapsed_ms": if parsed_total > 0 { ((elapsed_sum as f64) / (parsed_total as f64) * 10.0).round() / 10.0 } else { 0.0 },
+            "unique_clients": clients.len(),
+            "unique_domains": domain_counts.len(),
+            "top_domains": top_list(domain_counts),
+            "top_blocked": top_list(blocked_counts),
+            "top_ip_selected": [],
+            "top_clients": top_list(clients),
+        },
+        "records": records,
+    })
+}
+
 pub(super) async fn dns_engine_audit(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -1304,131 +2050,49 @@ pub(super) async fn dns_engine_audit(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let fetch_limit = query.limit.unwrap_or(100).max(500);
     let raw = host::dns_json(
         &panel.client,
         Method::GET,
-        &format!("/api/plugins/recorder/records?limit={limit}"),
+        &format!("/api/plugins/recorder/records?limit={fetch_limit}"),
         None,
     )
     .await
     .unwrap_or_else(|_| json!({"records": []}));
-
-    let needle = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-    let client_filter = query.client_ip.as_deref().unwrap_or("").trim().to_string();
-    let status_filter = query.status.as_deref().unwrap_or("all").trim().to_ascii_lowercase();
-
-    let mut records = Vec::new();
-    let mut cache_hits = 0u64;
-    let mut blocked = 0u64;
-    let mut cn_cnt = 0u64;
-    let mut remote_cnt = 0u64;
-    let mut clients: BTreeSet<String> = BTreeSet::new();
-    let mut domains: BTreeSet<String> = BTreeSet::new();
-
-    for (idx, r) in raw["records"].as_array().into_iter().flatten().enumerate() {
-        let domain = r["domain"]
-            .as_str()
-            .or_else(|| r["qname"].as_str())
-            .unwrap_or("")
-            .to_string();
-        let client_ip = r["client_ip"]
-            .as_str()
-            .or_else(|| r["client"].as_str())
-            .unwrap_or("")
-            .to_string();
-        let action = r["action"]
-            .as_str()
-            .or_else(|| r["tag"].as_str())
-            .unwrap_or("forward")
-            .to_string();
-        let act_l = action.to_ascii_lowercase();
-        if act_l.contains("cache") {
-            cache_hits += 1;
-        }
-        if act_l.contains("block") || act_l.contains("reject") || act_l.contains("ad") {
-            blocked += 1;
-        }
-        if act_l.contains("cn") || act_l.contains("local") {
-            cn_cnt += 1;
-        } else {
-            remote_cnt += 1;
-        }
-        if !client_ip.is_empty() {
-            clients.insert(client_ip.clone());
-        }
-        if !domain.is_empty() {
-            domains.insert(domain.clone());
-        }
-        if !needle.is_empty() && !domain.to_ascii_lowercase().contains(&needle) {
-            continue;
-        }
-        if !client_filter.is_empty() && client_ip != client_filter {
-            continue;
-        }
-        if status_filter == "blocked"
-            && !(act_l.contains("block") || act_l.contains("reject") || act_l.contains("ad"))
-        {
-            continue;
-        }
-        records.push(json!({
-            "id": r["id"].as_i64().unwrap_or(idx as i64 + 1),
-            "ts_ms": r["ts_ms"].as_i64().or_else(|| r["timestamp_ms"].as_i64()).unwrap_or(0),
-            "client_ip": client_ip,
-            "domain": domain,
-            "qtype": r["qtype"].as_str().unwrap_or("A"),
-            "rcode": r["rcode"].as_str().unwrap_or("NOERROR"),
-            "action": action,
-            "elapsed_ms": r["elapsed_ms"].as_i64().unwrap_or(1),
-            "answers": r["answers"].as_array().cloned().unwrap_or_default(),
-        }));
-    }
-
-    let total = records.len() as u64;
+    let raw_records = raw["records"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let cn_cidrs = load_cn_cidrs(CN_IP_PATH);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let db_size_bytes = std::fs::metadata(QUERIES_DB_PATH)
+        .map(|m| m.len())
+        .unwrap_or(0);
     json_resp(
         StatusCode::OK,
-        json!({
-            "available": true,
-            "db_path": "oxidns-live",
-            "db_size_bytes": 0,
-            "summary": {
-                "window_hours": query.hours.unwrap_or(24),
-                "total_queries": total,
-                "adblock_count": blocked,
-                "nodata_count": 0,
-                "cache_hit_count": cache_hits,
-                "cn_count": cn_cnt,
-                "remote_count": remote_cnt,
-                "error_count": 0,
-                "block_rate_pct": if total > 0 { (blocked as f64) * 100.0 / (total as f64) } else { 0.0 },
-                "cache_rate_pct": if total > 0 { (cache_hits as f64) * 100.0 / (total as f64) } else { 0.0 },
-                "avg_elapsed_ms": 1.0,
-                "unique_clients": clients.len(),
-                "unique_domains": domains.len(),
-                "top_domains": [],
-                "top_blocked": [],
-                "top_ip_selected": [],
-                "top_clients": [],
-            },
-            "records": records,
-        }),
+        summarize_recorder_rows(raw_records, &query, &cn_cidrs, now_ms, db_size_bytes),
     )
+}
+
+fn dns_rules_payload() -> Value {
+    let adguard = std::fs::read_to_string(ADGUARD_CUSTOM_PATH).unwrap_or_default();
+    let allow = std::fs::read_to_string(CUSTOM_ALLOW_PATH).unwrap_or_default();
+    let learned_cn = read_non_empty_lines(LEARNED_CN_PATH);
+    json!({
+        "adguard_custom": adguard,
+        "custom_allow": allow,
+        "adguard_custom_count": count_non_empty_lines(ADGUARD_CUSTOM_PATH),
+        "custom_allow_count": count_non_empty_lines(CUSTOM_ALLOW_PATH),
+        "learned_cn": learned_cn,
+        "subscriptions": dns::load_adblock_subs(),
+    })
 }
 
 pub(super) async fn dns_engine_rules_get(State(panel): State<Panel>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let adguard = std::fs::read_to_string(ADGUARD_CUSTOM_PATH).unwrap_or_default();
-    let allow = std::fs::read_to_string(CUSTOM_ALLOW_PATH).unwrap_or_default();
-    json_resp(
-        StatusCode::OK,
-        json!({
-            "adguard_custom": adguard,
-            "custom_allow": allow,
-            "subscriptions": dns::load_adblock_subs(),
-        }),
-    )
+    json_resp(StatusCode::OK, dns_rules_payload())
 }
 
 #[derive(Deserialize)]
@@ -1466,7 +2130,14 @@ pub(super) async fn dns_engine_rules_post(
         }
     }
     match host::dns_action(&panel.client, true).await {
-        Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true, "reloaded": true })),
+        Ok(()) => {
+            let mut body = dns_rules_payload();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("ok".to_string(), json!(true));
+                obj.insert("reloaded".to_string(), json!(true));
+            }
+            json_resp(StatusCode::OK, body)
+        }
         Err(status) => {
             let restored = rollback_dns_rules(applied);
             if restored && host::dns_action(&panel.client, true).await.is_ok() {
@@ -2314,6 +2985,7 @@ mod dns_rule_tests {
 
     #[test]
     fn no_fake_metrics_in_sysapi() {
+        let prom = super::PromMetrics::default();
         let snap = super::build_components_snapshot(
             &serde_json::json!({}),
             &serde_json::json!({"nodes": []}),
@@ -2325,6 +2997,8 @@ mod dns_rule_tests {
             false,
             0,
             0,
+            0,
+            &prom,
             0,
         );
         assert!(snap["metrics"]["avg_latency_ms"].is_null());
@@ -2338,5 +3012,120 @@ mod dns_rule_tests {
         assert!(snap["quadrant_health"].is_null());
         assert!(snap["dual_core"]["projection_bridge"]["uds"].is_null());
         assert_eq!(snap["dual_core"]["enabled"], false);
+    }
+
+    #[test]
+    fn parses_oxidns_prom_metrics_accurately() {
+        let raw = r#"
+# HELP blackhole_block_total Total black_hole intercepted responses.
+blackhole_block_total{plugin_tag="block_ads"} 86
+blackhole_block_total{plugin_tag="block_nodata"} 546
+ip_selector_selected_total{plugin_tag="cn_ip_selector",source="probe"} 163
+ip_selector_selected_total{plugin_tag="cn_ip_selector",source="cache"} 6358
+ip_selector_probe_latency_count{plugin_tag="cn_ip_selector",method="tcp:443"} 1030
+ip_selector_probe_latency_sum_ms{plugin_tag="cn_ip_selector",method="tcp:443"} 12054
+ip_selector_cache_entries{plugin_tag="cn_ip_selector"} 491
+forward_query_total{plugin_tag="forward_cn"} 7802
+forward_query_total{plugin_tag="forward_remote"} 541
+cache_lookup_total{plugin_tag="main_cache"} 8584
+cache_hit_total{plugin_tag="main_cache",kind="fresh"} 267
+cache_hit_total{plugin_tag="main_cache",kind="stale"} 7504
+cache_lazy_refresh_total{plugin_tag="main_cache",result="success"} 7500
+cache_entry_count{plugin_tag="main_cache"} 789
+http_request_dispatch_total{plugin_tag="push_honk_projection"} 8584
+fallback_primary_total{plugin_tag="fallback_cn"} 7802
+fallback_secondary_total{plugin_tag="fallback_cn"} 30
+server_request_total{plugin_tag="udp_main",protocol="udp"} 9216
+server_latency_count{plugin_tag="udp_main",protocol="udp"} 9216
+server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
+"#;
+        let prom = super::parse_oxidns_prom_metrics(raw);
+        assert!(prom.has_data);
+        assert_eq!(prom.forward_cn, 7802);
+        assert_eq!(prom.forward_remote, 541);
+        assert_eq!(prom.fallback_primary, 7802);
+        assert_eq!(prom.fallback_secondary, 30);
+        assert_eq!(prom.adblock_hits, 86);
+        assert_eq!(prom.cache_hits, 7771);
+        assert_eq!(prom.cache_lazy_refreshes, 7500);
+        assert_eq!(prom.ip_selector_selected, 6521);
+
+        let snap = super::build_components_snapshot(
+            &serde_json::json!({
+                "running": true,
+                "active_node": "bwg_vless",
+                "core7_arena": {
+                    "cn_lpm_hits": 256078,
+                    "lan_tproxy_marks": 163618,
+                    "dns_l1_hits": 211,
+                    "netkit_dns_l1_replies": 211,
+                    "netkit_active": false,
+                    "proj_hits": 139236
+                }
+            }),
+            &serde_json::json!({"nodes": []}),
+            &serde_json::json!({"dns_l1_hits": 211, "dns_l1_misses": 8430, "records": 444, "injected_ips": 9960, "requests": 8511, "errors": 0}),
+            &serde_json::json!({"kernel": "7.3.3-x64v3-xanmod1"}),
+            &[],
+            None,
+            true,
+            true,
+            0,
+            0,
+            0,
+            &prom,
+            12,
+        );
+        assert_eq!(snap["core7"]["netkit_dns_l1_replies"], 0);
+        assert_eq!(snap["metrics"]["forward_cn_queries"], 7802);
+        assert_eq!(snap["metrics"]["forward_remote_queries"], 541);
+        assert_eq!(snap["metrics"]["cn_guard_checks"], 7802);
+        assert_eq!(snap["metrics"]["cn_guard_rescues"], 30);
+        assert_eq!(snap["metrics"]["cache_lazy_refreshes"], 7500);
+        assert_eq!(snap["metrics"]["main_entries"], 789);
+        assert_eq!(snap["dual_core"]["learned_cn_count"], 12);
+        assert_eq!(snap["dual_core"]["projection_bridge"]["requests"], 8511);
+    }
+
+    #[test]
+    fn nali_and_fallback_geo_do_not_misclassify_cao_as_canada() {
+        assert_eq!(super::match_geo("cao_vless", "cao.wwa.im").flag, "HK");
+        let (ip, info) = super::parse_nali_line("8.217.180.226 [AS45102, 中国, 香港, 阿里云]").unwrap();
+        assert_eq!(ip, "8.217.180.226");
+        assert_eq!(info["flag"], "HK");
+        assert_eq!(info["as"], "AS45102");
+        assert_eq!(info["country"], "中国香港");
+    }
+
+    #[test]
+    fn dns_audit_normalizes_oxidns_recorder_fields() {
+        let rows = vec![
+            serde_json::json!({
+                "id": 10,
+                "created_at_ms": 1_800_000_000_000i64,
+                "elapsed_ms": 18,
+                "client_ip": "192.168.0.10",
+                "rcode": "No Error",
+                "questions_json": [{"name": "www.baidu.com.", "qtype": "A"}],
+                "answers_json": [{"rr_type": "A", "payload_text": "180.101.51.73"}]
+            }),
+            serde_json::json!({
+                "id": 11,
+                "created_at_ms": 1_800_000_001_000i64,
+                "elapsed_ms": 0,
+                "client_ip": "192.168.0.10",
+                "rcode": "No Error",
+                "questions_json": [{"name": "www.google.com.", "qtype": "AAAA"}],
+                "answers_json": []
+            }),
+        ];
+        let cn = [(u32::from(std::net::Ipv4Addr::new(180, 101, 0, 0)), 0xffff_0000u32)];
+        let res = super::summarize_recorder_rows(&rows, &super::AuditQuery::default(), &cn, 1_800_000_002_000, 4096);
+        assert_eq!(res["records"][0]["domain"], "www.baidu.com");
+        assert_eq!(res["records"][0]["action"], "cn");
+        assert_eq!(res["records"][0]["answers"][0], "180.101.51.73");
+        assert_eq!(res["records"][1]["action"], "nodata");
+        assert_eq!(res["summary"]["nodata_count"], 1);
+        assert_eq!(res["summary"]["cn_count"], 1);
     }
 }

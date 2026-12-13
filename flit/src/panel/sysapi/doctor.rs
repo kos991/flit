@@ -243,7 +243,9 @@ pub(super) fn evaluate_leak_guard(cfg_dir: &Path, oxidns_ok: bool, proj_ok: bool
         .filter(|l| !l.starts_with('#'))
         .any(|l| l.contains("dport(443)") && l.contains("udp") && (l.contains("block") || l.contains("must_block")));
     let quic_nft = Path::new("/etc/honk/quic-reject.nft").is_file();
-    let webrtc_guarded = has_quic_rule || quic_nft;
+    let flit_quic = Path::new("/usr/lib/flit/quic.nft").is_file()
+        && service_summary("flit-extra@quic.service").active;
+    let webrtc_guarded = has_quic_rule || quic_nft || flit_quic;
 
     let dns_guarded = oxidns_ok && proj_ok;
     let status = if dns_guarded && webrtc_guarded {
@@ -318,11 +320,15 @@ pub(super) async fn collect_report(panel: &Panel, token: &str) -> DoctorReport {
     let (core_res, proj_res, dns_res) = tokio::join!(
         panel.request(reqwest::Method::GET, "/api/v1/runtime", Some(token), None),
         Panel::response_json(panel.client.get(super::PROJECTION_STATS)),
-        host::dns_json(&panel.client, reqwest::Method::GET, "/api/readyz", None),
+        panel
+            .client
+            .get("http://127.0.0.1:9099/api/readyz")
+            .timeout(std::time::Duration::from_secs(3))
+            .send(),
     );
     let core_ok = core_res.is_ok();
     let proj_ok = proj_res.is_ok();
-    let oxidns_ok = dns_res.is_ok();
+    let oxidns_ok = dns_res.is_ok_and(|resp| resp.status().is_success());
 
     let flit_svc = service_summary("flit-core.service");
     let service_status = if flit_svc.active || !flit_svc.available {
