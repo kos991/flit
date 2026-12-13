@@ -28,7 +28,10 @@ need_cmd() {
 
 need_cmd uname
 need_cmd curl
-need_cmd jq
+if ! command -v jq >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+  echo "Missing required command: need either jq or python3" >&2
+  exit 1
+fi
 
 KERNEL_REL="$(uname -r)"
 BTF_PRESENT="false"
@@ -81,34 +84,90 @@ print(json.dumps(out))
   fi
 fi
 
-jq -n \
-  --arg mode "$MODE" \
-  --arg kernel "$KERNEL_REL" \
-  --argjson btf "$BTF_PRESENT" \
-  --arg bpf_check "$BPF_CHECK" \
-  --argjson ping_p95_ms "$PING_P95_MS" \
-  --argjson capabilities "$CAP_JSON" \
-  --argjson runtime "$RT_JSON" \
-  --argjson projection_stats "$PROJ_JSON" \
-  --argjson tc_qdiscs "$TC_CAKE_JSON" \
-  --argjson http_samples "$HTTP_SAMPLES" \
-  '{
-    mode: $mode,
-    kernel: $kernel,
-    btf_available: $btf,
-    bpf_gateway_load_check: $bpf_check,
-    ping_p95_ms: $ping_p95_ms,
-    capabilities: $capabilities,
-    runtime: {
-      state: ($runtime.state // null),
-      core7_arena: ($runtime.core7_arena // null),
-      udp_datapath: ($runtime.udp_datapath // null),
-      qos_datapath: ($runtime.qos_datapath // null),
-      quadrant_health: ($runtime.quadrant_health // null)
+if command -v jq >/dev/null 2>&1; then
+  jq -n \
+    --arg mode "$MODE" \
+    --arg kernel "$KERNEL_REL" \
+    --argjson btf "$BTF_PRESENT" \
+    --arg bpf_check "$BPF_CHECK" \
+    --argjson ping_p95_ms "$PING_P95_MS" \
+    --argjson capabilities "$CAP_JSON" \
+    --argjson runtime "$RT_JSON" \
+    --argjson projection_stats "$PROJ_JSON" \
+    --argjson tc_qdiscs "$TC_CAKE_JSON" \
+    --argjson http_samples "$HTTP_SAMPLES" \
+    '{
+      mode: $mode,
+      kernel: $kernel,
+      btf_available: $btf,
+      bpf_gateway_load_check: $bpf_check,
+      ping_p95_ms: $ping_p95_ms,
+      capabilities: $capabilities,
+      runtime: {
+        state: ($runtime.state // null),
+        core7_arena: ($runtime.core7_arena // null),
+        udp_datapath: ($runtime.udp_datapath // null),
+        qos_datapath: ($runtime.qos_datapath // null),
+        quadrant_health: ($runtime.quadrant_health // null)
+      },
+      projection_stats: $projection_stats,
+      cake_qdiscs: [$tc_qdiscs[]? | select(.kind == "cake")],
+      http_samples: $http_samples
+    }' >"$OUT_FILE"
+else
+  FLIT_BENCH_MODE="$MODE" \
+  FLIT_BENCH_KERNEL="$KERNEL_REL" \
+  FLIT_BENCH_BTF="$BTF_PRESENT" \
+  FLIT_BENCH_BPF="$BPF_CHECK" \
+  FLIT_BENCH_PING="$PING_P95_MS" \
+  FLIT_BENCH_CAP="$CAP_JSON" \
+  FLIT_BENCH_RT="$RT_JSON" \
+  FLIT_BENCH_PROJ="$PROJ_JSON" \
+  FLIT_BENCH_TC="$TC_CAKE_JSON" \
+  FLIT_BENCH_HTTP="$HTTP_SAMPLES" \
+  FLIT_BENCH_OUT="$OUT_FILE" \
+  python3 - <<'PY'
+import json, os
+
+def load_json(key, default):
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+rt = load_json("FLIT_BENCH_RT", {})
+tc = load_json("FLIT_BENCH_TC", [])
+ping_raw = os.environ.get("FLIT_BENCH_PING", "null").strip()
+try:
+    ping_val = None if ping_raw in ("", "null") else float(ping_raw)
+except ValueError:
+    ping_val = None
+
+report = {
+    "mode": os.environ.get("FLIT_BENCH_MODE", "verify"),
+    "kernel": os.environ.get("FLIT_BENCH_KERNEL", "unknown"),
+    "btf_available": os.environ.get("FLIT_BENCH_BTF") == "true",
+    "bpf_gateway_load_check": os.environ.get("FLIT_BENCH_BPF", "skipped"),
+    "ping_p95_ms": ping_val,
+    "capabilities": load_json("FLIT_BENCH_CAP", {}),
+    "runtime": {
+        "state": rt.get("state"),
+        "core7_arena": rt.get("core7_arena"),
+        "udp_datapath": rt.get("udp_datapath"),
+        "qos_datapath": rt.get("qos_datapath"),
+        "quadrant_health": rt.get("quadrant_health"),
     },
-    projection_stats: $projection_stats,
-    cake_qdiscs: [$tc_qdiscs[]? | select(.kind == "cake")],
-    http_samples: $http_samples
-  }' >"$OUT_FILE"
+    "projection_stats": load_json("FLIT_BENCH_PROJ", {}),
+    "cake_qdiscs": [q for q in (tc if isinstance(tc, list) else []) if isinstance(q, dict) and q.get("kind") == "cake"],
+    "http_samples": load_json("FLIT_BENCH_HTTP", []),
+}
+with open(os.environ["FLIT_BENCH_OUT"], "w", encoding="utf-8") as fh:
+    json.dump(report, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+PY
+fi
 
 echo "Flit M2 report written to $OUT_FILE (kernel=$KERNEL_REL bpf=$BPF_CHECK)"

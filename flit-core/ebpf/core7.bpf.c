@@ -1207,42 +1207,49 @@ int core7_sk_lookup(struct bpf_sk_lookup *ctx)
     if (!a || !a->hdr.datapath_ready)
         return SK_PASS;
 
-    if (ctx->family != 2 /* AF_INET */)
+    __u32 family = ctx->family;
+    if (family != 2 /* AF_INET */)
         return SK_PASS;
-    if (ctx->protocol != IPPROTO_TCP_VAL && ctx->protocol != IPPROTO_UDP_VAL)
+    __u32 proto = ctx->protocol;
+    if (proto != IPPROTO_TCP_VAL && proto != IPPROTO_UDP_VAL)
         return SK_PASS;
+
+    __u32 remote_ip4 = ctx->remote_ip4;
+    __u32 local_ip4 = ctx->local_ip4;
+    __u32 remote_port = ctx->remote_port;
+    __u32 local_port = ctx->local_port;
 
     struct core7_lan_tcp_key flow = {};
     if (a->hdr.gateway_sk_lookup) {
-        if (ctx->protocol != IPPROTO_TCP_VAL)
+        if (proto != IPPROTO_TCP_VAL)
             return SK_PASS;
-        flow.src_ip = ctx->remote_ip4;
-        flow.dst_ip = ctx->local_ip4;
-        flow.src_port = ctx->remote_port;
-        flow.dst_port = bpf_htons((__u16)ctx->local_port);
+        flow.src_ip = remote_ip4;
+        flow.dst_ip = local_ip4;
+        flow.src_port = remote_port;
+        flow.dst_port = bpf_htons((__u16)local_port);
         __u64 *expires = bpf_map_lookup_elem(&core7_lookup_syn_map, &flow);
         if (!expires || *expires <= bpf_ktime_get_ns())
             return SK_PASS;
     }
 
     /* Skip local services and the same direct destinations as LAN ingress. */
-    if (a->hdr.gw_ip4_be != 0 && ctx->local_ip4 == a->hdr.gw_ip4_be)
+    if (a->hdr.gw_ip4_be != 0 && local_ip4 == a->hdr.gw_ip4_be)
         return SK_PASS;
-    if (ctx->local_port == 53)
+    if (local_port == 53)
         return SK_PASS;
-    if (!a->hdr.gateway_sk_lookup && ctx->protocol == IPPROTO_TCP_VAL &&
-        (ctx->local_port == 22 || ctx->local_port == 9526 ||
-         ctx->local_port == 9527 || ctx->local_port == 9528))
+    if (!a->hdr.gateway_sk_lookup && proto == IPPROTO_TCP_VAL &&
+        (local_port == 22 || local_port == 9526 ||
+         local_port == 9527 || local_port == 9528))
         return SK_PASS;
-    if (ctx->protocol == IPPROTO_UDP_VAL && ctx->local_port == 123)
+    if (proto == IPPROTO_UDP_VAL && local_port == 123)
         return SK_PASS;
     /* A live admission token already incorporates the TCX MAC/CIDR decision.
      * Reapplying global CN bypass here would lose device Proxy overrides. */
     if (!a->hdr.gateway_sk_lookup) {
-        __u32 dst = ctx->local_ip4;
+        __u32 dst = local_ip4;
         if (is_private_or_special_ip4(dst) || bpf_map_lookup_elem(&core7_bypass_ip4_map, &dst))
             return SK_PASS;
-        __u32 src = ctx->remote_ip4;
+        __u32 src = remote_ip4;
         struct flit_lan_metadata *meta = bpf_map_lookup_elem(&flit_src_l2, &src);
         int device = device_action(a, src, meta ? meta->mac : NULL);
         if (!device && is_cn_ip4(dst, a))
@@ -1254,7 +1261,7 @@ int core7_sk_lookup(struct bpf_sk_lookup *ctx)
             return SK_PASS;
     }
 
-    __u32 key = (ctx->protocol == IPPROTO_UDP_VAL) ? 1 : 0;
+    __u32 key = (proto == IPPROTO_UDP_VAL) ? 1 : 0;
     struct bpf_sock *sk = bpf_map_lookup_elem(&core7_listen_sockmap, &key);
     if (!sk)
         return SK_PASS;

@@ -184,7 +184,7 @@ impl Core7Bpf {
             )
         };
         if raw.is_null() {
-            bail!("failed to load core7.bpf.o into Linux 7.x kernel");
+            bail!("failed to load core7.bpf.o into Linux kernel");
         }
         let arena_ptr = unsafe { core7_bpf_arena_ptr(raw) };
         let arena = match unsafe { ArenaView::from_raw(arena_ptr) } {
@@ -204,7 +204,7 @@ impl Core7Bpf {
 
     #[cfg(not(target_os = "linux"))]
     pub fn load(_verbose: bool) -> Result<Self> {
-        bail!("core7 eBPF requires Linux 7.x")
+        bail!("core7 eBPF requires Linux")
     }
 
     #[cfg(target_os = "linux")]
@@ -455,7 +455,7 @@ impl Core7Bpf {
 
     #[cfg(not(target_os = "linux"))]
     pub fn attach_sockmap(&self) -> Result<()> {
-        bail!("core7 eBPF requires Linux 7.x")
+        bail!("core7 eBPF requires Linux")
     }
 
     #[cfg(target_os = "linux")]
@@ -470,7 +470,7 @@ impl Core7Bpf {
 
     #[cfg(not(target_os = "linux"))]
     pub fn splice_pair(&self, _fd_a: i32, _fd_b: i32) -> Result<()> {
-        bail!("core7 eBPF requires Linux 7.x")
+        bail!("core7 eBPF requires Linux")
     }
 
     #[cfg(target_os = "linux")]
@@ -564,7 +564,7 @@ impl Core7Bpf {
         _ip4_be: u32,
         _sport_host: u16,
     ) -> Result<()> {
-        bail!("core7 eBPF requires Linux 7.x")
+        bail!("core7 eBPF requires Linux")
     }
 
     pub fn embedded_bpf_size() -> usize {
