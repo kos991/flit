@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 /// Canonical `fwmark` bit reserved by `gateway_route` / TPROXY redirect.
 pub const QOS_ROUTING_MARK_TPROXY: u32 = 0x200;
 
+/// Disjoint `fwmark` bit range reserved for CAKE QoS tin classification (bits 16..=17).
+pub const QOS_MARK_SHIFT: u32 = 16;
+pub const QOS_MARK_MASK: u32 = 0x0003_0000;
+
+/// Binary length-framed UDS projection transport constants (Phase 2).
+pub const PROJECTION_UDS_DEFAULT_PATH: &str = "/run/flit/projection.sock";
+pub const PROJECTION_UDS_MAGIC: [u8; 4] = *b"FLP2";
+pub const PROJECTION_UDS_VERSION: u16 = 2;
+
 /// Operation kind for `ProjectionEventV2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -132,6 +141,48 @@ impl QosClass {
     pub const fn ip_tos_byte(&self) -> u8 {
         self.dscp_value() << 2
     }
+
+    /// Returns the exact CAKE `diffserv4` tin label.
+    pub const fn cake_tin_name(&self) -> &'static str {
+        match self {
+            Self::Bulk => "Bulk",
+            Self::BestEffort => "Best Effort",
+            Self::Video => "Video",
+            Self::Voice => "Voice",
+        }
+    }
+
+    /// Returns disjoint `fwmark` bits (`QOS_MARK_MASK`) aligned to `QOS_MARK_SHIFT`.
+    pub const fn fwmark_bits(&self) -> u32 {
+        let code = match self {
+            Self::BestEffort => 0,
+            Self::Bulk => 1,
+            Self::Video => 2,
+            Self::Voice => 3,
+        };
+        code << QOS_MARK_SHIFT
+    }
+
+    /// Maps an RFC 4594 DSCP code point into the matching CAKE `diffserv4` tier.
+    pub const fn from_dscp(dscp: u8) -> Self {
+        match dscp & 0x3f {
+            8 | 1 => Self::Bulk, // CS1 / LE
+            24 | 26 | 28 | 30 | 32 | 34 | 36 | 38 => Self::Video, // CS3/AF3x/CS4/AF4x
+            40 | 44 | 46 | 48 | 56 => Self::Voice, // CS5/Voice-Admit/EF/CS6/CS7
+            _ => Self::BestEffort,
+        }
+    }
+}
+
+/// Flow-level QoS classification & kernel socket identity exposed to `/api/v1/connections` & `/sys/explain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowQosSummary {
+    pub qos_class: QosClass,
+    pub dscp: u8,
+    pub cake_tin: String,
+    pub demoted_bulk: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket_cookie: Option<u64>,
 }
 
 #[cfg(test)]
@@ -215,5 +266,29 @@ mod tests {
         assert_eq!(QosClass::Video.dscp_value(), 34);
         assert_eq!(QosClass::Voice.dscp_value(), 46);
         assert_eq!(QosClass::Voice.ip_tos_byte(), 46 << 2);
+
+        for cls in [
+            QosClass::Bulk,
+            QosClass::BestEffort,
+            QosClass::Video,
+            QosClass::Voice,
+        ] {
+            assert_eq!(cls.fwmark_bits() & QOS_ROUTING_MARK_TPROXY, 0);
+            assert_eq!(cls.fwmark_bits() & !QOS_MARK_MASK, 0);
+            assert_eq!(QosClass::from_dscp(cls.dscp_value()), cls);
+        }
+
+        let summary = FlowQosSummary {
+            qos_class: QosClass::Video,
+            dscp: QosClass::Video.dscp_value(),
+            cake_tin: QosClass::Video.cake_tin_name().to_string(),
+            demoted_bulk: false,
+            socket_cookie: Some(0x1234_5678),
+        };
+        let encoded = serde_json::to_string(&summary).unwrap();
+        let decoded: FlowQosSummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, summary);
+        assert_eq!(PROJECTION_UDS_MAGIC, *b"FLP2");
+        assert_eq!(PROJECTION_UDS_VERSION, 2);
     }
 }
