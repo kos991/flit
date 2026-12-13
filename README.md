@@ -6,28 +6,31 @@ Flit 以 Honk 的规则、出站、分组及双栈接管行为为兼容基线。
 
 | 目录 | 用途 |
 | --- | --- |
-| `flit/` | Rust CLI 和服务端渲染的网关管理面板 |
+| `flit/` | Rust CLI、系统部署控制面、SSR 回退页，并嵌入 `flit/webui/dist/` |
 | `flit-core/` | 接入 Honk 库的 eBPF 转发路径，提供 Debian 13 兼容构建和 Linux 7.x 实验功能 |
+| `crates/` | Flit 共享 Rust crate（`flit-auth`、`flit-config`） |
 | `honk-core/` | Flit 复用的 Rust 配置、协议、订阅与路由库，目录沿用上游名称 |
-| `honkd/` | 旧 Go 控制服务和安装器，供迁移核对与回退 |
-| `honk-panel/` | 旧 Vue 3 管理面板，供迁移核对与回退 |
+| `honk-panel/` | Vue 3 管理面板源码，构建产物同步至 `flit/webui/dist/` 后嵌入 `flit` |
 
 ## 本地验证
 
-在仓库根目录执行以下命令，需要 Go、Node.js 和 npm。
+在仓库根目录执行以下命令（需要 Linux Rust 工具链与 Node.js / npm）：
 
 ```sh
-(cd honkd && go test ./...)
+cargo test --locked --manifest-path crates/flit-auth/Cargo.toml
+cargo test --locked --manifest-path crates/flit-config/Cargo.toml
+cargo test --locked --manifest-path flit/Cargo.toml
+cargo test --locked --manifest-path flit-core/Cargo.toml --no-default-features
 (cd honk-panel && npm ci && npm test && npm run build)
 ```
 
+重新构建前端后，将 `honk-panel/dist/` 全量同步覆盖到 `flit/webui/dist/`，使 `flit` 在编译期嵌入最新静态资源。
+
 ## 构建与发布
 
-推送到 `main` 会触发 GitHub Actions 构建。现有流水线为 Linux amd64 和 arm64
-旧发布任务编译 `honk-core` 并打包 `honkd`，标签沿用 `honk-gateway-v*`。
-新系统包使用 `flit-gateway`，服务使用 `flit-core`、`flit-panel` 和 `flit-oxidns`。旧任务用于过渡期的既有版本。
+推送分支会触发 [flit-ci.yml](.github/workflows/flit-ci.yml) 执行 Rust `clippy`、单元测试和 Vue 面板单元测试；候选包与自解压安装程序可通过 [flit-candidate.yml](.github/workflows/flit-candidate.yml) 手动触发构建（Linux amd64 / arm64）。
 
-控制面和安装器的使用说明见 [honkd README](honkd/README.md)。
+系统包使用 `flit-gateway`，服务单元使用 `flit-core`、`flit-panel` 和 `flit-oxidns`。
 
 ## Rust 面板
 

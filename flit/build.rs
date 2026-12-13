@@ -2,7 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     let dist = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
-        .join("../honkd/internal/webui/dist");
+        .join("webui/dist");
     println!("cargo:rerun-if-changed={}", dist.display());
     let mut html = fs::read_to_string(dist.join("index.html")).expect("read panel dist/index.html");
     let script = html.find("<script>").expect("find theme initialization");

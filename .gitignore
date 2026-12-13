@@ -10,9 +10,7 @@ honk-panel/node_modules/
 honk-panel/dist/
 honk-panel/tests/screenshots/
 
-# Go build artifacts & embedded runtime bundle binaries
-honkd/dist/
-honkd/internal/bundle/assets/
+# Release bundle staging output
 release-dist/
 
 __pycache__/

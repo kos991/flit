@@ -1,8 +1,8 @@
 # Flit CI: Rust formatting (advisory), clippy and unit tests for the gateway
 # crates, plus the Vue panel unit tests.
 #
-# Packaging and release stay in the existing flit-candidate.yml and
-# honk-gateway-release.yml workflows; this file only adds the fast PR gate.
+# Packaging and candidate release builds live in flit-candidate.yml;
+# this workflow provides the fast Rust and Vue panel PR gate.
 #
 # Every gating command below was executed locally on the rust-gateway branch
 # before this workflow was added (Debian 13 / rustc 1.100.1 / Node 26.13).
