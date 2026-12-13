@@ -58,7 +58,7 @@ const kernelProfile = computed(() => compState.value?.kernel_profile || null)
 
 const shortKernel = computed(() => {
   const rel = String(kernelProfile.value?.release || '').trim()
-  if (!rel) return '7.x'
+  if (!rel) return 'Linux'
   const idx = rel.indexOf('-')
   return idx > 0 ? rel.slice(0, idx) : rel
 })
@@ -144,7 +144,7 @@ const effectivenessCards = computed(() => {
     {
       id: 'core7-eff',
       status: cm['honk-core']?.status || (c7?.active ? 'ok' : 'off'),
-      title: c7?.active ? 'core7 7.x 数据面' : '代理数据面',
+      title: c7?.active ? `core7 ${shortKernel.value} 数据面` : '代理数据面',
       badge: c7?.active ? (flowTotal > 0 ? `直通 ${directPct.toFixed(0)}%` : '就绪') : (cm['honk-core']?.summary || '运行中'),
       badgeCls: (cm['honk-core']?.status || 'ok') === 'ok' ? 'ok' : '',
       barPct: c7?.active ? Math.min(100, Math.max(0, directPct)) : 100,
@@ -814,7 +814,7 @@ onBeforeUnmount(() => {
           <p class="st-card-sub">
             {{
               core7Info?.active
-                ? 'core7 Linux 7.x 数据面、OxiDNS 缓存命中、CN-IP 防污染与自学习实时实效'
+                ? `core7 (Linux ${shortKernel.value}) 数据面、OxiDNS 缓存命中、CN-IP 防污染与自学习实时实效`
                 : '双核数据面、OxiDNS 缓存命中与 CN-IP 防污染实时实效'
             }}
           </p>
@@ -1121,9 +1121,6 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- 3b. M3 内核级按设备 Fail-Closed · Numa DNS 守卫 · Opusetta 出口卫生诊断 -->
-    <M3SecurityPanel @notify="notify" />
-
     <!-- 4. 折叠高级与系统维护（默认完全收起，不干扰日常） -->
     <section class="st-card ops-card">
       <button type="button" class="st-ops-trigger" :aria-expanded="opsOpen" @click="toggleOpsPanel">
@@ -1232,6 +1229,9 @@ onBeforeUnmount(() => {
             <button type="button" class="st-btn-sm" :class="{ active: diagView === 'audit' }" @click="toggleDiagView('audit')">
               DNS 审计与拦截记录
             </button>
+            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'security' }" @click="toggleDiagView('security')">
+              熔断与出口诊断
+            </button>
             <button type="button" class="st-btn-sm" :class="{ active: diagView === 'logs' }" @click="toggleDiagView('logs')">
               运行日志
             </button>
@@ -1263,6 +1263,11 @@ onBeforeUnmount(() => {
         <!-- 按需加载 DNS 审计面板 -->
         <div v-else-if="diagView === 'audit'" class="st-diag-panel">
           <OxiDnsAuditPanel />
+        </div>
+
+        <!-- 按需加载 M3 熔断保护 / DNS 覆盖 / 出口诊断 -->
+        <div v-else-if="diagView === 'security'" class="st-diag-panel">
+          <M3SecurityPanel @notify="notify" />
         </div>
 
         <!-- 只读运行日志 -->
