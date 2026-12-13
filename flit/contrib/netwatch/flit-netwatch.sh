@@ -48,7 +48,12 @@ probe() {
     t0=$(ms_now); R_DNS_GL=$(dig @127.0.0.1 www.google.com +time=2 +tries=1 +short 2>/dev/null | grep -Em1 '^[0-9.]+$'); T_DNS_GL=$(( $(ms_now) - t0 ))
     t0=$(ms_now); R_CAPTIVE=$(curl -s -m3 -o /dev/null -w '%{http_code}' http://captive.apple.com/hotspot-detect.html 2>/dev/null); T_CAPTIVE=$(( $(ms_now) - t0 ))
     t0=$(ms_now); R_PROXY=$(curl -s -m5 -o /dev/null -w '%{http_code}' https://www.google.com/generate_204 2>/dev/null); T_PROXY=$(( $(ms_now) - t0 ))
-    R_STATS=$(curl -fsS -m2 "$STATS_URL" 2>/dev/null || true)
+    local R_STATS_OK=0
+    if R_STATS=$(curl -fsS -m2 "$STATS_URL" 2>/dev/null); then
+        R_STATS_OK=1
+    else
+        R_STATS=""
+    fi
     R_NODE=$(printf '%s' "$R_STATS" | grep -o '"active_node":"[^"]*"' | cut -d'"' -f4)
     R_POOL=$(printf '%s' "$R_STATS" | grep -o '"warm_pool":{[^}]*}' | sed 's/"warm_pool"://')
     R_ROUTE=$(ip route show default 2>/dev/null | head -1)
@@ -69,7 +74,7 @@ probe() {
     [ -n "$R_DNS_GL" ] || FAILS="$FAILS dns_global"
     [ "$R_CAPTIVE" = "200" ] || FAILS="$FAILS captive"
     [ "$R_PROXY" = "204" ] || FAILS="$FAILS proxy"
-    if [ -n "$R_STATS" ] && printf '%s' "$R_STATS" | grep -Eq '"datapath_ready"[[:space:]]*:[[:space:]]*(1|true)([,}[:space:]]|$)' && [ -n "$R_NODE" ]; then
+    if [ "$R_STATS_OK" -eq 1 ] && [ -n "$R_STATS" ] && printf '%s' "$R_STATS" | tr -d '\r\n' | grep -Eq '^\{.*\}$' && printf '%s' "$R_STATS" | grep -Eq '"datapath_ready"[[:space:]]*:[[:space:]]*(1|true)([,}[:space:]]|$)' && [ -n "$R_NODE" ]; then
         :
     else
         FAILS="$FAILS core_stats"
@@ -100,7 +105,7 @@ section() { printf '\n===== %s =====\n' "$1"; }
 snapshot() {
     local reason="$1" f tmp
     mkdir -p "$LOG_DIR" || return 1
-    f="$LOG_DIR/incident-$(date +%Y%m%d-%H%M%S).txt"
+    f=$(mktemp "$LOG_DIR/incident-$(date +%Y%m%d-%H%M%S)-XXXXXX.txt") || return 1
     tmp="$f.tmp.$$"
     {
         echo "flit-netwatch incident  reason: $reason"
@@ -124,7 +129,7 @@ snapshot() {
         echo "$f"
         return 0
     fi
-    rm -f "$tmp"
+    rm -f "$tmp" "$f"
     return 1
 }
 
