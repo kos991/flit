@@ -2,10 +2,20 @@ mod api;
 mod arena;
 mod bpf_ffi;
 mod connections;
+#[allow(dead_code)]
+mod contracts;
+#[allow(dead_code)]
+mod datapath;
+#[allow(dead_code)]
+mod diagnostics;
 mod gateway_route;
 mod geodata;
+#[allow(dead_code)]
+mod health;
 mod kernel7;
 mod outbound;
+#[allow(dead_code)]
+mod policy;
 mod projection;
 mod transparent;
 mod providers;
