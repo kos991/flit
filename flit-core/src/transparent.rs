@@ -126,6 +126,20 @@ pub fn udp_listener(address: SocketAddr) -> io::Result<UdpSocket> {
     {
         return Err(io::Error::last_os_error());
     }
+    if address.is_ipv4() {
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_PKTINFO,
+                (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of_val(&enabled) as _,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
     socket.bind(&address.into())?;
     Ok(socket.into())
 }
@@ -149,46 +163,22 @@ fn bind(address: SocketAddr, socket_type: Type, protocol: Protocol) -> io::Resul
     Ok(socket)
 }
 
-pub fn udp_reply(data: &[u8], client: SocketAddr, source: SocketAddr) -> io::Result<usize> {
-    let socket = bind(source, Type::DGRAM, Protocol::UDP)?;
-    socket.send_to(data, &client.into())
+pub(crate) fn reply_socket(source: SocketAddr) -> io::Result<UdpSocket> {
+    Ok(bind(source, Type::DGRAM, Protocol::UDP)?.into())
 }
 
-pub fn recv_udp(
-    fd: libc::c_int,
-    payload: &mut [u8],
+// Caller keeps the kernel-filled control buffer alive for this call.
+pub(crate) unsafe fn original_destination(
+    msg: &libc::msghdr,
+    client: SocketAddr,
+    len: usize,
 ) -> io::Result<Option<(usize, SocketAddr, SocketAddr)>> {
-    let mut buffer = libc::iovec {
-        iov_base: payload.as_mut_ptr().cast(),
-        iov_len: payload.len(),
-    };
-    let mut control = [0usize; 32];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut buffer;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = std::mem::size_of_val(&control);
-    let (len, client) = unsafe {
-        SockAddr::try_init(|storage, size| {
-            msg.msg_name = storage.cast();
-            msg.msg_namelen = *size;
-            let len = libc::recvmsg(fd, &mut msg, 0);
-            if len < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            *size = msg.msg_namelen;
-            Ok(len as usize)
-        })?
-    };
     if msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
         return Ok(None);
     }
-    let Some(client) = client.as_socket() else {
-        return Ok(None);
-    };
 
     unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        let mut cmsg = libc::CMSG_FIRSTHDR(msg);
         while !cmsg.is_null() {
             let header = &*cmsg;
             let (level, kind, size) = if client.is_ipv4() {
@@ -221,7 +211,7 @@ pub fn recv_udp(
                     .as_socket()
                     .map(|destination| (len, client, destination)));
             }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            cmsg = libc::CMSG_NXTHDR(msg, cmsg);
         }
     }
     Ok(None)
