@@ -309,13 +309,13 @@ pub(super) struct UiMetaPost {
 
 pub(super) async fn save_ui_meta(
     State(panel): State<Panel>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
-    if let Err(resp) = require_auth(&panel, &headers).await {
+    if let Err(resp) = require_auth(&panel, request.headers()).await {
         return resp;
     }
-    let is_json = headers
+    let is_json = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| {
@@ -331,6 +331,9 @@ pub(super) async fn save_ui_meta(
             "请求头 Content-Type 必须是 application/json",
         );
     }
+    let Ok(body) = axum::body::to_bytes(request.into_body(), 4096).await else {
+        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", "请求体过大");
+    };
     let Ok(body) = serde_json::from_slice::<UiMetaPost>(&body) else {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_json", "请求体必须是合法 JSON");
     };
@@ -1484,7 +1487,10 @@ pub(super) async fn network_status(State(panel): State<Panel>, headers: HeaderMa
         panel.request(Method::GET, "/api/v1/network", Some(&token), None),
         host::network(),
     );
-    let mgmt = mgmt_res.unwrap_or_else(|_| json!({}));
+    let mgmt = match mgmt_res {
+        Ok(v) => v,
+        Err(st) => return err_resp(st, "network_status_failed", "读取网络管理状态失败"),
+    };
     let live = live_res.unwrap_or_else(|_| json!({}));
 
     let mut iface = String::new();
@@ -1619,6 +1625,7 @@ pub(super) async fn network_apply(
                     "gateway": pending["applied"]["gateway"],
                     "pending": pending,
                     "confirm_nonce": nonce,
+                    "rollback_after_sec": ttl,
                 }),
             )
         }
@@ -1680,10 +1687,13 @@ pub(super) async fn network_confirm(
     let id = if let Some(id) = known_id {
         id
     } else {
-        let status = panel
+        let status = match panel
             .request(Method::GET, "/api/v1/network", Some(&token), None)
             .await
-            .unwrap_or_else(|_| json!({}));
+        {
+            Ok(v) => v,
+            Err(st) => return err_resp(st, "network_status_failed", "查询网络变更状态失败"),
+        };
         let Some(id) = status["pending"]["id"].as_str() else {
             return err_resp(StatusCode::CONFLICT, "no_pending", "当前无待确认的网络变更");
         };
@@ -1726,10 +1736,13 @@ pub(super) async fn network_rollback(State(panel): State<Panel>, headers: Header
         Ok(t) => t,
         Err(r) => return r,
     };
-    let status = panel
+    let status = match panel
         .request(Method::GET, "/api/v1/network", Some(&token), None)
         .await
-        .unwrap_or_else(|_| json!({}));
+    {
+        Ok(v) => v,
+        Err(st) => return err_resp(st, "network_status_failed", "查询网络变更状态失败"),
+    };
     let Some(id) = status["pending"]["id"].as_str() else {
         return err_resp(StatusCode::CONFLICT, "no_pending", "当前无待回退的网络变更");
     };

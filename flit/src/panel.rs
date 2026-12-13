@@ -1400,6 +1400,15 @@ mod router_tests {
             assert_eq!(bad.status(), StatusCode::UNAUTHORIZED, "POST malformed {path}");
         }
 
+        let oversized_ui_meta = client
+            .post(format!("{base}/sys/updater/ui-meta"))
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(vec![b'x'; 8192])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized_ui_meta.status(), StatusCode::UNAUTHORIZED);
+
         server.abort();
     }
 }
