@@ -68,6 +68,8 @@ pub enum StaleReason {
 pub enum IgnoreReason {
     EmptyQname,
     NonCacheableRcode,
+    /// Refused by the local-domain / no-silent-downgrade protection guard.
+    DegradationBlocked,
 }
 
 /// Why an L1 entry was actively revoked.
@@ -457,6 +459,19 @@ impl ProjectionEventEngine {
 
     pub fn last_sequence(&self, producer_id: &str) -> Option<u64> {
         self.cursor(producer_id).map(|cursor| cursor.last_sequence)
+    }
+
+    /// Revoke a cached V2 answer and its in-kernel L1 entry without touching the
+    /// producer cursor.
+    ///
+    /// Protection guards reject an event *before* it is ordered (so the stale
+    /// cursor is deliberately left alone); this is the explicit L1 invalidation
+    /// the caller must perform instead of applying downgraded data.
+    pub fn invalidate_cached_domain(&self, domain: &str) -> bool {
+        let qname = normalize_qname(domain);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.domains.remove(&qname);
+        self.sink.invalidate_l1_dns(&qname)
     }
 
     /// Last accepted answer for `qname`.
