@@ -69,7 +69,7 @@ probe() {
     [ -n "$R_DNS_GL" ] || FAILS="$FAILS dns_global"
     [ "$R_CAPTIVE" = "200" ] || FAILS="$FAILS captive"
     [ "$R_PROXY" = "204" ] || FAILS="$FAILS proxy"
-    if [ -n "$R_STATS" ] && printf '%s' "$R_STATS" | grep -q '"datapath_ready":true' && [ -n "$R_NODE" ]; then
+    if [ -n "$R_STATS" ] && printf '%s' "$R_STATS" | grep -Eq '"datapath_ready"[[:space:]]*:[[:space:]]*(1|true)([,}[:space:]]|$)' && [ -n "$R_NODE" ]; then
         :
     else
         FAILS="$FAILS core_stats"
@@ -98,10 +98,11 @@ rotate_hb() {
 section() { printf '\n===== %s =====\n' "$1"; }
 
 snapshot() {
-    local reason="$1" f
+    local reason="$1" f tmp
     mkdir -p "$LOG_DIR" || return 1
     f="$LOG_DIR/incident-$(date +%Y%m%d-%H%M%S).txt"
-    if ! {
+    tmp="$f.tmp.$$"
+    {
         echo "flit-netwatch incident  reason: $reason"
         section "probe summary"; summary_line
         section "default route"; echo "$R_ROUTE"
@@ -116,12 +117,15 @@ snapshot() {
         section "bpftool net show"; bpftool net show 2>/dev/null
         section "loadavg"; cat /proc/loadavg
         section "free -m"; free -m
-    } > "$f" 2>&1; then
-        return 1
+        echo "===== END ====="
+    } > "$tmp" 2>&1 || true
+    if [ -s "$tmp" ] && grep -q '^===== END =====$' "$tmp" && mv -f "$tmp" "$f"; then
+        ls -1t "$LOG_DIR"/incident-*.txt 2>/dev/null | tail -n +$((SNAP_KEEP + 1)) | xargs -r rm -f
+        echo "$f"
+        return 0
     fi
-    # retention
-    ls -1t "$LOG_DIR"/incident-*.txt 2>/dev/null | tail -n +$((SNAP_KEEP + 1)) | xargs -r rm -f
-    echo "$f"
+    rm -f "$tmp"
+    return 1
 }
 
 if [ "${1:-}" = "--snapshot" ]; then
