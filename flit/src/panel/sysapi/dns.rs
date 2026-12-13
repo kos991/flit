@@ -766,11 +766,14 @@ pub(in crate::panel) struct AdblockSubsReq {
 pub(in crate::panel) async fn save_adblock_subscriptions(
     State(panel): State<Panel>,
     headers: HeaderMap,
-    Json(req): Json<AdblockSubsReq>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
+    let Ok(req) = serde_json::from_slice::<AdblockSubsReq>(&body) else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_json", "请求体必须是合法 JSON");
+    };
     let _guard = panel.sys.dns_rules_lock.lock().await;
     let existing = load_adblock_subs();
     let mut normalized = Vec::with_capacity(req.subscriptions.len());

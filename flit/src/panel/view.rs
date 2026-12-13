@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{feiorg, geo};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Page {
     Overview,
     Nodes,
@@ -41,9 +41,10 @@ impl Page {
     ];
 
     pub(super) fn parse(name: &str) -> Option<Self> {
+        let slug = name.strip_prefix("ssr/").unwrap_or(name);
         Self::ALL
             .into_iter()
-            .find(|page| page.href().trim_start_matches('/') == name)
+            .find(|page| page.href().strip_prefix("/ssr/") == Some(slug))
     }
 
     pub(super) fn href(self) -> &'static str {
@@ -366,12 +367,25 @@ fn feiorg_overview(data: &Value, csrf: Uuid) -> String {
         Some(0) => "内核快速路径",
         _ => "—",
     };
+    let warm_pool_label = if let Some(wp) = data.get("warm_pool").filter(|v| v.is_object()) {
+        format!(
+            "备用 {} / 占用 {} · 下限 {} · 轮转 {} ({})",
+            wp["idle"].as_u64().unwrap_or(0),
+            wp["busy"].as_u64().unwrap_or(0),
+            wp["floor"].as_u64().unwrap_or(0),
+            wp["rotations"].as_u64().unwrap_or(0),
+            wp["mode"].as_str().unwrap_or("—"),
+        )
+    } else {
+        "—".to_string()
+    };
     let stats_cards = metric_cards(&[
         ("运行状态", if running { "运行中".into() } else { "已暂停".into() }),
         ("分流模式", data["mode"].as_str().unwrap_or("—").to_string()),
         ("累计上传", format_bytes(data["upload_bytes"].as_u64().unwrap_or(0))),
         ("累计下载", format_bytes(data["download_bytes"].as_u64().unwrap_or(0))),
         ("分流策略", policy.to_string()),
+        ("单流预热池", warm_pool_label),
     ]);
     let mut ob_rows = String::new();
     for ob in data["outbounds"].as_array().into_iter().flatten() {
@@ -438,15 +452,20 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
             || (!active_name.is_empty() && name.eq_ignore_ascii_case(active_name));
         let hub = geo::infer_hub(name, host);
 
-        let lat_cls = match latency {
-            Some(ms) if ms < 120.0 => "ok",
-            Some(ms) if ms < 280.0 => "warn",
-            Some(_) => "bad",
-            None => if alive { "ok" } else { "bad" },
-        };
-        let lat_val = match latency {
-            Some(ms) => format!(r#"{ms:.0}<span class="u" data-v-3cb907d6>ms</span>"#),
-            None => if alive { "在线".into() } else { "超时".into() },
+        let probe_status = node["probe_status"]
+            .as_str()
+            .or_else(|| node["health"].as_array().and_then(|a| a.first()).and_then(|h| h["probe_status"].as_str()))
+            .or_else(|| node["status"].as_str())
+            .unwrap_or("");
+        let (lat_cls, lat_val) = match latency {
+            Some(ms) if ms < 120.0 => ("ok", format!(r#"{ms:.0}<span class="u" data-v-3cb907d6>ms</span>"#)),
+            Some(ms) if ms < 280.0 => ("warn", format!(r#"{ms:.0}<span class="u" data-v-3cb907d6>ms</span>"#)),
+            Some(ms) => ("bad", format!(r#"{ms:.0}<span class="u" data-v-3cb907d6>ms</span>"#)),
+            None if alive => ("ok", "在线".into()),
+            None if probe_status == "not_probed" => ("", "未测".into()),
+            None if probe_status == "probe_failed" => ("warn", "探测失败".into()),
+            None if matches!(probe_status, "node_unreachable" | "unavailable") => ("bad", "不可用".into()),
+            None => ("bad", "超时".into()),
         };
         let active_cls = if is_active { " active" } else { " clickable" };
         let flow_fx = if is_active {
@@ -461,6 +480,10 @@ fn feiorg_nodes(data: &Value, csrf: Uuid) -> String {
         };
         let status_pill = if alive {
             r#"<span class="carrier-pill" data-v-3cb907d6><i class="cp-dot" data-v-3cb907d6></i><span>健康</span></span>"#
+        } else if probe_status == "not_probed" {
+            r#"<span class="carrier-pill" data-v-3cb907d6><span>待测速</span></span>"#
+        } else if probe_status == "probe_failed" {
+            r#"<span class="carrier-pill" data-v-3cb907d6><span>探测异常</span></span>"#
         } else {
             r#"<span class="carrier-pill" data-v-3cb907d6><span>离线</span></span>"#
         };
@@ -1735,10 +1758,14 @@ mod tests {
             "active_connections": 18,
             "total_connections": 420,
             "uptime_secs": 90_000,
+            "warm_pool": { "floor": 8, "live": 9, "idle": 8, "busy": 1, "rotations": 3, "mode": "mux1" },
             "core7_arena": { "userspace_policy": 1 },
             "nodes": [
                 { "id": "n1", "name": "hk_node", "host": "hk.example.com", "port": 443, "protocol": "vless", "alive": true, "latency_ms": 36.0 },
-                { "id": "n2", "name": "dmit", "host": "lax.example.com", "port": 443, "protocol": "vmess", "alive": true, "latency_ms": 135.0 }
+                { "id": "n2", "name": "dmit", "host": "lax.example.com", "port": 443, "protocol": "vmess", "alive": true, "latency_ms": 135.0 },
+                { "id": "n3", "name": "bwg_vless", "host": "bwg.example.com", "port": 443, "protocol": "vless", "alive": false, "probe_status": "probe_failed", "latency_ms": null },
+                { "id": "n4", "name": "dead_node", "host": "dead.example.com", "port": 443, "protocol": "vmess", "alive": false, "probe_status": "node_unreachable", "latency_ms": null },
+                { "id": "n5", "name": "fresh_node", "host": "fresh.example.com", "port": 443, "protocol": "vless", "alive": false, "probe_status": "not_probed", "latency_ms": null }
             ],
             "lan_devices": [{ "ip": "192.0.2.111", "mac": "aa:bb:cc:dd:ee:01", "dev": "eth0" }],
             "connections": [],
@@ -1748,6 +1775,8 @@ mod tests {
         let ov = feiorg_overview(&overview_data, csrf);
         assert_strict_csp_html(&ov, "data-v-622bbace");
         assert!(ov.contains("HKG"));
+        assert!(ov.contains("单流预热池"));
+        assert!(ov.contains("mux1"));
         assert!(ov.contains("overview-pins"));
         assert!(ov.contains("overview-connections"));
         assert!(ov.contains("overview-nodes"));
@@ -1762,6 +1791,9 @@ mod tests {
         let nd = feiorg_nodes(&nodes_data, csrf);
         assert_strict_csp_html(&nd, "data-v-3cb907d6");
         assert!(nd.contains("hk_node"));
+        assert!(nd.contains("探测失败"));
+        assert!(nd.contains("不可用"));
+        assert!(nd.contains("未测"));
         assert!(nd.contains("add-node-dialog"));
         assert!(nd.contains("手动锁定"));
 
@@ -1816,5 +1848,9 @@ mod tests {
         assert!(st.contains("pct-80"));
         assert!(st.contains("flit-core.service"));
         assert!(st.contains("gw-switch on"));
+        assert_eq!(Page::parse("overview"), Some(Page::Overview));
+        assert_eq!(Page::parse("nodes"), Some(Page::Nodes));
+        assert_eq!(Page::parse("ssr/overview"), Some(Page::Overview));
+        assert_eq!(Page::parse("missing"), None);
     }
 }

@@ -70,130 +70,7 @@ pub async fn serve(listen: Option<&str>) -> Result<()> {
         https: acceptor.is_some(),
         sys: sysapi::SysState::new(),
     };
-    let router = Router::new()
-        // Authentic FeiOrg Vue SPA hosted directly from Rust binary
-        .route("/", get(webui::index))
-        .route("/index.html", get(webui::index))
-        .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
-        .route("/ui/", get(webui::index))
-        .route("/login", get(webui::index))
-        .route("/overview", get(webui::index))
-        .route("/nodes", get(webui::index))
-        .route("/rules", get(webui::index))
-        .route("/settings", get(webui::index))
-        .route("/dns", get(webui::index))
-        .route("/assets/{name}", get(webui::asset))
-        .route("/ui/assets/{name}", get(webui::asset))
-        .route("/icons/{name}", get(webui::icon))
-        .route("/ui/icons/{name}", get(webui::icon))
-        // Transparent /api & /api/v1/* reverse proxy to flit-core (with live SSE)
-        .route("/api", any(proxy::forward_api))
-        .route("/api/", any(proxy::forward_api))
-        .route("/api/{*rest}", any(proxy::forward_api))
-        // Native Rust /sys/* control plane (full parity replacing Go honkd)
-        .route("/sys/health", get(sysapi::health))
-        .route("/sys/metrics", get(sysapi::metrics))
-        .route("/sys/doctor", get(sysapi::doctor::get_doctor))
-        .route("/sys/interfaces", get(sysapi::doctor::get_interfaces))
-        .route("/sys/kernel", get(sysapi::kernel::get_status))
-        .route("/sys/kernel/upgrade", post(sysapi::kernel::post_upgrade))
-        .route("/sys/kernel/upgrade/status", get(sysapi::kernel::get_upgrade_status))
-        .route("/sys/tune", get(sysapi::tune::get_status))
-        .route("/sys/tune/probe", post(sysapi::tune::post_probe))
-        .route("/sys/tune/apply", post(sysapi::tune::post_apply))
-        .route("/sys/tune/rollback", post(sysapi::tune::post_rollback))
-        .route("/sys/tune/extras", post(sysapi::tune::post_extras))
-        .route(
-            "/sys/updater/ui-meta",
-            get(sysapi::get_ui_meta).post(sysapi::save_ui_meta),
-        )
-        .route("/sys/updater/check", get(sysapi::updater_check))
-        .route("/sys/components", get(sysapi::get_components))
-        .route("/sys/components/toggle", post(sysapi::toggle_component))
-        .route("/sys/components/repair", post(sysapi::repair_component))
-        .route("/sys/dualcore/sync-nodes", post(sysapi::sync_dualcore_nodes))
-        .route("/sys/explain", post(sysapi::explain_route))
-        .route("/sys/trace/healthz", get(sysapi::trace_healthz))
-        .route("/sys/trace/devices", get(sysapi::trace_devices))
-        .route("/sys/trace/devices/alias", put(sysapi::save_device_alias))
-        .route("/sys/trace/geo", get(sysapi::trace_geo))
-        .route("/sys/trace/wan", get(sysapi::trace_wan))
-        .route("/sys/trace/route", get(sysapi::trace::get_route))
-        .route("/sys/trace/target", get(sysapi::trace::get_target))
-        .route("/sys/trace/run", get(sysapi::trace::get_run))
-        .route("/sys/dns-engine", get(sysapi::dns::status))
-        .route("/sys/dns-engine/audit", get(sysapi::dns_engine_audit))
-        .route(
-            "/sys/dns-engine/rules",
-            get(sysapi::dns_engine_rules_get).post(sysapi::dns_engine_rules_post),
-        )
-        .route("/sys/dns-engine/flush", post(sysapi::dns_engine_flush))
-        .route("/sys/dns-engine/warmup", post(sysapi::dns::warmup))
-        .route("/sys/dns-engine/update-cn-ip", post(sysapi::dns::update_cn_ip))
-        .route("/sys/dns-engine/learned/clear", post(sysapi::dns::clear_learned))
-        .route("/sys/dns-engine/enable", post(sysapi::dns::enable))
-        .route("/sys/dns-engine/disable", post(sysapi::dns::disable))
-        .route("/sys/dns-engine/config", post(sysapi::dns::update_config))
-        .route(
-            "/sys/dns-engine/adblock-subscriptions",
-            post(sysapi::dns::save_adblock_subscriptions),
-        )
-        .route(
-            "/sys/dns-engine/adblock-subscriptions/refresh",
-            post(sysapi::dns::refresh_adblock_subscriptions),
-        )
-        .route("/sys/network", get(sysapi::network_status))
-        .route("/sys/network/apply", post(sysapi::network_apply))
-        .route("/sys/network/confirm", post(sysapi::network_confirm))
-        .route("/sys/network/rollback", post(sysapi::network_rollback))
-        .route("/sys/logs", get(sysapi::system_logs))
-        .route("/sys/service/{action}", post(sysapi::service_action))
-        .route("/sys/backup", get(sysapi::dns::backup_archive))
-        .route("/sys/netbird", get(sysapi::netbird::get_status))
-        .route("/sys/netbird/install", post(sysapi::netbird::post_install))
-        .route("/sys/netbird/up", post(sysapi::netbird::post_up))
-        .route("/sys/netbird/down", post(sysapi::netbird::post_down))
-        .route("/sys/netbird/config", post(sysapi::netbird::post_config))
-        .route("/sys/subscription/fetch", post(sysapi::dns::subscription_fetch))
-        // Emergency zero-JS SSR fallback routes under /ssr/*
-        .route(
-            "/ssr/login",
-            get(|| async { view::login(None) })
-                .post(login)
-                .layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/logout",
-            post(logout).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/config/save",
-            post(save_config).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
-        )
-        .route("/config/backup", get(backup_config))
-        .route(
-            "/network/change",
-            post(change_network).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/dns/config/save",
-            post(save_dns_config).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
-        )
-        .route(
-            "/config/restore",
-            post(restore_config).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
-        )
-        .route("/style.css", get(stylesheet))
-        .route("/panel/feiorg.css", get(feiorg_stylesheet))
-        .route("/panel/map.svg", get(geo::image))
-        .route("/appearance", post(feiorg::change_appearance).layer(DefaultBodyLimit::max(1024)))
-        .route(
-            "/action/{name}",
-            post(action).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route("/ssr/{page}", get(page))
-        .layer(axum::middleware::from_fn(feiorg::appearance))
-        .with_state(panel);
+    let router = router(panel);
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("cannot listen on {address}"))?;
@@ -1277,6 +1154,133 @@ async fn feiorg_stylesheet() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], feiorg::STYLES)
 }
 
+fn router(panel: Panel) -> Router {
+    Router::new()
+        // Authentic FeiOrg Vue SPA hosted directly from Rust binary
+        .route("/", get(webui::index))
+        .route("/index.html", get(webui::index))
+        .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
+        .route("/ui/", get(webui::index))
+        .route("/login", get(webui::index))
+        .route("/overview", get(webui::index))
+        .route("/nodes", get(webui::index))
+        .route("/rules", get(webui::index))
+        .route("/settings", get(webui::index))
+        .route("/dns", get(webui::index))
+        .route("/assets/{name}", get(webui::asset))
+        .route("/ui/assets/{name}", get(webui::asset))
+        .route("/icons/{name}", get(webui::icon))
+        .route("/ui/icons/{name}", get(webui::icon))
+        // Transparent /api & /api/v1/* reverse proxy to flit-core (with live SSE)
+        .route("/api", any(proxy::forward_api))
+        .route("/api/", any(proxy::forward_api))
+        .route("/api/{*rest}", any(proxy::forward_api))
+        // Native Rust /sys/* control plane (full parity replacing Go honkd)
+        .route("/sys/health", get(sysapi::health))
+        .route("/sys/metrics", get(sysapi::metrics))
+        .route("/sys/doctor", get(sysapi::doctor::get_doctor))
+        .route("/sys/interfaces", get(sysapi::doctor::get_interfaces))
+        .route("/sys/kernel", get(sysapi::kernel::get_status))
+        .route("/sys/kernel/upgrade", post(sysapi::kernel::post_upgrade))
+        .route("/sys/kernel/upgrade/status", get(sysapi::kernel::get_upgrade_status))
+        .route("/sys/tune", get(sysapi::tune::get_status))
+        .route("/sys/tune/probe", post(sysapi::tune::post_probe))
+        .route("/sys/tune/apply", post(sysapi::tune::post_apply))
+        .route("/sys/tune/rollback", post(sysapi::tune::post_rollback))
+        .route("/sys/tune/extras", post(sysapi::tune::post_extras))
+        .route(
+            "/sys/updater/ui-meta",
+            get(sysapi::get_ui_meta).post(sysapi::save_ui_meta),
+        )
+        .route("/sys/updater/check", get(sysapi::updater_check))
+        .route("/sys/components", get(sysapi::get_components))
+        .route("/sys/components/toggle", post(sysapi::toggle_component))
+        .route("/sys/components/repair", post(sysapi::repair_component))
+        .route("/sys/dualcore/sync-nodes", post(sysapi::sync_dualcore_nodes))
+        .route("/sys/explain", post(sysapi::explain_route))
+        .route("/sys/trace/healthz", get(sysapi::trace_healthz))
+        .route("/sys/trace/devices", get(sysapi::trace_devices))
+        .route("/sys/trace/devices/alias", put(sysapi::save_device_alias))
+        .route("/sys/trace/geo", get(sysapi::trace_geo))
+        .route("/sys/trace/wan", get(sysapi::trace_wan))
+        .route("/sys/trace/route", get(sysapi::trace::get_route))
+        .route("/sys/trace/target", get(sysapi::trace::get_target))
+        .route("/sys/trace/run", get(sysapi::trace::get_run))
+        .route("/sys/dns-engine", get(sysapi::dns::status))
+        .route("/sys/dns-engine/audit", get(sysapi::dns_engine_audit))
+        .route(
+            "/sys/dns-engine/rules",
+            get(sysapi::dns_engine_rules_get).post(sysapi::dns_engine_rules_post),
+        )
+        .route("/sys/dns-engine/flush", post(sysapi::dns_engine_flush))
+        .route("/sys/dns-engine/warmup", post(sysapi::dns::warmup))
+        .route("/sys/dns-engine/update-cn-ip", post(sysapi::dns::update_cn_ip))
+        .route("/sys/dns-engine/learned/clear", post(sysapi::dns::clear_learned))
+        .route("/sys/dns-engine/enable", post(sysapi::dns::enable))
+        .route("/sys/dns-engine/disable", post(sysapi::dns::disable))
+        .route("/sys/dns-engine/config", post(sysapi::dns::update_config))
+        .route(
+            "/sys/dns-engine/adblock-subscriptions",
+            post(sysapi::dns::save_adblock_subscriptions),
+        )
+        .route(
+            "/sys/dns-engine/adblock-subscriptions/refresh",
+            post(sysapi::dns::refresh_adblock_subscriptions),
+        )
+        .route("/sys/network", get(sysapi::network_status))
+        .route("/sys/network/apply", post(sysapi::network_apply))
+        .route("/sys/network/confirm", post(sysapi::network_confirm))
+        .route("/sys/network/rollback", post(sysapi::network_rollback))
+        .route("/sys/logs", get(sysapi::system_logs))
+        .route("/sys/service/{action}", post(sysapi::service_action))
+        .route("/sys/backup", get(sysapi::dns::backup_archive))
+        .route("/sys/netbird", get(sysapi::netbird::get_status))
+        .route("/sys/netbird/install", post(sysapi::netbird::post_install))
+        .route("/sys/netbird/up", post(sysapi::netbird::post_up))
+        .route("/sys/netbird/down", post(sysapi::netbird::post_down))
+        .route("/sys/netbird/config", post(sysapi::netbird::post_config))
+        .route("/sys/subscription/fetch", post(sysapi::dns::subscription_fetch))
+        // Emergency zero-JS SSR fallback routes under /ssr/*
+        .route(
+            "/ssr/login",
+            get(|| async { view::login(None) })
+                .post(login)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/logout",
+            post(logout).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/config/save",
+            post(save_config).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/config/backup", get(backup_config))
+        .route(
+            "/network/change",
+            post(change_network).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/dns/config/save",
+            post(save_dns_config).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/config/restore",
+            post(restore_config).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/style.css", get(stylesheet))
+        .route("/panel/feiorg.css", get(feiorg_stylesheet))
+        .route("/panel/map.svg", get(geo::image))
+        .route("/appearance", post(feiorg::change_appearance).layer(DefaultBodyLimit::max(1024)))
+        .route(
+            "/action/{name}",
+            post(action).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/ssr/{page}", get(page))
+        .layer(axum::middleware::from_fn(feiorg::appearance))
+        .with_state(panel)
+}
+
 fn html(body: String) -> impl IntoResponse {
     (
         [
@@ -1290,4 +1294,75 @@ fn html(body: String) -> impl IntoResponse {
         ],
         Html(body),
     )
+}
+
+#[cfg(test)]
+mod router_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn health_is_public_and_migrated_sys_routes_enforce_auth_without_404_or_501() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let panel = Panel {
+            client: client.clone(),
+            stream_client: client.clone(),
+            sessions: Arc::default(),
+            https: false,
+            sys: sysapi::SysState::new(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(panel)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let health = client.get(format!("{base}/sys/health")).send().await.unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let hjson: Value = health.json().await.unwrap();
+        assert_eq!(hjson["engine"], "flit-panel");
+
+        let get_routes = [
+            "/sys/doctor",
+            "/sys/interfaces",
+            "/sys/kernel",
+            "/sys/kernel/upgrade/status",
+            "/sys/tune",
+            "/sys/dns-engine",
+            "/sys/dns-engine/rules",
+            "/sys/netbird",
+            "/sys/trace/target?node_id=test",
+            "/sys/trace/route?node_id=test",
+            "/sys/backup",
+        ];
+        for path in get_routes {
+            let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "GET {path}");
+        }
+
+        let post_routes = [
+            "/sys/kernel/upgrade",
+            "/sys/tune/probe",
+            "/sys/tune/apply",
+            "/sys/dns-engine/warmup",
+            "/sys/dns-engine/update-cn-ip",
+            "/sys/dns-engine/learned/clear",
+            "/sys/dns-engine/enable",
+            "/sys/dns-engine/disable",
+            "/sys/dns-engine/config",
+            "/sys/dns-engine/adblock-subscriptions",
+            "/sys/dns-engine/adblock-subscriptions/refresh",
+            "/sys/netbird/install",
+            "/sys/netbird/up",
+            "/sys/netbird/down",
+            "/sys/netbird/config",
+            "/sys/subscription/fetch",
+        ];
+        for path in post_routes {
+            let resp = client.post(format!("{base}{path}")).json(&json!({})).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "POST {path}");
+        }
+
+        server.abort();
+    }
 }
