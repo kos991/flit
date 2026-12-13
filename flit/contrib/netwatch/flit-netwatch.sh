@@ -74,7 +74,17 @@ probe() {
     [ -n "$R_DNS_GL" ] || FAILS="$FAILS dns_global"
     [ "$R_CAPTIVE" = "200" ] || FAILS="$FAILS captive"
     [ "$R_PROXY" = "204" ] || FAILS="$FAILS proxy"
-    if [ "$R_STATS_OK" -eq 1 ] && [ -n "$R_STATS" ] && printf '%s' "$R_STATS" | tr -d '\r\n' | grep -Eq '^\{.*\}$' && printf '%s' "$R_STATS" | grep -Eq '"datapath_ready"[[:space:]]*:[[:space:]]*(1|true)([,}[:space:]]|$)' && [ -n "$R_NODE" ]; then
+    local stats_valid=0
+    if [ "$R_STATS_OK" -eq 1 ] && [ -n "$R_STATS" ] && [ -n "$R_NODE" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            if printf '%s' "$R_STATS" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,dict) and d.get("datapath_ready") in (1,True) and bool(d.get("active_node"))' 2>/dev/null; then
+                stats_valid=1
+            fi
+        elif printf '%s' "$R_STATS" | tr -d '\r\n' | grep -Eq '^\{.*\}$' && printf '%s' "$R_STATS" | grep -Eq '"datapath_ready"[[:space:]]*:[[:space:]]*(1|true)([,}[:space:]]|$)'; then
+            stats_valid=1
+        fi
+    fi
+    if [ "$stats_valid" -eq 1 ]; then
         :
     else
         FAILS="$FAILS core_stats"
@@ -105,8 +115,7 @@ section() { printf '\n===== %s =====\n' "$1"; }
 snapshot() {
     local reason="$1" f tmp
     mkdir -p "$LOG_DIR" || return 1
-    f=$(mktemp "$LOG_DIR/incident-$(date +%Y%m%d-%H%M%S)-XXXXXX.txt") || return 1
-    tmp="$f.tmp.$$"
+    tmp=$(mktemp "$LOG_DIR/.tmp-incident-XXXXXX") || return 1
     {
         echo "flit-netwatch incident  reason: $reason"
         section "probe summary"; summary_line
@@ -124,12 +133,13 @@ snapshot() {
         section "free -m"; free -m
         echo "===== END ====="
     } > "$tmp" 2>&1 || true
+    f="$LOG_DIR/incident-$(date +%Y%m%d-%H%M%S)-$$-${tmp##*-}.txt"
     if [ -s "$tmp" ] && grep -q '^===== END =====$' "$tmp" && mv -f "$tmp" "$f"; then
         ls -1t "$LOG_DIR"/incident-*.txt 2>/dev/null | tail -n +$((SNAP_KEEP + 1)) | xargs -r rm -f
         echo "$f"
         return 0
     fi
-    rm -f "$tmp" "$f"
+    rm -f "$tmp"
     return 1
 }
 

@@ -1176,9 +1176,14 @@ export function probeResults(operation, nodeIds, options = {}) {
     const ms = !failed && usable ? Math.max(1, Math.round(raw)) : null
     const errCode = typeof row?.error === 'string' ? row.error : ''
     const isExplicitUnreachable =
-      probeStatus === 'node_unreachable' || stateVal === 'node_unreachable'
+      probeStatus === 'node_unreachable' ||
+      stateVal === 'node_unreachable' ||
+      (!probeStatus && !stateVal && statusVal === 'node_unreachable')
     const isExplicitProbeFailed =
-      !isExplicitUnreachable && (probeStatus === 'probe_failed' || stateVal === 'probe_failed')
+      !isExplicitUnreachable &&
+      (probeStatus === 'probe_failed' ||
+        stateVal === 'probe_failed' ||
+        (!probeStatus && !stateVal && statusVal === 'probe_failed'))
     const statusLabel = isExplicitProbeFailed
       ? '探测失败'
       : isExplicitUnreachable
