@@ -816,6 +816,7 @@ async function probeAll() {
 
   let okCount = 0
   let probeFailCount = 0
+  let notProbedCount = 0
   let unreachableCount = 0
   let cursor = 0
   const CONCURRENCY = Math.min(4, targets.length)
@@ -829,6 +830,8 @@ async function probeAll() {
         const { done, entry } = await runSingleNodeProbe(node)
         if (done?.status === 'succeeded' && entry && entry.ms != null) {
           okCount++
+        } else if (entry && (entry.label === '未测' || entry.label === '暂无数据')) {
+          notProbedCount++
         } else if (entry?.cls === 'warn' || entry?.label === '探测失败') {
           probeFailCount++
         } else {
@@ -836,7 +839,7 @@ async function probeAll() {
         }
       } catch (e) {
         const timedOut = e?.code === 'timeout' || e?.status === 408
-        const isProbeCtrlErr = !timedOut && (e?.status === 429 || (e?.status >= 500) || e?.code === 'network_error')
+        const isProbeCtrlErr = !timedOut && (e?.status === 429 || (e?.status >= 400) || e?.code === 'network_error' || e?.name === 'AbortError' || !e?.status)
         if (isProbeCtrlErr) probeFailCount++
         else unreachableCount++
         data.manualProbes[node.id] = {
@@ -867,13 +870,19 @@ async function probeAll() {
       const parts = []
       if (probeFailCount > 0) parts.push(`${probeFailCount} 个探测失败`)
       if (unreachableCount > 0) parts.push(`${unreachableCount} 个不可用`)
+      if (notProbedCount > 0) parts.push(`${notProbedCount} 个未测`)
       const failPart = parts.length ? `，${parts.join('，')}` : ''
       showFlash(`测速完成：${okCount}/${targets.length} 可用${failPart}`, 'ok', 5000)
     } else if (probeFailCount > 0 && unreachableCount === 0) {
-      showFlash(`测速异常：${probeFailCount} 个节点探测失败（请检查控制接口或稍后重试）`, 'bad', 5000)
+      const rest = notProbedCount > 0 ? `，${notProbedCount} 个未测` : ''
+      showFlash(`测速异常：${probeFailCount} 个节点探测失败${rest}（请检查控制接口或稍后重试）`, 'bad', 5000)
+    } else if (notProbedCount > 0 && unreachableCount === 0 && probeFailCount === 0) {
+      showFlash(`测速已结束：${notProbedCount} 个节点尚未返回有效探测结果`, 'ok', 4500)
     } else {
-      const detail = probeFailCount > 0 ? `，${probeFailCount} 个探测失败` : ''
-      showFlash(`测速完成：${unreachableCount} 个节点不可用${detail}`, 'bad', 5000)
+      const parts = [`${unreachableCount} 个节点不可用`]
+      if (probeFailCount > 0) parts.push(`${probeFailCount} 个探测失败`)
+      if (notProbedCount > 0) parts.push(`${notProbedCount} 个未测`)
+      showFlash(`测速完成：${parts.join('，')}`, 'bad', 5000)
     }
   } finally {
     busy.value = ''
@@ -892,6 +901,8 @@ async function probeOne(node) {
     await data.refreshNodes({ skipGeo: true }).catch(() => {})
     if (entry && entry.ms != null) {
       showFlash(`${node.name} 测速完成：${entry.ms} ms`, 'ok', 4500)
+    } else if (entry && (entry.label === '未测' || entry.label === '暂无数据')) {
+      showFlash(`${node.name}：${entry.label}`, 'ok', 4000)
     } else if (entry?.cls === 'warn' || entry?.label === '探测失败') {
       showFlash(`${node.name} 测速：${entry?.label || '探测失败'}（不代表节点不可用）`, 'bad', 4500)
     } else {
@@ -899,7 +910,7 @@ async function probeOne(node) {
     }
   } catch (e) {
     const timedOut = e?.code === 'timeout' || e?.status === 408
-    const isProbeCtrlErr = !timedOut && (e?.status === 429 || (e?.status >= 500) || e?.code === 'network_error')
+    const isProbeCtrlErr = !timedOut && (e?.status === 429 || (e?.status >= 400) || e?.code === 'network_error' || e?.name === 'AbortError' || !e?.status)
     data.manualProbes[node.id] = {
       ms: null,
       cls: isProbeCtrlErr ? 'warn' : 'bad',
@@ -910,7 +921,7 @@ async function probeOne(node) {
       source: '手动测速',
       at: new Date().toISOString(),
     }
-    const prefix = timedOut ? '超时' : isProbeCtrlErr ? '探测失败：' + (e.message || '控制面或速率受限') : '失败：' + (e.message || '不可用')
+    const prefix = timedOut ? '超时' : isProbeCtrlErr ? '探测失败：' + (e.message || '控制面或轮询异常') : '失败：' + (e.message || '不可用')
     showFlash(`${node.name} 测速${prefix}`, 'bad', 4500)
   } finally {
     busy.value = ''

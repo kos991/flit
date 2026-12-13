@@ -1176,17 +1176,24 @@ export function probeResults(operation, nodeIds, options = {}) {
     const usable = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
     const ms = !failed && usable ? Math.max(1, Math.round(raw)) : null
     const errCode = typeof row?.error === 'string' ? row.error : ''
+    const statusLabel =
+      probeStatus === 'probe_failed' || stateVal === 'probe_failed'
+        ? '探测失败'
+        : probeStatus === 'node_unreachable' || stateVal === 'node_unreachable'
+          ? '不可用'
+          : null
     const failLabel =
       operation?.status === 'cancelled'
         ? '已取消'
-        : PROBE_ERROR_LABELS[errCode] ||
-          (effectiveStatus === 'probe_failed'
-            ? '探测失败'
-            : effectiveStatus === 'node_unreachable' || effectiveStatus === 'unavailable'
-              ? '不可用'
-              : '失败')
+        : statusLabel ||
+          PROBE_ERROR_LABELS[errCode] ||
+          (effectiveStatus === 'unavailable' ? '不可用' : '失败')
     const failCls =
-      (errCode === 'probe_failed' || effectiveStatus === 'probe_failed') && operation?.status !== 'cancelled'
+      (effectiveStatus === 'probe_failed' ||
+        probeStatus === 'probe_failed' ||
+        stateVal === 'probe_failed' ||
+        errCode === 'probe_failed') &&
+      operation?.status !== 'cancelled'
         ? 'warn'
         : 'bad'
     return [

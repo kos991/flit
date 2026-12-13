@@ -767,7 +767,7 @@ export const useDataStore = defineStore('data', {
         const res = await confirmFn({ nonce: cleanNonce })
         this.networkConfirmToast = {
           kind: 'ok',
-          text: '网络地址变更已确认保留，60 秒自动回滚已取消',
+          text: '网络地址变更已确认保留，120 秒自动回滚已取消',
         }
         return res
       } catch (err) {

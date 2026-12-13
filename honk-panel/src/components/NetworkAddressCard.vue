@@ -342,7 +342,7 @@ async function handleRollbackNow() {
         {{ feedback.text }}
       </div>
 
-      <!-- 60 秒待确认倒计时条 -->
+      <!-- 120 秒待确认倒计时条 -->
       <div v-if="pending" class="net-pending-box" role="region" aria-label="网络变更确认倒计时">
         <div class="net-pending-top">
           <div class="net-pending-title">
@@ -445,7 +445,7 @@ async function handleRollbackNow() {
             <div class="net-warn-item">
               <span class="num">③</span>
               <div>
-                <strong>60 秒自动回滚保护：</strong>生效后若在 60 秒内未确认保留，系统将自动恢复原配置（<code>{{ previewState.prevAddress }}</code> / <code>{{ previewState.prevGateway }}</code>）。
+                <strong>120 秒自动回滚保护：</strong>生效后若在 120 秒内未确认保留，系统将自动恢复原配置（<code>{{ previewState.prevAddress }}</code> / <code>{{ previewState.prevGateway }}</code>）。
               </div>
             </div>
           </div>
