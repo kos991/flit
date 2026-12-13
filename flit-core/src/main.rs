@@ -919,18 +919,44 @@ async fn main() -> Result<()> {
                 }
             });
 
+            let initial_policy = api::load_persisted_protection_policy();
+            if let Err(err) = datapath::protection::apply_protection_policy(&bpf.arena, &initial_policy) {
+                eprintln!("core7 protection policy apply warning: {err:#}");
+            }
+            bridge.set_strict_dns_scopes(api::strict_dns_scopes_from_policy(&initial_policy));
+            let diagnostics = Arc::new(diagnostics::SharedDiagnosticsEngine::new());
+
             // 5. Start honkd / flit-panel wire-compatible Control Plane API on 127.0.0.1:9527
             let cp = api::ControlPlane::new(
                 Arc::clone(&ob),
                 Some(Arc::clone(&bpf)),
                 Arc::clone(&arena_arc),
                 Arc::new(flit_config::ConfigFiles::open(&cfg_path)?),
+                Arc::clone(&bridge),
+                Arc::clone(&diagnostics),
+                initial_policy,
             );
             cp.start_health_prober();
             let cp_srv = Arc::clone(&cp);
             tokio::spawn(async move {
                 if let Err(e) = api::serve("127.0.0.1:9527".parse().unwrap(), cp_srv).await {
                     eprintln!("core7 :9527 api err: {e:#}");
+                }
+            });
+
+            // 5a. Monotonic protection heartbeat (500ms) + DNS temporary override eviction (5s).
+            let hb_arena = Arc::clone(&arena_arc);
+            let hb_bridge = Arc::clone(&bridge);
+            let hb_task = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                let mut n = 0u64;
+                loop {
+                    tick.tick().await;
+                    datapath::protection::touch_heartbeat(&hb_arena);
+                    n += 1;
+                    if n % 10 == 0 {
+                        hb_bridge.evict_expired_overrides();
+                    }
                 }
             });
 
@@ -1085,6 +1111,7 @@ async fn main() -> Result<()> {
                 result = &mut host_task => result.context("local listener task").and_then(|result| result),
             };
             bpf.arena.set_datapath_ready(false);
+            hb_task.abort();
             lan_task.abort();
             host_task.abort();
             drop(routes_v6);

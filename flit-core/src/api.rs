@@ -149,6 +149,9 @@ pub struct ControlPlane {
     idempotency: std::sync::Mutex<HashMap<(String, String), Arc<IdempotentRequest>>>,
     pub node_health: RwLock<HashMap<Uuid, NodeHealth>>,
     pub quadrant_health: crate::health::SharedQuadrantHealthRegistry,
+    pub projection: Arc<crate::projection::ProjectionBridge>,
+    pub diagnostics: Arc<crate::diagnostics::SharedDiagnosticsEngine>,
+    pub protection_policy: RwLock<crate::contracts::ProtectionPolicy>,
     pub operations: RwLock<HashMap<String, Value>>,
     pub history: RwLock<VecDeque<TrafficSample>>,
     pub runtime_mode: RwLock<String>,
@@ -200,6 +203,9 @@ impl ControlPlane {
         bpf: Option<Arc<Core7Bpf>>,
         arena: Arc<ArenaView>,
         config_files: Arc<ConfigFiles>,
+        projection: Arc<crate::projection::ProjectionBridge>,
+        diagnostics: Arc<crate::diagnostics::SharedDiagnosticsEngine>,
+        initial_policy: crate::contracts::ProtectionPolicy,
     ) -> Arc<Self> {
         let mut tokens = HashSet::new();
         if let Ok(raw) = std::fs::read_to_string("/var/lib/flit/state/guardian.token") {
@@ -231,6 +237,9 @@ impl ControlPlane {
             idempotency: Default::default(),
             node_health: RwLock::new(health),
             quadrant_health: crate::health::SharedQuadrantHealthRegistry::default(),
+            projection,
+            diagnostics,
+            protection_policy: RwLock::new(initial_policy),
             operations: RwLock::new(HashMap::new()),
             history: RwLock::new(VecDeque::with_capacity(300)),
             runtime_mode: RwLock::new("rule".to_string()),
@@ -604,7 +613,8 @@ impl ControlPlane {
             },
             "udp_datapath": crate::datapath::udp_snapshot(),
             "qos_datapath": crate::datapath::qos_snapshot(),
-            "quadrant_health": self.quadrant_health.snapshot(&active_id.to_string())
+            "quadrant_health": self.quadrant_health.snapshot(&active_id.to_string()),
+            "protection": crate::datapath::protection::protection_snapshot(&self.arena)
         })
     }
 
@@ -1637,6 +1647,106 @@ impl ControlPlane {
                 let (id, name, _) = self.outbound.active_node();
                 (200, json!({ "ok": true, "mode": "auto", "member_id": id.to_string(), "member_name": name }))
             }
+            ("GET", "/api/v1/protection") => {
+                let policy = self.protection_policy.read().unwrap().clone();
+                let snapshot = crate::datapath::protection::protection_snapshot(&self.arena);
+                (200, json!({ "policy": policy, "snapshot": snapshot }))
+            }
+            ("PUT", "/api/v1/protection") => {
+                let Ok(policy) = serde_json::from_str::<crate::contracts::ProtectionPolicy>(body) else {
+                    return api_error(400, "invalid_protection_policy", "expected ProtectionPolicy JSON".into());
+                };
+                if let Err(msg) = validate_protection_policy(&policy) {
+                    return api_error(422, "invalid_protection_policy", msg);
+                }
+                let snap = match crate::datapath::protection::apply_protection_policy(&self.arena, &policy) {
+                    Ok(snap) => snap,
+                    Err(err) => return api_error(422, "protection_apply_failed", format!("{err:#}")),
+                };
+                if let Err(err) = save_persisted_protection_policy(&policy) {
+                    return api_error(503, "protection_persist_failed", format!("{err:#}"));
+                }
+                self.projection
+                    .set_strict_dns_scopes(strict_dns_scopes_from_policy(&policy));
+                *self.protection_policy.write().unwrap() = policy.clone();
+                (200, json!({ "ok": true, "policy": policy, "snapshot": snap }))
+            }
+            ("POST", "/api/v1/protection/disarm") => {
+                let snap = crate::datapath::protection::disarm_protection(&self.arena);
+                let mut policy = self.protection_policy.write().unwrap();
+                policy.policy_generation = policy.policy_generation.saturating_add(1);
+                for dev in &mut policy.devices {
+                    dev.fail_mode = crate::contracts::FailMode::FailOpen;
+                }
+                let persisted = save_persisted_protection_policy(&policy).is_ok();
+                (200, json!({ "ok": true, "persisted": persisted, "policy": *policy, "snapshot": snap }))
+            }
+            ("GET", "/api/v1/dns/overrides") => {
+                let overrides = self.projection.list_overrides();
+                (200, json!({ "overrides": overrides }))
+            }
+            ("POST", "/api/v1/dns/overrides") => {
+                let Ok(req) = serde_json::from_str::<DnsOverrideUpsertRequest>(body) else {
+                    return api_error(400, "invalid_dns_override", "expected domain, ips, ttl_secs".into());
+                };
+                match self.projection.add_override(&req.domain, req.ips, req.ttl_secs, req.reason) {
+                    Ok(entry) => (200, json!({ "ok": true, "override": entry })),
+                    Err(err) => api_error(422, "invalid_dns_override", format!("{err:#}")),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/v1/dns/overrides/") => {
+                let domain = percent_decode(p.trim_start_matches("/api/v1/dns/overrides/"));
+                let removed = self.projection.remove_override(&domain);
+                (200, json!({ "ok": true, "domain": domain, "removed": removed }))
+            }
+            ("GET", "/api/v1/dns/degradations") => {
+                let degradations = self.projection.list_degradations();
+                (200, json!({ "degradations": degradations }))
+            }
+            ("GET", "/api/v1/diagnostics/egress") => {
+                let report = self.diagnostics.latest_report();
+                (200, json!({ "report": report }))
+            }
+            ("POST", "/api/v1/diagnostics/egress/evaluate") => {
+                let Ok(req) = serde_json::from_str::<EvaluateEgressRequest>(body) else {
+                    return api_error(400, "invalid_egress_request", "expected egress diagnostics input JSON".into());
+                };
+                let expected = match (req.expected_proxy_asn, req.expected_proxy_country) {
+                    (None, None) => None,
+                    (a, c) => Some((a.unwrap_or_default(), c.unwrap_or_default())),
+                };
+                let input = crate::diagnostics::EgressHygieneInput {
+                    sources: req.sources,
+                    ipv4: req.ipv4.map(|e| crate::diagnostics::EgressEndpoint {
+                        ip: e.ip,
+                        asn: e.asn,
+                        country: e.country,
+                        isp: e.isp,
+                    }),
+                    ipv6: req.ipv6.map(|e| crate::diagnostics::EgressEndpoint {
+                        ip: e.ip,
+                        asn: e.asn,
+                        country: e.country,
+                        isp: e.isp,
+                    }),
+                    expected_proxy_asn_or_country: expected,
+                    dns_observations: req
+                        .dns_observations
+                        .into_iter()
+                        .map(|o| crate::diagnostics::DnsProbeObservation {
+                            resolver_ip: o.resolver_ip,
+                            resolver_asn: o.resolver_asn,
+                            resolver_country: o.resolver_country,
+                            encrypted: o.encrypted,
+                            expected_upstream: o.expected_upstream,
+                        })
+                        .collect(),
+                    expected_dns_countries: req.expected_dns_countries,
+                    local_isp_asns: req.local_isp_asns,
+                };
+                let report = self.diagnostics.evaluate_and_cache(&input);
+                (200, json!(report))
+            }
             _ => (404, json!({ "error": { "code": "not_found", "message": "API endpoint not found" } })),
         }
     }
@@ -2074,6 +2184,110 @@ pub fn build_capabilities_json(
     })
 }
 
+#[derive(Deserialize)]
+struct DnsOverrideUpsertRequest {
+    domain: String,
+    ips: Vec<IpAddr>,
+    ttl_secs: u32,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct EgressEndpointDto {
+    ip: IpAddr,
+    #[serde(default)]
+    asn: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    isp: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DnsObservationDto {
+    resolver_ip: IpAddr,
+    #[serde(default)]
+    resolver_asn: Option<String>,
+    #[serde(default)]
+    resolver_country: Option<String>,
+    encrypted: bool,
+    expected_upstream: bool,
+}
+
+#[derive(Deserialize)]
+struct EvaluateEgressRequest {
+    #[serde(default)]
+    sources: Vec<crate::contracts::EgressSourceEvidence>,
+    #[serde(default)]
+    ipv4: Option<EgressEndpointDto>,
+    #[serde(default)]
+    ipv6: Option<EgressEndpointDto>,
+    #[serde(default)]
+    expected_proxy_asn: Option<String>,
+    #[serde(default)]
+    expected_proxy_country: Option<String>,
+    #[serde(default)]
+    dns_observations: Vec<DnsObservationDto>,
+    #[serde(default)]
+    expected_dns_countries: Vec<String>,
+    #[serde(default)]
+    local_isp_asns: Vec<String>,
+}
+
+pub fn protection_policy_path() -> std::path::PathBuf {
+    std::env::var_os("FLIT_PROTECTION_POLICY_PATH")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(crate::contracts::PROTECTION_POLICY_DEFAULT_PATH))
+}
+
+pub fn load_persisted_protection_policy() -> crate::contracts::ProtectionPolicy {
+    let path = protection_policy_path();
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => crate::contracts::ProtectionPolicy::default(),
+    }
+}
+
+fn save_persisted_protection_policy(policy: &crate::contracts::ProtectionPolicy) -> Result<()> {
+    let path = protection_policy_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(policy)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn validate_protection_policy(policy: &crate::contracts::ProtectionPolicy) -> Result<(), String> {
+    if policy.heartbeat_timeout_ms > 600_000 {
+        return Err("heartbeat_timeout_ms must be <= 600000".to_string());
+    }
+    if policy.devices.len() > 64 {
+        return Err("protection policy supports at most 64 devices".to_string());
+    }
+    for d in &policy.devices {
+        if d.device_key.trim().is_empty() {
+            return Err("device_key must not be empty".to_string());
+        }
+        if d.cidr.is_none() && d.mac.is_none() {
+            return Err(format!("device {:?} must specify cidr or mac", d.device_key));
+        }
+    }
+    Ok(())
+}
+
+pub fn strict_dns_scopes_from_policy(policy: &crate::contracts::ProtectionPolicy) -> Vec<String> {
+    policy
+        .devices
+        .iter()
+        .filter(|d| d.strict_dns)
+        .map(|d| d.device_key.clone())
+        .collect()
+}
+
 fn api_error(status: u16, code: &'static str, message: String) -> (u16, Value) {
     (status, json!({ "error": { "code": code, "message": message } }))
 }
@@ -2197,5 +2411,42 @@ mod probe_status_tests {
             .find(|s| s["name"] == "bpf_sockhash")
             .unwrap();
         assert_eq!(sockhash_st["active"], true);
+    }
+
+    #[test]
+    fn validates_protection_policy_and_extracts_strict_dns_scopes() {
+        use crate::contracts::{DeviceProtectionRule, FailMode, ProtectionPolicy};
+
+        let policy = ProtectionPolicy {
+            policy_generation: 1,
+            heartbeat_timeout_ms: 5000,
+            allow_lan_management: true,
+            devices: vec![
+                DeviceProtectionRule {
+                    device_key: "strict-dev".to_string(),
+                    cidr: Some("192.168.0.50/32".to_string()),
+                    mac: None,
+                    fail_mode: FailMode::FailClosed,
+                    strict_dns: true,
+                    reason: "workstation".to_string(),
+                },
+                DeviceProtectionRule {
+                    device_key: "normal-dev".to_string(),
+                    cidr: None,
+                    mac: Some("02:00:00:00:00:99".to_string()),
+                    fail_mode: FailMode::FailOpen,
+                    strict_dns: false,
+                    reason: String::new(),
+                },
+            ],
+        };
+        assert!(validate_protection_policy(&policy).is_ok());
+        assert_eq!(strict_dns_scopes_from_policy(&policy), vec!["strict-dev"]);
+
+        let bad = ProtectionPolicy {
+            heartbeat_timeout_ms: 700_000,
+            ..policy
+        };
+        assert!(validate_protection_policy(&bad).is_err());
     }
 }
