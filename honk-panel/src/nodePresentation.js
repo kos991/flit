@@ -1143,8 +1143,15 @@ export function probeResults(operation, nodeIds, options = {}) {
 
   return Object.fromEntries(nodeIds.map(id => {
     const row = rows.find(r => rowMatchesNodeId(r, id)) || (nodeIds.length === 1 && rows.length === 1 ? rows[0] : null)
-    const statusOrState = row?.status || row?.state
-    if (succeeded && statusOrState === 'not_probed' && !row?.error) {
+    const probeStatus = typeof row?.probe_status === 'string' ? row.probe_status : ''
+    const stateVal = typeof row?.state === 'string' ? row.state : ''
+    const statusVal = typeof row?.status === 'string' ? row.status : ''
+    const effectiveStatus = probeStatus || stateVal || statusVal
+    if (
+      succeeded &&
+      !row?.error &&
+      (probeStatus === 'not_probed' || stateVal === 'not_probed' || statusVal === 'not_probed')
+    ) {
       return [
         id,
         {
@@ -1162,7 +1169,9 @@ export function probeResults(operation, nodeIds, options = {}) {
     const failed =
       !succeeded ||
       !!row?.error ||
-      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed'].includes(statusOrState)
+      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed', 'node_unreachable'].includes(probeStatus) ||
+      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed', 'node_unreachable'].includes(stateVal) ||
+      ['failed', 'cancelled', 'unhealthy', 'unavailable', 'probe_failed', 'node_unreachable'].includes(statusVal)
     const raw = row?.latency_ms
     const usable = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
     const ms = !failed && usable ? Math.max(1, Math.round(raw)) : null
@@ -1170,9 +1179,14 @@ export function probeResults(operation, nodeIds, options = {}) {
     const failLabel =
       operation?.status === 'cancelled'
         ? '已取消'
-        : PROBE_ERROR_LABELS[errCode] || (statusOrState === 'probe_failed' ? '探测失败' : statusOrState === 'unavailable' ? '不可用' : '失败')
+        : PROBE_ERROR_LABELS[errCode] ||
+          (effectiveStatus === 'probe_failed'
+            ? '探测失败'
+            : effectiveStatus === 'node_unreachable' || effectiveStatus === 'unavailable'
+              ? '不可用'
+              : '失败')
     const failCls =
-      (errCode === 'probe_failed' || statusOrState === 'probe_failed') && operation?.status !== 'cancelled'
+      (errCode === 'probe_failed' || effectiveStatus === 'probe_failed') && operation?.status !== 'cancelled'
         ? 'warn'
         : 'bad'
     return [

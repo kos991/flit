@@ -593,7 +593,7 @@ function hydrateNetwork(st, { force = false } = {}) {
     const parsedDeadline = pending.deadline ? Date.parse(pending.deadline) : NaN
     const deadlineMs = Number.isFinite(parsedDeadline)
       ? parsedDeadline
-      : Date.now() + Math.max(0, Number(pending.remaining_sec) || 60) * 1000
+      : Date.now() + Math.max(0, Number(pending.remaining_sec) || 120) * 1000
     clearNetTimer()
     const tick = () => {
       netRemainSec.value = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000))
@@ -628,7 +628,7 @@ async function applyNetwork() {
   if (!canApplyNetwork.value) return
   const addr = netAddr.value.trim()
   const gw = netGw.value.trim()
-  if (!confirm(`确认将网关管理 IP 修改为 ${addr}（网关 ${gw}）？\n60 秒内未确认将自动回滚原地址。`)) return
+  if (!confirm(`确认将网关管理 IP 修改为 ${addr}（网关 ${gw}）？\n120 秒内未确认将自动回滚原地址。`)) return
   busyKey.value = 'net_apply'
   try {
     const res = await sysApi.applySysNetwork({
@@ -645,9 +645,9 @@ async function applyNetwork() {
       res?.confirm_url ||
       (appliedAddr ? buildNewUiUrl(href, appliedAddr, { nonce: res?.confirm_nonce || '' }) : '')
     if (!netIpChangedInPending.value) {
-      notify('网关配置已临时生效，请点击下方「立即确认生效」保留（60 秒内未确认将自动回滚）')
+      notify('网关配置已临时生效，请点击下方「立即确认生效」保留（120 秒内未确认将自动回滚）')
     } else {
-      notify('新管理 IP 已临时生效，请在 60 秒内访问新地址或点击确认保留')
+      notify('新管理 IP 已临时生效，请在 120 秒内访问新地址或点击确认保留')
     }
   } catch (e) {
     notify('应用管理 IP 失败：' + (e.message || '未知错误'), 'bad', 0)

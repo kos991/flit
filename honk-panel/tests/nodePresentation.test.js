@@ -522,3 +522,25 @@ test('de-gwd unified warm pool displays Muxx1 for non-Vision VLESS mux and VMess
   assert.ok(vmessDesc.featureBadges.includes('Mux×1'))
   assert.equal(vmessDesc.capabilitiesNote, '单流隔离预热池（Mux×1 · 零队头阻塞）')
 })
+test('probeResults prioritizes probe_status independently when error is omitted', () => {
+  const res = probeResults(
+    {
+      status: 'succeeded',
+      result: {
+        kind: 'http',
+        results: [
+          { node_id: 'n1', status: 'failed', probe_status: 'probe_failed' },
+          { node_id: 'n2', status: 'succeeded', state: 'not_probed' },
+          { node_id: 'n3', status: 'failed', probe_status: 'node_unreachable' },
+        ],
+      },
+    },
+    ['n1', 'n2', 'n3'],
+  )
+  assert.equal(res.n1.label, '探测失败')
+  assert.equal(res.n1.cls, 'warn')
+  assert.equal(res.n2.label, '未测')
+  assert.equal(res.n2.cls, '')
+  assert.equal(res.n3.label, '不可用')
+  assert.equal(res.n3.cls, 'bad')
+})
