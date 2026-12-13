@@ -1,0 +1,151 @@
+# Flit CI: Rust formatting (advisory), clippy and unit tests for the gateway
+# crates, plus the Vue panel unit tests.
+#
+# Packaging and release stay in the existing flit-candidate.yml and
+# honk-gateway-release.yml workflows; this file only adds the fast PR gate.
+#
+# Every gating command below was executed locally on the rust-gateway branch
+# before this workflow was added (Debian 13 / rustc 1.100.1 / Node 26.13).
+name: flit-ci
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust fmt / clippy / unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container:
+      # Pin both the Rust toolchain and the Debian release. This matches the
+      # local acceptance environment used for candidate alpha.2-10.
+      image: rust:1.100.1-trixie
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # flit-core/build.rs always compiles ebpf/core7.bpf.c and needs a
+      # vmlinux.h. Generate it from the runner's own kernel BTF below instead
+      # of committing a header that only matches one kernel build.
+      FLIT_VMLINUX_H: ${{ github.workspace }}/vmlinux.h
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Debian build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bpftool build-essential clang cmake libbpf-dev libclang-dev \
+            libelf-dev libssl-dev liburing-dev libzstd-dev llvm pkg-config \
+            zlib1g-dev
+
+      - name: Pin Rust components
+        run: rustup component add rustfmt clippy
+
+      - name: Generate vmlinux.h from the runner kernel BTF
+        run: |
+          set -euo pipefail
+          test -r /sys/kernel/btf/vmlinux
+          bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$FLIT_VMLINUX_H"
+          wc -l "$FLIT_VMLINUX_H"
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      # The migrated tree is not rustfmt-clean yet: `cargo fmt --check` reports
+      # pre-existing diffs in flit/, flit-core/ and crates/flit-config (also
+      # checked with wider `max_width` settings, which do not fix them).
+      # Reformatting business code is out of scope for this delivery, so the
+      # check is advisory and non-blocking. Remove `continue-on-error` after a
+      # dedicated `cargo fmt` commit.
+      - name: cargo fmt --check (advisory, non-blocking)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          status=0
+          for project in crates/flit-auth crates/flit-config flit flit-core; do
+            echo "::group::cargo fmt --check ($project)"
+            if ! cargo fmt --check --manifest-path "$project/Cargo.toml"; then
+              echo "::warning file=$project::rustfmt differences (advisory only)"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+      # No clippy.toml exists and the current tree already emits warnings
+      # (11 in flit/ plus dead_code warnings in flit-core), so -D warnings is
+      # intentionally NOT enabled; this gate catches clippy errors/regressions.
+      - name: cargo clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          for project in crates/flit-auth crates/flit-config flit flit-core; do
+            echo "::group::cargo clippy ($project)"
+            cargo clippy --locked --no-default-features --all-targets \
+              --manifest-path "$project/Cargo.toml"
+            echo "::endgroup::"
+          done
+
+      # Unit tests only: they parse/render/format and use temp directories.
+      # They do not require privileged capabilities, BPF loading, a real NIC
+      # or the 192.168.x lab.
+      # --no-default-features drops flit-core's `bpf-qdisc` (Linux 7.x qdisc)
+      # feature, which cannot be exercised on a stock GitHub runner kernel.
+      #
+      # Deliberately excluded (cannot run on a GitHub-hosted container):
+      #  * flit/tests/guest/upgrade.sh: QEMU Debian guest, real systemd/APT/
+      #    polkit/nftables, root, and a fixed 192.168.x LAN topology.
+      #  * flit/tests/dns-panel.py and dns-switches.py: write /etc/flit, drive
+      #    real systemctl units/OxiDNS and use loopback synthetic upstreams.
+      #  * honk-core workspace (honk-ebpf etc.): separate nightly/bpf-linker
+      #    toolchain; loading BPF needs root and a matching kernel BTF.
+      #  * TCX/netkit/sk_lookup/bpf_arena/bpf_sock_destroy, qdisc, CAKE,
+      #    netwatch, NetBird, NextTrace and route-tuning scenarios: require
+      #    root, real interfaces, /sys/fs/bpf or a fixed LAN.
+      - name: cargo test
+        shell: bash
+        run: |
+          set -euo pipefail
+          for project in crates/flit-auth crates/flit-config flit flit-core; do
+            echo "::group::cargo test ($project)"
+            cargo test --locked --no-default-features \
+              --manifest-path "$project/Cargo.toml"
+            echo "::endgroup::"
+          done
+
+  panel:
+    name: Vue panel unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          # Same LTS line as the existing release workflow.
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: honk-panel/package-lock.json
+
+      - name: Install locked dependencies
+        working-directory: honk-panel
+        run: npm ci
+
+      # Only the node:test unit suite runs here. tests/ui-e2e.mjs,
+      # settings-ui.mjs, settings-live.mjs and trace-ui.mjs drive a real
+      # browser (puppeteer-core) and a live gateway, so they are excluded.
+      - name: Unit tests
+        working-directory: honk-panel
+        run: npm test
