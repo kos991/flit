@@ -11,7 +11,25 @@ HB_EVERY=60
 SNAP_MIN_GAP=60
 SNAP_KEEP=200
 HB_MAX_BYTES=$((5 * 1024 * 1024))
-STATS_URL=http://127.0.0.1:19529/stats
+
+# Auto-detect native Flit Rust services vs legacy .142 naming, with env overrides.
+if [ -n "${FLIT_NETWATCH_CORE_UNIT:-}" ]; then
+    CORE_UNIT="$FLIT_NETWATCH_CORE_UNIT"
+    DNS_UNIT="${FLIT_NETWATCH_DNS_UNIT:-flit-oxidns}"
+    PANEL_UNIT="${FLIT_NETWATCH_PANEL_UNIT:-flit-panel}"
+    STATS_URL="${FLIT_NETWATCH_STATS_URL:-http://127.0.0.1:9526/stats}"
+elif systemctl list-unit-files flit-core.service --no-legend 2>/dev/null | grep -q 'flit-core\.service'; then
+    CORE_UNIT=flit-core
+    DNS_UNIT=flit-oxidns
+    PANEL_UNIT=flit-panel
+    STATS_URL="${FLIT_NETWATCH_STATS_URL:-http://127.0.0.1:9526/stats}"
+else
+    CORE_UNIT=core7
+    DNS_UNIT=honk-oxidns
+    PANEL_UNIT=honkd
+    STATS_URL="${FLIT_NETWATCH_STATS_URL:-http://127.0.0.1:19529/stats}"
+fi
+SERVICES="${FLIT_NETWATCH_SERVICES:-$CORE_UNIT $DNS_UNIT $PANEL_UNIT}"
 
 mkdir -p "$LOG_DIR"
 
@@ -28,7 +46,8 @@ probe() {
     R_NODE=$(printf '%s' "$R_STATS" | grep -o '"active_node":"[^"]*"' | cut -d'"' -f4)
     R_POOL=$(printf '%s' "$R_STATS" | grep -o '"warm_pool":{[^}]*}' | sed 's/"warm_pool"://')
     R_ROUTE=$(ip route show default 2>/dev/null | head -1)
-    R_SVC=$(systemctl is-active flit-core flit-oxidns flit-panel 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+    # shellcheck disable=SC2086
+    R_SVC=$(systemctl is-active $SERVICES 2>/dev/null | tr '\n' ',' | sed 's/,$//')
 
     FAILS=""
     [ -n "$R_DNS_CN" ] || FAILS="$FAILS dns_cn"
@@ -67,8 +86,8 @@ snapshot() {
         section "probe summary"; summary_line
         section "default route"; echo "$R_ROUTE"
         section "/stats"; echo "$R_STATS"
-        section "journalctl flit-core (-2min)"; journalctl -u flit-core --since '-2min' --no-pager 2>&1 | tail -300
-        section "journalctl flit-oxidns (-2min)"; journalctl -u flit-oxidns --since '-2min' --no-pager 2>&1 | tail -200
+        section "journalctl $CORE_UNIT (-2min)"; journalctl -u "$CORE_UNIT" --since '-2min' --no-pager 2>&1 | tail -300
+        section "journalctl $DNS_UNIT (-2min)"; journalctl -u "$DNS_UNIT" --since '-2min' --no-pager 2>&1 | tail -200
         section "tc -s qdisc"; tc -s qdisc 2>&1
         section "ss -s"; ss -s 2>&1
         section "ip rule"; ip rule 2>&1
