@@ -4,7 +4,7 @@
 /* Shared Linux 7.x zero-copy bpf_arena ABI between core7.bpf.c and Rust userspace. */
 
 #define CORE7_ARENA_MAGIC       0x37434F52U /* "COR7" */
-#define CORE7_ARENA_VERSION     4U
+#define CORE7_ARENA_VERSION     5U
 #define CORE7_ARENA_PAGES       256U        /* 1 MiB shared virtual memory */
 #define CORE7_ARENA_ALLOC_PAGES 128U        /* 512 KiB initial layout allocation */
 
@@ -33,7 +33,7 @@ struct core7_arena_header {
     unsigned int magic;
     unsigned int version;
     unsigned long long generation;
-    unsigned int datapath_ready;          /* 1 = active, 0 = instant direct bypass */
+    unsigned int datapath_ready;          /* 0 = degraded, consult device protection */
     unsigned int armed_pid;               /* PID guarded by sched_process_exit */
     unsigned long long exit_guard_triggered_ns;
     unsigned long long dns_l1_hits;
@@ -68,6 +68,11 @@ struct core7_arena_header {
     unsigned int gateway_sk_lookup;
     unsigned long long gateway_netns_cookie;
     unsigned long long tls_sni_kernel_uses;
+    unsigned long long heartbeat_ns;
+    unsigned long long heartbeat_timeout_ns;
+    unsigned int fail_closed_count;
+    unsigned int protection_flags;
+    unsigned long long fail_closed_drops;
 };
 
 /* Network-order endpoints for a live LAN TCP session. */
@@ -130,6 +135,8 @@ static inline unsigned int core7_tproxy_mark(unsigned int mark)
     return mark | QOS_ROUTING_MARK_TPROXY;
 }
 
+#define CORE7_PROT_ALLOW_LAN_MGMT (1U << 0)
+#define DEVICE_FLAG_FAIL_CLOSED 0x80U /* high bit of action */
 #define CORE7_DEVICE_MAX 64
 #define DEVICE_DIRECT 1
 #define DEVICE_BLOCK 2
@@ -151,7 +158,7 @@ struct core7_arena_layout {
     struct core7_device devices[CORE7_DEVICE_MAX];
 };
 
-_Static_assert(sizeof(struct core7_arena_layout) == 406784, "arena ABI v4 size");
+_Static_assert(sizeof(struct core7_arena_layout) == 406816, "arena ABI v5 size");
 _Static_assert(sizeof(struct core7_arena_layout) <= CORE7_ARENA_ALLOC_PAGES * 4096, "arena overflow");
 
 /* Shared by the BPF program and the native ABI tests. */
@@ -194,6 +201,102 @@ sequence(volatile unsigned int __arena *p)
 #endif
 }
 
+static inline __attribute__((always_inline)) int is_private_or_special_ip4(unsigned int ip_be)
+{
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    unsigned int ip = __builtin_bswap32(ip_be);
+#else
+    unsigned int ip = ip_be;
+#endif
+    unsigned int first = ip >> 24;
+    if (first == 0 || first == 10 || first == 127 || first >= 224)
+        return 1;
+    if ((ip & 0xFFFF0000U) == 0xC0A80000U) /* 192.168.0.0/16 */
+        return 1;
+    if ((ip & 0xFFF00000U) == 0xAC100000U) /* 172.16.0.0/12 */
+        return 1;
+    if ((ip & 0xFFFF0000U) == 0xA9FE0000U) /* 169.254.0.0/16 */
+        return 1;
+    if ((ip & 0xFFC00000U) == 0x64400000U) /* 100.64.0.0/10 CGNAT */
+        return 1;
+    return 0;
+}
+
+static inline __attribute__((always_inline)) int
+core7_is_unhealthy(const struct core7_arena_header __arena *hdr, unsigned long long now_ns)
+{
+    unsigned long long timeout = hdr->heartbeat_timeout_ns;
+    unsigned long long last = hdr->heartbeat_ns;
+    return !hdr->datapath_ready || hdr->exit_guard_triggered_ns ||
+           (timeout && now_ns > last && now_ns - last > timeout);
+}
+
+static inline __attribute__((always_inline)) int
+core7_mac_matches(const struct core7_device __arena *d, const unsigned char *mac)
+{
+    return mac && d->mac[0] == mac[0] && d->mac[1] == mac[1] &&
+           d->mac[2] == mac[2] && d->mac[3] == mac[3] &&
+           d->mac[4] == mac[4] && d->mac[5] == mac[5];
+}
+
+/* Routing occupies the prefix; protection-only selectors grow from the end.
+ * During a crash policy_seq may stay odd indefinitely. Never treat that as
+ * permission to bypass an armed selector. Each flag publishes its own slot. */
+static inline __attribute__((always_inline)) int
+core7_protected_source(const struct core7_arena_layout __arena *a,
+                       unsigned int src, const unsigned char *mac, int ipv6)
+{
+#ifdef __clang__
+    #pragma clang loop unroll(disable)
+#endif
+    for (int i = 0; i < CORE7_DEVICE_MAX; i++) {
+        const struct core7_device __arena *d = &a->devices[CORE7_DEVICE_MAX - 1 - i];
+        if (!(d->action & DEVICE_FLAG_FAIL_CLOSED))
+            continue;
+        if (ipv6) {
+            if (d->has_mac && core7_mac_matches(d, mac))
+                return 1;
+        } else if ((src & d->mask) == d->network &&
+                   (!d->has_mac || core7_mac_matches(d, mac))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* IPv4 addresses in network byte order, UDP destination port in host order. */
+static inline __attribute__((always_inline)) int
+core7_fail_closed_verdict_v4(const struct core7_arena_layout __arena *a, int unhealthy,
+                            unsigned int src, const unsigned char *mac, unsigned int dst,
+                            unsigned char protocol, unsigned short dport)
+{
+    if (!unhealthy || !a->hdr.fail_closed_count)
+        return 0;
+    if ((a->hdr.protection_flags & CORE7_PROT_ALLOW_LAN_MGMT) &&
+        (dst == a->hdr.gw_ip4_be || is_private_or_special_ip4(dst) ||
+         (protocol == 17 && (dport == 67 || dport == 68))))
+        return 0;
+    return core7_protected_source(a, src, mac, 0);
+}
+
+static inline __attribute__((always_inline)) int
+core7_fail_closed_verdict_v6(const struct core7_arena_layout __arena *a, int unhealthy,
+                            const unsigned char *mac, unsigned char dst_first)
+{
+    /* Only 2000::/3 is global unicast. This leaves NDP, ULA and link-local intact. */
+    if (!unhealthy || !a->hdr.fail_closed_count || (dst_first & 0xe0) != 0x20)
+        return 0;
+    return core7_protected_source(a, 0, mac, 1);
+}
+
+static inline __attribute__((always_inline)) int
+core7_account_fail_closed(struct core7_arena_layout __arena *a, int drop)
+{
+    if (drop)
+        __sync_fetch_and_add(&a->hdr.fail_closed_drops, 1);
+    return drop;
+}
+
 static inline __attribute__((always_inline)) int device_action(struct core7_arena_layout __arena *a,
                                          unsigned int src, const unsigned char *mac)
 {
@@ -219,7 +322,7 @@ static inline __attribute__((always_inline)) int device_action(struct core7_aren
                 d->mac[4] != mac[4] || d->mac[5] != mac[5])
                 continue;
         }
-        action = d->action;
+        action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
         break;
     }
     return sequence(&a->policy_seq) == seq ? action : DEVICE_USER;

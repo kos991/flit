@@ -223,23 +223,6 @@ struct {
     __type(value, struct core7_orig_dst);
 } core7_sport_dst_map SEC(".maps");
 
-static __always_inline int is_private_or_special_ip4(__u32 ip_be)
-{
-    __u32 ip = bpf_ntohl(ip_be);
-    __u32 first = ip >> 24;
-    if (first == 0 || first == 10 || first == 127 || first >= 224)
-        return 1;
-    if ((ip & 0xFFFF0000U) == 0xC0A80000U) /* 192.168.0.0/16 */
-        return 1;
-    if ((ip & 0xFFF00000U) == 0xAC100000U) /* 172.16.0.0/12 */
-        return 1;
-    if ((ip & 0xFFFF0000U) == 0xA9FE0000U) /* 169.254.0.0/16 */
-        return 1;
-    if ((ip & 0xFFC00000U) == 0x64400000U) /* 100.64.0.0/10 CGNAT */
-        return 1;
-    return 0;
-}
-
 static __always_inline int is_cn_ip4(__u32 ip_be, struct core7_arena_layout __arena *a)
 {
     if (a && a->hdr.userspace_policy)
@@ -934,12 +917,56 @@ static __always_inline int quic_initial_header(struct bpf_dynptr *dptr, __u32 of
            (version == 0x6b3343cfU && kind == 0x10);
 }
 
+/* Never consult DNS, CN or listener fast paths on an unhealthy gateway.
+ * Use stack copies so non-linear skbs and inline VLAN tags are covered. */
+static __noinline int degraded_lan(struct __sk_buff *skb, struct core7_arena_layout __arena *a)
+{
+    struct ethhdr eth;
+    if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) < 0)
+        return TCX_NEXT;
+    __u32 off = sizeof(eth);
+    __u16 type = bpf_ntohs(eth.h_proto);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 2; i++) {
+        if (type != 0x8100 && type != 0x88a8)
+            break;
+        __be16 tag[2];
+        if (bpf_skb_load_bytes(skb, off, tag, sizeof(tag)) < 0)
+            return TCX_NEXT;
+        type = bpf_ntohs(tag[1]);
+        off += sizeof(tag);
+    }
+    int drop = 0;
+    if (type == ETH_P_IP) {
+        struct iphdr ip;
+        if (bpf_skb_load_bytes(skb, off, &ip, sizeof(ip)) < 0 || ip.version != 4)
+            return TCX_NEXT;
+        __u16 port = 0;
+        if (ip.protocol == IPPROTO_UDP_VAL && ip.ihl >= 5 &&
+            !(bpf_ntohs(ip.frag_off) & 0x1fff)) {
+            struct udphdr udp;
+            if (!bpf_skb_load_bytes(skb, off + ip.ihl * 4U, &udp, sizeof(udp)))
+                port = bpf_ntohs(udp.dest);
+        }
+        drop = core7_fail_closed_verdict_v4(a, 1, ip.saddr, eth.h_source, ip.daddr,
+                                           ip.protocol, port);
+    } else if (type == ETH_P_IPV6) {
+        struct ipv6hdr ip6;
+        if (bpf_skb_load_bytes(skb, off, &ip6, sizeof(ip6)) < 0)
+            return TCX_NEXT;
+        drop = core7_fail_closed_verdict_v6(a, 1, eth.h_source, ip6.daddr.in6_u.u6_addr8[0]);
+    }
+    return core7_account_fail_closed(a, drop) ? TCX_DROP : TCX_NEXT;
+}
+
 SEC("tcx/ingress")
 int core7_netkit_peer(struct __sk_buff *skb)
 {
     struct core7_arena_layout __arena *a = get_arena();
-    if (!a || !a->hdr.datapath_ready)
+    if (!a)
         return TCX_NEXT;
+    if (core7_is_unhealthy(&a->hdr, bpf_ktime_get_ns()))
+        return a->hdr.fail_closed_count ? degraded_lan(skb, a) : TCX_NEXT;
 
     __sync_fetch_and_add(&a->hdr.netkit_tx_pkts, 1);
     __sync_fetch_and_add(&a->hdr.netkit_tx_bytes, skb->len);
