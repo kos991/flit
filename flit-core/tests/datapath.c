@@ -5,6 +5,8 @@
 
 int main(void)
 {
+    assert(core7_tproxy_mark(0x80030001U) == 0x80030201U);
+    assert(core7_tproxy_mark(0x200U) == 0x200U);
     assert(core7_remaining_ttl(0, 0) == 0);
     assert(core7_remaining_ttl(30000000000ULL, 10000000001ULL) == 19);
     assert(core7_remaining_ttl(30000000000ULL, 29000000000ULL) == 1);

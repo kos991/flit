@@ -1,5 +1,8 @@
 //! Codex-owned datapath modules (UDP reply socket pool, batch I/O, per-device fastpath, QoS classification).
 
+pub mod qos_classifier;
+#[allow(unused_imports)]
+pub use qos_classifier::{QosSnapshot, qos_snapshot};
 pub mod udp_batch;
 pub mod udp_reply_pool;
 

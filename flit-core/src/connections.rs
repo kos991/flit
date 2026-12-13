@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::contracts::FlowQosSummary;
+use crate::datapath::qos_classifier::{self, Binding, FlowQos};
 use honk_core::routing::ConnectionInfo;
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -40,6 +42,8 @@ pub struct ConnectionView {
     pub duration_ms: u64,
     pub state: &'static str,
     pub dial: Option<DialEvidence>,
+    #[serde(flatten)]
+    pub qos: FlowQosSummary,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -68,6 +72,7 @@ struct FlowMeta {
 }
 
 struct RunningFlow {
+    qos: Arc<FlowQos>,
     meta: FlowMeta,
     upload_bytes: Arc<AtomicU64>,
     download_bytes: Arc<AtomicU64>,
@@ -103,6 +108,7 @@ impl RunningFlow {
             duration_ms: self.meta.opened_at.elapsed().as_millis() as u64,
             state,
             dial: self.meta.dial,
+            qos: self.qos.summary(),
         }
     }
 }
@@ -119,6 +125,8 @@ pub struct Connections {
 
 pub struct ConnectionGuard<'a> {
     owner: &'a Connections,
+    qos: Arc<FlowQos>,
+    binding: Binding,
     id: Uuid,
     is_direct: bool,
     upload_bytes: Arc<AtomicU64>,
@@ -128,17 +136,17 @@ pub struct ConnectionGuard<'a> {
 impl ConnectionGuard<'_> {
     pub fn add_upload(&self, n: u64) {
         if n > 0 {
+            self.qos.account(n, &self.binding);
             self.upload_bytes.fetch_add(n, Ordering::Relaxed);
         }
     }
 
     pub fn add_download(&self, n: u64) {
         if n > 0 {
+            self.qos.account(n, &self.binding);
             self.download_bytes.fetch_add(n, Ordering::Relaxed);
         }
     }
-
-
 }
 
 impl Connections {
@@ -149,8 +157,10 @@ impl Connections {
         chain: Vec<String>,
         matched_rule: &str,
         dial: Option<DialEvidence>,
+        binding: Binding,
     ) -> (ConnectionGuard<'a>, oneshot::Receiver<()>) {
         let id = Uuid::new_v4();
+        let qos = Arc::new(binding.start());
         let (cancel, stop) = oneshot::channel();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -181,6 +191,7 @@ impl Connections {
         self.flows.lock().unwrap().insert(
             id,
             RunningFlow {
+                qos: qos.clone(),
                 meta,
                 upload_bytes: Arc::clone(&upload_bytes),
                 download_bytes: Arc::clone(&download_bytes),
@@ -196,6 +207,8 @@ impl Connections {
 
         (
             ConnectionGuard {
+                qos,
+                binding,
                 owner: self,
                 id,
                 is_direct,
@@ -236,6 +249,7 @@ impl Connections {
             opened_at_unix: now_unix,
             duration_ms: 0,
             state: "rejected",
+            qos: qos_classifier::rejected(flow),
             dial: None,
         };
         let mut recent = self.recent.lock().unwrap();
@@ -296,10 +310,7 @@ impl Connections {
     }
 
     /// Return `(tcp, udp)` active connections sorted newest-first, capped at `limit`.
-    pub fn list_active(
-        &self,
-        limit: usize,
-    ) -> (Vec<ConnectionView>, Vec<ConnectionView>) {
+    pub fn list_active(&self, limit: usize) -> (Vec<ConnectionView>, Vec<ConnectionView>) {
         let mut all: Vec<ConnectionView> = self
             .flows
             .lock()
@@ -310,7 +321,9 @@ impl Connections {
         all.sort_unstable_by(|a, b| {
             b.opened_at_unix
                 .cmp(&a.opened_at_unix)
-                .then_with(|| (b.upload_bytes + b.download_bytes).cmp(&(a.upload_bytes + a.download_bytes)))
+                .then_with(|| {
+                    (b.upload_bytes + b.download_bytes).cmp(&(a.upload_bytes + a.download_bytes))
+                })
                 .then_with(|| a.id.cmp(&b.id))
         });
         all.truncate(limit.clamp(1, 2000));
@@ -343,7 +356,11 @@ impl Connections {
             let recent = self.recent.lock().unwrap();
             out.extend(recent.iter().rev().filter(|flow| matches(flow)).cloned());
         }
-        out.sort_unstable_by(|a, b| b.opened_at_unix.cmp(&a.opened_at_unix).then_with(|| a.id.cmp(&b.id)));
+        out.sort_unstable_by(|a, b| {
+            b.opened_at_unix
+                .cmp(&a.opened_at_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         out.truncate(limit.clamp(1, 500));
         out
     }
@@ -378,5 +395,81 @@ impl Drop for ConnectionGuard<'_> {
         if self.is_direct {
             self.owner.active_direct.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::QosClass;
+    use crate::datapath::qos_classifier::read_socket_cookie;
+    use std::os::fd::AsRawFd;
+
+    #[tokio::test]
+    async fn proxy_guard_demotes_both_directions_and_resets_before_reuse() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let outer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = listener.accept().await.unwrap();
+        let probe = socket2::SockRef::from(&outer).try_clone().unwrap();
+        let ps = honk_outbound::proxy::ProxyStream {
+            stream: Box::new(outer),
+            target_addr: addr,
+            target_domain: None,
+        };
+        let owner = Connections::default();
+        let mut flow = ConnectionInfo {
+            src_ip: addr.ip(),
+            src_port: 3000,
+            dst_ip: addr.ip(),
+            dst_port: 53,
+            protocol: "tcp",
+            mac: None,
+            dscp: None,
+            process_name: None,
+            domain: None,
+        };
+        let cookie = read_socket_cookie(probe.as_raw_fd()).unwrap();
+        let (guard, _cancel) = owner.track(
+            &flow,
+            "Proxy",
+            vec![],
+            "test",
+            None,
+            Binding::new(&flow, None, ps.raw_fd()),
+        );
+        let id = guard.id.to_string();
+        let json = || serde_json::to_value(owner.get_flow(&id).unwrap()).unwrap();
+        assert_eq!(json()["qos_class"], "voice");
+        assert_eq!(json()["cake_tin"], "Voice");
+        assert_eq!(json()["socket_cookie"], cookie);
+        assert_eq!(json()["demoted_bulk"], false);
+        assert_eq!(probe.tos_v4().unwrap() & 0xfc, 184);
+        let limit = qos_classifier::bulk_threshold();
+        guard.add_upload(limit - 1);
+        assert_eq!(json()["dscp"], 46);
+        guard.add_download(1);
+        assert_eq!(json()["qos_class"], "bulk");
+        assert_eq!(json()["cake_tin"], "Bulk");
+        assert_eq!(json()["dscp"], 8);
+        assert_eq!(json()["demoted_bulk"], true);
+        assert_eq!(probe.tos_v4().unwrap() & 0xfc, 32);
+        drop(guard);
+        assert_eq!(probe.tos_v4().unwrap() & 0xfc, 0);
+        assert_eq!(json()["state"], "closed");
+        assert_eq!(json()["cake_tin"], "Bulk");
+        flow.dst_port = 443;
+        let (_guard, _cancel) = owner.track(
+            &flow,
+            "Proxy",
+            vec![],
+            "next",
+            None,
+            Binding::new(&flow, None, ps.raw_fd()),
+        );
+        let next = serde_json::to_value(&owner.list_active(1).0[0]).unwrap();
+        assert_eq!(next["cake_tin"], QosClass::BestEffort.cake_tin_name());
+        assert_eq!(next["demoted_bulk"], false);
+        assert_eq!(probe.tos_v4().unwrap() & 0xfc, 0);
     }
 }

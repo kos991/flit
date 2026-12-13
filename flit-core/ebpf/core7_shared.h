@@ -123,6 +123,13 @@ struct core7_health_entry {
     unsigned long long last_ok_ns;
 };
 
+/* Keep in sync with contracts.rs. Preserve CAKE and policy bits on ingress. */
+#define QOS_ROUTING_MARK_TPROXY 0x200U
+static inline unsigned int core7_tproxy_mark(unsigned int mark)
+{
+    return mark | QOS_ROUTING_MARK_TPROXY;
+}
+
 #define CORE7_DEVICE_MAX 64
 #define DEVICE_DIRECT 1
 #define DEVICE_BLOCK 2

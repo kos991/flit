@@ -30,6 +30,7 @@ use crate::arena::{ArenaView, CORE7_OUT_PROXY_BASE, DEVICE_MAX};
 use crate::contracts::{DeviceFastPathRule, FastPathDecision, FastPathPlan};
 use crate::bpf_ffi::Core7Bpf;
 use crate::connections::{ConnectionGuard, Connections};
+use crate::datapath::qos_classifier::Binding;
 use crate::geodata::CnDomainMatcher;
 use crate::projection::{ProjectionBridge, monotonic_now_ns};
 
@@ -814,7 +815,7 @@ async fn handle_socks5_client(
         )
         .await;
 
-    let mut remote = match dial_res {
+    let ps = match dial_res {
         Ok(ps) => {
             let rtt_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
             arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, rtt_us);
@@ -824,7 +825,7 @@ async fn handle_socks5_client(
             {
                 arena.upsert_projection(v4, dom, CORE7_OUT_PROXY_BASE, 0, 0);
             }
-            ps.stream
+            ps
         }
         Err(err) => {
             arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, false, true, true, true, 1, 0);
@@ -838,8 +839,7 @@ async fn handle_socks5_client(
     client
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
-    Ok(())
+    relay_proxy_listener(client, ps, target_addr, target_domain, &outbound).await
 }
 
 fn extract_tls_sni(buf: &[u8]) -> Option<String> {
@@ -932,7 +932,7 @@ pub async fn serve_transparent_sk_lookup(
 }
 
 async fn handle_tproxy_client(
-    mut client: TcpStream,
+    client: TcpStream,
     arena: Arc<ArenaView>,
     outbound: Arc<Core7Outbound>,
 ) -> Result<()> {
@@ -964,14 +964,33 @@ async fn handle_tproxy_client(
         arena.upsert_projection(v4, dom, CORE7_OUT_PROXY_BASE, 0, 0);
     }
 
-    let mut remote = ps.stream;
-    outbound.active_conns.fetch_add(1, Ordering::Relaxed);
-    outbound.total_conns.fetch_add(1, Ordering::Relaxed);
-    if let Ok((up_b, dn_b)) = tokio::io::copy_bidirectional(&mut client, &mut remote).await {
-        outbound.tx_bytes.fetch_add(up_b, Ordering::Relaxed);
-        outbound.rx_bytes.fetch_add(dn_b, Ordering::Relaxed);
-    }
-    outbound.active_conns.fetch_sub(1, Ordering::Relaxed);
+    relay_proxy_listener(client, ps, orig_dst, sni, &outbound).await
+}
+
+async fn relay_proxy_listener(
+    client: TcpStream,
+    mut ps: honk_outbound::proxy::ProxyStream,
+    dst: SocketAddr,
+    domain: Option<String>,
+    outbound: &Core7Outbound,
+) -> Result<()> {
+    let peer = client.peer_addr()?;
+    let flow = ConnectionInfo {
+        domain,
+        dst_ip: dst.ip(),
+        dst_port: dst.port(),
+        src_ip: peer.ip(),
+        src_port: peer.port(),
+        protocol: "tcp",
+        process_name: None,
+        mac: None,
+        dscp: None,
+    };
+    let binding = Binding::new(&flow, None, ps.raw_fd());
+    let (guard, cancel) = outbound.connections.track(
+        &flow, "Proxy", vec!["Proxy".into()], "listener", None, binding,
+    );
+    copy_bidirectional_counted(client, &mut ps.stream, &guard, outbound, false, cancel).await?;
     Ok(())
 }
 
@@ -1162,7 +1181,7 @@ async fn handle_gateway_tcp(
         } else {
             orig_dst
         };
-        let up = direct_connection(direct_target, mark).await?;
+        let (up, binding) = direct_connection(direct_target, mark, &connection).await?;
         let _ = up.set_nodelay(true);
         let (conn_guard, cancel) = outbound.connections.track(
             &connection,
@@ -1170,6 +1189,7 @@ async fn handle_gateway_tcp(
             vec!["direct".to_string()],
             &matched_rule,
             None,
+            binding,
         );
         relay_direct(&bpf, client, up, &conn_guard, &outbound, cancel).await;
         return Ok(());
@@ -1198,7 +1218,7 @@ async fn handle_gateway_tcp(
     let attempt = observer.scope(outbound.registry.dial_runtime(
         outbound.current_generation(), node_id, orig_dst, dial_dom, Duration::from_secs(8),
     )).await;
-    let (ps, used_name) = match attempt {
+    let (mut ps, used_name) = match attempt {
         Ok(ps) => {
             if use_active {
                 outbound.record_active_dial_success();
@@ -1268,10 +1288,15 @@ async fn handle_gateway_tcp(
         },
     };
     drop(carrier);
-    let (conn_guard, cancel) = outbound.connections.track(&connection, &target, chain, &matched_rule, Some(dial));
+    // Borrow the stream during relay. The guard resets the outer socket
+    // before dropping the stream can return its owner to a pool.
+    let binding = Binding::new(&connection, None, ps.raw_fd());
+    let (conn_guard, cancel) = outbound.connections.track(
+        &connection, &target, chain, &matched_rule, Some(dial), binding,
+    );
 
     if let Err(err) =
-        copy_bidirectional_counted(client, ps.stream, &conn_guard, &outbound, false, cancel).await
+        copy_bidirectional_counted(client, &mut ps.stream, &conn_guard, &outbound, false, cancel).await
     {
         let is_routine_client_close = err.get_ref().is_none()
             && matches!(
@@ -1382,7 +1407,11 @@ where
     }
 }
 
-async fn direct_connection(address: SocketAddr, mark: Option<u32>) -> Result<TcpStream> {
+async fn direct_connection(
+    address: SocketAddr,
+    mark: Option<u32>,
+    flow: &ConnectionInfo,
+) -> Result<(TcpStream, Binding)> {
     let socket = if address.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
@@ -1406,7 +1435,9 @@ async fn direct_connection(address: SocketAddr, mark: Option<u32>) -> Result<Tcp
     }
     #[cfg(not(target_os = "linux"))]
     let _ = mark;
-    Ok(tokio::time::timeout(Duration::from_secs(8), socket.connect(address)).await??)
+    let binding = Binding::new(flow, None, Some(socket.as_raw_fd()));
+    let upstream = tokio::time::timeout(Duration::from_secs(8), socket.connect(address)).await??;
+    Ok((upstream, binding))
 }
 
 // A peer can send data between draining the sockets and installing both
@@ -1768,6 +1799,7 @@ pub async fn serve_lan_udp_transparent(
                 let session_id = next_session_id;
                 next_session_id = next_session_id.wrapping_add(1);
                 let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+                let first_len = payload.len();
                 let _ = tx.try_send(payload);
 
                 if target_low == "direct" {
@@ -1790,6 +1822,7 @@ pub async fn serve_lan_udp_transparent(
                         run_lan_udp_direct_session(
                             key,
                             session_id,
+                            first_len,
                             conn_info,
                             matched_rule,
                             mark,
@@ -1836,6 +1869,7 @@ pub async fn serve_lan_udp_transparent(
                         run_lan_udp_direct_session(
                             key,
                             session_id,
+                            first_len,
                             conn_info,
                             matched_rule,
                             mark,
@@ -1868,6 +1902,7 @@ pub async fn serve_lan_udp_transparent(
                     run_lan_udp_proxy_session(
                         key,
                         session_id,
+                        first_len,
                         conn_info,
                         target,
                         matched_rule,
@@ -1899,6 +1934,7 @@ struct UdpSessionEntry {
 async fn run_lan_udp_direct_session(
     key: (SocketAddr, SocketAddr),
     session_id: u64,
+    first_len: usize,
     conn_info: ConnectionInfo,
     matched_rule: String,
     mark: Option<u32>,
@@ -1937,6 +1973,7 @@ async fn run_lan_udp_direct_session(
         vec!["direct".to_string()],
         &matched_rule,
         None,
+        Binding::new(&conn_info, Some(first_len), Some(sock.as_raw_fd())),
     );
 
     let mut packets = Vec::with_capacity(crate::datapath::udp_batch::LIMIT);
@@ -2006,6 +2043,7 @@ async fn run_lan_udp_direct_session(
 async fn run_lan_udp_proxy_session(
     key: (SocketAddr, SocketAddr),
     session_id: u64,
+    first_len: usize,
     conn_info: ConnectionInfo,
     target: String,
     matched_rule: String,
@@ -2079,10 +2117,15 @@ async fn run_lan_udp_proxy_session(
     } else {
         vec![target.clone(), used_name.clone()]
     };
-    let (conn_guard, mut cancel) =
-        outbound
-            .connections
-            .track(&conn_info, &target, chain, &matched_rule, None);
+    // PacketTransport may multiplex many flows and exports no exclusive FD.
+    let (conn_guard, mut cancel) = outbound.connections.track(
+        &conn_info,
+        &target,
+        chain,
+        &matched_rule,
+        None,
+        Binding::new(&conn_info, Some(first_len), None),
+    );
 
     let mut rbuf = vec![0u8; 65536];
     let idle_dur = Duration::from_secs(60);
@@ -2497,5 +2540,39 @@ routing {
             p.per_device_overrides[0].decision,
             FastPathDecision::Userspace
         );
+    }
+
+    #[tokio::test]
+    async fn direct_ipv6_cancellation_clears_traffic_class() {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let flow = ConnectionInfo {
+            domain: None,
+            dst_ip: dst.ip(),
+            dst_port: dst.port(),
+            src_ip: dst.ip(),
+            src_port: 1234,
+            protocol: "tcp",
+            process_name: None,
+            mac: None,
+            dscp: Some(34),
+        };
+        let (socket, binding) = direct_connection(dst, None, &flow).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let probe = socket2::SockRef::from(&socket).try_clone().unwrap();
+        let (ready, wait) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let owner = Connections::default();
+            let (guard, _stop) = owner.track(&flow, "direct", vec![], "test", None, binding);
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(guard);
+            drop(socket);
+        });
+        wait.await.unwrap();
+        assert_eq!(probe.tclass_v6().unwrap() & 0xfc, 34 << 2);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(probe.tclass_v6().unwrap() & 0xfc, 0);
     }
 }
