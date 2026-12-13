@@ -6,8 +6,8 @@
 //!   GET  /stats       -> returns live zero-copy counters from bpf_arena header
 //!   GET  /health      -> liveness probe
 
-// Re-exports are the M1 / Codex integration surface; the binary crate itself
-// only exercises them through tests until M1 wires the UDS transport.
+// Re-exports are the M1/M2 integration surface; the binary crate itself only
+// exercises most of them through tests until `main.rs` wires the UDS listener.
 #![allow(unused_imports)]
 
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,6 +29,8 @@ use crate::geodata::CnDomainMatcher;
 
 pub mod event;
 pub mod sink;
+pub mod uds;
+pub mod wire;
 
 pub use event::{
     AppliedAnswer, CachedAnswer, EventOutcome, EventStats, IgnoreReason, Invalidation,
@@ -36,6 +38,12 @@ pub use event::{
     classify_rcode, normalize_qname,
 };
 pub use sink::{ArenaL1Sink, ArenaViewL1Sink, NoopL1Sink};
+pub use uds::{serve_uds, serve_uds_listener};
+pub use wire::{
+    DecodedFrame, FRAME_FLAG_ACK, FRAME_FLAG_BATCH, FRAME_HEADER_LEN, FrameHeader,
+    MAX_FRAME_PAYLOAD, WireError, crc32_ieee, decode_event, decode_events, decode_frame,
+    encode_event, encode_event_frame, encode_events, encode_events_frame, encode_payload,
+};
 
 #[derive(Debug, Deserialize)]
 struct ProjectionPayload {
@@ -70,6 +78,56 @@ struct LookupResponse {
 
 type DnsAssociations = HashMap<(String, String), SnapshotRecord>;
 
+/// Conversion from a measured duration to integer microseconds.
+///
+/// `Instant` granularity on the platforms Flit targets can round a sub-microsecond
+/// operation down to `0`; clamping to `1` keeps "samples observed but average
+/// rounds to zero" from masquerading as "no samples at all" in `/stats`.
+fn elapsed_us(elapsed: Duration) -> u64 {
+    elapsed.as_micros().clamp(1, u128::from(u64::MAX)) as u64
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+/// Real projection work latency accumulated by [`ProjectionBridge`].
+///
+/// There is deliberately no stored `avg` field: averages are derived from the
+/// integer microsecond sum and sample count on read, and are `None` until at
+/// least one real observation exists.  This is what lets `/stats` emit JSON
+/// `null` instead of a fabricated `0.0` at boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProjectionLatencyStats {
+    pub apply_samples: u64,
+    pub apply_total_us: u64,
+    pub lookup_samples: u64,
+    pub lookup_total_us: u64,
+    pub uds_frames_ok: u64,
+    pub uds_frames_err: u64,
+    pub uds_events_applied: u64,
+    pub uds_apply_samples: u64,
+    pub uds_apply_total_us: u64,
+}
+
+impl ProjectionLatencyStats {
+    /// Mean event-apply + lookup handling time in milliseconds.
+    pub fn avg_latency_ms(&self) -> Option<f64> {
+        let samples = self.apply_samples + self.lookup_samples;
+        (samples > 0).then(|| {
+            let total_us = self.apply_total_us + self.lookup_total_us;
+            total_us as f64 / samples as f64 / 1000.0
+        })
+    }
+
+    /// Mean per-event apply time observed on the UDS transport, microseconds.
+    pub fn avg_apply_us(&self) -> Option<f64> {
+        (self.uds_apply_samples > 0).then(|| {
+            self.uds_apply_total_us as f64 / self.uds_apply_samples as f64
+        })
+    }
+}
+
 pub struct ProjectionBridge {
     arena: Arc<ArenaView>,
     snapshot_path: PathBuf,
@@ -82,6 +140,15 @@ pub struct ProjectionBridge {
     seeded_domains: AtomicU64,
     seeded_ips: AtomicU64,
     errors: AtomicU64,
+    apply_latency_samples: AtomicU64,
+    apply_latency_us: AtomicU64,
+    lookup_latency_samples: AtomicU64,
+    lookup_latency_us: AtomicU64,
+    uds_frames_ok: AtomicU64,
+    uds_frames_err: AtomicU64,
+    uds_events_applied: AtomicU64,
+    uds_apply_samples: AtomicU64,
+    uds_apply_us: AtomicU64,
 }
 
 impl ProjectionBridge {
@@ -101,6 +168,15 @@ impl ProjectionBridge {
             seeded_domains: AtomicU64::new(0),
             seeded_ips: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            apply_latency_samples: AtomicU64::new(0),
+            apply_latency_us: AtomicU64::new(0),
+            lookup_latency_samples: AtomicU64::new(0),
+            lookup_latency_us: AtomicU64::new(0),
+            uds_frames_ok: AtomicU64::new(0),
+            uds_frames_err: AtomicU64::new(0),
+            uds_events_applied: AtomicU64::new(0),
+            uds_apply_samples: AtomicU64::new(0),
+            uds_apply_us: AtomicU64::new(0),
         }
     }
 
@@ -120,6 +196,7 @@ impl ProjectionBridge {
     /// Apply one `ProjectionEventV2` and mirror it into the legacy
     /// IP -> domain registry so `/lookup` and the 168h snapshot keep working.
     pub fn apply_event(&self, event: &ProjectionEventV2) -> EventOutcome {
+        let started = Instant::now();
         let outcome = self.events.apply(event);
         match &outcome {
             EventOutcome::Applied(applied) => {
@@ -138,7 +215,123 @@ impl ProjectionBridge {
             }
             EventOutcome::Stale { .. } | EventOutcome::Ignored { .. } => {}
         }
+        self.record_apply_latency(started.elapsed());
         outcome
+    }
+
+    /// Accumulate the real per-event apply latency for one observation.
+    fn record_apply_latency(&self, elapsed: Duration) {
+        self.apply_latency_us
+            .fetch_add(elapsed_us(elapsed), Ordering::Relaxed);
+        self.apply_latency_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_lookup_latency(&self, elapsed: Duration) {
+        self.lookup_latency_us
+            .fetch_add(elapsed_us(elapsed), Ordering::Relaxed);
+        self.lookup_latency_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot of all real latency/transport counters (no fabricated values).
+    pub fn latency_stats(&self) -> ProjectionLatencyStats {
+        ProjectionLatencyStats {
+            apply_samples: self.apply_latency_samples.load(Ordering::Relaxed),
+            apply_total_us: self.apply_latency_us.load(Ordering::Relaxed),
+            lookup_samples: self.lookup_latency_samples.load(Ordering::Relaxed),
+            lookup_total_us: self.lookup_latency_us.load(Ordering::Relaxed),
+            uds_frames_ok: self.uds_frames_ok.load(Ordering::Relaxed),
+            uds_frames_err: self.uds_frames_err.load(Ordering::Relaxed),
+            uds_events_applied: self.uds_events_applied.load(Ordering::Relaxed),
+            uds_apply_samples: self.uds_apply_samples.load(Ordering::Relaxed),
+            uds_apply_total_us: self.uds_apply_us.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record one decoded UDS frame outcome (`true` = ok, `false` = protocol error).
+    pub(crate) fn record_uds_frame(&self, ok: bool) {
+        if ok {
+            self.uds_frames_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.uds_frames_err.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record one UDS event application: latency plus applied/not-applied split.
+    pub(crate) fn record_uds_apply(&self, elapsed: Duration, applied: bool) {
+        self.uds_apply_us
+            .fetch_add(elapsed_us(elapsed), Ordering::Relaxed);
+        self.uds_apply_samples.fetch_add(1, Ordering::Relaxed);
+        if applied {
+            self.uds_events_applied.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The complete `/stats` document.
+    ///
+    /// `avg_latency_ms` and `uds.avg_apply_us` are `null` until a real sample
+    /// exists, so `flit/src/panel/sysapi.rs` never renders a fabricated `0.0`.
+    pub fn stats_json(&self) -> serde_json::Value {
+        let hdr = self.arena.header();
+        let rec_cnt = self.records.lock().unwrap().len() as u64;
+        let reqs = self.requests.load(Ordering::Relaxed);
+        let inj = self.injected_ips.load(Ordering::Relaxed).max(rec_cnt);
+        let sdom = self.seeded_domains.load(Ordering::Relaxed);
+        let sips = self.seeded_ips.load(Ordering::Relaxed);
+        let errs = self.errors.load(Ordering::Relaxed);
+        let v2 = self.events.stats();
+        let latency = self.latency_stats();
+        let avg_latency_ms = latency.avg_latency_ms().map(round3);
+        let avg_apply_us = latency.avg_apply_us().map(round3);
+        serde_json::json!({
+            "engine": "flit-core",
+            "datapath_ready": hdr.datapath_ready != 0,
+            "generation": hdr.generation,
+            "requests": reqs,
+            "injected_ips": inj,
+            "seeded_domains": sdom,
+            "seeded_ips": sips,
+            "errors": errs,
+            "records": rec_cnt,
+            // Real measured mean of event-apply + lookup handling, or null.
+            "avg_latency_ms": avg_latency_ms,
+            "uds": {
+                "frames_ok": latency.uds_frames_ok,
+                "frames_err": latency.uds_frames_err,
+                "events_applied": latency.uds_events_applied,
+                "avg_apply_us": avg_apply_us,
+            },
+            "projection_v2": {
+                "accepted": v2.accepted,
+                "applied": v2.applied,
+                "invalidated": v2.invalidated,
+                "stale": v2.stale,
+                "ignored": v2.ignored,
+                "duplicate_sequences": v2.duplicate_sequences,
+                "out_of_order_sequences": v2.out_of_order_sequences,
+                "older_epoch_events": v2.older_epoch_events,
+                "generation_flushes": v2.generation_flushes,
+                "l1_invalidations": v2.l1_invalidations,
+                "l1_flush_sweeps": v2.l1_flush_sweeps,
+            },
+            "dns_l1_hits": hdr.dns_l1_hits,
+            "dns_l1_misses": hdr.dns_l1_misses,
+            "dynptr_tls_sni_hits": hdr.dynptr_tls_sni_hits,
+            "dynptr_quic_hits": hdr.dynptr_quic_hits,
+            "tls_sni_kernel_uses": hdr.tls_sni_kernel_uses,
+            "sk_lookup_assigns": hdr.sk_lookup_assigns,
+            "gateway_sk_lookup": hdr.gateway_sk_lookup != 0,
+            "proj_hits": hdr.proj_hits,
+            "proj_misses": hdr.proj_misses,
+            "cn_lpm_hits": hdr.cn_lpm_hits,
+            "userspace_policy": hdr.userspace_policy,
+            "netkit_tx_pkts": hdr.netkit_tx_pkts,
+            "netkit_dns_l1_replies": hdr.netkit_dns_l1_replies,
+            "sockmap_redirect_pkts": hdr.sockmap_redirect_pkts,
+            "sockmap_redirect_bytes": hdr.sockmap_redirect_bytes,
+            "sock_destroyed_count": hdr.sock_destroyed_count,
+            "exit_guard_armed_pid": hdr.armed_pid,
+            "exit_guard_triggered_ns": hdr.exit_guard_triggered_ns,
+        })
     }
 
     fn project_applied(&self, applied: &AppliedAnswer) {
@@ -351,6 +544,7 @@ impl ProjectionBridge {
     }
 
     fn lookup(&self, domain: Option<&str>, ip: Option<IpAddr>) -> LookupResponse {
+        let started = Instant::now();
         let guard = self.records.lock().unwrap();
         let norm_dom = domain.map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
         let now = unix_now();
@@ -407,7 +601,7 @@ impl ProjectionBridge {
             }))
         });
         let found = !ips.is_empty();
-        LookupResponse {
+        let response = LookupResponse {
             found,
             domain: found_dom,
             scope: if scopes.len() > 1 { "mixed".to_string() }
@@ -420,7 +614,9 @@ impl ProjectionBridge {
             remaining_ttl_secs: ttl,
             kernel_entries,
             l1_dns,
-        }
+        };
+        self.record_lookup_latency(started.elapsed());
+        response
     }
 }
 
@@ -446,6 +642,21 @@ pub async fn serve(listen: SocketAddr, bridge: Arc<ProjectionBridge>) -> anyhow:
         "refusing non-loopback projection listen {listen}"
     );
     let listener = TcpListener::bind(listen).await?;
+    serve_listener(listener, bridge).await
+}
+
+/// Serve an already-bound loopback `TcpListener`.
+///
+/// Kept separate from [`serve`] so the M2 integration tests can bind
+/// `127.0.0.1:0` and compare the HTTP `:9526` main path against the UDS path.
+pub async fn serve_listener(
+    listener: TcpListener,
+    bridge: Arc<ProjectionBridge>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        listener.local_addr()?.ip().is_loopback(),
+        "refusing non-loopback projection listener"
+    );
     let flush_bridge = Arc::clone(&bridge);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -515,58 +726,7 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
 
     let (status, body) = match (method, path) {
         ("GET", "/stats") | ("GET", "/health") => {
-            let hdr = bridge.arena.header();
-            let rec_cnt = bridge.records.lock().unwrap().len() as u64;
-            let reqs = bridge.requests.load(Ordering::Relaxed);
-            let inj = bridge.injected_ips.load(Ordering::Relaxed).max(rec_cnt);
-            let sdom = bridge.seeded_domains.load(Ordering::Relaxed);
-            let sips = bridge.seeded_ips.load(Ordering::Relaxed);
-            let errs = bridge.errors.load(Ordering::Relaxed);
-            let v2 = bridge.events.stats();
-            let json = serde_json::json!({
-                "engine": "flit-core",
-                "datapath_ready": hdr.datapath_ready != 0,
-                "generation": hdr.generation,
-                "requests": reqs,
-                "injected_ips": inj,
-                "seeded_domains": sdom,
-                "seeded_ips": sips,
-                "errors": errs,
-                "records": rec_cnt,
-                "projection_v2": {
-                    "accepted": v2.accepted,
-                    "applied": v2.applied,
-                    "invalidated": v2.invalidated,
-                    "stale": v2.stale,
-                    "ignored": v2.ignored,
-                    "duplicate_sequences": v2.duplicate_sequences,
-                    "out_of_order_sequences": v2.out_of_order_sequences,
-                    "older_epoch_events": v2.older_epoch_events,
-                    "generation_flushes": v2.generation_flushes,
-                    "l1_invalidations": v2.l1_invalidations,
-                    "l1_flush_sweeps": v2.l1_flush_sweeps,
-                },
-                "dns_l1_hits": hdr.dns_l1_hits,
-                "dns_l1_misses": hdr.dns_l1_misses,
-                "dynptr_tls_sni_hits": hdr.dynptr_tls_sni_hits,
-                "dynptr_quic_hits": hdr.dynptr_quic_hits,
-                "tls_sni_kernel_uses": hdr.tls_sni_kernel_uses,
-                "sk_lookup_assigns": hdr.sk_lookup_assigns,
-                "gateway_sk_lookup": hdr.gateway_sk_lookup != 0,
-                "proj_hits": hdr.proj_hits,
-                "proj_misses": hdr.proj_misses,
-                "cn_lpm_hits": hdr.cn_lpm_hits,
-                "userspace_policy": hdr.userspace_policy,
-                "netkit_tx_pkts": hdr.netkit_tx_pkts,
-                "netkit_dns_l1_replies": hdr.netkit_dns_l1_replies,
-                "sockmap_redirect_pkts": hdr.sockmap_redirect_pkts,
-                "sockmap_redirect_bytes": hdr.sockmap_redirect_bytes,
-                "sock_destroyed_count": hdr.sock_destroyed_count,
-                "exit_guard_armed_pid": hdr.armed_pid,
-                "exit_guard_triggered_ns": hdr.exit_guard_triggered_ns,
-            })
-            .to_string();
-            ("200 OK", json)
+            ("200 OK", bridge.stats_json().to_string())
         }
         ("GET", "/lookup") => {
             let mut dom = None;
@@ -642,6 +802,46 @@ pub(crate) fn monotonic_now_ns() -> u64 {
     (ts.tv_sec as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u64)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A real [`ProjectionBridge`] backed by a heap-allocated zero-copy arena
+    /// fixture, so tests can exercise the exact production wiring
+    /// (`ProjectionBridge` -> `ProjectionEventEngine` -> `ArenaViewL1Sink` ->
+    /// seqlock Arena) without a kernel `bpf_arena` mapping.
+    pub(crate) struct TestBridge {
+        pub(crate) bridge: Arc<ProjectionBridge>,
+        pub(crate) view: Arc<ArenaView>,
+        /// Keeps the arena allocation alive for `view`.
+        _layout: Box<crate::arena::Core7ArenaLayout>,
+    }
+
+    impl TestBridge {
+        pub(crate) fn new() -> Self {
+            // Keep the large, all-integer layout off the test thread stack.
+            let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+            let (layout, view) = unsafe {
+                layout.as_mut_ptr().write_bytes(0, 1);
+                let mut layout = layout.assume_init();
+                layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+                layout.hdr.version = 4;
+                let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+                (layout, view)
+            };
+            let bridge = Arc::new(ProjectionBridge::new(
+                Arc::clone(&view),
+                PathBuf::from("/nonexistent/flit-projection-test.snapshot"),
+            ));
+            Self {
+                bridge,
+                view,
+                _layout: layout,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -771,5 +971,59 @@ mod tests {
         let outcome = engine.apply(&ev);
         assert_eq!(serde_json::to_value(&outcome).unwrap()["outcome"], "invalidated");
         assert!(view.live_dns_l1("www.m1test.cn", 500).is_none());
+    }
+
+    #[test]
+    fn stats_latency_is_null_until_real_work_then_positive() {
+        let test = super::test_support::TestBridge::new();
+        let stats = test.bridge.stats_json();
+        assert!(
+            stats["avg_latency_ms"].is_null(),
+            "no samples must be null, got {stats}"
+        );
+        assert!(stats["uds"]["avg_apply_us"].is_null());
+        assert_eq!(stats["uds"]["frames_ok"], 0);
+        assert_eq!(stats["uds"]["frames_err"], 0);
+        assert_eq!(stats["uds"]["events_applied"], 0);
+
+        let event = ProjectionEventV2 {
+            version: 2,
+            producer_id: "oxidns-main".to_string(),
+            epoch: 1,
+            sequence: 1,
+            operation: crate::contracts::ProjectionOp::Upsert,
+            qname: "www.latency.cn".to_string(),
+            qtype: 1,
+            scope_id: "global".to_string(),
+            policy_generation: 1,
+            rrset: vec!["203.0.113.50".parse().unwrap()],
+            rcode: "NOERROR".to_string(),
+            remaining_ttl: 60,
+            dnssec_state: crate::contracts::DnssecState::Secure,
+            upstream_id: None,
+        };
+        assert!(matches!(
+            test.bridge.apply_event(&event),
+            EventOutcome::Applied(_)
+        ));
+        let stats = test.bridge.stats_json();
+        let avg = stats["avg_latency_ms"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("sample must be numeric, got {stats}"));
+        assert!(avg.is_finite() && avg > 0.0, "avg_latency_ms={avg}");
+
+        // Lookup handling is measured too.
+        let before = test.bridge.latency_stats().lookup_samples;
+        let _ = test.bridge.lookup(Some("www.latency.cn"), None);
+        assert_eq!(test.bridge.latency_stats().lookup_samples, before + 1);
+
+        // UDS counters only move through the real UDS recording hooks.
+        test.bridge.record_uds_frame(true);
+        test.bridge.record_uds_apply(Duration::from_micros(42), true);
+        let stats = test.bridge.stats_json();
+        assert_eq!(stats["uds"]["frames_ok"], 1);
+        assert_eq!(stats["uds"]["frames_err"], 0);
+        assert_eq!(stats["uds"]["events_applied"], 1);
+        assert_eq!(stats["uds"]["avg_apply_us"].as_f64().unwrap(), 42.0);
     }
 }
