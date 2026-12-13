@@ -2215,14 +2215,14 @@ mod tests {
     }
 
     #[test]
-    fn kernel_direct_fastpath_allows_142_direct_only_rules_in_rule_mode() {
+    fn kernel_direct_fastpath_allows_host_direct_only_rules_in_rule_mode() {
         let dae = r#"
 routing {
     pname(oxidns) && dport(53) -> direct(must)
     pname(nexttrace) -> direct(must)
-    dip(192.168.0.142) -> direct(must)
+    dip(192.0.2.142) -> direct(must)
     dip(geoip:private) -> direct(must)
-    domain(suffix:wwa.im, suffix:jinfei.org) -> direct(must)
+    domain(suffix:example.org, suffix:example.net) -> direct(must)
     domain(geosite:cn) -> direct
     dip(geoip:cn) -> direct
     fallback: Proxy
@@ -2249,7 +2249,7 @@ routing {
 
         let with_group = r#"
 routing {
-    domain(suffix:youtube.com) -> G_dmit
+    domain(suffix:youtube.com) -> G_node
     domain(geosite:cn) -> direct
     dip(geoip:cn) -> direct
     fallback: Proxy

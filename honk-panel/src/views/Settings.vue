@@ -1159,14 +1159,14 @@ onBeforeUnmount(() => {
             <input
               v-model="netAddr"
               class="mono"
-              placeholder="本机 IP/掩码，如 192.168.1.2/24"
+              placeholder="本机 IP/掩码，如 192.0.2.10/24"
               :disabled="!!busyKey || !netSupported || !!netPending"
               @input="netTouched = true"
             />
             <input
               v-model="netGw"
               class="mono"
-              placeholder="上级网关，如 192.168.0.1"
+              placeholder="上级网关，如 192.0.2.1"
               :disabled="!!busyKey || !netSupported || !!netPending"
               @input="netTouched = true"
             />

@@ -414,14 +414,14 @@ mod tests {
     #[test]
     fn parses_nexttrace_raw_output_with_timeout_hops() {
         let raw = "\
-1|192.168.0.254|gw.lan|0.82|||||||0|0
+1|192.0.2.254|gw.example|0.82|||||||0|0
 2|*|||||||||0|0
 3|1.1.1.1|one.one.one.one|14.52|AS13335|美国|加利福尼亚|洛杉矶||Cloudflare|34.0522|-118.2437
 MapTrace URL: https://api.nxtrace.org/trace/123
 ";
         let (hops, map) = parse_nexttrace_raw(raw);
         assert_eq!(hops.len(), 3);
-        assert_eq!(hops[0].ip.as_deref(), Some("192.168.0.254"));
+        assert_eq!(hops[0].ip.as_deref(), Some("192.0.2.254"));
         assert!(hops[1].ip.is_none());
         assert_eq!(hops[2].asn.as_deref(), Some("AS13335"));
         assert_eq!(map.as_deref(), Some("https://api.nxtrace.org/trace/123"));

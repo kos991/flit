@@ -834,7 +834,7 @@ async fn main() -> Result<()> {
             let ob = Arc::new(ob_raw);
             bpf.arena.set_userspace_policy(ob.userspace_policy());
 
-            // 3b. Asynchronously resolve domain-based proxy node hosts (e.g. dmit.jinfei.org, cao.wwa.im)
+            // 3b. Asynchronously resolve domain-based proxy node hosts (e.g. node-a.example.com, node-b.example.org)
             // and add their IPv4s to core7_bypass_ip4_map + outbound resolved IP table so OxiDNS DoH is
             // 100% decoupled from proxy tunnel and bpf_sock_destroy always knows every node's IP!
             // Retry with short backoff when boot collides with OxiDNS startup instead of waiting 600s.

@@ -23,8 +23,8 @@ const loginLogoRef = ref(null)
 const isLight = computed(() => theme.value === 'light')
 const themeLabel = computed(() => (isLight.value ? '深色' : '浅色'))
 const hostName = computed(() => {
-  if (typeof window === 'undefined') return '192.168.1.2'
-  return window.location.hostname || '192.168.1.2'
+  if (typeof window === 'undefined') return '192.0.2.10'
+  return window.location.hostname || '192.0.2.10'
 })
 const inputType = computed(() => (showSecret.value ? 'text' : pwdType.value))
 const pwdAuto = computed(() => (pwdType.value ? `${auth.setupRequired ? 'new' : 'current'}-${pwdType.value}` : ''))

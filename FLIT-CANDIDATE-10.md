@@ -29,7 +29,7 @@
 | Vue | 保留原内嵌 Vue。Windows 并行测试遇到 VirtualAlloc 失败，释放内存后串行 `node --test --test-concurrency=1 tests/*.test.js` 通过 99 项，见 vue-serial.log。未跑全页浏览器测试。 |
 | ARM64 | 以 Debian 6.12.117 arm64 内核 BTF 生成 vmlinux.h。交叉工具目录补齐 /lib 映射并隔离与 BoringSSL 同名的 OpenSSL 静态库。OxiDNS 1.7.1 full 的 aarch64 musl 归档按上游摘要 `2e58721f840c3a4f1b92ed953857f14a65d2e825f8072917c262f7e34e2f21bd` 校验。QEMU user 模式启用独立回环后 flit 32 项通过，核心配置检查、OxiDNS 配置检查、安装器版本通过。见 arm-test-final、arm-session、release-arm-panel、arm-package。 |
 | DNS 控制接口 | release-dns-panel.log 使用真实面板、回环模拟核心与 OxiDNS 控制接口、模拟 systemctl。八个接口覆盖启停、预热、配置、清除学习、更新 CN IP、订阅写入及刷新。缺令牌 401、缺版本 400、旧版本 409、无效预热 400、重载失败 422 后恢复原配置与偏好。重启面板仍可读取偏好。CN IP 离线更新按预期返回 502。 |
-| DNS 数据面 | 单测往返切换 CN IP 校验、自动刷新、域名学习、IP 优选、记录、广告、AAAA/HTTPS/SVCB 七项。oxidns-check.log 验证关闭和开启配置分别有 23 和 24 个插件。dns-switches.log 启动真实 OxiDNS，两个本地合成上游分别返回 10.1.1.1 和 192.0.2.2。白名单始终放行，广告域名开启时无地址，关闭后恢复。 |
+| DNS 数据面 | 单测往返切换 CN IP 校验、自动刷新、域名学习、IP 优选、记录、广告、AAAA/HTTPS/SVCB 七项。oxidns-check.log 验证关闭和开启配置分别有 23 和 24 个插件。dns-switches.log 启动真实 OxiDNS，两个本地合成上游分别返回 198.51.100.10 和 192.0.2.2。白名单始终放行，广告域名开启时无地址，关闭后恢复。 |
 | 离线迁移 | migration.log 使用合成账号、规则、DNS 状态和离线地理库执行 CLI 迁移，检查数据库权限 0600、地理库及缓存逐字节一致、两项配置有效、重复迁移拒绝、回退恢复原文件。沿用候选 9 报告的静止副本、同文件系统与备份约束。 |
 | 网关回归 | regression、degwd-verify、failover 三次独立 QEMU 启动均使用 `-nic none`。通过 IPv4/IPv6、15 次重复访问、外部路由保护、OxiDNS 线协议、TTL、共享 IP、鉴权、热重载拒绝及提交、崩溃清理、MUX1 两次请求及故障切换保留旧流。暖池快照 floor 2、live 3、idle 2、busy 1。inputs.log 比对虚机二进制、源码与锁文件。 |
 

@@ -94,11 +94,11 @@ export function validateNetworkInput(address, gateway) {
   let parsedGateway = null
 
   if (!addrRaw) {
-    addressError = '请输入本机 IP 地址（IPv4 CIDR，如 192.168.8.41/24）'
+    addressError = '请输入本机 IP 地址（IPv4 CIDR，如 192.0.2.41/24）'
   } else {
     parsedAddress = parseCidr(addrRaw)
     if (!parsedAddress) {
-      addressError = '本机 IP 须为合法的 IPv4 CIDR 格式（如 192.168.8.41/24）'
+      addressError = '本机 IP 须为合法的 IPv4 CIDR 格式（如 192.0.2.41/24）'
     } else if (parsedAddress.prefix < 8 || parsedAddress.prefix > 30) {
       addressError = '子网掩码前缀长度必须在 /8 至 /30 之间'
     } else {
@@ -112,13 +112,13 @@ export function validateNetworkInput(address, gateway) {
   }
 
   if (!gwRaw) {
-    gatewayError = '请输入上级网关 IPv4 地址（如 192.168.8.2）'
+    gatewayError = '请输入上级网关 IPv4 地址（如 192.0.2.2）'
   } else if (gwRaw.includes('/')) {
     gatewayError = '上级网关须为纯 IPv4 地址（请勿包含子网掩码）'
   } else {
     parsedGateway = parseIPv4(gwRaw)
     if (!parsedGateway) {
-      gatewayError = '上级网关须为合法的 IPv4 地址（如 192.168.8.2）'
+      gatewayError = '上级网关须为合法的 IPv4 地址（如 192.0.2.2）'
     } else {
       gatewayError = checkSpecialIPv4(parsedGateway.int, '上级网关')
     }

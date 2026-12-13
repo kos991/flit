@@ -399,19 +399,19 @@ mod tests {
 
     #[test]
     fn recorder_keeps_exact_device_and_domain_and_reports_only_evidence() {
-        let row = json!({"id": 7, "created_at_ms": 12345, "client_ip": "192.168.0.28",
+        let row = json!({"id": 7, "created_at_ms": 12345, "client_ip": "192.0.2.28",
             "questions_json": [{"name": "IMG.example.org.", "qtype": "AAAA"}], "elapsed_ms": 0,
             "answers_json": [{"rr_type": "AAAA", "payload_text": "2001:db8::2"}]});
         assert!(dns_row_matches(
             &row,
             "img.example.org",
-            Some("192.168.0.28")
+            Some("192.0.2.28")
         ));
         assert!(!dns_row_matches(&row, "example.org", None));
         assert!(!dns_row_matches(
             &row,
             "img.example.org",
-            Some("192.168.0.29")
+            Some("192.0.2.29")
         ));
         let detail = json!({"record": row, "steps": [{"sequence_tag": "remote", "tag": "forward", "kind": "exec", "outcome": "next"}]});
         let result = summarize_dns(&row, Some(&detail));

@@ -22,7 +22,7 @@ def responder(port):
             query, addr = sock.recvfrom(4096)
             end = query.index(b'\0', 12) + 5
             record = bytes.fromhex('c00c000100010000003c0004')
-            ip = '10.1.1.1' if port == 5454 else '192.0.2.2'
+            ip = '198.51.100.10' if port == 5454 else '192.0.2.2'
             response = query[:2] + bytes.fromhex('81800001000100000000') + query[12:end]
             sock.sendto(response + record + socket.inet_aton(ip), addr)
 
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy(geosite, root / 'geosite.dat')
     (root / 'custom_allow.txt').write_text('domain:allow.test\n')
     (root / 'learned_cn.txt').touch()
-    (root / 'cn_ip.txt').write_text('10.0.0.0/8\n')
+    (root / 'cn_ip.txt').write_text('198.51.100.0/24\n')
     (root / 'adguard_custom.txt').write_text('||ads.test^\n||allow.test^\n')
     for state in ['true', 'false']:
         print('switches', state, flush=True)
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         break
                 except OSError:
                     time.sleep(.1)
-            assert ask('example.test') == '10.1.1.1'
+            assert ask('example.test') == '198.51.100.10'
             assert ask('allow.test') == '192.0.2.2'
             assert (ask('ads.test') == '192.0.2.2') == (state == 'false')
         finally:

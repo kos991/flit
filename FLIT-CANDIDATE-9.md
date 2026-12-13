@@ -26,11 +26,11 @@
 | 包内 flit | `458fd070d8495a1998799be98c9ac2feedf46f9fe34c0592f2f28f74facbf849` |
 | 包内 flit-core | `8c997dce464ff0f1168f00c20fb785a20ac24f723d5635a502e59fc1e60d0556` |
 
-WSL FlitBuild，Debian 13.5，Rust 1.100.1。使用独立目录 `/root/b6`，原有本地 `/root/flit-release-assets` 提供 OxiDNS、geoip.dat 和 geosite.dat，散列见 package.log。为 reqwest 增加 HTTPS 支持时补齐锁文件和公开依赖缓存。最终编译离线且锁定。6.12 不启用仅适配 7.x 的 bpf-qdisc。手动 CI 接收含两架构的 HTTPS 资源包及 SHA-256，按架构检查构建和打包，只上传工作流产物。
+WSL 构建环境，Debian 13.5，Rust 1.100.1。使用独立目录 `/opt/flit-build`，原有本地 `/opt/flit-assets` 提供 OxiDNS、geoip.dat 和 geosite.dat，散列见 package.log。为 reqwest 增加 HTTPS 支持时补齐锁文件和公开依赖缓存。最终编译离线且锁定。6.12 不启用仅适配 7.x 的 bpf-qdisc。手动 CI 接收含两架构的 HTTPS 资源包及 SHA-256，按架构检查构建和打包，只上传工作流产物。
 
 ```bash
-export FLIT_VMLINUX_H=/root/flit-bpf/vmlinux.h
-export CARGO_TARGET_DIR=/root/b6/target
+export FLIT_VMLINUX_H=/opt/flit-assets/vmlinux.h
+export CARGO_TARGET_DIR=/opt/flit-build/target
 for project in crates/flit-auth crates/flit-config flit flit-core; do
   cargo test --offline --locked --release --no-default-features --manifest-path "$project/Cargo.toml"
 done
@@ -52,7 +52,7 @@ unshare -mnpf --mount-proc python3 flit/tests/dns-panel.py "$CARGO_TARGET_DIR/re
 | package.log、fresh.log、install.log | Debian 隔离 overlay，系统原包版本保持不变。真实 dpkg 和维护脚本，APT 替身调用 dpkg，忽略本地缺少的 polkitd，systemctl 替身报告未运行。卸载旧包后使用一键程序安装、回读包和地理库，故意传无效网卡按预期终止。五个单元通过 systemd-analyze verify。netwatch 外部探测替身全部失败，成功生成事件快照。-8 到 -9 校验拒绝错误摘要，安装后注入错误自动恢复 -8，成功升级后手动回退恢复旧包和配置标记。 |
 | logs/initial/ | 保留早期失败摘录。默认 qdisc 不适配 6.12，BPF 验证器先后拒绝 DNS 和 SNI 的索引。处理后独立加载与整机回归通过。sockmap 路径曾出现 curl 18 少 19 字节，串行也复现，改用管道 splice 后本轮通过。具体竞态尚未定位，保留默认关闭。 |
 
-三个最终 QEMU 文件系统中的核心、OxiDNS 已与最终包解包结果逐字节比较。夹具来自 FlitBuild 既有的独立测试镜像。复测所用脚本、文件系统和原始日志保留在该环境 `/root/b6`，包括 splice.sh、splice-*/fs、install-check.sh 和 fresh.sh。后两份脚本依赖该环境的目录结构，只在一次性隔离命名空间运行。
+三个最终 QEMU 文件系统中的核心、OxiDNS 已与最终包解包结果逐字节比较。夹具来自构建环境既有的独立测试镜像。复测所用脚本、文件系统和原始日志保留在该环境 `/opt/flit-build`，包括 splice.sh、splice-*/fs、install-check.sh 和 fresh.sh。后两份脚本依赖该环境的目录结构，只在一次性隔离命名空间运行。
 
 ## 迁移及回退
 

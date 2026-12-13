@@ -222,7 +222,7 @@ test('mock async save must succeed before success is reported', async () => {
 })
 
 test('parseDeviceRule and updateDeviceService support IP (sip) devices alongside MAC devices', () => {
-  const ip = '192.168.1.42'
+  const ip = '192.0.2.42'
   assert.deepEqual(parseDeviceRule(`sip('${ip}')`), { ip, tags: [], geoips: [] })
   assert.deepEqual(parseDeviceRule(`sip(${ip}) && domain(geosite:netflix)`), {
     ip,
@@ -265,24 +265,24 @@ test('parseDeviceRule and updateDeviceService support IP (sip) devices alongside
 })
 
 test('resolveDeviceDisplayName heals legacy auto IP labels while preserving custom aliases', () => {
-  assert.equal(isAutoDeviceIpLabel('设备 (192.168.0.67)'), true)
+  assert.equal(isAutoDeviceIpLabel('设备 (192.0.2.67)'), true)
   assert.equal(isAutoDeviceIpLabel('客厅 Apple TV'), false)
 
   // Stale auto-generated IP label from before DHCP change heals to current live IP
   assert.deepEqual(
     resolveDeviceDisplayName({
-      storedName: '设备 (192.168.0.67)',
-      ip: '192.168.0.69',
+      storedName: '设备 (192.0.2.67)',
+      ip: '192.0.2.69',
       mac,
     }),
-    { name: '192.168.0.69', isCustom: false }
+    { name: '192.0.2.69', isCustom: false }
   )
 
   // Real user alias survives DHCP changes
   assert.deepEqual(
     resolveDeviceDisplayName({
       storedName: '客厅 Apple TV',
-      ip: '192.168.0.69',
+      ip: '192.0.2.69',
       mac,
     }),
     { name: '客厅 Apple TV', isCustom: true }
@@ -326,10 +326,10 @@ test('dual-core protection rules (including private & UDP 443) stay pinned above
   const liveDualCoreRules = [
     { expr: 'pname(oxidns)', outbound: 'direct', must: true },
     { expr: 'pname(nexttrace)', outbound: 'direct', must: true },
-    { expr: 'dip(192.168.0.142)', outbound: 'direct', must: true },
-    { expr: 'sip(192.168.0.0/24) && !sip(192.168.0.142) && dport(53)', outbound: 'direct', must: true },
+    { expr: 'dip(192.0.2.142)', outbound: 'direct', must: true },
+    { expr: 'sip(192.0.2.0/24) && !sip(192.0.2.142) && dport(53)', outbound: 'direct', must: true },
     { expr: 'dip(geoip:private)', outbound: 'direct', must: true },
-    { expr: 'domain(suffix:wwa.im, suffix:jinfei.org)', outbound: 'direct', must: true },
+    { expr: 'domain(suffix:example.org, suffix:example.net)', outbound: 'direct', must: true },
     { expr: 'l4proto(udp) && dport(443)', outbound: 'direct', must: true },
     { expr: 'domain(geosite:cn)', outbound: 'direct', must: false },
     { expr: 'dip(geoip:cn)', outbound: 'direct', must: false },
@@ -353,7 +353,7 @@ test('dual-core protection rules (including private & UDP 443) stay pinned above
   const disordered = [
     { expr: 'pname(oxidns)', outbound: 'direct', must: true },
     { expr: `mac('${mac}') && domain(geosite:xai)`, outbound: 'G_cao', must: true },
-    { expr: 'sip(192.168.0.0/24) && !sip(192.168.0.142) && dport(53)', outbound: 'direct', must: true },
+    { expr: 'sip(192.0.2.0/24) && !sip(192.0.2.142) && dport(53)', outbound: 'direct', must: true },
     { expr: 'l4proto(udp) && dport(443)', outbound: 'direct', must: true },
   ]
   const healed = enforceProtectionRuleOrder(disordered)
@@ -361,7 +361,7 @@ test('dual-core protection rules (including private & UDP 443) stay pinned above
     healed.map((r) => r.expr),
     [
       'pname(oxidns)',
-      'sip(192.168.0.0/24) && !sip(192.168.0.142) && dport(53)',
+      'sip(192.0.2.0/24) && !sip(192.0.2.142) && dport(53)',
       'l4proto(udp) && dport(443)',
       `mac('${mac}') && domain(geosite:xai)`,
     ]

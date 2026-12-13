@@ -85,13 +85,13 @@ test('parseMistgateNodeMeta extracts IPv6 and relay suffixes', () => {
 })
 test('presentationSource and extractNodesFromConfig parse multi-source configs cleanly', () => {
   assert.equal(presentationSource, '网关节点地理与家宽标识库')
-  const vmessPayload = btoa(JSON.stringify({ v: '2', ps: 'dmit-node', add: 'dmit.jinfei.org', port: 443, id: '11111111-2222-3333-4444-555555555555', net: 'ws', tls: 'tls', sni: 'dmit.jinfei.org', path: '/d56094' }))
+  const vmessPayload = btoa(JSON.stringify({ v: '2', ps: 'dmit-node', add: 'node-a.example.com', port: 443, id: '11111111-2222-3333-4444-555555555555', net: 'ws', tls: 'tls', sni: 'node-a.example.com', path: '/d56094' }))
   const cfg = {
     sources: [
       {
         id: 'src-main',
         path: 'config.dae',
-        content: `node {\n    tws: 'vless://8e371e3f@twnnat.jinfei.org:20002?encryption=none&security=reality&type=xhttp&path=%2Fxh&mode=auto&sni=twnnat.jinfei.org&fp=chrome&pbk=PUBKEY&sid=cb2a#twnnat-reality-xhttp'\n}\n`,
+        content: `node {\n    tws: 'vless://8e371e3f@relay.example.net:20002?encryption=none&security=reality&type=xhttp&path=%2Fxh&mode=auto&sni=relay.example.net&fp=chrome&pbk=PUBKEY&sid=cb2a#twnnat-reality-xhttp'\n}\n`,
       },
       {
         id: 'src-nodes',
@@ -101,14 +101,14 @@ test('presentationSource and extractNodesFromConfig parse multi-source configs c
       {
         id: 'src-dns',
         path: 'config.d/40-dns.dae',
-        content: `dns {\n    upstream {\n        dmit: 'https://dmit.jinfei.org/dq'\n    }\n}\n`,
+        content: `dns {\n    upstream {\n        dmit: 'https://node-a.example.com/dq'\n    }\n}\n`,
       },
     ],
   }
   const map = extractNodesFromConfig(cfg)
   assert.equal(map.tws.sourceId, 'src-main')
   assert.equal(map.tws.sourcePath, 'config.dae')
-  assert.equal(map.tws.host, 'twnnat.jinfei.org')
+  assert.equal(map.tws.host, 'relay.example.net')
   assert.equal(map.tws.port, 20002)
   assert.equal(map.tws.type, 'xhttp')
   assert.equal(map.tws.reality, true)
@@ -117,14 +117,14 @@ test('presentationSource and extractNodesFromConfig parse multi-source configs c
   assert.equal(map.dmit.sourceId, 'src-nodes')
   assert.equal(map.dmit.sourcePath, 'config.d/10-nodes.dae')
   assert.equal(map.dmit.proto, 'vmess')
-  assert.equal(map.dmit.host, 'dmit.jinfei.org')
+  assert.equal(map.dmit.host, 'node-a.example.com')
   assert.equal(map.dmit.port, 443)
   assert.equal(map.dmit.path, '/d56094')
 })
 
 test('removeNode deletes sub-config nodes (e.g. tw in 10-nodes.dae) in safe order without 422', async () => {
-  const vmessDmit = btoa(JSON.stringify({ v: '2', ps: 'dmit', add: 'dmit.jinfei.org', port: 443, id: '111', net: 'ws', tls: 'tls' }))
-  const vmessTw = btoa(JSON.stringify({ v: '2', ps: 'tw', add: 'tw.jinfei.org', port: 20086, id: '222', net: 'ws', tls: 'tls' }))
+  const vmessDmit = btoa(JSON.stringify({ v: '2', ps: 'dmit', add: 'node-a.example.com', port: 443, id: '111', net: 'ws', tls: 'tls' }))
+  const vmessTw = btoa(JSON.stringify({ v: '2', ps: 'tw', add: 'node-b.example.com', port: 20086, id: '222', net: 'ws', tls: 'tls' }))
   const writeOrder = []
   const waitedOps = []
 
@@ -196,13 +196,13 @@ test('nodePresentation resolves dynamic NextTrace geoMap by id and name fallback
   const geoMap = {
     'node:bwg_vless': {
       name: 'bwg_vless',
-      host: 'bwg.wwa.im',
-      ip: '104.194.84.105',
-      as: 'AS25820',
+      host: 'node-c.example.org',
+      ip: '192.0.2.10',
+      as: 'AS64500',
       country: '美国',
       prov: '加利福尼亚州',
       city: '洛杉矶',
-      owner: 'it7.net',
+      owner: 'example-owner',
       region: '美国 · 洛杉矶',
       flag: 'US',
       kind: '机房 IP',
@@ -229,9 +229,9 @@ test('nodePresentation resolves dynamic NextTrace geoMap by id and name fallback
   assert.equal(byId.lat, 34.0522)
   assert.equal(byId.lon, -118.2437)
   assert.equal(byId.z, 10)
-  assert.equal(byId.as, 'AS25820')
-  assert.equal(byId.owner, 'it7.net')
-  assert.equal(byId.ip, '104.194.84.105')
+  assert.equal(byId.as, 'AS64500')
+  assert.equal(byId.owner, 'example-owner')
+  assert.equal(byId.ip, '192.0.2.10')
   assert.equal(byId.source, 'nexttrace')
   assert.equal(byId.ipv6, false)
   assert.equal(byId.relay, null)
@@ -241,7 +241,7 @@ test('nodePresentation resolves dynamic NextTrace geoMap by id and name fallback
   // Fallback match by node.name in Object.values(geoMap) when node.id is absent
   const byName = nodePresentation({ name: 'bwg_vless' }, geoMap)
   assert.equal(byName.region, '美国 · 洛杉矶')
-  assert.equal(byName.as, 'AS25820')
+  assert.equal(byName.as, 'AS64500')
 
   // Default kind/z and country·city region fallback
   const minimal = nodePresentation({ id: 'node:minimal_jp', name: 'minimal_jp' }, geoMap)
@@ -296,8 +296,8 @@ test('nodePresentation preserves Mistgate badges alongside dynamic geo and falls
       lat: 37.3382,
       lon: -121.8863,
       z: 10,
-      as: 'AS25820',
-      owner: 'it7.net',
+      as: 'AS64500',
+      owner: 'example-owner',
       ip: '198.51.100.7',
     },
   }
@@ -320,10 +320,10 @@ test('nodePresentation preserves Mistgate badges alongside dynamic geo and falls
 
 test('parseNodeLink and describeNodeProtocol recognize all 9 honk-core protocols and advanced usage params', () => {
   // 1. VMess base64 with trailing ?mux=xray&concurrency=8#remark
-  const vmJson = btoa(JSON.stringify({ v: '2', ps: 'dmit', add: 'dmit.jinfei.org', port: 443, id: '111', net: 'ws', tls: 'tls' }))
+  const vmJson = btoa(JSON.stringify({ v: '2', ps: 'dmit', add: 'node-a.example.com', port: 443, id: '111', net: 'ws', tls: 'tls' }))
   const vm = parseNodeLink(`vmess://${vmJson}?mux=xray&concurrency=8#dmit-mux`)
   assert.equal(vm.proto, 'vmess')
-  assert.equal(vm.host, 'dmit.jinfei.org')
+  assert.equal(vm.host, 'node-a.example.com')
   assert.equal(vm.mux, 'xray')
   assert.equal(vm.concurrency, 8)
   assert.equal(vm.name, 'dmit-mux')
@@ -332,7 +332,7 @@ test('parseNodeLink and describeNodeProtocol recognize all 9 honk-core protocols
   assert.ok(vmSpec.featureBadges.includes('Mux×8'))
 
   // 2. Live bwg_vless REALITY + Mux.Cool + XUDP
-  const vl = parseNodeLink('vless://uuid@bwg.wwa.im:25305?encryption=none&security=reality&sni=bwg.wwa.im&fp=chrome&pbk=PUB&sid=abcd&type=tcp&mux=xray&concurrency=8&xudpConcurrency=4&xudpProxyUDP443=skip#bwg')
+  const vl = parseNodeLink('vless://uuid@node-c.example.org:25305?encryption=none&security=reality&sni=node-c.example.org&fp=chrome&pbk=PUB&sid=abcd&type=tcp&mux=xray&concurrency=8&xudpConcurrency=4&xudpProxyUDP443=skip#bwg')
   assert.equal(vl.mux, 'xray')
   assert.equal(vl.concurrency, 8)
   assert.equal(vl.xudpConcurrency, 4)
@@ -370,7 +370,7 @@ test('parseNodeLink and describeNodeProtocol recognize all 9 honk-core protocols
   assert.equal(ss2022.uot, true)
   assert.equal(describeNodeProtocol(null, ss2022).securityLabel, 'SS-2022')
 
-  const socks5 = parseNodeLink('socks5://u:p@10.0.0.2:1080#s5')
+  const socks5 = parseNodeLink('socks5://u:p@192.0.2.2:1080#s5')
   assert.equal(socks5.proto, 'socks5')
   assert.equal(socks5.port, 1080)
 })

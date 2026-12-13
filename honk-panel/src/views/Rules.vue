@@ -1836,7 +1836,7 @@ onMounted(() => {
             </label>
             <label v-else class="rl-field">
               <span class="rl-field-lbl">局域网 IP</span>
-              <input v-model="selectedDeviceIp" class="mono" placeholder="192.168.0.100" />
+              <input v-model="selectedDeviceIp" class="mono" placeholder="192.0.2.100" />
             </label>
             <label class="rl-field">
               <span class="rl-field-lbl">设备备注名（可选）</span>
@@ -1961,7 +1961,7 @@ onMounted(() => {
               </label>
               <label class="rl-field">
                 <span class="rl-field-lbl">模拟终端源 IP（匹配 <code>sip(...)</code> 规则）</span>
-                <input v-model="testSrcIp" class="mono" placeholder="可选，如 192.168.0.100" @input="selectedExplainDeviceId = ''" />
+                <input v-model="testSrcIp" class="mono" placeholder="可选，如 192.0.2.100" @input="selectedExplainDeviceId = ''" />
               </label>
             </div>
           </div>

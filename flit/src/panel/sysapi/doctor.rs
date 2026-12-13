@@ -462,13 +462,13 @@ mod tests {
     fn parses_ip_json_interfaces_excluding_loopback() {
         let sample = br#"[
           {"ifindex":1,"ifname":"lo","flags":["LOOPBACK","UP"],"mtu":65536,"addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
-          {"ifindex":2,"ifname":"ens32","flags":["BROADCAST","MULTICAST","UP"],"mtu":1500,"address":"00:0c:29:11:22:33","addr_info":[{"family":"inet","local":"192.168.0.138","prefixlen":24}]}
+          {"ifindex":2,"ifname":"ens32","flags":["BROADCAST","MULTICAST","UP"],"mtu":1500,"address":"00:0c:29:11:22:33","addr_info":[{"family":"inet","local":"192.0.2.138","prefixlen":24}]}
         ]"#;
         let ifaces = parse_ip_addr_json(sample);
         assert_eq!(ifaces.len(), 1);
         assert_eq!(ifaces[0].name, "ens32");
         assert!(ifaces[0].up);
-        assert_eq!(ifaces[0].ipv4, vec!["192.168.0.138/24"]);
+        assert_eq!(ifaces[0].ipv4, vec!["192.0.2.138/24"]);
     }
 
     #[test]

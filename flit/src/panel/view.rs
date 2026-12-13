@@ -1740,7 +1740,7 @@ mod tests {
                 { "id": "n1", "name": "hk_node", "host": "hk.example.com", "port": 443, "protocol": "vless", "alive": true, "latency_ms": 36.0 },
                 { "id": "n2", "name": "dmit", "host": "lax.example.com", "port": 443, "protocol": "vmess", "alive": true, "latency_ms": 135.0 }
             ],
-            "lan_devices": [{ "ip": "192.168.0.111", "mac": "aa:bb:cc:dd:ee:01", "dev": "eth0" }],
+            "lan_devices": [{ "ip": "192.0.2.111", "mac": "aa:bb:cc:dd:ee:01", "dev": "eth0" }],
             "connections": [],
             "flows": [],
             "outbounds": [{ "name": "hk_node", "group": "Proxy", "active_connections": 12, "upload_bytes": 1024, "download_bytes": 4096 }]
@@ -1770,15 +1770,15 @@ mod tests {
             "rules": [{ "index": 0, "expression": "l4proto(udp) && dport(443)", "outbound": "block", "must": true }],
             "groups": [{ "name": "Proxy" }, { "name": "G_hk_node" }],
             "lan_devices": [
-                { "ip": "192.168.0.111", "mac": "aa:bb:cc:dd:ee:01", "dev": "eth0" },
-                { "ip": "192.168.0.112", "mac": "aa:bb:cc:dd:ee:02", "dev": "eth0" }
+                { "ip": "192.0.2.111", "mac": "aa:bb:cc:dd:ee:01", "dev": "eth0" },
+                { "ip": "192.0.2.112", "mac": "aa:bb:cc:dd:ee:02", "dev": "eth0" }
             ],
-            "connections": [{ "src_ip": "192.168.0.111", "mac": "aa:bb:cc:dd:ee:01", "outbound": "Proxy", "upload_bytes": 1000, "download_bytes": 5000 }],
+            "connections": [{ "src_ip": "192.0.2.111", "mac": "aa:bb:cc:dd:ee:01", "outbound": "Proxy", "upload_bytes": 1000, "download_bytes": 5000 }],
             "device_rules": [{ "mac": "aa:bb:cc:dd:ee:01", "service": "all", "target": "G_hk_node" }]
         });
         let rl = feiorg_rules(&rules_data, csrf);
         assert_strict_csp_html(&rl, "data-v-88b09464");
-        assert!(rl.contains("192.168.0.111"));
+        assert!(rl.contains("192.0.2.111"));
         assert!(rl.contains("G_hk_node"));
         assert!(rl.contains("trace-dialog"));
         assert!(rl.contains("raw-rules-dialog"));

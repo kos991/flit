@@ -270,7 +270,7 @@ export function inferIataAndCity(node) {
  * Resolve local gateway origin metadata (IATA, city, ISP, public WAN IP, coordinates)
  * from /sys/trace/wan with clean fallback when WAN lookup is unavailable.
  */
-export function resolveGatewayMeta(wanInfo, lanHost = '192.168.1.2') {
+export function resolveGatewayMeta(wanInfo, lanHost = '192.0.2.10') {
   const wanIp = String(wanInfo?.ip || '').trim()
   const lat = typeof wanInfo?.lat === 'number' ? wanInfo.lat : 31.2304
   const lon = typeof wanInfo?.lon === 'number' ? wanInfo.lon : 121.4737
@@ -301,8 +301,8 @@ export function resolveGatewayMeta(wanInfo, lanHost = '192.168.1.2') {
     fullRegion: fullRegion || (rawCity ? `中国 · ${rawCity}` : '中国 · 本地网关'),
     as: wanInfo?.as || '',
     wanIp,
-    lanHost: lanHost || '192.168.1.2',
-    displayHost: wanIp || lanHost || '192.168.1.2',
+    lanHost: lanHost || '192.0.2.10',
+    displayHost: wanIp || lanHost || '192.0.2.10',
     ispRegion: [city, owner].filter(Boolean).join(' · '),
     lat,
     lon,

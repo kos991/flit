@@ -204,6 +204,23 @@ fn parse_geoip_entry(buf: &[u8], target_code: &str, out: &mut Vec<Ipv4Cidr>) {
     }
 }
 
+/// Environment variable with comma-separated domains that must always be
+/// treated as direct, e.g. `node.example.com,example.org`. Matching applies to
+/// the listed domain and all of its subdomains.
+pub const DIRECT_SUFFIXES_ENV: &str = "FLIT_DIRECT_SUFFIXES";
+
+fn configured_direct_suffixes() -> Vec<String> {
+    std::env::var(DIRECT_SUFFIXES_ENV)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Parse `geosite.dat` (V2Ray GeoSiteList protobuf) and extract domains for `target_code` (e.g. "cn").
 pub fn load_geosite_domains(path: &Path, target_code: &str) -> Result<CnDomainMatcher> {
     load_geosite_domains_multi(path, &[target_code])
@@ -213,10 +230,13 @@ pub fn load_geosite_domains(path: &Path, target_code: &str) -> Result<CnDomainMa
 pub fn load_geosite_domains_multi(path: &Path, target_codes: &[&str]) -> Result<CnDomainMatcher> {
     let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let mut matcher = CnDomainMatcher::default();
-    // Always include configured direct suffixes aligned with 30-routing.dae & OxiDNS bypass_cn_guard
-    matcher.add_direct_suffix("wwa.im");
-    matcher.add_direct_suffix("jinfei.org");
+    // Keep only the public Apple push suffix in-tree. Operator-specific proxy
+    // node domains are supplied at runtime through FLIT_DIRECT_SUFFIXES so a
+    // public checkout does not embed private infrastructure names.
     matcher.add_direct_suffix("push.apple.com");
+    for suffix in configured_direct_suffixes() {
+        matcher.add_direct_suffix(&suffix);
+    }
 
     let mut pos = 0usize;
     while pos < data.len() {

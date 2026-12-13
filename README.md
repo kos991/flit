@@ -63,6 +63,16 @@ dns {
 }
 ```
 
+## 直连域名配置
+
+`flit-core` 不内置运营者的私有节点域名。需要始终按直连处理（匹配该域名及其所有子域）的条目通过环境变量提供：
+
+```sh
+FLIT_DIRECT_SUFFIXES=node.example.com,example.org
+```
+
+可在 `flit-core.service` 的 drop-in 中设置 `Environment=FLIT_DIRECT_SUFFIXES=...`。未设置时只保留公开的 `push.apple.com` 直连后缀。
+
 ## Debian 安装包
 
 在 Debian 构建环境用 `cargo build --locked --release --manifest-path flit-core/Cargo.toml --no-default-features` 构建适用于 Debian 13 的配置。构建需要 Linux BTF、bpftool、Clang、libbpf 和 liburing。Linux 7 系的 BPF qdisc 通过 `bpf-qdisc` 特性构建。

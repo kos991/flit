@@ -31,10 +31,10 @@ const router = useRouter()
 
 const gatewayHost = computed(() => {
   try {
-    if (auth.origin) return new URL(auth.origin).hostname || '192.168.1.2'
+    if (auth.origin) return new URL(auth.origin).hostname || '192.0.2.10'
   } catch {}
   if (typeof window !== 'undefined' && window.location?.hostname) return window.location.hostname
-  return '192.168.1.2'
+  return '192.0.2.10'
 })
 
 const gatewayMeta = computed(() => resolveGatewayMeta(data.gatewayWan, gatewayHost.value))
