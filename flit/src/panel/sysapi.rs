@@ -642,6 +642,7 @@ fn build_components_snapshot(
                 "injected_ips": proj_records,
                 "requests": proj_hits.max(proj_records),
                 "errors": proj_errors,
+                "uds": proj.get("uds").cloned().unwrap_or(Value::Null),
             },
         },
         "metrics": {
@@ -687,6 +688,7 @@ fn build_components_snapshot(
             "lan_tproxy_marks": lan_marks,
             "sk_lookup_assigns": sk_lookup,
             "udp_datapath": rt.get("udp_datapath").cloned().unwrap_or(Value::Null),
+            "qos_datapath": rt.get("qos_datapath").cloned().unwrap_or(Value::Null),
         },
         "quadrant_health": rt.get("quadrant_health").cloned().unwrap_or(Value::Null),
         "nft_counters": {
@@ -2182,7 +2184,9 @@ mod dns_rule_tests {
         assert!(snap["kernel_profile"]["quadrant_health_lease"].is_null());
         assert_eq!(snap["core7"]["active"], false);
         assert!(snap["core7"]["udp_datapath"].is_null());
+        assert!(snap["core7"]["qos_datapath"].is_null());
         assert!(snap["quadrant_health"].is_null());
+        assert!(snap["dual_core"]["projection_bridge"]["uds"].is_null());
         assert_eq!(snap["dual_core"]["enabled"], false);
     }
 }

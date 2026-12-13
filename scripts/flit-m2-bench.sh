@@ -103,6 +103,7 @@ jq -n \
       state: ($runtime.state // null),
       core7_arena: ($runtime.core7_arena // null),
       udp_datapath: ($runtime.udp_datapath // null),
+      qos_datapath: ($runtime.qos_datapath // null),
       quadrant_health: ($runtime.quadrant_health // null)
     },
     projection_stats: $projection_stats,

@@ -908,6 +908,16 @@ async fn main() -> Result<()> {
                     eprintln!("core7 :9526 projection err: {e:#}");
                 }
             });
+            let uds_bridge = Arc::clone(&bridge);
+            let uds_path = std::env::var_os("FLIT_PROJECTION_UDS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(contracts::PROJECTION_UDS_DEFAULT_PATH));
+            tokio::spawn(async move {
+                if let Err(e) = projection::serve_uds(uds_path.clone(), uds_bridge).await {
+                    eprintln!("core7 UDS projection ({}) err: {e:#}", uds_path.display());
+                }
+            });
 
             // 5. Start honkd / flit-panel wire-compatible Control Plane API on 127.0.0.1:9527
             let cp = api::ControlPlane::new(

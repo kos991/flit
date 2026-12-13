@@ -601,6 +601,7 @@ impl ControlPlane {
                 "userspace_policy": h.userspace_policy
             },
             "udp_datapath": crate::datapath::udp_snapshot(),
+            "qos_datapath": crate::datapath::qos_snapshot(),
             "quadrant_health": self.quadrant_health.snapshot(&active_id.to_string())
         })
     }
