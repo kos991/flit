@@ -6,6 +6,10 @@
 //!   GET  /stats       -> returns live zero-copy counters from bpf_arena header
 //!   GET  /health      -> liveness probe
 
+// Re-exports are the M1 / Codex integration surface; the binary crate itself
+// only exercises them through tests until M1 wires the UDS transport.
+#![allow(unused_imports)]
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -20,7 +24,18 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::arena::{
     ArenaView, CORE7_OUT_DIRECT, CORE7_OUT_PROXY_BASE, DomainRegistrySnapshot, SnapshotRecord,
 };
+use crate::contracts::ProjectionEventV2;
 use crate::geodata::CnDomainMatcher;
+
+pub mod event;
+pub mod sink;
+
+pub use event::{
+    AppliedAnswer, CachedAnswer, EventOutcome, EventStats, IgnoreReason, Invalidation,
+    InvalidateReason, ProducerCursor, ProjectionEventEngine, RcodeClass, StaleReason,
+    classify_rcode, normalize_qname,
+};
+pub use sink::{ArenaL1Sink, ArenaViewL1Sink, NoopL1Sink};
 
 #[derive(Debug, Deserialize)]
 struct ProjectionPayload {
@@ -61,6 +76,7 @@ pub struct ProjectionBridge {
     cn_domains: Option<Arc<CnDomainMatcher>>,
     on_overseas_projection: Option<Arc<dyn Fn() + Send + Sync>>,
     records: Mutex<HashMap<IpAddr, DnsAssociations>>,
+    events: Arc<ProjectionEventEngine>,
     requests: AtomicU64,
     injected_ips: AtomicU64,
     seeded_domains: AtomicU64,
@@ -70,17 +86,100 @@ pub struct ProjectionBridge {
 
 impl ProjectionBridge {
     pub fn new(arena: Arc<ArenaView>, snapshot_path: PathBuf) -> Self {
+        let events = Arc::new(ProjectionEventEngine::new(Arc::new(ArenaViewL1Sink::new(
+            Arc::clone(&arena),
+        ))));
         Self {
             arena,
             snapshot_path,
             cn_domains: None,
             on_overseas_projection: None,
             records: Mutex::new(HashMap::new()),
+            events,
             requests: AtomicU64::new(0),
             injected_ips: AtomicU64::new(0),
             seeded_domains: AtomicU64::new(0),
             seeded_ips: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+        }
+    }
+
+    /// Swap the active L1 invalidation adapter (M1 seqlock integration point).
+    #[allow(dead_code)]
+    pub fn with_l1_sink(mut self, sink: Arc<dyn ArenaL1Sink>) -> Self {
+        self.events = Arc::new(ProjectionEventEngine::new(sink));
+        self
+    }
+
+    /// Shared `ProjectionEventV2` engine for UDS/binary transports.
+    #[allow(dead_code)]
+    pub fn event_engine(&self) -> Arc<ProjectionEventEngine> {
+        Arc::clone(&self.events)
+    }
+
+    /// Apply one `ProjectionEventV2` and mirror it into the legacy
+    /// IP -> domain registry so `/lookup` and the 168h snapshot keep working.
+    pub fn apply_event(&self, event: &ProjectionEventV2) -> EventOutcome {
+        let outcome = self.events.apply(event);
+        match &outcome {
+            EventOutcome::Applied(applied) => {
+                self.project_applied(applied);
+            }
+            EventOutcome::Invalidated(invalidation) => {
+                let mut guard = self.records.lock().unwrap();
+                if invalidation.flush_all {
+                    guard.clear();
+                } else if let Some(qname) = &invalidation.qname {
+                    for associations in guard.values_mut() {
+                        associations.retain(|(domain, _), _| domain != qname);
+                    }
+                    guard.retain(|_, associations| !associations.is_empty());
+                }
+            }
+            EventOutcome::Stale { .. } | EventOutcome::Ignored { .. } => {}
+        }
+        outcome
+    }
+
+    fn project_applied(&self, applied: &AppliedAnswer) {
+        let outbound_id = self.outbound_for(&applied.qname);
+        let now_unix = unix_now();
+        let ttl_secs = applied.remaining_ttl.min(7200);
+        let mut guard = self.records.lock().unwrap();
+        for ip in &applied.rrset {
+            let associations = guard.entry(*ip).or_default();
+            associations.retain(|_, record| remaining_ttl(record, now_unix) > 0);
+            associations.insert(
+                (applied.qname.clone(), applied.scope_id.clone()),
+                SnapshotRecord {
+                    domain: applied.qname.clone(),
+                    ip4: ip.to_string(),
+                    outbound_id,
+                    scope: applied.scope_id.clone(),
+                    ttl_secs,
+                    observed_unix_secs: now_unix,
+                },
+            );
+            if let IpAddr::V4(ip4) = ip {
+                self.publish(*ip4, associations, now_unix);
+            }
+        }
+        // The in-kernel L1 fast cache is A-record only; keep the first IPv4
+        // with the same short CDN-safe TTL ceiling as the legacy ingest path.
+        if applied.scope_id == "global"
+            && let Some(IpAddr::V4(ip4)) = applied.rrset.iter().find(|ip| ip.is_ipv4())
+        {
+            let l1_ttl = ttl_secs.min(60);
+            let expires = monotonic_now_ns().saturating_add(u64::from(l1_ttl) * 1_000_000_000);
+            self.arena.upsert_dns_l1(&applied.qname, *ip4, l1_ttl, expires);
+        }
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.injected_ips.fetch_add(applied.rrset.len() as u64, Ordering::Relaxed);
+        if outbound_id == CORE7_OUT_PROXY_BASE
+            && applied.scope_id == "global"
+            && let Some(cb) = &self.on_overseas_projection
+        {
+            cb();
         }
     }
 
@@ -423,6 +522,7 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
             let sdom = bridge.seeded_domains.load(Ordering::Relaxed);
             let sips = bridge.seeded_ips.load(Ordering::Relaxed);
             let errs = bridge.errors.load(Ordering::Relaxed);
+            let v2 = bridge.events.stats();
             let json = serde_json::json!({
                 "engine": "flit-core",
                 "datapath_ready": hdr.datapath_ready != 0,
@@ -433,6 +533,19 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
                 "seeded_ips": sips,
                 "errors": errs,
                 "records": rec_cnt,
+                "projection_v2": {
+                    "accepted": v2.accepted,
+                    "applied": v2.applied,
+                    "invalidated": v2.invalidated,
+                    "stale": v2.stale,
+                    "ignored": v2.ignored,
+                    "duplicate_sequences": v2.duplicate_sequences,
+                    "out_of_order_sequences": v2.out_of_order_sequences,
+                    "older_epoch_events": v2.older_epoch_events,
+                    "generation_flushes": v2.generation_flushes,
+                    "l1_invalidations": v2.l1_invalidations,
+                    "l1_flush_sweeps": v2.l1_flush_sweeps,
+                },
                 "dns_l1_hits": hdr.dns_l1_hits,
                 "dns_l1_misses": hdr.dns_l1_misses,
                 "dynptr_tls_sni_hits": hdr.dynptr_tls_sni_hits,
@@ -487,6 +600,26 @@ async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
                 }
             }
         }
+        ("POST", "/projection/v2") => {
+            let slice = &raw[end..raw.len().min(end + content_len)];
+            match serde_json::from_slice::<ProjectionEventV2>(slice) {
+                Ok(event) => {
+                    let outcome = bridge.apply_event(&event);
+                    (
+                        "200 OK",
+                        serde_json::to_string(&outcome)
+                            .unwrap_or_else(|_| "{\"outcome\":\"applied\"}".to_string()),
+                    )
+                }
+                Err(_) => {
+                    bridge.errors.fetch_add(1, Ordering::Relaxed);
+                    (
+                        "400 Bad Request",
+                        "{\"error\":\"invalid projection event\"}".to_string(),
+                    )
+                }
+            }
+        }
         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
     };
 
@@ -509,4 +642,95 @@ pub(crate) fn monotonic_now_ns() -> u64 {
     (ts.tv_sec as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_oxidns_payload_is_still_wire_compatible() {
+        // Shape emitted by OxiDNS' `http_request` projection plugin.
+        let full = serde_json::json!({
+            "domain": "www.baidu.com",
+            "outbound_group": "G_cn",
+            "resp_ip": "180.101.51.73",
+            "ips": ["180.101.51.74", "2408:8000::1"],
+            "rcode": "NOERROR",
+            "ttl": 120
+        });
+        let payload: ProjectionPayload =
+            serde_json::from_value(full).expect("legacy payload must deserialize");
+        assert_eq!(payload.qname.as_deref(), Some("www.baidu.com"));
+        assert_eq!(payload.scope.as_deref(), Some("G_cn"));
+        assert_eq!(payload.resp_ip.as_deref(), Some("180.101.51.73"));
+        assert_eq!(payload.ips.len(), 2);
+        assert_eq!(payload.rcode.as_deref(), Some("NOERROR"));
+        assert_eq!(payload.ttl, Some(120));
+
+        // Minimal historical payload with only the two required-ish fields.
+        let minimal = serde_json::json!({"domain": "a.example.cn", "resp_ip": "203.0.113.9"});
+        let payload: ProjectionPayload =
+            serde_json::from_value(minimal).expect("minimal legacy payload must deserialize");
+        assert_eq!(payload.qname.as_deref(), Some("a.example.cn"));
+        assert!(payload.scope.is_none());
+        assert!(payload.ttl.is_none());
+        assert!(payload.ips.is_empty());
+
+        // `qname` is accepted as an alias next to the legacy `domain` spelling.
+        let aliased = serde_json::json!({"qname": "b.example.cn", "ips": ["203.0.113.10"]});
+        let payload: ProjectionPayload =
+            serde_json::from_value(aliased).expect("qname alias must deserialize");
+        assert_eq!(payload.qname.as_deref(), Some("b.example.cn"));
+    }
+
+    #[test]
+    fn projection_event_v2_json_parses_with_contract_contract() {
+        let raw = serde_json::json!({
+            "version": 2,
+            "producer_id": "oxidns-main",
+            "epoch": 4,
+            "sequence": 9,
+            "operation": "upsert",
+            "qname": "www.example.cn",
+            "qtype": 1,
+            "scope_id": "global",
+            "policy_generation": 17,
+            "rrset": ["203.0.113.1", "203.0.113.2"],
+            "rcode": "NOERROR",
+            "remaining_ttl": 60,
+            "dnssec_state": "secure",
+            "upstream_id": "dot-cn"
+        });
+        let event: ProjectionEventV2 =
+            serde_json::from_value(raw).expect("ProjectionEventV2 must deserialize");
+        assert_eq!(event.operation, crate::contracts::ProjectionOp::Upsert);
+        assert_eq!(event.rrset.len(), 2);
+        assert_eq!(event.policy_generation, 17);
+    }
+
+    #[test]
+    fn event_outcome_is_json_serialisable_for_the_http_surface() {
+        let engine = ProjectionEventEngine::with_noop_sink();
+        let event = ProjectionEventV2 {
+            version: 2,
+            producer_id: "oxidns-main".to_string(),
+            epoch: 1,
+            sequence: 1,
+            operation: crate::contracts::ProjectionOp::Upsert,
+            qname: "www.example.cn".to_string(),
+            qtype: 1,
+            scope_id: "global".to_string(),
+            policy_generation: 1,
+            rrset: vec!["203.0.113.7".parse().unwrap()],
+            rcode: "NOERROR".to_string(),
+            remaining_ttl: 30,
+            dnssec_state: crate::contracts::DnssecState::Insecure,
+            upstream_id: None,
+        };
+        let outcome = engine.apply(&event);
+        let json = serde_json::to_value(&outcome).expect("outcome serialises");
+        assert_eq!(json["outcome"], "applied");
+        assert_eq!(json["qname"], "www.example.cn");
+    }
 }
