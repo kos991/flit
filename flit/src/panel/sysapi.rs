@@ -2068,6 +2068,149 @@ pub(super) async fn metrics(State(panel): State<Panel>, headers: HeaderMap) -> R
     )
 }
 
+async fn forward_core_json(
+    panel: &Panel,
+    headers: &HeaderMap,
+    method: Method,
+    path: &str,
+    payload: Option<Value>,
+) -> Response {
+    let token = match require_auth(panel, headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match panel.request(method, path, Some(&token), payload).await {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err(st) => err_resp(st, "core_request_failed", "flit-core 控制面请求失败"),
+    }
+}
+
+pub(super) async fn protection_get(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match panel.request(Method::GET, "/api/v1/protection", Some(&token), None).await {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err(_) => {
+            let path = crate::protection::policy_path();
+            match crate::protection::load_policy_at(&path) {
+                Ok(disk) => json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "policy": disk,
+                        "live": null,
+                        "core_reachable": false,
+                    }),
+                ),
+                Err(err) => err_resp(StatusCode::SERVICE_UNAVAILABLE, "protection_unavailable", &format!("{err:#}")),
+            }
+        }
+    }
+}
+
+pub(super) async fn protection_put(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(payload): Json<crate::protection::ProtectionPolicy>,
+) -> Response {
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if let Err(err) = crate::protection::validate_policy(&payload) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "invalid_protection_policy", &format!("{err:#}"));
+    }
+    let body = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
+    match panel
+        .request(Method::PUT, "/api/v1/protection", Some(&token), Some(body))
+        .await
+    {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err(st) => err_resp(st, "protection_apply_failed", "应用 Fail-Closed 保护策略失败"),
+    }
+}
+
+pub(super) async fn protection_disarm(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    let token = match require_auth(&panel, &headers).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let disk_res = crate::protection::disarm_policy_at(&crate::protection::policy_path());
+    match panel
+        .request(Method::POST, "/api/v1/protection/disarm", Some(&token), Some(json!({})))
+        .await
+    {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err(st) => match disk_res {
+            Ok(policy) => json_resp(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "disk_disarmed": true,
+                    "core_reachable": false,
+                    "policy": policy,
+                }),
+            ),
+            Err(_) => err_resp(st, "protection_disarm_failed", "解除保护策略失败"),
+        },
+    }
+}
+
+pub(super) async fn dns_overrides_get(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    forward_core_json(&panel, &headers, Method::GET, "/api/v1/dns/overrides", None).await
+}
+
+pub(super) async fn dns_overrides_post(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    forward_core_json(&panel, &headers, Method::POST, "/api/v1/dns/overrides", Some(payload)).await
+}
+
+pub(super) async fn dns_overrides_delete(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    AxumPath(domain): AxumPath<String>,
+) -> Response {
+    let domain = domain.trim().trim_start_matches('/').to_string();
+    if domain.is_empty() || domain.contains('/') || domain.contains("..") {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_domain", "无效的域名参数");
+    }
+    forward_core_json(
+        &panel,
+        &headers,
+        Method::DELETE,
+        &format!("/api/v1/dns/overrides/{domain}"),
+        None,
+    )
+    .await
+}
+
+pub(super) async fn dns_degradations_get(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    forward_core_json(&panel, &headers, Method::GET, "/api/v1/dns/degradations", None).await
+}
+
+pub(super) async fn egress_diagnostics_get(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    forward_core_json(&panel, &headers, Method::GET, "/api/v1/diagnostics/egress", None).await
+}
+
+pub(super) async fn egress_diagnostics_evaluate(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    forward_core_json(
+        &panel,
+        &headers,
+        Method::POST,
+        "/api/v1/diagnostics/egress/evaluate",
+        Some(payload),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod dns_rule_tests {
     use super::{rollback_dns_rules, stage_dns_rule};

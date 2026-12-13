@@ -21,7 +21,7 @@ use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{any, get, post, put},
+    routing::{any, delete, get, post, put},
 };
 use reqwest::{Client, Method};
 use serde::Deserialize;
@@ -1218,6 +1218,19 @@ fn router(panel: Panel) -> Router {
         .route("/sys/netbird/down", post(sysapi::netbird::post_down))
         .route("/sys/netbird/config", post(sysapi::netbird::post_config))
         .route("/sys/subscription/fetch", post(sysapi::dns::subscription_fetch))
+        .route("/sys/protection", get(sysapi::protection_get).put(sysapi::protection_put))
+        .route("/sys/protection/disarm", post(sysapi::protection_disarm))
+        .route(
+            "/sys/dns/overrides",
+            get(sysapi::dns_overrides_get).post(sysapi::dns_overrides_post),
+        )
+        .route("/sys/dns/overrides/{domain}", delete(sysapi::dns_overrides_delete))
+        .route("/sys/dns/degradations", get(sysapi::dns_degradations_get))
+        .route("/sys/diagnostics/egress", get(sysapi::egress_diagnostics_get))
+        .route(
+            "/sys/diagnostics/egress/evaluate",
+            post(sysapi::egress_diagnostics_evaluate),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             panel.clone(),
             sysapi::require_auth_middleware,
@@ -1356,6 +1369,10 @@ mod router_tests {
             "/sys/trace/target?node_id=test",
             "/sys/trace/route?node_id=test",
             "/sys/backup",
+            "/sys/protection",
+            "/sys/dns/overrides",
+            "/sys/dns/degradations",
+            "/sys/diagnostics/egress",
         ];
         for path in get_routes {
             let resp = client.get(format!("{base}{path}")).send().await.unwrap();
@@ -1386,6 +1403,9 @@ mod router_tests {
             "/sys/netbird/down",
             "/sys/netbird/config",
             "/sys/subscription/fetch",
+            "/sys/protection/disarm",
+            "/sys/dns/overrides",
+            "/sys/diagnostics/egress/evaluate",
         ];
         for path in post_routes {
             let resp = client.post(format!("{base}{path}")).json(&json!({})).send().await.unwrap();
