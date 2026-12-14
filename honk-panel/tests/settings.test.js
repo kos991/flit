@@ -2,6 +2,7 @@ import test from 'node:test'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { compileScript, compileTemplate, parse as parseSfc } from '@vue/compiler-sfc'
 import { normalizeConsoleTitle, DEFAULT_CONSOLE_TITLE } from '../src/theme.js'
 import assert from 'node:assert/strict'
 import {
@@ -274,4 +275,37 @@ test('Settings.vue and App.vue preserve 4 top-level pages, remove manual sync bu
   assert.ok(navMatch, 'expected nav array in App.vue')
   const labels = [...navMatch[1].matchAll(/label:\s*'([^']+)'/g)].map((m) => m[1])
   assert.deepEqual(labels, ['概览', '节点', '规则', '设置'])
+})
+
+test('all Vue SFC templates have zero unbound _ctx identifier references', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url))
+  const srcRoot = path.join(__dirname, '../src')
+  const builtins = new Set([
+    '$emit', '$slots', '$attrs', '$event', '$props', '$el', '$refs',
+    '$data', '$options', '$parent', '$root', '$watch', '$forceUpdate', '$nextTick',
+  ])
+  const walk = (dir) => {
+    const out = []
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...walk(full))
+      else if (entry.name.endsWith('.vue')) out.push(full)
+    }
+    return out
+  }
+  for (const file of walk(srcRoot)) {
+    const source = fs.readFileSync(file, 'utf8')
+    const { descriptor } = parseSfc(source, { filename: file })
+    if (!descriptor.template) continue
+    const compiledScript = descriptor.scriptSetup ? compileScript(descriptor, { id: file }) : { bindings: {} }
+    const compiledTpl = compileTemplate({
+      source: descriptor.template.content,
+      id: file,
+      filename: file,
+      compilerOptions: { bindingMetadata: compiledScript.bindings },
+    })
+    const unbound = [...new Set([...compiledTpl.code.matchAll(/_ctx\.([A-Za-z_$][A-Za-z0-9_$]*)/g)].map((m) => m[1]))]
+      .filter((name) => !builtins.has(name))
+    assert.deepEqual(unbound, [], `unbound template identifiers in ${path.relative(srcRoot, file)}`)
+  }
 })

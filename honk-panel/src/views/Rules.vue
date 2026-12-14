@@ -310,6 +310,12 @@ function formatShortOutboundBadge(outbound) {
   return outbound
 }
 
+function outboundPillClass(outbound) {
+  if (outbound === 'direct') return 'ok'
+  if (outbound === 'block' || isRejectOutbound(outbound)) return 'bad'
+  return 'proxy'
+}
+
 function formatByteSize(bytes) {
   const n = Number(bytes)
   if (!Number.isFinite(n) || n <= 0) return '0 B'
