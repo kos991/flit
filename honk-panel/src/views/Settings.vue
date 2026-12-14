@@ -5,9 +5,7 @@ import * as api from '../api/honk'
 import * as sysApi from '../api/sys'
 import { saveUiMeta } from '../api/updater'
 import {
-  AUTONOMOUS_FOUNDATION_SUMMARY,
   buildAutonomousFeatureRows,
-  buildFoundationSummary,
   confirmOperation,
   formatAutopilotBadge,
 } from '../settings'
@@ -50,7 +48,6 @@ const netbirdOpen = ref(false)
 
 const components = computed(() => compState.value?.components || [])
 const toggles = computed(() => compState.value?.toggles || {})
-const nodeSummary = computed(() => compState.value?.nodes || null)
 const core7Info = computed(() => compState.value?.core7 || null)
 const dnsMetrics = computed(() => compState.value?.metrics || null)
 const dualCoreInfo = computed(() => compState.value?.dual_core || null)
@@ -145,7 +142,7 @@ const effectivenessCards = computed(() => {
     {
       id: 'core7-eff',
       status: cm['honk-core']?.status || (c7?.active ? 'ok' : 'off'),
-      title: c7?.active ? `core7 ${shortKernel.value} 数据面` : '代理数据面',
+      title: c7?.active ? `flit-core ${shortKernel.value} 数据面` : '代理数据面',
       badge: c7?.active ? (flowTotal > 0 ? `直通 ${directPct.toFixed(0)}%` : '就绪') : (cm['honk-core']?.summary || '运行中'),
       badgeCls: (cm['honk-core']?.status || 'ok') === 'ok' ? 'ok' : '',
       barPct: c7?.active ? Math.min(100, Math.max(0, directPct)) : 100,
@@ -210,17 +207,6 @@ const featureRows = computed(() =>
     toggles: toggles.value,
   })
 )
-
-const foundationSummary = computed(() => {
-  if (!compState.value) return AUTONOMOUS_FOUNDATION_SUMMARY
-  return (
-    buildFoundationSummary({
-      toggles: toggles.value,
-      core7: core7Info.value,
-      kernel: kernelProfile.value?.release,
-    }) || AUTONOMOUS_FOUNDATION_SUMMARY
-  )
-})
 
 /* ---- 功能偏好内联详情：去广告规则/订阅/拦截记录 & CDN 边缘优选记录 ---- */
 const prefPanel = ref('') // '' | 'adblock' | 'ip_selector'
@@ -792,14 +778,6 @@ onBeforeUnmount(() => {
         <span v-if="overallAlertBadge" class="st-pill" :class="overallAlertBadge.cls">
           <i class="dot"></i>{{ overallAlertBadge.text }}
         </span>
-        <span v-if="core7Info?.active" class="st-pill ok mono">
-          <i class="dot"></i>core7 · Linux {{ shortKernel }}
-        </span>
-        <span v-if="nodeSummary && nodeSummary.total > 0" class="st-pill mono">
-          {{ nodeSummary.total }} 节点
-          <template v-if="nodeSummary.protocols?.length">· {{ nodeSummary.protocols.map((p) => p.toUpperCase()).join('/') }}</template>
-          <template v-if="(dualCoreInfo?.mux_warm_carriers || nodeSummary.mux_nodes) > 0">· Mux {{ dualCoreInfo?.mux_warm_carriers || nodeSummary.mux_nodes }}</template>
-        </span>
       </div>
 
       <div class="st-head-right">
@@ -823,13 +801,6 @@ onBeforeUnmount(() => {
       <div class="st-card-head">
         <div>
           <h2 class="st-card-title">组件运行状态</h2>
-          <p class="st-card-sub">
-            {{
-              core7Info?.active
-                ? `core7 (Linux ${shortKernel.value}) 数据面、OxiDNS 缓存命中、CN-IP 防污染与自学习实时实效`
-                : '双核数据面、OxiDNS 缓存命中与 CN-IP 防污染实时实效'
-            }}
-          </p>
         </div>
       </div>
 
@@ -883,7 +854,6 @@ onBeforeUnmount(() => {
       <div class="st-card-head">
         <div>
           <h2 class="st-card-title">功能偏好</h2>
-          <p class="st-card-sub">仅保留日常偏好开关；双核解析、投影续期、防污染与内核加速已常驻自治托管</p>
         </div>
       </div>
 
@@ -1099,14 +1069,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-else class="st-pref-empty">{{ prefLoading ? '正在读取 CDN 优选记录…' : '近 24 小时暂无国内 CDN 优选触发记录' }}</div>
-      </div>
-
-      <div class="st-foundation-strip">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 3l7 4v5c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V7l7-4z" />
-          <path d="m9.5 12 1.8 1.8 3.5-3.6" />
-        </svg>
-        <span>{{ foundationSummary }}</span>
       </div>
     </section>
 
@@ -1778,22 +1740,6 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 820px) {
   .st-sub-add { grid-template-columns: 1fr; }
-}
-
-.st-foundation-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 16px;
-  border-top: 1px solid var(--line-soft);
-  background: var(--sunk);
-  font-size: var(--fs-xs);
-  color: var(--ink-3);
-  line-height: 1.45;
-}
-.st-foundation-strip svg {
-  flex: 0 0 auto;
-  color: var(--ok);
 }
 
 .st-autopilot-pill {

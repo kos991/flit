@@ -46,6 +46,7 @@ const advancedOpen = ref(route.query?.debug === '1')
 const showTestModal = ref(route.query?.explain === '1')
 const advancedTab = ref('rules') // 'rules' | 'files'
 const ruleViewMode = ref('semantic') // 'semantic' | 'code'
+const showSystemRules = ref(false)
 const ruleSearch = ref('')
 const refreshing = ref(false)
 const busy = ref('')
@@ -116,13 +117,6 @@ function generateRoutingDae(rules, fallback = resolveDefaultProxyOutbound(), hea
 }
 
 const parsedRouting = computed(() => parseRoutingDae(routingSource.value?.content))
-
-const dualCoreProtected = computed(() => {
-  const rules = parsedRouting.value.rules
-  const hasOxidns = rules.some((r) => /pname\([^)]*\boxidns\b/i.test(r.expr) && r.outbound === 'direct')
-  const hasLan53 = rules.some((r) => /\bdport\s*\(\s*53\s*\)/i.test(r.expr) && r.outbound === 'direct')
-  return hasOxidns && hasLan53
-})
 
 /* ===================== 路由主模式切换（无损保留双核保护与设备规则） ===================== */
 const currentMode = computed(() => {
@@ -1010,13 +1004,24 @@ async function changeScenarioOutbound(sc, outbound) {
   }
 }
 
-const rawRuleRows = computed(() => {
-  const q = ruleSearch.value.trim().toLowerCase()
-  return parsedRouting.value.rules
+const nonDeviceRules = computed(() =>
+  parsedRouting.value.rules
     .map((r, index) => ({ ...r, index }))
     .filter((r) => !parseDeviceRule(r.expr))
-    .filter((r) => !q || `${r.expr} ${r.outbound} ${semanticTitle(r)}`.toLowerCase().includes(q))
-})
+)
+
+const systemRuleCount = computed(() => nonDeviceRules.value.filter((r) => isDualCoreRule(r)).length)
+
+function matchesRuleSearch(r) {
+  const q = ruleSearch.value.trim().toLowerCase()
+  return !q || `${r.expr} ${r.outbound} ${semanticTitle(r)}`.toLowerCase().includes(q)
+}
+
+const rawRuleRows = computed(() => nonDeviceRules.value.filter(matchesRuleSearch))
+
+const customRuleRows = computed(() => nonDeviceRules.value.filter((r) => !isDualCoreRule(r)).filter(matchesRuleSearch))
+
+const displayedRuleRows = computed(() => (showSystemRules.value ? rawRuleRows.value : customRuleRows.value))
 
 function isDualCoreRule(rule) {
   return isTopProtectionRule(rule) || isPreservedProtectionRule(rule)
@@ -1372,9 +1377,6 @@ onMounted(() => {
       <div class="rl-head-left">
         <h1 class="rl-title">设备分流</h1>
         <span class="rl-pill mono">{{ configuredDevices.length }} 台已配置 · {{ unconfiguredLanDevices.length }} 台在线</span>
-        <span v-if="dualCoreProtected" class="rl-pill ok" title="OxiDNS 防回环与局域网 :53 劫持规则已锁定保护">
-          <i class="dot"></i>双核保护
-        </span>
       </div>
 
       <!-- 路由主模式胶囊 -->
@@ -1634,19 +1636,9 @@ onMounted(() => {
          视图 B：底层规则与配置源（清晰的职责边界 + 双核保护可见）
          ================================================================== -->
     <div v-else class="rl-main">
-      <!-- 双核职责提示条 -->
-      <div class="rl-dualcore-banner">
-        <span>
-          双核架构说明：<b>DNS 解析、去广告拦截与防污染</b>已由 OxiDNS :53 独立前置接管，此处仅管理 <b>honk-core eBPF 流量分流规则</b>（<code>30-routing.dae</code>）。
-        </span>
-        <button type="button" class="rl-btn-sm" @click="router.push('/settings')">
-          前往系统设置 →
-        </button>
-      </div>
-
       <nav class="rl-subtabs">
         <button type="button" :class="{ active: advancedTab === 'rules' }" @click="advancedTab = 'rules'">
-          全局场景与底层规则 <span class="mono">({{ rawRuleRows.length }})</span>
+          全局场景与自定义规则 <span class="mono">({{ customRuleRows.length }})</span>
         </button>
         <button type="button" :class="{ active: advancedTab === 'files' }" @click="advancedTab = 'files'">
           配置源只读预览 <span class="mono">({{ data.config?.sources?.length || 0 }})</span>
@@ -1695,15 +1687,24 @@ onMounted(() => {
           </div>
         </section>
 
-        <!-- 底层保护与自定义规则 -->
+        <!-- 自定义规则与系统保护规则 -->
         <section class="rl-card">
           <div class="rl-card-head">
             <div class="rl-sec-title-row">
-              <span class="rl-card-title">双核保护与自定义规则</span>
-              <span class="rl-cnt mono">{{ rawRuleRows.length }}</span>
+              <span class="rl-card-title">自定义规则</span>
+              <span class="rl-cnt mono">{{ displayedRuleRows.length }}</span>
             </div>
             <div class="rl-head-right">
               <input v-if="ruleViewMode === 'semantic'" v-model="ruleSearch" class="rl-search" placeholder="搜索规则…" />
+              <button
+                v-if="ruleViewMode === 'semantic' && systemRuleCount > 0"
+                type="button"
+                class="rl-btn-sm"
+                :class="{ active: showSystemRules }"
+                @click="showSystemRules = !showSystemRules"
+              >
+                {{ showSystemRules ? '隐藏系统规则' : `系统规则 (${systemRuleCount})` }}
+              </button>
               <div class="rl-mode-capsule sm">
                 <button type="button" class="rl-mode-btn" :class="{ active: ruleViewMode === 'semantic' }" @click="ruleViewMode = 'semantic'">语义</button>
                 <button type="button" class="rl-mode-btn" :class="{ active: ruleViewMode === 'code' }" @click="ruleViewMode = 'code'">代码</button>
@@ -1723,11 +1724,11 @@ onMounted(() => {
           </div>
 
           <div v-else class="rl-raw-list">
-            <div v-for="r in rawRuleRows" :key="r.index" class="rl-raw-row">
+            <div v-for="r in displayedRuleRows" :key="r.index" class="rl-raw-row">
               <div class="rl-raw-main" @click="toggleRuleEdit(r)">
                 <span class="mono rl-muted-hint">#{{ r.index }}</span>
                 <span class="rl-pill" :class="isDualCoreRule(r) ? 'ok' : ''">
-                  {{ isDualCoreRule(r) ? '双核保护' : '规则' }}
+                  {{ isDualCoreRule(r) ? '系统保护' : '规则' }}
                 </span>
                 <span class="rl-raw-title">{{ semanticTitle(r) }}</span>
                 <code class="rl-raw-expr mono">{{ r.expr }}</code>
@@ -1753,6 +1754,12 @@ onMounted(() => {
                 </label>
                 <button type="button" class="rl-btn-sm danger" :disabled="!!busy" @click="deleteRawRule(r)">删除</button>
                 <button type="button" class="rl-btn-sm primary" :disabled="!!busy" @click="saveRuleEdit(r.index)">保存</button>
+              </div>
+            </div>
+
+            <div v-if="!displayedRuleRows.length" class="rl-raw-row">
+              <div class="rl-raw-main">
+                <span class="rl-muted-hint">暂无自定义规则</span>
               </div>
             </div>
 
@@ -2590,20 +2597,6 @@ onMounted(() => {
 }
 
 /* 底层规则视图 */
-.rl-dualcore-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--ok) 30%, var(--line-soft));
-  background: color-mix(in srgb, var(--ok) 6%, var(--sunk));
-  font-size: var(--fs-xs);
-  color: var(--ink-2);
-}
-
 .rl-subtabs {
   display: inline-flex;
   gap: 6px;
