@@ -27,7 +27,7 @@ use crate::arena::{
 use crate::contracts::{
     DegradationEvent, DnsOverrideEntry, LocalDomainPolicy, ProjectionEventV2,
 };
-use crate::geodata::CnDomainMatcher;
+use crate::geodata::{CnDomainMatcher, Ipv4Cidr};
 
 pub mod event;
 pub mod overrides;
@@ -135,10 +135,41 @@ impl ProjectionLatencyStats {
     }
 }
 
+fn is_cn_or_private_ip(ip: IpAddr, cidrs: &[Ipv4Cidr]) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+            {
+                return true;
+            }
+            let addr = u32::from(v4);
+            cidrs.iter().any(|c| {
+                let mask = if c.prefix == 0 {
+                    0
+                } else if c.prefix >= 32 {
+                    !0u32
+                } else {
+                    !0u32 << (32 - c.prefix)
+                };
+                (addr & mask) == (u32::from(c.ip) & mask)
+            })
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub struct ProjectionBridge {
     arena: Arc<ArenaView>,
     snapshot_path: PathBuf,
     cn_domains: Option<Arc<CnDomainMatcher>>,
+    cn_cidrs: Option<Arc<Vec<Ipv4Cidr>>>,
     on_overseas_projection: Option<Arc<dyn Fn() + Send + Sync>>,
     records: Mutex<HashMap<IpAddr, DnsAssociations>>,
     events: Arc<ProjectionEventEngine>,
@@ -169,6 +200,7 @@ impl ProjectionBridge {
             arena,
             snapshot_path,
             cn_domains: None,
+            cn_cidrs: None,
             on_overseas_projection: None,
             records: Mutex::new(HashMap::new()),
             events,
@@ -460,14 +492,16 @@ impl ProjectionBridge {
     }
 
     fn project_applied(&self, applied: &AppliedAnswer) {
-        let outbound_id = self.outbound_for(&applied.qname);
         let now_unix = unix_now();
         let ttl_secs = applied.remaining_ttl.min(7200);
         // A live temporary override owns the L1 slot: a random upstream answer
         // must not silently unpin an operator/Numa override.
         let pinned = self.active_override(&applied.qname).is_some();
+        let mut any_overseas = false;
         let mut guard = self.records.lock().unwrap();
         for ip in &applied.rrset {
+            let outbound_id = self.outbound_for(&applied.qname, *ip);
+            any_overseas |= outbound_id == CORE7_OUT_PROXY_BASE;
             let associations = guard.entry(*ip).or_default();
             associations.retain(|_, record| remaining_ttl(record, now_unix) > 0);
             associations.insert(
@@ -497,7 +531,7 @@ impl ProjectionBridge {
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.injected_ips.fetch_add(applied.rrset.len() as u64, Ordering::Relaxed);
-        if outbound_id == CORE7_OUT_PROXY_BASE
+        if any_overseas
             && applied.scope_id == "global"
             && let Some(cb) = &self.on_overseas_projection
         {
@@ -507,6 +541,11 @@ impl ProjectionBridge {
 
     pub fn with_cn_domains(mut self, cn: Arc<CnDomainMatcher>) -> Self {
         self.cn_domains = Some(cn);
+        self
+    }
+
+    pub fn with_cn_cidrs(mut self, cidrs: Arc<Vec<Ipv4Cidr>>) -> Self {
+        self.cn_cidrs = Some(cidrs);
         self
     }
 
@@ -527,7 +566,7 @@ impl ProjectionBridge {
             let mut records = self.records.lock().unwrap();
             for mut rec in snap.records {
                 if remaining_ttl(&rec, now) > 0 && let Ok(ip) = rec.ip4.parse() {
-                    rec.outbound_id = self.outbound_for(&rec.domain);
+                    rec.outbound_id = self.outbound_for(&rec.domain, ip);
                     records.entry(ip).or_default().insert((rec.domain.clone(), rec.scope.clone()), rec);
                     n += 1;
                 }
@@ -560,7 +599,14 @@ impl ProjectionBridge {
         self.arena.upsert_projection(ip, domain.unwrap_or_default(), action, 0, expires);
     }
 
-    fn outbound_for(&self, domain: &str) -> u16 {
+    fn outbound_for(&self, domain: &str, ip: IpAddr) -> u16 {
+        if let Some(cidrs) = self.cn_cidrs.as_deref() {
+            return if is_cn_or_private_ip(ip, cidrs) {
+                CORE7_OUT_DIRECT
+            } else {
+                CORE7_OUT_PROXY_BASE
+            };
+        }
         if self.cn_domains.as_ref().is_some_and(|matcher| matcher.matches(domain)) {
             CORE7_OUT_DIRECT
         } else {
@@ -632,8 +678,6 @@ impl ProjectionBridge {
 
         let now_unix = unix_now();
 
-        let outbound_id = self.outbound_for(&domain);
-
         // Keep L1 cache bounded to short CDN-safe TTL (<=60s) with monotonic expiry
         // rather than 7200s / never-expiring single-IP pinning.
         let l1_ttl = ttl_secs.min(60);
@@ -642,8 +686,11 @@ impl ProjectionBridge {
             self.arena.upsert_dns_l1(&domain, *ip, l1_ttl, l1_expires_ns);
         }
 
+        let mut any_overseas = false;
         let mut guard = self.records.lock().unwrap();
         for ip in &ips {
+            let outbound_id = self.outbound_for(&domain, *ip);
+            any_overseas |= outbound_id == CORE7_OUT_PROXY_BASE;
             let associations = guard.entry(*ip).or_default();
             associations.retain(|_, record| remaining_ttl(record, now_unix) > 0);
             associations.insert(
@@ -663,7 +710,7 @@ impl ProjectionBridge {
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.injected_ips.fetch_add(ips.len() as u64, Ordering::Relaxed);
-        if outbound_id == CORE7_OUT_PROXY_BASE
+        if any_overseas
             && scope == "global"
             && let Some(cb) = &self.on_overseas_projection
         {
@@ -1370,5 +1417,66 @@ mod tests {
             EventOutcome::Applied(_)
         ));
         assert_eq!(test.bridge.list_degradations().len(), 1);
+    }
+
+    #[test]
+    fn bridge_with_cn_cidrs_routes_by_resolved_ip_instead_of_geosite_cn() {
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (layout, view) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = 4;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let mut matcher = CnDomainMatcher::default();
+        matcher.add_exact("www.gstatic.com");
+        let cidrs = Arc::new(vec![Ipv4Cidr {
+            ip: Ipv4Addr::new(180, 163, 0, 0),
+            prefix: 16,
+        }]);
+        let bridge = ProjectionBridge::new(
+            Arc::clone(&view),
+            PathBuf::from("/nonexistent/flit-cn-cidr-test.snapshot"),
+        )
+        .with_cn_domains(Arc::new(matcher))
+        .with_cn_cidrs(cidrs);
+
+        let overseas_ip = Ipv4Addr::new(142, 251, 150, 120);
+        let cn_ip = Ipv4Addr::new(180, 163, 151, 34);
+        assert_eq!(
+            bridge.ingest(&ProjectionPayload {
+                qname: Some("www.gstatic.com".to_string()),
+                resp_ip: Some(overseas_ip.to_string()),
+                ips: Vec::new(),
+                rcode: Some("NOERROR".to_string()),
+                ttl: Some(60),
+                scope: Some("global".to_string()),
+            }),
+            1
+        );
+        assert_eq!(
+            bridge.ingest(&ProjectionPayload {
+                qname: Some("www.gstatic.com".to_string()),
+                resp_ip: Some(cn_ip.to_string()),
+                ips: Vec::new(),
+                rcode: Some("NOERROR".to_string()),
+                ttl: Some(60),
+                scope: Some("global".to_string()),
+            }),
+            1
+        );
+
+        let now_ns = monotonic_now_ns();
+        assert_eq!(
+            view.live_projection(overseas_ip, now_ns).unwrap().outbound_id,
+            CORE7_OUT_PROXY_BASE
+        );
+        assert_eq!(
+            view.live_projection(cn_ip, now_ns).unwrap().outbound_id,
+            CORE7_OUT_DIRECT
+        );
+        drop(layout);
     }
 }

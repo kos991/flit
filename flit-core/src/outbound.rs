@@ -2340,7 +2340,6 @@ fn compile_fast_path(
     }
     let mut overrides = Vec::new();
     let mut has_geoip_cn = false;
-    let mut has_geosite_cn = false;
     for (idx, r) in router.compiled_routes().iter().enumerate() {
         if !r.action.outbound.eq_ignore_ascii_case("direct") || r.action.mark.is_some() {
             // A positive source predicate safely bounds the exception even
@@ -2417,11 +2416,8 @@ fn compile_fast_path(
         if norm == "dip(geoip:cn)" {
             has_geoip_cn = true;
         }
-        if norm == "domain(geosite:cn)" {
-            has_geosite_cn = true;
-        }
     }
-    if !has_geoip_cn || !has_geosite_cn {
+    if !has_geoip_cn {
         return disabled;
     }
     FastPathPlan {
@@ -2527,14 +2523,23 @@ routing {
         let (r4, e4) = compile_test_router(with_mark);
         assert!(!kernel_direct_fastpath_allowed(Some(&r4), &e4, 0));
 
-        let missing_geosite = r#"
+        let only_geoip_cn = r#"
 routing {
     dip(geoip:cn) -> direct
     fallback: Proxy
 }
 "#;
-        let (r5, e5) = compile_test_router(missing_geosite);
-        assert!(!kernel_direct_fastpath_allowed(Some(&r5), &e5, 0));
+        let (r5, e5) = compile_test_router(only_geoip_cn);
+        assert!(kernel_direct_fastpath_allowed(Some(&r5), &e5, 0));
+
+        let missing_geoip = r#"
+routing {
+    domain(geosite:cn) -> direct
+    fallback: Proxy
+}
+"#;
+        let (r_no_ip, e_no_ip) = compile_test_router(missing_geoip);
+        assert!(!kernel_direct_fastpath_allowed(Some(&r_no_ip), &e_no_ip, 0));
 
         let non_proxy_fallback = r#"
 routing {

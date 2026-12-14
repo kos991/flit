@@ -827,13 +827,8 @@ async fn main() -> Result<()> {
                     cn_loaded += 1;
                 }
             }
-            let cn_domains = Arc::new(
-                geodata::load_geosite_domains_multi(
-                    PathBuf::from("/var/lib/flit/geosite.dat").as_path(),
-                    &["cn", "apple-cn", "tencent"],
-                )
-                .unwrap_or_default(),
-            );
+            // OxiDNS owns domain-based split routing; core7 classifies by geoip:cn CIDRs.
+            let cn_domains = Arc::new(geodata::CnDomainMatcher::default());
             let geo_ms = t_geo.elapsed().as_secs_f64() * 1000.0;
 
             // 3. Load outbound config, bypass all literal proxy server IPs in kernel, verify alive node
@@ -897,7 +892,7 @@ async fn main() -> Result<()> {
             let hint_ob = Arc::clone(&ob);
             let bridge = Arc::new(
                 projection::ProjectionBridge::new(Arc::clone(&arena_arc), snap_path)
-                    .with_cn_domains(Arc::clone(&cn_domains))
+                    .with_cn_cidrs(Arc::clone(&cn_cidrs))
                     .with_on_overseas_projection(move || hint_ob.hint_overseas_activity()),
             );
             let hydrated = bridge.hydrate();

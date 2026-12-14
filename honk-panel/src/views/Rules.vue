@@ -110,7 +110,7 @@ const parsedRouting = computed(() => parseRoutingDae(routingSource.value?.conten
 /* ===================== 路由主模式切换（无损保留双核保护与设备规则） ===================== */
 const currentMode = computed(() => {
   const { rules, fallback } = parsedRouting.value
-  const hasCnDirect = rules.some((r) => r.expr.includes('geosite:cn'))
+  const hasCnDirect = rules.some((r) => r.expr.includes('geoip:cn') || r.expr.includes('geosite:cn'))
   if (fallback === 'direct' && !hasCnDirect) return 'direct'
   if (!hasCnDirect && (fallback === defaultProxyOutbound.value || fallback === 'Proxy')) return 'proxy'
   return 'rule'
@@ -218,7 +218,6 @@ async function switchMode(modeKey) {
         ...topProt,
         ...nextDeviceRules,
         ...bottomProt,
-        { expr: 'domain(geosite:cn)', outbound: 'direct', must: false },
         { expr: 'dip(geoip:cn)', outbound: 'direct', must: false },
       ]
       nextFallback = defaultProxy

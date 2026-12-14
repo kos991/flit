@@ -90,6 +90,46 @@ fn schedule(plugins: &mut Vec<Value>, on: bool) -> Option<()> {
     Some(())
 }
 
+fn take_cn_rule_pair(seq: &mut Vec<Value>, matcher: &str) -> Vec<Value> {
+    let Some(pos) = seq.iter().position(|s| {
+        s["matches"] == matcher && (s["exec"] == "$fallback_cn" || s["exec"] == "$forward_cn")
+    }) else {
+        return Vec::new();
+    };
+    let mut out = vec![seq.remove(pos)];
+    if seq
+        .get(pos)
+        .is_some_and(|s| s["matches"] == "has_resp" && s["exec"] == "accept")
+    {
+        out.push(seq.remove(pos));
+    }
+    out
+}
+
+fn normalize_seq_main_order(seq: &mut Vec<Value>) {
+    if !seq
+        .iter()
+        .any(|s| s["matches"] == "qname $geosite_global" && s["exec"] == "$forward_remote")
+    {
+        return;
+    }
+    let learned = take_cn_rule_pair(seq, "qname $learned_cn");
+    let geosite_cn = take_cn_rule_pair(seq, "qname $geosite_cn");
+    if learned.is_empty() && geosite_cn.is_empty() {
+        return;
+    }
+    let Some(global_idx) = seq
+        .iter()
+        .position(|s| s["matches"] == "qname $geosite_global" && s["exec"] == "$forward_remote")
+    else {
+        return;
+    };
+    let mut ordered = Vec::with_capacity(learned.len() + geosite_cn.len());
+    ordered.extend(learned);
+    ordered.extend(geosite_cn);
+    seq.splice(global_idx..global_idx, ordered);
+}
+
 pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
     let (active, auto) = flags(plugins);
     let guard = body["cn_ip_guard"].as_bool().unwrap_or(active);
@@ -291,5 +331,60 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             }
         }
     }
+    if let Some(seq) = steps(plugins, "seq_main") {
+        normalize_seq_main_order(seq);
+    }
     Some(requested)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_places_learned_cn_and_geosite_cn_before_geosite_global() {
+        let mut plugins = vec![
+            json!({"tag": "forward_cn", "type": "forward", "args": {}}),
+            json!({"tag": "forward_remote", "type": "forward", "args": {}}),
+            json!({"tag": "fallback_cn", "type": "fallback", "args": {}}),
+            json!({
+                "tag": "seq_main",
+                "type": "sequence",
+                "args": [
+                    {"exec": "$metrics"},
+                    {"exec": "$recorder"},
+                    {"matches": ["!qname $custom_allow", "qname $geosite_ads"], "exec": "$block_ads"},
+                    {"matches": "qtype AAAA HTTPS SVCB", "exec": "$block_nodata"},
+                    {"exec": "$push_honk_projection"},
+                    {"exec": "$main_cache"},
+                    {"matches": "has_resp", "exec": "accept"},
+                    {"matches": "qname $bypass_cn_guard", "exec": "$forward_cn"},
+                    {"matches": "has_resp", "exec": "accept"},
+                    {"matches": "qname $geosite_global", "exec": "$forward_remote"},
+                    {"matches": "has_resp", "exec": "accept"},
+                    {"matches": "qname $learned_cn", "exec": "$fallback_cn"},
+                    {"matches": "has_resp", "exec": "accept"},
+                    {"matches": "qname $geosite_cn", "exec": "$fallback_cn"},
+                    {"matches": "has_resp", "exec": "accept"},
+                    {"exec": "$seq_unknown_zero_leak"}
+                ]
+            }),
+        ];
+
+        assert!(ensure(&mut plugins, &json!({})).is_some());
+        let seq = plugins
+            .iter()
+            .find(|p| p["tag"] == "seq_main")
+            .unwrap()["args"]
+            .as_array()
+            .unwrap();
+        let pos = |matcher: &str| seq.iter().position(|s| s["matches"] == matcher).unwrap();
+        assert!(pos("qname $bypass_cn_guard") < pos("qname $learned_cn"));
+        assert!(pos("qname $learned_cn") < pos("qname $geosite_cn"));
+        assert!(pos("qname $geosite_cn") < pos("qname $geosite_global"));
+        assert_eq!(seq[pos("qname $learned_cn") + 1]["exec"], "accept");
+        assert_eq!(seq[pos("qname $geosite_cn") + 1]["exec"], "accept");
+        assert_eq!(seq[pos("qname $geosite_global") + 1]["exec"], "accept");
+        assert_eq!(seq.last().unwrap()["exec"], "$seq_unknown_zero_leak");
+    }
 }
