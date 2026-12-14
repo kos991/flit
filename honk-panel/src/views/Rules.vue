@@ -511,14 +511,6 @@ const liveAppsByIp = computed(() => {
   return out
 })
 
-watch(
-  clientTrafficByIp,
-  (byIp) => {
-    recordWaveSamples(byIp)
-  },
-  { immediate: true },
-)
-
 function mergeDeviceApps(found, liveIp) {
   const byId = new Map()
   for (const a of found?.apps || []) {

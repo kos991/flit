@@ -48,7 +48,7 @@ const FALLBACK_PALETTE = [
 export function getAppColor(appOrKey) {
   const raw = typeof appOrKey === 'string'
     ? appOrKey
-    : (appOrKey?.service_key || appOrKey?.id || appOrKey?.app_id || appOrKey?.name || '')
+    : (appOrKey?.service_key || appOrKey?.app_id || appOrKey?.id || appOrKey?.app_name || appOrKey?.name || '')
   const key = String(raw).trim().toLowerCase()
   if (key && APP_PALETTE[key]) return APP_PALETTE[key]
   if (!key) return FALLBACK_PALETTE[0]
@@ -87,7 +87,7 @@ export function computeAppOccupancy(apps = [], options = {}) {
   const weights = list.map((app) => {
     if (mode === 'bytes') return Math.max(0, Number(app.bytes) || 0)
     const active = Math.max(0, Number(app.active_conns) || 0)
-    const total = Math.max(0, Number(app.total_conns) || 0)
+    const total = Math.max(0, Number(app.conns ?? app.total_conns) || 0)
     const dns = Math.max(0, Number(app.dns_hits) || 0)
     return (active * 12) + (total * 3) + dns || 1
   })
@@ -109,8 +109,8 @@ export function computeAppOccupancy(apps = [], options = {}) {
 
   const nonZero = items.filter((item) => item.weight > 0)
   const topSegments = nonZero.slice(0, maxLegend).map((item) => ({
-    key: item.id || item.name,
-    name: item.name,
+    key: item.app_id || item.id || item.app_name || item.name,
+    name: item.app_name || item.name || item.app_id || item.id || '',
     color: item.color,
     pct: item.pct,
     bytes: Math.max(0, Number(item.bytes) || 0),

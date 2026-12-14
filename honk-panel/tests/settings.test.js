@@ -233,6 +233,12 @@ test('Settings.vue and App.vue preserve 4 top-level pages, remove manual sync bu
   assert.ok(rulesSfc.includes('rl-wave-svg'))
   assert.ok(rulesSfc.includes('rl-eq'))
   assert.ok(rulesSfc.includes('setInterval'))
+  // Guard against TDZ: clientTrafficByIp must be declared before watch(clientTrafficByIp, ...) and watch occurs once
+  const rulesLf = rulesSfc.replace(/\r\n/g, '\n')
+  const declIdx = rulesLf.indexOf('const clientTrafficByIp =')
+  const watchIdx = rulesLf.indexOf('watch(\n  clientTrafficByIp')
+  assert.ok(declIdx > 0 && watchIdx > declIdx, 'clientTrafficByIp must be declared before watch(clientTrafficByIp)')
+  assert.equal(rulesLf.split('watch(\n  clientTrafficByIp').length - 1, 1, 'watch(clientTrafficByIp) must appear exactly once')
   const drawerSfc = fs.readFileSync(path.join(__dirname, '../src/components/DeviceServiceDrawer.vue'), 'utf8')
   assert.ok(drawerSfc.includes('dsd-occ-bar'))
   assert.ok(drawerSfc.includes('dsd-eq'))

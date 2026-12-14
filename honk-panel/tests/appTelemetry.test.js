@@ -70,3 +70,20 @@ test('formatRate formats B/s, KB/s, MB/s cleanly', () => {
   assert.equal(formatRate(2048), '2.0 KB/s')
   assert.equal(formatRate(3 * 1024 * 1024), '3.00 MB/s')
 })
+
+test('computeAppOccupancy maps backend app_id, app_name, and conns fields cleanly', () => {
+  const occ = computeAppOccupancy([
+    { app_id: 'apple', app_name: 'Apple', conns: 0, active_conns: 0, dns_hits: 88, bytes: 0, service_key: null },
+    { app_id: 'youtube', app_name: 'YouTube', conns: 2, active_conns: 1, dns_hits: 10, bytes: 0, service_key: 'youtube' },
+  ])
+
+  assert.equal(occ.mode, 'activity')
+  assert.equal(occ.segments[0].key, 'apple')
+  assert.equal(occ.segments[0].name, 'Apple')
+  assert.equal(occ.segments[1].key, 'youtube')
+  assert.equal(occ.segments[1].name, 'YouTube')
+  assert.equal(occ.segments[1].color, getAppColor('youtube'))
+  // YouTube weight = 1*12 + 2*3 + 10 = 28; Apple weight = 88 -> total 116
+  assert.equal(occ.items[1].pct, 24.1)
+  assert.equal(occ.items[0].pct, 75.9)
+})
