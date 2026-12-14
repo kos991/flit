@@ -2,10 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ServiceIcon from './ServiceIcon.vue'
 import { granularServices } from '../serviceRouting'
+import { computeAppOccupancy } from '../appTelemetry'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
   device: { type: Object, default: null },
+  wave: { type: Object, default: null },
   baseOptions: { type: Array, default: () => [] },
   serviceOptions: { type: Array, default: () => [] },
   defaultProxyOutbound: { type: String, default: 'Proxy' },
@@ -177,6 +179,10 @@ function clearAllConfiguredServices() {
   emit('clear-all-services', { device: props.device, serviceKeys: keys })
 }
 
+const appOccupancy = computed(() =>
+  computeAppOccupancy(props.device?.apps || [], { maxLegend: 5 }),
+)
+
 function formatAppBytes(bytes) {
   const n = Number(bytes)
   if (!Number.isFinite(n) || n <= 0) return '0 B'
@@ -186,22 +192,18 @@ function formatAppBytes(bytes) {
   return `${Math.round(n)} B`
 }
 
-function formatAppOutboundTag(outbound) {
-  if (outbound === 'proxy') return { text: '代理', cls: 'proxy' }
-  if (outbound === 'direct') return { text: '直连', cls: 'direct' }
-  if (outbound === 'mixed') return { text: '混合', cls: 'mixed' }
-  return { text: '仅DNS', cls: 'dns' }
+function formatSingleAppTag(app) {
+  if (Number(app?.active_conns) > 0) return { text: '运行中', cls: 'live' }
+  if (app?.outbound === 'proxy') return { text: '代理', cls: 'proxy' }
+  if (app?.outbound === 'direct') return { text: '直连', cls: 'direct' }
+  if (app?.outbound === 'mixed') return { text: '混合', cls: 'mixed' }
+  return { text: 'DNS', cls: 'dns' }
 }
 
-function formatRelativeTime(tsMs) {
-  const ts = Number(tsMs || 0)
-  if (!ts) return ''
-  const diffMin = Math.floor((Date.now() - ts) / 60000)
-  if (diffMin < 1) return '刚刚'
-  if (diffMin < 60) return `${diffMin}分钟前`
-  const diffHr = Math.floor(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}小时前`
-  return ''
+function formatOccRowMetric(app) {
+  const pct = Math.round(Number(app?.pct) || 0)
+  if (Number(app?.bytes) > 0) return `${formatAppBytes(app.bytes)} · ${pct}%`
+  return `${pct}%`
 }
 
 function handleKeydown(e) {
@@ -270,8 +272,8 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="dsd-meta mono">
-            <span v-if="device.ip">{{ device.ip }}</span>
-            <span v-if="device.ip && device.mac" class="sep">·</span>
+            <span v-if="device.ip && device.label !== device.ip">{{ device.ip }}</span>
+            <span v-if="device.ip && device.label !== device.ip && device.mac" class="sep">·</span>
             <span v-if="device.mac">{{ device.mac }}</span>
             <span v-else-if="device.kind === 'ip'" class="tag">按 IP 匹配</span>
             <template v-if="device.stats && device.stats.conns > 0">
@@ -312,30 +314,65 @@ onBeforeUnmount(() => {
           {{ statusMsg }}
         </div>
 
-        <!-- 1. 默认流量 -->
+        <!-- 1. 实时流量与默认出口 -->
         <section class="dsd-card">
           <div class="dsd-card-head">
-            <h3>基础默认流量</h3>
-            <span class="dsd-hint">未单独指定平台的流量走向</span>
+            <div class="dsd-head-title-row">
+              <h3>实时流量 & 默认出口</h3>
+              <span class="dsd-rate-badge mono" :class="{ active: wave?.active }">
+                {{ wave?.rateLabel || '空闲' }}
+              </span>
+            </div>
+            <span class="dsd-hint mono">
+              <template v-if="device.stats && (device.stats.totalBytes > 0 || device.stats.conns > 0)">
+                ↑{{ device.stats.upLabel }} ↓{{ device.stats.downLabel }} · {{ device.stats.conns }} 连接
+              </template>
+              <template v-else>未单独指定平台的流量走向</template>
+            </span>
           </div>
-          <select
-            :key="`base-${device.id}-${syncVersion}`"
-            class="dsd-select full"
-            :value="device.base || 'none'"
-            :disabled="!!busy"
-            aria-label="基础默认流量"
-            @change="onServiceChange('base', $event.target.value)"
-          >
-            <option v-for="opt in baseOptions" :key="opt.value" :value="opt.value">
-              {{ opt.label }}
-            </option>
-            <option
-              v-if="device.base && !hasOption(baseOptions, device.base)"
-              :value="device.base"
+
+          <div class="dsd-wave-wrap">
+            <svg class="dsd-wave-svg" viewBox="0 0 320 42" preserveAspectRatio="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="dsd-wf-grad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="currentColor" stop-opacity="0.32" />
+                  <stop offset="100%" stop-color="currentColor" stop-opacity="0.02" />
+                </linearGradient>
+              </defs>
+              <path
+                :d="wave?.drawerAreaPath || 'M 0 38 L 320 38 L 320 42 L 0 42 Z'"
+                fill="url(#dsd-wf-grad)"
+                :class="wave?.active ? 'wf-area active' : 'wf-area'"
+              />
+              <path
+                :d="wave?.drawerLinePath || 'M 0 38 L 320 38'"
+                fill="none"
+                :class="wave?.active ? 'wf-line active' : 'wf-line'"
+              />
+            </svg>
+          </div>
+
+          <div class="dsd-base-row">
+            <span class="dsd-base-lbl">基础默认流量</span>
+            <select
+              :key="`base-${device.id}-${syncVersion}`"
+              class="dsd-select full"
+              :value="device.base || 'none'"
+              :disabled="!!busy"
+              aria-label="基础默认流量"
+              @change="onServiceChange('base', $event.target.value)"
             >
-              {{ formatUnknownOutbound(device.base) }}
-            </option>
-          </select>
+              <option v-for="opt in baseOptions" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+              <option
+                v-if="device.base && !hasOption(baseOptions, device.base)"
+                :value="device.base"
+              >
+                {{ formatUnknownOutbound(device.base) }}
+              </option>
+            </select>
+          </div>
         </section>
 
         <!-- 2. 已配置平台（置顶高亮） -->
@@ -396,39 +433,59 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 2.5 应用流量指纹 -->
-        <section v-if="device.apps?.length" class="dsd-card">
+        <!-- 2.5 实时应用占用 -->
+        <section v-if="appOccupancy.items.length" class="dsd-card">
           <div class="dsd-card-head">
             <div class="dsd-head-title-row">
-              <h3>应用流量指纹</h3>
-              <span class="dsd-count mono">{{ device.apps.length }}</span>
+              <h3>实时应用占用</h3>
+              <span class="dsd-count mono">{{ appOccupancy.items.length }}</span>
             </div>
-            <span v-if="device.ja4_count > 0" class="dsd-hint mono">{{ device.ja4_count }} 个 JA4</span>
+            <span v-if="device.ja4_count > 0" class="dsd-hint mono">{{ device.ja4_count }} 个 JA4 指纹</span>
           </div>
-          <div class="dsd-app-list">
-            <div v-for="app in device.apps" :key="app.app_id" class="dsd-app-row">
-              <div class="dsd-app-top">
-                <div class="dsd-svc-left">
-                  <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="17" />
-                  <span v-else class="dsd-app-dot" :class="app.category"></span>
+
+          <div class="dsd-occ-bar" role="presentation">
+            <span
+              v-for="seg in appOccupancy.segments"
+              :key="seg.key"
+              class="dsd-occ-seg"
+              :style="{ width: `${Math.max(seg.pct, 2)}%`, background: seg.color }"
+              :title="`${seg.name} ${Math.round(seg.pct)}%`"
+            ></span>
+          </div>
+
+          <div class="dsd-occ-list">
+            <div
+              v-for="app in appOccupancy.items"
+              :key="app.app_id"
+              class="dsd-occ-row"
+              :class="{ live: Number(app.active_conns) > 0, idle: !(Number(app.active_conns) > 0) }"
+            >
+              <div
+                class="dsd-occ-fill"
+                :style="{ width: `${Math.max(Number(app.pct) || 0, 0)}%`, background: app.color }"
+                aria-hidden="true"
+              ></div>
+              <div class="dsd-occ-top">
+                <div class="dsd-occ-left">
+                  <span class="dsd-occ-ico">
+                    <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="16" />
+                    <span v-else class="dsd-app-dot" :style="{ background: app.color }"></span>
+                  </span>
+                  <span v-if="Number(app.active_conns) > 0" class="dsd-eq" aria-hidden="true">
+                    <i :style="{ background: app.color }"></i>
+                    <i :style="{ background: app.color }"></i>
+                    <i :style="{ background: app.color }"></i>
+                  </span>
                   <span class="dsd-svc-name">{{ app.app_name }}</span>
-                  <span v-if="Number(app.active_conns) > 0" class="dsd-live-pill">运行中</span>
-                  <span class="dsd-app-ob" :class="formatAppOutboundTag(app.outbound).cls">
-                    {{ formatAppOutboundTag(app.outbound).text }}
+                  <span class="dsd-app-tag" :class="formatSingleAppTag(app).cls">
+                    {{ formatSingleAppTag(app).text }}
                   </span>
-                  <span v-for="p in (app.protocols || []).slice(0, 3)" :key="p" class="dsd-proto-pill mono">{{ p }}</span>
                 </div>
-                <div class="dsd-svc-right">
-                  <span class="dsd-app-stat mono">
-                    {{
-                      Number(app.conns) > 0
-                        ? `${formatAppBytes(app.bytes)} · ${app.conns}连接`
-                        : `DNS ${app.dns_hits || 0}次${formatRelativeTime(app.last_seen_ms) ? ' · ' + formatRelativeTime(app.last_seen_ms) : ''}`
-                    }}
-                  </span>
+                <div class="dsd-occ-right">
+                  <span class="dsd-occ-metric mono">{{ formatOccRowMetric(app) }}</span>
                   <select
                     v-if="app.service_key"
-                    class="dsd-select sm"
+                    class="dsd-select occ-sel"
                     :value="device.services?.[app.service_key] || 'none'"
                     :disabled="!!busy"
                     :aria-label="`${app.app_name} 出口`"
@@ -439,15 +496,17 @@ onBeforeUnmount(() => {
                       {{ opt.label }}
                     </option>
                   </select>
+                  <span v-else class="dsd-occ-auto mono">自动跟随</span>
                 </div>
               </div>
-              <div v-if="app.ja4_samples?.length || app.sample_domains?.length" class="dsd-app-sub mono">
-                <span v-for="j in app.ja4_samples || []" :key="j" class="dsd-ja4-pill" :title="`JA4: ${j}`">
-                  JA4 {{ j.slice(0, 18) }}…
-                </span>
-                <span v-if="app.sample_domains?.length" class="dsd-app-doms" :title="app.sample_domains.join(', ')">
-                  {{ app.sample_domains.join(' · ') }}
-                </span>
+              <div
+                v-if="app.ja4_samples?.length || app.sample_domains?.length"
+                class="dsd-occ-sub mono"
+                :title="[app.ja4_samples?.[0] ? `JA4 ${app.ja4_samples[0]}` : '', ...(app.sample_domains || [])].filter(Boolean).join(' · ')"
+              >
+                <template v-if="app.sample_domains?.length">{{ app.sample_domains.join(' · ') }}</template>
+                <template v-if="app.sample_domains?.length && app.ja4_samples?.length"> · </template>
+                <template v-if="app.ja4_samples?.length">JA4 {{ app.ja4_samples[0].slice(0, 14) }}…</template>
               </div>
             </div>
           </div>
@@ -509,39 +568,37 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <!-- 当前分类服务列表 -->
-          <div class="dsd-svc-list">
+          <!-- 当前分类服务网格（2列紧凑卡片） -->
+          <div class="dsd-svc-grid">
             <div
               v-for="svc in activeGroupServices"
               :key="svc.key"
-              class="dsd-svc-row"
+              class="dsd-svc-tile"
               :class="{ active: device.services?.[svc.key] && device.services[svc.key] !== 'none' }"
             >
-              <div class="dsd-svc-left">
-                <ServiceIcon :name="svc.key" :size="18" />
-                <span class="dsd-svc-name">{{ svc.name }}</span>
+              <div class="dsd-tile-top">
+                <ServiceIcon :name="svc.key" :size="16" />
+                <span class="dsd-svc-name">{{ svc.shortName || svc.name }}</span>
               </div>
-              <div class="dsd-svc-right">
-                <select
-                  :key="`svc-${device.id}-${svc.key}-${syncVersion}`"
-                  class="dsd-select sm"
-                  :value="device.services?.[svc.key] || 'none'"
-                  :disabled="!!busy"
-                  :aria-label="`${svc.name} 出口`"
-                  @change="onServiceChange(svc.key, $event.target.value)"
+              <select
+                :key="`svc-${device.id}-${svc.key}-${syncVersion}`"
+                class="dsd-select tile-sel"
+                :value="device.services?.[svc.key] || 'none'"
+                :disabled="!!busy"
+                :aria-label="`${svc.name} 出口`"
+                @change="onServiceChange(svc.key, $event.target.value)"
+              >
+                <option value="none">跟随默认</option>
+                <option v-for="opt in serviceOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+                <option
+                  v-if="device.services?.[svc.key] && !hasOption(serviceOptions, device.services[svc.key])"
+                  :value="device.services[svc.key]"
                 >
-                  <option value="none">跟随默认</option>
-                  <option v-for="opt in serviceOptions" :key="opt.value" :value="opt.value">
-                    {{ opt.label }}
-                  </option>
-                  <option
-                    v-if="device.services?.[svc.key] && !hasOption(serviceOptions, device.services[svc.key])"
-                    :value="device.services[svc.key]"
-                  >
-                    {{ formatUnknownOutbound(device.services[svc.key]) }}
-                  </option>
-                </select>
-              </div>
+                  {{ formatUnknownOutbound(device.services[svc.key]) }}
+                </option>
+              </select>
             </div>
           </div>
         </section>
@@ -978,91 +1035,248 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--bad) 40%, var(--line));
 }
 
-.dsd-pinned-list,
-.dsd-svc-list,
-.dsd-app-list {
+.dsd-pinned-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.dsd-app-row {
+.dsd-rate-badge {
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--subtle-fill);
+  color: var(--ink-3);
+}
+.dsd-rate-badge.active {
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+.dsd-wave-wrap {
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--sunk) 68%, transparent);
+}
+.dsd-wave-svg {
+  width: 100%;
+  height: 42px;
+  display: block;
+  color: var(--accent);
+}
+.dsd-wave-svg .wf-area { opacity: 0.4; color: var(--ink-3); }
+.dsd-wave-svg .wf-area.active { opacity: 1; color: var(--accent); }
+.dsd-wave-svg .wf-line { stroke: var(--ink-3); stroke-width: 1.3; opacity: 0.45; }
+.dsd-wave-svg .wf-line.active { stroke: var(--accent); stroke-width: 1.8; opacity: 1; }
+.dsd-base-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dsd-base-lbl {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dsd-base-row .dsd-select.full {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dsd-occ-bar {
+  display: flex;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--sunk);
+  gap: 1.5px;
+}
+.dsd-occ-seg {
+  height: 100%;
+  min-width: 4px;
+  border-radius: 2px;
+  transition: width 0.25s ease;
+}
+.dsd-occ-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
+}
+.dsd-occ-row {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid var(--line-soft);
   background: color-mix(in srgb, var(--sunk) 35%, var(--card-bg));
 }
-.dsd-app-top {
+.dsd-occ-row.live {
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--line-soft));
+}
+.dsd-occ-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  opacity: 0.11;
+  pointer-events: none;
+  transition: width 0.3s ease;
+}
+.dsd-occ-top,
+.dsd-occ-sub {
+  position: relative;
+}
+.dsd-occ-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+}
+.dsd-occ-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.dsd-occ-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.dsd-occ-row.idle .dsd-occ-ico {
+  opacity: 0.68;
+}
+.dsd-occ-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
 }
 .dsd-app-dot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   flex: 0 0 auto;
-  background: var(--ink-3);
 }
-.dsd-app-dot.cn_app { background: var(--ok); }
-.dsd-app-dot.proto,
-.dsd-app-dot.game { background: var(--accent); }
-.dsd-app-ob {
+.dsd-app-tag {
   font-size: 10.5px;
-  padding: 0 5px;
-  border-radius: 4px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
   border: 1px solid var(--line-soft);
-  color: var(--ink-2);
-}
-.dsd-app-ob.proxy,
-.dsd-app-ob.mixed { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 36%, var(--line-soft)); }
-.dsd-app-ob.direct { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 36%, var(--line-soft)); }
-.dsd-proto-pill {
-  font-size: 10px;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--subtle-fill);
   color: var(--ink-3);
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
-.dsd-app-stat {
+.dsd-app-tag.live {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 36%, transparent);
+}
+.dsd-app-tag.proxy,
+.dsd-app-tag.mixed {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line-soft));
+}
+.dsd-app-tag.direct {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--line-soft));
+}
+.dsd-occ-metric {
   font-size: var(--fs-2xs);
   color: var(--ink-2);
   white-space: nowrap;
 }
-.dsd-app-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 10.5px;
+.dsd-select.occ-sel {
+  width: 96px;
+  padding: 3px 6px;
+  font-size: var(--fs-xs);
+}
+.dsd-occ-auto {
+  width: 96px;
+  text-align: right;
+  font-size: var(--fs-2xs);
   color: var(--ink-3);
 }
-.dsd-ja4-pill {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--sunk);
-  border: 1px solid var(--line-soft);
-  color: var(--ink-2);
-}
-.dsd-app-doms {
+.dsd-occ-sub {
+  font-size: 10.5px;
+  color: var(--ink-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
 }
-.dsd-live-pill {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 0 6px;
+
+@keyframes dsdEq1 {
+  0%, 100% { transform: scaleY(0.32); opacity: 0.72; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+@keyframes dsdEq2 {
+  0%, 100% { transform: scaleY(0.95); opacity: 1; }
+  50% { transform: scaleY(0.38); opacity: 0.7; }
+}
+@keyframes dsdEq3 {
+  0%, 100% { transform: scaleY(0.55); opacity: 0.85; }
+  45% { transform: scaleY(0.25); opacity: 0.65; }
+  80% { transform: scaleY(1); opacity: 1; }
+}
+.dsd-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1.5px;
+  height: 11px;
+  flex: 0 0 auto;
+}
+.dsd-eq i {
+  display: block;
+  width: 2px;
+  height: 100%;
   border-radius: 999px;
-  color: var(--ok);
-  background: color-mix(in srgb, var(--ok) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent);
+  transform-origin: bottom center;
+  will-change: transform, opacity;
+}
+.dsd-eq i:nth-child(1) { animation: dsdEq1 0.8s ease-in-out infinite; }
+.dsd-eq i:nth-child(2) { animation: dsdEq2 0.72s ease-in-out infinite; }
+.dsd-eq i:nth-child(3) { animation: dsdEq3 0.9s ease-in-out infinite; }
+
+.dsd-svc-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.dsd-svc-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--sunk) 35%, var(--card-bg));
+  transition: border-color 0.14s ease, background 0.14s ease;
+  min-width: 0;
+}
+.dsd-svc-tile.active {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line-soft));
+  background: color-mix(in srgb, var(--accent) 7%, var(--card-bg));
+}
+.dsd-tile-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.dsd-select.tile-sel {
+  width: 100%;
+  padding: 4px 8px;
+  font-size: var(--fs-xs);
 }
 
 .dsd-svc-row {
@@ -1169,16 +1383,86 @@ onBeforeUnmount(() => {
   opacity: 0;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .dsd-eq i {
+    animation: none;
+  }
+}
+
 @media (max-width: 600px) {
   .dsd-drawer {
-    top: 8px;
-    right: 8px;
-    bottom: 8px;
-    width: calc(100vw - 16px);
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100vw;
+    max-width: 100vw;
+    max-height: 90dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .dsd-slide-enter-from,
+  .dsd-slide-leave-to {
+    transform: translateY(28px);
+    opacity: 0;
+  }
+
+  .dsd-head {
+    padding: 14px 16px;
+  }
+
+  .dsd-body {
+    padding: 12px 14px 18px;
+    -webkit-overflow-scrolling: touch;
   }
 
   .dsd-tabs {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dsd-tab,
+  .dsd-batch-btn,
+  .dsd-select,
+  .dsd-remove-btn,
+  .dsd-close {
+    min-height: 40px;
+  }
+}
+
+@media (max-width: 480px) {
+  .dsd-base-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .dsd-occ-top {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .dsd-occ-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .dsd-select.occ-sel {
+    flex: 1 1 110px;
+    width: auto;
+    max-width: none;
+    min-height: 36px;
+  }
+
+  .dsd-occ-auto {
+    width: auto;
+  }
+}
+
+@media (max-width: 349px) {
+  .dsd-svc-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>
