@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  buildAppSpotlight,
   buildSparklinePaths,
   computeAppOccupancy,
   formatRate,
@@ -117,4 +118,29 @@ test('shouldShowIpMeta avoids duplicate IP when label is IP or embeds IP', () =>
   assert.equal(shouldShowIpMeta('192.168.0.28', '192.168.0.28'), false)
   assert.equal(shouldShowIpMeta('VMware (192.168.0.142)', '192.168.0.142'), false)
   assert.equal(shouldShowIpMeta('客厅 Apple TV', '192.168.0.52'), true)
+})
+
+test('buildAppSpotlight builds UniFi overlapping icon stack & lead/idle summary', () => {
+  const liveOcc = computeAppOccupancy([
+    { app_id: 'youtube', app_name: 'YouTube', bytes: 18400000, active_conns: 2, service_key: 'youtube' },
+    { app_id: 'apple', app_name: 'Apple', bytes: 6200000, active_conns: 0, service_key: null },
+    { app_id: 'google', app_name: 'Google', bytes: 4100000, active_conns: 0, service_key: 'google' },
+    { app_id: 'x', app_name: 'X', bytes: 2100000, active_conns: 0, service_key: 'x' },
+    { app_id: 'wechat', app_name: '微信', bytes: 1100000, active_conns: 0, service_key: null },
+    { app_id: 'taobao', app_name: '淘宝', bytes: 500000, active_conns: 0, service_key: null },
+  ])
+  const liveSpot = buildAppSpotlight(liveOcc, 5)
+  assert.equal(liveSpot.isLive, true)
+  assert.equal(liveSpot.icons.length, 5)
+  assert.equal(liveSpot.overflowCount, 1)
+  assert.equal(liveSpot.totalCount, 6)
+  assert.equal(liveSpot.leadApp.app_name, 'YouTube')
+
+  const idleOcc = computeAppOccupancy([
+    { app_id: 'apple', app_name: 'Apple', dns_hits: 88, active_conns: 0, bytes: 0 },
+    { app_id: 'youtube', app_name: 'YouTube', dns_hits: 86, active_conns: 0, bytes: 0, service_key: 'youtube' },
+  ])
+  const idleSpot = buildAppSpotlight(idleOcc, 5)
+  assert.equal(idleSpot.isLive, false)
+  assert.equal(idleSpot.topNames, 'Apple / YouTube')
 })

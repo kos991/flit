@@ -444,16 +444,6 @@ onBeforeUnmount(() => {
             <span v-if="device.ja4_count > 0" class="dsd-hint mono">{{ device.ja4_count }} 个 JA4 指纹</span>
           </div>
 
-          <div class="dsd-occ-bar" role="presentation">
-            <span
-              v-for="seg in appOccupancy.segments"
-              :key="seg.key"
-              class="dsd-occ-seg"
-              :style="{ width: `${Math.max(seg.pct, 2)}%`, background: seg.color }"
-              :title="`${seg.name} ${Math.round(seg.pct)}%`"
-            ></span>
-          </div>
-
           <div class="dsd-occ-list">
             <div
               v-for="app in appOccupancy.items"
@@ -463,7 +453,7 @@ onBeforeUnmount(() => {
             >
               <div
                 class="dsd-occ-fill"
-                :style="{ width: `${Math.max(Number(app.pct) || 0, 0)}%`, background: app.color }"
+                :style="{ width: `${Math.max(Number(app.pct) || 0, 0)}%` }"
                 aria-hidden="true"
               ></div>
               <div class="dsd-occ-top">
@@ -473,9 +463,9 @@ onBeforeUnmount(() => {
                     <span v-else class="dsd-app-dot" :style="{ background: app.color }"></span>
                   </span>
                   <span v-if="Number(app.active_conns) > 0" class="dsd-eq" aria-hidden="true">
-                    <i :style="{ background: app.color }"></i>
-                    <i :style="{ background: app.color }"></i>
-                    <i :style="{ background: app.color }"></i>
+                    <i></i>
+                    <i></i>
+                    <i></i>
                   </span>
                   <span class="dsd-svc-name">{{ app.app_name }}</span>
                   <span class="dsd-app-tag" :class="formatSingleAppTag(app).cls">
@@ -1088,21 +1078,6 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.dsd-occ-bar {
-  display: flex;
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--sunk);
-  gap: 1.5px;
-}
-.dsd-occ-seg {
-  height: 100%;
-  min-width: 4px;
-  border-radius: 2px;
-  transition: width 0.25s ease;
-}
 .dsd-occ-list {
   display: flex;
   flex-direction: column;
@@ -1127,9 +1102,13 @@ onBeforeUnmount(() => {
   left: 0;
   top: 0;
   bottom: 0;
-  opacity: 0.11;
+  background: var(--accent);
+  opacity: 0.07;
   pointer-events: none;
   transition: width 0.3s ease;
+}
+.dsd-occ-row.live .dsd-occ-fill {
+  opacity: 0.13;
 }
 .dsd-occ-top,
 .dsd-occ-sub {

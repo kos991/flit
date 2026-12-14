@@ -177,6 +177,46 @@ export function computeAppOccupancy(apps = [], options = {}) {
   }
 }
 
+export function buildAppSpotlight(occupancy, maxIcons = 5) {
+  const limit = Math.max(1, Number(maxIcons) || 5)
+  const items = Array.isArray(occupancy?.items) ? occupancy.items : []
+  if (!items.length) {
+    return {
+      icons: [],
+      overflowCount: 0,
+      totalCount: 0,
+      isLive: false,
+      leadApp: null,
+      topNames: '',
+    }
+  }
+  const icons = items.slice(0, limit).map((item) => ({
+    key: item.app_id || item.id || item.app_name || item.name,
+    name: item.app_name || item.name || item.app_id || item.id || '',
+    color: item.color,
+    icon_key: item.icon_key || null,
+    active_conns: Math.max(0, Number(item.active_conns) || 0),
+    bytes: Math.max(0, Number(item.bytes) || 0),
+    dns_hits: Math.max(0, Number(item.dns_hits) || 0),
+    pct: Number(item.pct) || 0,
+  }))
+  const leadApp = items[0] || null
+  const isLive = Boolean(leadApp && Number(leadApp.active_conns) > 0)
+  const topNames = items
+    .slice(0, 2)
+    .map((a) => a.app_name || a.name)
+    .filter(Boolean)
+    .join(' / ')
+  return {
+    icons,
+    overflowCount: Math.max(0, items.length - limit),
+    totalCount: items.length,
+    isLive,
+    leadApp,
+    topNames,
+  }
+}
+
 export function buildSparklinePaths(samples = [], width = 112, height = 28, padY = 3) {
   const w = Math.max(16, Number(width) || 112)
   const h = Math.max(12, Number(height) || 28)

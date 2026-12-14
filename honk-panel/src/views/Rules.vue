@@ -7,7 +7,7 @@ import * as sysApi from '../api/sys'
 import { getLanDevices, saveLanDeviceAlias } from '../api/trace'
 import { nodePresentation, formatNodeDisplayName } from '../nodePresentation'
 import { buildClientTopology } from '../topologyModel'
-import { buildSparklinePaths, computeAppOccupancy, formatRate, shouldShowIpMeta } from '../appTelemetry'
+import { buildAppSpotlight, buildSparklinePaths, computeAppOccupancy, formatRate, shouldShowIpMeta } from '../appTelemetry'
 import ServiceIcon from '../components/ServiceIcon.vue'
 import DeviceBrandIcon from '../components/DeviceBrandIcon.vue'
 import DeviceServiceDrawer from '../components/DeviceServiceDrawer.vue'
@@ -789,11 +789,13 @@ const configuredDevices = computed(() => {
         shortName: svc?.shortName || svc?.name || key,
       }
     })
+    const occupancy = deviceOccupancy(dev.apps)
     return {
       ...dev,
       serviceEntries: entries,
       serviceCount: entries.length,
-      occupancy: deviceOccupancy(dev.apps),
+      occupancy,
+      spotlight: buildAppSpotlight(occupancy, 5),
       wave: deviceWave(dev.ip, dev.stats),
     }
   })
@@ -822,6 +824,7 @@ const unconfiguredLanDevices = computed(() => {
     })
     const fp = mergeDeviceApps(d, ip)
     const stats = effectiveStatsForDevice(ip, fp.apps)
+    const occupancy = deviceOccupancy(fp.apps)
     list.push({
       id,
       kind: m ? 'mac' : 'ip',
@@ -834,7 +837,8 @@ const unconfiguredLanDevices = computed(() => {
       stats,
       services: {},
       base: 'none',
-      occupancy: deviceOccupancy(fp.apps),
+      occupancy,
+      spotlight: buildAppSpotlight(occupancy, 5),
       wave: deviceWave(ip, stats),
     })
   }
@@ -1418,6 +1422,31 @@ onBeforeUnmount(() => {
                     <span v-if="dev.randomMac" class="rd-rand-tag" :title="dev.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
                     <span v-if="!dev.online" class="rd-off-tag">离线</span>
                   </div>
+                  <div v-if="dev.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(dev)">
+                    <div class="rl-app-stack">
+                      <span
+                        v-for="item in dev.spotlight.icons"
+                        :key="item.key"
+                        class="rl-stack-ico"
+                        :class="{ live: item.active_conns > 0 }"
+                        :title="`${item.name} ${formatOccMetric(item)}`"
+                      >
+                        <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="13" />
+                        <span v-else class="rl-occ-dot" :style="{ background: item.color }"></span>
+                      </span>
+                      <span v-if="dev.spotlight.overflowCount > 0" class="rl-stack-more mono">+{{ dev.spotlight.overflowCount }}</span>
+                    </div>
+                    <span class="rl-app-focus">
+                      <template v-if="dev.spotlight.isLive && dev.spotlight.leadApp">
+                        <span class="rl-eq" aria-hidden="true"><i></i><i></i><i></i></span>
+                        <span class="focus-lead">{{ dev.spotlight.leadApp.app_name || dev.spotlight.leadApp.name }} {{ formatOccMetric(dev.spotlight.leadApp) }}</span>
+                        <span v-if="dev.spotlight.totalCount > 1" class="focus-sub">等 {{ dev.spotlight.totalCount }} 应用</span>
+                      </template>
+                      <template v-else>
+                        <span class="focus-sub">近期 {{ dev.spotlight.totalCount }} 应用 · {{ dev.spotlight.topNames }} 为主</span>
+                      </template>
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -1500,40 +1529,6 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
-
-            <!-- 底部：应用实时占用条 -->
-            <div v-if="dev.occupancy?.segments?.length" class="rl-occ-strip" @click="openDeviceDrawer(dev)">
-              <div class="rl-occ-bar" role="presentation">
-                <span
-                  v-for="seg in dev.occupancy.segments"
-                  :key="seg.key"
-                  class="rl-occ-seg"
-                  :style="{ width: `${Math.max(seg.pct, 2)}%`, background: seg.color }"
-                  :title="`${seg.name} ${Math.round(seg.pct)}%`"
-                ></span>
-              </div>
-              <div class="rl-occ-legend">
-                <span
-                  v-for="seg in dev.occupancy.segments"
-                  :key="seg.key"
-                  class="rl-occ-item"
-                  :class="{ other: seg.isOther, live: seg.active_conns > 0, idle: !seg.isOther && !(seg.active_conns > 0) }"
-                >
-                  <span class="rl-occ-ico">
-                    <ServiceIcon v-if="seg.icon_key" :name="seg.icon_key" :size="14" />
-                    <span v-else class="rl-occ-dot" :style="{ background: seg.color }"></span>
-                  </span>
-                  <span v-if="seg.active_conns > 0" class="rl-eq" aria-hidden="true">
-                    <i :style="{ background: seg.color }"></i>
-                    <i :style="{ background: seg.color }"></i>
-                    <i :style="{ background: seg.color }"></i>
-                  </span>
-                  <span class="occ-name">{{ seg.name }}</span>
-                  <span class="occ-val mono">{{ formatOccMetric(seg) }}</span>
-                </span>
-                <span class="rl-occ-more mono">详情 ›</span>
-              </div>
-            </div>
           </article>
         </div>
 
@@ -1568,24 +1563,53 @@ onBeforeUnmount(() => {
                   <DeviceBrandIcon :brand="d.brand" :device-type="d.iconKind" :size="15" />
                   <span class="rl-lan-online-dot"></span>
                 </div>
-                <input
-                  v-if="renamingId === d.id"
-                  v-model="renameDraft"
-                  :data-rename-input="d.id"
-                  class="rl-rename-input"
-                  maxlength="32"
-                  placeholder="输入备注名，留空恢复自动识别"
-                  @keydown.enter.prevent="commitInlineRename(d)"
-                  @keydown.esc.prevent="renamingId = ''"
-                  @blur="commitInlineRename(d)"
-                />
-                <button v-else type="button" class="rd-name-btn" :title="d.evidence ? `${d.evidence} · 点击自定义备注` : '点击自定义设备备注'" @click="startInlineRename(d)">
-                  <span class="rd-name" :class="{ mono: !d.isCustomName && !d.isAutoIdentified }">{{ d.label }}</span>
-                </button>
-                <span v-if="d.fpTag" class="rd-fp-chip" :title="d.evidence || ''">{{ d.fpTag }}</span>
-                <span v-if="shouldShowIpMeta(d.label, d.ip)" class="rd-meta mono">{{ d.ip }}</span>
-                <span v-if="d.mac" class="rd-meta mono">{{ d.mac }}</span>
-                <span v-if="d.randomMac" class="rd-rand-tag mono" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
+                <div class="rl-lan-ident-text">
+                  <div class="rl-lan-head-row">
+                    <input
+                      v-if="renamingId === d.id"
+                      v-model="renameDraft"
+                      :data-rename-input="d.id"
+                      class="rl-rename-input"
+                      maxlength="32"
+                      placeholder="输入备注名，留空恢复自动识别"
+                      @keydown.enter.prevent="commitInlineRename(d)"
+                      @keydown.esc.prevent="renamingId = ''"
+                      @blur="commitInlineRename(d)"
+                    />
+                    <button v-else type="button" class="rd-name-btn" :title="d.evidence ? `${d.evidence} · 点击自定义备注` : '点击自定义设备备注'" @click="startInlineRename(d)">
+                      <span class="rd-name" :class="{ mono: !d.isCustomName && !d.isAutoIdentified }">{{ d.label }}</span>
+                    </button>
+                    <span v-if="d.fpTag" class="rd-fp-chip" :title="d.evidence || ''">{{ d.fpTag }}</span>
+                    <span v-if="shouldShowIpMeta(d.label, d.ip)" class="rd-meta mono">{{ d.ip }}</span>
+                    <span v-if="d.mac" class="rd-meta mono">{{ d.mac }}</span>
+                    <span v-if="d.randomMac" class="rd-rand-tag mono" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
+                  </div>
+                  <div v-if="d.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(d)">
+                    <div class="rl-app-stack">
+                      <span
+                        v-for="item in d.spotlight.icons"
+                        :key="item.key"
+                        class="rl-stack-ico"
+                        :class="{ live: item.active_conns > 0 }"
+                        :title="`${item.name} ${formatOccMetric(item)}`"
+                      >
+                        <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="13" />
+                        <span v-else class="rl-occ-dot" :style="{ background: item.color }"></span>
+                      </span>
+                      <span v-if="d.spotlight.overflowCount > 0" class="rl-stack-more mono">+{{ d.spotlight.overflowCount }}</span>
+                    </div>
+                    <span class="rl-app-focus">
+                      <template v-if="d.spotlight.isLive && d.spotlight.leadApp">
+                        <span class="rl-eq" aria-hidden="true"><i></i><i></i><i></i></span>
+                        <span class="focus-lead">{{ d.spotlight.leadApp.app_name || d.spotlight.leadApp.name }} {{ formatOccMetric(d.spotlight.leadApp) }}</span>
+                        <span v-if="d.spotlight.totalCount > 1" class="focus-sub">等 {{ d.spotlight.totalCount }} 应用</span>
+                      </template>
+                      <template v-else>
+                        <span class="focus-sub">近期 {{ d.spotlight.totalCount }} 应用 · {{ d.spotlight.topNames }} 为主</span>
+                      </template>
+                    </span>
+                  </div>
+                </div>
               </div>
 
               <div class="rl-wave-box" @click="openDeviceDrawer(d)" :title="`实时速率 ${d.wave.rateLabel} · 累计 ${d.stats.totalLabel}`">
@@ -1619,39 +1643,6 @@ onBeforeUnmount(() => {
                   <option v-for="opt in quickAssignOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
                 </select>
                 <button type="button" class="rl-btn-sm" :disabled="!!busy" @click="openDeviceDrawer(d)">细分配置</button>
-              </div>
-            </div>
-
-            <div v-if="d.occupancy?.segments?.length" class="rl-occ-strip" @click="openDeviceDrawer(d)">
-              <div class="rl-occ-bar" role="presentation">
-                <span
-                  v-for="seg in d.occupancy.segments"
-                  :key="seg.key"
-                  class="rl-occ-seg"
-                  :style="{ width: `${Math.max(seg.pct, 2)}%`, background: seg.color }"
-                  :title="`${seg.name} ${Math.round(seg.pct)}%`"
-                ></span>
-              </div>
-              <div class="rl-occ-legend">
-                <span
-                  v-for="seg in d.occupancy.segments"
-                  :key="seg.key"
-                  class="rl-occ-item"
-                  :class="{ other: seg.isOther, live: seg.active_conns > 0, idle: !seg.isOther && !(seg.active_conns > 0) }"
-                >
-                  <span class="rl-occ-ico">
-                    <ServiceIcon v-if="seg.icon_key" :name="seg.icon_key" :size="14" />
-                    <span v-else class="rl-occ-dot" :style="{ background: seg.color }"></span>
-                  </span>
-                  <span v-if="seg.active_conns > 0" class="rl-eq" aria-hidden="true">
-                    <i :style="{ background: seg.color }"></i>
-                    <i :style="{ background: seg.color }"></i>
-                    <i :style="{ background: seg.color }"></i>
-                  </span>
-                  <span class="occ-name">{{ seg.name }}</span>
-                  <span class="occ-val mono">{{ formatOccMetric(seg) }}</span>
-                </span>
-                <span class="rl-occ-more mono">详情 ›</span>
               </div>
             </div>
           </article>
@@ -2429,6 +2420,18 @@ onBeforeUnmount(() => {
 
 .rl-lan-left {
   display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.rl-lan-ident-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.rl-lan-head-row {
+  display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
@@ -2481,60 +2484,63 @@ onBeforeUnmount(() => {
 .rl-wave-meta .w-rate.active { color: var(--ink); }
 .rl-wave-meta .w-sub { font-size: 10px; color: var(--ink-3); }
 
-.rl-occ-strip {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--line-soft) 70%, transparent);
-  cursor: pointer;
-}
-.rl-occ-bar {
-  display: flex;
-  width: 100%;
-  height: 5px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--sunk);
-  gap: 1px;
-}
-.rl-occ-seg {
-  height: 100%;
-  min-width: 4px;
-  border-radius: 2px;
-  transition: width 0.25s ease;
-}
-.rl-occ-legend {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.rl-occ-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--ink-2);
-}
-.rl-occ-item.other { color: var(--ink-3); }
 .rl-occ-dot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   flex: 0 0 auto;
 }
-.rl-occ-ico {
+
+.rl-unifi-apps {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+  cursor: pointer;
 }
-.rl-occ-item.idle .rl-occ-ico { opacity: 0.72; }
-.rl-occ-item .occ-name { font-weight: 500; color: var(--ink); }
-.rl-occ-item.idle .occ-name { color: var(--ink); }
-.rl-occ-item.other .occ-name { color: var(--ink-3); }
-.rl-occ-item .occ-val { font-size: 11px; color: var(--ink-3); }
+.rl-app-stack {
+  display: inline-flex;
+  align-items: center;
+}
+.rl-stack-ico,
+.rl-stack-more {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid var(--card-bg);
+  box-shadow: 0 0 0 1px var(--line-soft);
+  background: var(--sunk);
+  display: inline-grid;
+  place-items: center;
+  overflow: hidden;
+  margin-left: -6px;
+}
+.rl-stack-ico:first-child { margin-left: 0; }
+.rl-stack-ico.live {
+  box-shadow: 0 0 0 1.5px var(--accent);
+  z-index: 2;
+}
+.rl-stack-more {
+  background: var(--subtle-fill);
+  color: var(--ink-3);
+  font-size: 10px;
+}
+.rl-app-focus {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  min-width: 0;
+}
+.rl-app-focus .focus-lead {
+  color: var(--ink);
+  font-weight: 550;
+}
+.rl-unifi-apps:hover .rl-app-focus .focus-sub {
+  color: var(--ink-2);
+}
 
 @keyframes rlEq1 {
   0%, 100% { transform: scaleY(0.32); opacity: 0.72; }
@@ -2561,6 +2567,7 @@ onBeforeUnmount(() => {
   width: 2px;
   height: 100%;
   border-radius: 999px;
+  background: var(--accent);
   transform-origin: bottom center;
   will-change: transform, opacity;
 }
@@ -2570,12 +2577,6 @@ onBeforeUnmount(() => {
 @media (prefers-reduced-motion: reduce) {
   .rl-eq i { animation: none; }
 }
-.rl-occ-more {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-.rl-occ-strip:hover .rl-occ-more { color: var(--accent); }
 .live-badge {
   font-size: 11px;
 }
@@ -2736,17 +2737,6 @@ onBeforeUnmount(() => {
   .rl-lan-acts { width: 100%; flex-wrap: nowrap; gap: 6px; }
   .rd-acts .rl-select,
   .rl-lan-acts .rl-select { flex: 1 1 0; min-width: 0; }
-  .rl-occ-legend {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    gap: 10px;
-    padding-bottom: 2px;
-  }
-  .rl-occ-legend::-webkit-scrollbar { display: none; }
-  .rl-occ-item,
-  .rl-occ-more { flex: 0 0 auto; white-space: nowrap; }
   .rl-modal-grid { grid-template-columns: 1fr; }
   .rd-name-btn,
   .rl-btn-sm,
