@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ServiceIcon from './ServiceIcon.vue'
 import { granularServices } from '../serviceRouting'
-import { computeAppOccupancy } from '../appTelemetry'
+import { computeAppOccupancy, shouldShowIpMeta } from '../appTelemetry'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -272,8 +272,8 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="dsd-meta mono">
-            <span v-if="device.ip && device.label !== device.ip">{{ device.ip }}</span>
-            <span v-if="device.ip && device.label !== device.ip && device.mac" class="sep">·</span>
+            <span v-if="shouldShowIpMeta(device.label, device.ip)">{{ device.ip }}</span>
+            <span v-if="shouldShowIpMeta(device.label, device.ip) && device.mac" class="sep">·</span>
             <span v-if="device.mac">{{ device.mac }}</span>
             <span v-else-if="device.kind === 'ip'" class="tag">按 IP 匹配</span>
             <template v-if="device.stats && device.stats.conns > 0">
@@ -339,6 +339,7 @@ onBeforeUnmount(() => {
                   <stop offset="100%" stop-color="currentColor" stop-opacity="0.02" />
                 </linearGradient>
               </defs>
+              <line x1="0" y1="21" x2="320" y2="21" class="wf-grid" />
               <path
                 :d="wave?.drawerAreaPath || 'M 0 38 L 320 38 L 320 42 L 0 42 Z'"
                 fill="url(#dsd-wf-grad)"
@@ -468,7 +469,7 @@ onBeforeUnmount(() => {
               <div class="dsd-occ-top">
                 <div class="dsd-occ-left">
                   <span class="dsd-occ-ico">
-                    <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="16" />
+                    <ServiceIcon v-if="app.icon_key" :name="app.icon_key" :size="16" />
                     <span v-else class="dsd-app-dot" :style="{ background: app.color }"></span>
                   </span>
                   <span v-if="Number(app.active_conns) > 0" class="dsd-eq" aria-hidden="true">
@@ -1065,6 +1066,7 @@ onBeforeUnmount(() => {
   display: block;
   color: var(--accent);
 }
+.dsd-wave-svg .wf-grid { stroke: var(--line-soft); stroke-width: 1; stroke-dasharray: 3 4; opacity: 0.55; }
 .dsd-wave-svg .wf-area { opacity: 0.4; color: var(--ink-3); }
 .dsd-wave-svg .wf-area.active { opacity: 1; color: var(--accent); }
 .dsd-wave-svg .wf-line { stroke: var(--ink-3); stroke-width: 1.3; opacity: 0.45; }

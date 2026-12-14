@@ -7,7 +7,7 @@ import * as sysApi from '../api/sys'
 import { getLanDevices, saveLanDeviceAlias } from '../api/trace'
 import { nodePresentation, formatNodeDisplayName } from '../nodePresentation'
 import { buildClientTopology } from '../topologyModel'
-import { buildSparklinePaths, computeAppOccupancy, formatRate } from '../appTelemetry'
+import { buildSparklinePaths, computeAppOccupancy, formatRate, shouldShowIpMeta } from '../appTelemetry'
 import ServiceIcon from '../components/ServiceIcon.vue'
 import DeviceBrandIcon from '../components/DeviceBrandIcon.vue'
 import DeviceServiceDrawer from '../components/DeviceServiceDrawer.vue'
@@ -552,8 +552,8 @@ function mergeDeviceApps(found, liveIp) {
       Number((b.active_conns || 0) > 0) - Number((a.active_conns || 0) > 0) ||
       Number((b.conns || 0) > 0) - Number((a.conns || 0) > 0) ||
       (b.bytes || 0) - (a.bytes || 0) ||
-      (b.last_seen_ms || 0) - (a.last_seen_ms || 0) ||
-      (b.dns_hits || 0) - (a.dns_hits || 0)
+      (b.dns_hits || 0) - (a.dns_hits || 0) ||
+      (b.last_seen_ms || 0) - (a.last_seen_ms || 0)
   )
   const l7Set = new Set([...(found?.l7_protos || []), ...(live ? [...live.l7Protos] : [])])
   const ja4Count = Math.max(Number(found?.ja4_count || 0), live?.ja4Set?.size || 0)
@@ -649,20 +649,33 @@ const clientTrafficByIp = computed(() => {
   return out
 })
 
-watch(
-  clientTrafficByIp,
-  (byIp) => {
-    recordWaveSamples(byIp)
-  },
-  { immediate: true },
-)
-
 function statsForIp(ip) {
   if (ip) {
     const hit = clientTrafficByIp.value.get(String(ip).trim().toLowerCase())
     if (hit) return hit
   }
   return { conns: 0, proxyConns: 0, directConns: 0, totalBytes: 0, totalLabel: '0 B', upLabel: '0 B', downLabel: '0 B' }
+}
+
+function effectiveStatsForDevice(ip, apps = []) {
+  const base = statsForIp(ip)
+  let appBytes = 0
+  let appConns = 0
+  let appActiveConns = 0
+  for (const a of apps || []) {
+    appBytes += Number(a?.bytes) || 0
+    appConns += Number(a?.conns) || 0
+    appActiveConns += Number(a?.active_conns) || 0
+  }
+  const totalBytes = Math.max(base.totalBytes, appBytes)
+  const conns = Math.max(base.conns, appActiveConns || appConns)
+  return {
+    ...base,
+    conns,
+    activeConns: Math.max(base.conns, appActiveConns),
+    totalBytes,
+    totalLabel: formatByteSize(totalBytes),
+  }
 }
 
 function ipSortTuple(ip) {
@@ -694,6 +707,30 @@ async function loadLanDevices(forceRefresh = false) {
   return activeLanLoad
 }
 
+watch(
+  [clientTrafficByIp, lanDevices],
+  ([byIp, devs]) => {
+    const merged = new Map()
+    for (const [ip, entry] of byIp.entries()) {
+      merged.set(ip, { totalBytes: Number(entry?.totalBytes || 0) })
+    }
+    for (const d of devs || []) {
+      const ip = String(d?.ip || '').trim().toLowerCase()
+      if (!ip) continue
+      let appBytes = 0
+      for (const a of d?.apps || []) appBytes += Number(a?.bytes) || 0
+      const liveApps = liveAppsByIp.value.get(ip)
+      if (liveApps) {
+        for (const a of liveApps.apps.values()) appBytes += Number(a?.bytes) || 0
+      }
+      const prev = merged.get(ip)?.totalBytes || 0
+      if (appBytes > prev) merged.set(ip, { totalBytes: appBytes })
+    }
+    recordWaveSamples(merged)
+  },
+  { immediate: true },
+)
+
 const configuredDevices = computed(() => {
   const map = {}
   for (const r of parsedRouting.value.rules) {
@@ -714,8 +751,8 @@ const configuredDevices = computed(() => {
         liveMac,
         kind: isMac ? 'mac' : 'ip',
       })
-      const stats = statsForIp(liveIp)
       const fp = mergeDeviceApps(found, liveIp)
+      const stats = effectiveStatsForDevice(liveIp, fp.apps)
       map[id] = {
         id,
         kind: isMac ? 'mac' : 'ip',
@@ -784,6 +821,7 @@ const unconfiguredLanDevices = computed(() => {
       kind: m ? 'mac' : 'ip',
     })
     const fp = mergeDeviceApps(d, ip)
+    const stats = effectiveStatsForDevice(ip, fp.apps)
     list.push({
       id,
       kind: m ? 'mac' : 'ip',
@@ -793,11 +831,11 @@ const unconfiguredLanDevices = computed(() => {
       ...pres,
       ...fp,
       online: true,
-      stats: statsForIp(ip),
+      stats,
       services: {},
       base: 'none',
       occupancy: deviceOccupancy(fp.apps),
-      wave: deviceWave(ip, statsForIp(ip)),
+      wave: deviceWave(ip, stats),
     })
   }
   return list.sort((a, b) => b.stats.conns - a.stats.conns || b.stats.totalBytes - a.stats.totalBytes || ipSortTuple(a.ip) - ipSortTuple(b.ip))
@@ -1375,7 +1413,7 @@ onBeforeUnmount(() => {
                     <span class="rl-dot" :class="dev.online ? 'on' : 'off'"></span>
                   </div>
                   <div class="rd-meta mono">
-                    <span v-if="dev.ip && dev.label !== dev.ip">{{ dev.ip }} · </span>
+                    <span v-if="shouldShowIpMeta(dev.label, dev.ip)">{{ dev.ip }} · </span>
                     <span>{{ dev.mac || '按 IP 匹配' }}</span>
                     <span v-if="dev.randomMac" class="rd-rand-tag" :title="dev.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
                     <span v-if="!dev.online" class="rd-off-tag">离线</span>
@@ -1410,6 +1448,7 @@ onBeforeUnmount(() => {
                       <stop offset="100%" stop-color="currentColor" stop-opacity="0.02" />
                     </linearGradient>
                   </defs>
+                  <line x1="0" y1="14" x2="112" y2="14" class="wf-grid" />
                   <path :d="dev.wave.areaPath" :fill="`url(#wf-c-${idx})`" :class="dev.wave.active ? 'wf-area active' : 'wf-area'" />
                   <path :d="dev.wave.linePath" fill="none" :class="dev.wave.active ? 'wf-line active' : 'wf-line'" />
                 </svg>
@@ -1481,7 +1520,7 @@ onBeforeUnmount(() => {
                   :class="{ other: seg.isOther, live: seg.active_conns > 0, idle: !seg.isOther && !(seg.active_conns > 0) }"
                 >
                   <span class="rl-occ-ico">
-                    <ServiceIcon v-if="seg.service_key" :name="seg.service_key" :size="13" />
+                    <ServiceIcon v-if="seg.icon_key" :name="seg.icon_key" :size="14" />
                     <span v-else class="rl-occ-dot" :style="{ background: seg.color }"></span>
                   </span>
                   <span v-if="seg.active_conns > 0" class="rl-eq" aria-hidden="true">
@@ -1544,7 +1583,7 @@ onBeforeUnmount(() => {
                   <span class="rd-name" :class="{ mono: !d.isCustomName && !d.isAutoIdentified }">{{ d.label }}</span>
                 </button>
                 <span v-if="d.fpTag" class="rd-fp-chip" :title="d.evidence || ''">{{ d.fpTag }}</span>
-                <span v-if="d.ip && d.label !== d.ip" class="rd-meta mono">{{ d.ip }}</span>
+                <span v-if="shouldShowIpMeta(d.label, d.ip)" class="rd-meta mono">{{ d.ip }}</span>
                 <span v-if="d.mac" class="rd-meta mono">{{ d.mac }}</span>
                 <span v-if="d.randomMac" class="rd-rand-tag mono" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
               </div>
@@ -1557,6 +1596,7 @@ onBeforeUnmount(() => {
                       <stop offset="100%" stop-color="currentColor" stop-opacity="0.02" />
                     </linearGradient>
                   </defs>
+                  <line x1="0" y1="14" x2="112" y2="14" class="wf-grid" />
                   <path :d="d.wave.areaPath" :fill="`url(#wf-u-${idx})`" :class="d.wave.active ? 'wf-area active' : 'wf-area'" />
                   <path :d="d.wave.linePath" fill="none" :class="d.wave.active ? 'wf-line active' : 'wf-line'" />
                 </svg>
@@ -1600,7 +1640,7 @@ onBeforeUnmount(() => {
                   :class="{ other: seg.isOther, live: seg.active_conns > 0, idle: !seg.isOther && !(seg.active_conns > 0) }"
                 >
                   <span class="rl-occ-ico">
-                    <ServiceIcon v-if="seg.service_key" :name="seg.service_key" :size="13" />
+                    <ServiceIcon v-if="seg.icon_key" :name="seg.icon_key" :size="14" />
                     <span v-else class="rl-occ-dot" :style="{ background: seg.color }"></span>
                   </span>
                   <span v-if="seg.active_conns > 0" class="rl-eq" aria-hidden="true">
@@ -2410,12 +2450,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border-radius: 8px;
   border: 1px solid var(--line-soft);
   background: color-mix(in srgb, var(--sunk) 65%, transparent);
   cursor: pointer;
-  min-width: 196px;
+  min-width: 176px;
 }
 .rl-wave-box:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line-soft)); }
 .rl-wave-svg {
@@ -2425,6 +2465,7 @@ onBeforeUnmount(() => {
   color: var(--accent);
   display: block;
 }
+.rl-wave-svg .wf-grid { stroke: var(--line-soft); stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.55; }
 .rl-wave-svg .wf-area { opacity: 0.4; color: var(--ink-3); }
 .rl-wave-svg .wf-area.active { opacity: 1; color: var(--accent); }
 .rl-wave-svg .wf-line { stroke: var(--ink-3); stroke-width: 1.25; opacity: 0.45; }
@@ -2473,7 +2514,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--ink-2);
 }
 .rl-occ-item.other { color: var(--ink-3); }
@@ -2489,11 +2530,11 @@ onBeforeUnmount(() => {
   justify-content: center;
   flex: 0 0 auto;
 }
-.rl-occ-item.idle .rl-occ-ico { opacity: 0.68; }
+.rl-occ-item.idle .rl-occ-ico { opacity: 0.72; }
 .rl-occ-item .occ-name { font-weight: 500; color: var(--ink); }
-.rl-occ-item.idle .occ-name { color: var(--ink-2); }
+.rl-occ-item.idle .occ-name { color: var(--ink); }
 .rl-occ-item.other .occ-name { color: var(--ink-3); }
-.rl-occ-item .occ-val { font-size: 10.5px; color: var(--ink-3); }
+.rl-occ-item .occ-val { font-size: 11px; color: var(--ink-3); }
 
 @keyframes rlEq1 {
   0%, 100% { transform: scaleY(0.32); opacity: 0.72; }

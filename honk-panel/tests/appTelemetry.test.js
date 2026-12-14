@@ -6,6 +6,7 @@ import {
   computeAppOccupancy,
   formatRate,
   getAppColor,
+  shouldShowIpMeta,
 } from '../src/appTelemetry.js'
 
 test('computeAppOccupancy prioritizes byte share when traffic bytes exist', () => {
@@ -78,12 +79,42 @@ test('computeAppOccupancy maps backend app_id, app_name, and conns fields cleanl
   ])
 
   assert.equal(occ.mode, 'activity')
-  assert.equal(occ.segments[0].key, 'apple')
-  assert.equal(occ.segments[0].name, 'Apple')
-  assert.equal(occ.segments[1].key, 'youtube')
-  assert.equal(occ.segments[1].name, 'YouTube')
-  assert.equal(occ.segments[1].color, getAppColor('youtube'))
+  assert.equal(occ.segments[0].key, 'youtube')
+  assert.equal(occ.segments[0].name, 'YouTube')
+  assert.equal(occ.segments[0].icon_key, 'youtube')
+  assert.equal(occ.segments[1].key, 'apple')
+  assert.equal(occ.segments[1].name, 'Apple')
+  assert.equal(occ.segments[1].icon_key, 'apple')
+  assert.equal(occ.segments[0].color, getAppColor('youtube'))
   // YouTube weight = 1*12 + 2*3 + 10 = 28; Apple weight = 88 -> total 116
-  assert.equal(occ.items[1].pct, 24.1)
-  assert.equal(occ.items[0].pct, 75.9)
+  assert.equal(occ.items[0].pct, 24.1)
+  assert.equal(occ.items[1].pct, 75.9)
+})
+
+test('computeAppOccupancy sorts unsorted apps strictly descending and populates icon_key', () => {
+  const occ = computeAppOccupancy([
+    { app_id: 'taobao', app_name: '淘宝', dns_hits: 2, active_conns: 0, bytes: 0, service_key: null },
+    { app_id: 'apple', app_name: 'Apple', dns_hits: 88, active_conns: 0, bytes: 0, service_key: null },
+    { app_id: 'wechat', app_name: '微信', dns_hits: 8, active_conns: 0, bytes: 0, service_key: null },
+    { app_id: 'x', app_name: 'X', dns_hits: 18, active_conns: 0, bytes: 0, service_key: 'x' },
+    { app_id: 'youtube', app_name: 'YouTube', dns_hits: 86, active_conns: 0, bytes: 0, service_key: 'youtube' },
+    { app_id: 'google', app_name: 'Google', dns_hits: 44, active_conns: 0, bytes: 0, service_key: 'google' },
+    { app_id: 'cloudflare', app_name: 'Cloudflare', dns_hits: 1, active_conns: 0, bytes: 0, service_key: null },
+    { app_id: 'steam', app_name: 'Steam', dns_hits: 1, active_conns: 0, bytes: 0, service_key: null },
+  ])
+
+  assert.deepEqual(
+    occ.segments.map((s) => s.name),
+    ['Apple', 'YouTube', 'Google', 'X', '微信', '其他 3'],
+  )
+  assert.equal(occ.segments[0].icon_key, 'apple')
+  assert.equal(occ.segments[4].icon_key, 'wechat')
+  const taobao = occ.items.find((i) => i.app_id === 'taobao')
+  assert.equal(taobao.icon_key, 'taobao')
+})
+
+test('shouldShowIpMeta avoids duplicate IP when label is IP or embeds IP', () => {
+  assert.equal(shouldShowIpMeta('192.168.0.28', '192.168.0.28'), false)
+  assert.equal(shouldShowIpMeta('VMware (192.168.0.142)', '192.168.0.142'), false)
+  assert.equal(shouldShowIpMeta('客厅 Apple TV', '192.168.0.52'), true)
 })

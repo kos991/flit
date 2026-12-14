@@ -45,6 +45,20 @@ const FALLBACK_PALETTE = [
   '#f97316',
 ]
 
+export const KNOWN_ICON_KEYS = new Set([
+  'bahamut', 'claude', 'disney', 'gemini', 'hbo', 'netflix', 'now', 'openai',
+  'spotify', 'tvb', 'viu', 'youtube', 'tiktok', 'xai', 'perplexity', 'cursor',
+  'telegram', 'x', 'discord', 'whatsapp', 'instagram', 'facebook', 'reddit',
+  'line', 'github', 'google', 'docker', 'huggingface', 'apple', 'wechat',
+  'taobao', 'douyin', 'bilibili', 'cloudflare', 'steam',
+])
+
+export function shouldShowIpMeta(label, ip) {
+  const l = String(label || '').trim()
+  const i = String(ip || '').trim()
+  return Boolean(i) && !l.includes(i)
+}
+
 export function getAppColor(appOrKey) {
   const raw = typeof appOrKey === 'string'
     ? appOrKey
@@ -84,23 +98,39 @@ export function computeAppOccupancy(apps = [], options = {}) {
   }
 
   const mode = totalBytes > 0 ? 'bytes' : 'activity'
-  const weights = list.map((app) => {
-    if (mode === 'bytes') return Math.max(0, Number(app.bytes) || 0)
-    const active = Math.max(0, Number(app.active_conns) || 0)
-    const total = Math.max(0, Number(app.conns ?? app.total_conns) || 0)
-    const dns = Math.max(0, Number(app.dns_hits) || 0)
-    return (active * 12) + (total * 3) + dns || 1
+  const weighted = list.map((app) => {
+    let weight = 0
+    if (mode === 'bytes') {
+      weight = Math.max(0, Number(app.bytes) || 0)
+    } else {
+      const active = Math.max(0, Number(app.active_conns) || 0)
+      const total = Math.max(0, Number(app.conns ?? app.total_conns) || 0)
+      const dns = Math.max(0, Number(app.dns_hits) || 0)
+      weight = (active * 12) + (total * 3) + dns || 1
+    }
+    return { app, weight }
   })
-  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1
 
-  const items = list.map((app, idx) => {
-    const weight = weights[idx]
+  weighted.sort(
+    (a, b) =>
+      Number((b.app.active_conns || 0) > 0) - Number((a.app.active_conns || 0) > 0) ||
+      b.weight - a.weight ||
+      (Number(b.app.bytes) || 0) - (Number(a.app.bytes) || 0) ||
+      (Number(b.app.dns_hits) || 0) - (Number(a.app.dns_hits) || 0),
+  )
+
+  const totalWeight = weighted.reduce((acc, entry) => acc + entry.weight, 0) || 1
+
+  const items = weighted.map(({ app, weight }) => {
     const pct = totalWeight > 0
       ? Math.round(((weight / totalWeight) * 100) * 10) / 10
       : 0
+    const rawIconKey = String(app.service_key || app.app_id || app.id || '').trim().toLowerCase()
+    const icon_key = KNOWN_ICON_KEYS.has(rawIconKey) ? rawIconKey : null
     return {
       ...app,
       color: getAppColor(app),
+      icon_key,
       weight,
       pct,
       mode,
@@ -112,6 +142,7 @@ export function computeAppOccupancy(apps = [], options = {}) {
     key: item.app_id || item.id || item.app_name || item.name,
     name: item.app_name || item.name || item.app_id || item.id || '',
     color: item.color,
+    icon_key: item.icon_key,
     pct: item.pct,
     bytes: Math.max(0, Number(item.bytes) || 0),
     dns_hits: Math.max(0, Number(item.dns_hits) || 0),
