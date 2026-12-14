@@ -152,6 +152,46 @@ impl ConnectionGuard<'_> {
             self.download_bytes.fetch_add(n, Ordering::Relaxed);
         }
     }
+
+    pub fn inspect_first_tcp_chunk(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut flows = self.owner.flows.lock().unwrap();
+        let Some(flow) = flows.get_mut(&self.id) else {
+            return;
+        };
+        if flow.meta.fingerprint.l7_proto.is_some() && flow.meta.fingerprint.ja4.is_some() {
+            return;
+        }
+        if flow.meta.domain.is_none()
+            && let Some(hello) = crate::fingerprint::parse_tls_client_hello(chunk)
+            && let Some(sni) = hello.sni
+        {
+            flow.meta.domain = Some(sni);
+        }
+        let next = crate::fingerprint::inspect_tcp(
+            Some(chunk),
+            flow.meta.domain.as_deref(),
+            flow.meta.dst_ip,
+            flow.meta.dst_port,
+        );
+        let fp = &mut flow.meta.fingerprint;
+        if fp.l7_proto.is_none() {
+            fp.l7_proto = next.l7_proto;
+        }
+        if fp.ja4.is_none() {
+            fp.ja4 = next.ja4;
+        }
+        if next.app_id.is_some() && (fp.app_id.is_none() || fp.ja4.is_some()) {
+            fp.app_id = next.app_id;
+            fp.app_name = next.app_name;
+            fp.app_category = next.app_category;
+            if next.app_evidence.is_some() {
+                fp.app_evidence = next.app_evidence;
+            }
+        }
+    }
 }
 
 impl Connections {
@@ -501,5 +541,67 @@ mod tests {
         assert_eq!(next["cake_tin"], QosClass::BestEffort.cake_tin_name());
         assert_eq!(next["demoted_bulk"], false);
         assert_eq!(probe.tos_v4().unwrap() & 0xfc, 0);
+    }
+
+    #[test]
+    fn first_tcp_chunk_upgrades_fingerprint_with_tls_ja4_and_youtube() {
+        let owner = Connections::default();
+        let flow = ConnectionInfo {
+            src_ip: "192.168.0.28".parse().unwrap(),
+            src_port: 55100,
+            dst_ip: "142.251.156.4".parse().unwrap(),
+            dst_port: 443,
+            protocol: "tcp",
+            mac: Some("c2:36:98:06:98:10".into()),
+            dscp: None,
+            process_name: None,
+            domain: None,
+        };
+        let (guard, _cancel) = owner.track(
+            &flow,
+            "Proxy",
+            vec!["Proxy".into()],
+            "fallback",
+            None,
+            Binding::new(&flow, None, None),
+        );
+        let id = guard.id.to_string();
+
+        // Build TLS ClientHello with SNI=www.youtube.com
+        let sni = b"www.youtube.com";
+        let sni_entry_len = 1 + 2 + sni.len();
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&((2 + sni_entry_len) as u16).to_be_bytes());
+        exts.extend_from_slice(&(sni_entry_len as u16).to_be_bytes());
+        exts.push(0);
+        exts.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        exts.extend_from_slice(sni);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut pkt = vec![0x16, 0x03, 0x01];
+        pkt.extend_from_slice(&((4 + body.len()) as u16).to_be_bytes());
+        pkt.push(0x01);
+        pkt.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..4]);
+        pkt.extend_from_slice(&body);
+
+        guard.inspect_first_tcp_chunk(&pkt);
+        let snap = owner.get_flow(&id).unwrap();
+        assert_eq!(snap.domain.as_deref(), Some("www.youtube.com"));
+        assert_eq!(snap.fingerprint.l7_proto, Some("tls"));
+        assert!(snap.fingerprint.ja4.as_deref().is_some_and(|j| j.starts_with("t12d010100_")));
+        assert_eq!(snap.fingerprint.app_id, Some("youtube"));
+        assert_eq!(snap.fingerprint.app_name, Some("YouTube"));
+        assert_eq!(snap.fingerprint.app_evidence, Some("sni+ja4"));
     }
 }

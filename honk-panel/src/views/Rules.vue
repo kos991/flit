@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDataStore, groupTagForNode } from '../store'
 import * as api from '../api/honk'
@@ -22,7 +22,6 @@ import {
   parseRoutingDae as parseRoutingDaeContent,
   generateRoutingDae as generateRoutingDaeContent,
   normalizeDeviceTarget,
-  matchesScenario,
   updateDeviceService,
   updateDeviceServiceBatch,
   isAutoDeviceIpLabel,
@@ -39,7 +38,6 @@ const router = useRouter()
 const data = useDataStore()
 
 const STASH_DEVICE_RULES_KEY = 'honk_stashed_device_rules_v1'
-const mediaGeositeExpr = `domain(${granularServices.filter((s) => s.group === 'media').map((s) => `geosite:${s.geosite}`).join(', ')})`
 
 /* ===================== 页面模式与通知 ===================== */
 const showTestModal = ref(route.query?.explain === '1')
@@ -284,34 +282,6 @@ const quickAssignOptions = computed(() =>
   ])
 )
 
-const scenarioOutboundOptions = computed(() => {
-  const list = [
-    { value: defaultProxyOutbound.value, label: '代理池' },
-    { value: 'direct', label: '直连' },
-    ...nodeOnlyOptions.value,
-  ]
-  const seen = new Set(list.map((o) => o.value))
-  for (const g of data.groups || []) {
-    const name = typeof g === 'string' ? g.trim() : String(g?.name || g?.id || '').trim()
-    if (!name || BUILTIN_OUTBOUNDS.has(name.toLowerCase()) || seen.has(name)) continue
-    if (name.startsWith('G_') && list.some((o) => o.value === name || o.legacyValue === name)) continue
-    seen.add(name)
-    list.push({ value: name, label: `策略组 · ${name}` })
-  }
-  list.push(
-    { value: 'block', label: '拦截丢弃 (block)' },
-    { value: 'reject', label: '快速拒绝 (reject)' },
-    { value: 'reject(rst)', label: 'RST 拒绝 (reject(rst))' },
-    { value: 'reject(icmp)', label: 'ICMP 拒绝 (reject(icmp))' }
-  )
-  return dedupeOutboundOptions(list)
-})
-
-function outboundLabelOnly(outbound) {
-  if (!outbound || outbound === 'none') return '跟随全局分流'
-  return formatOutboundBadge(outbound)
-}
-
 function formatOutboundBadge(outbound) {
   if (!outbound || outbound === 'none') return '跟随全局分流'
   if (outbound === defaultProxyOutbound.value || outbound === 'Proxy') return '代理池'
@@ -510,9 +480,11 @@ const liveAppsByIp = computed(() => {
         app_name: String(c?.app_name || appId),
         category: String(c?.app_category || 'app'),
         service_key: granularServices.some((s) => s.key === appId) ? appId : null,
+        active_conns: 0,
         conns: 0,
         bytes: 0,
         dns_hits: 0,
+        last_seen_ms: 0,
         outbound: 'proxy',
         has_proxy: false,
         has_direct: false,
@@ -523,7 +495,10 @@ const liveAppsByIp = computed(() => {
       devEntry.apps.set(appId, app)
     }
     app.conns += 1
+    if ((c?.state || 'active') === 'active') app.active_conns += 1
     app.bytes += (Number(c?.upload_bytes) || 0) + (Number(c?.download_bytes) || 0)
+    const openMs = (Number(c?.opened_at_unix) || 0) * 1000
+    if (openMs > app.last_seen_ms) app.last_seen_ms = openMs
     const ob = String(c?.outbound || '').trim().toLowerCase()
     if (ob === 'direct') app.has_direct = true
     else if (ob && ob !== 'block' && !ob.startsWith('reject')) app.has_proxy = true
@@ -559,9 +534,11 @@ function mergeDeviceApps(found, liveIp) {
         app_name: la.app_name || prev?.app_name || id,
         category: la.category || prev?.category || 'app',
         service_key: la.service_key || prev?.service_key || null,
+        active_conns: Math.max(Number(prev?.active_conns || 0), la.active_conns),
         conns: Math.max(Number(prev?.conns || 0), la.conns),
         bytes: Math.max(Number(prev?.bytes || 0), la.bytes),
         dns_hits: Number(prev?.dns_hits || 0),
+        last_seen_ms: Math.max(Number(prev?.last_seen_ms || 0), la.last_seen_ms || 0),
         outbound: ob,
         protocols: [...protos],
         ja4_samples: ja4s,
@@ -571,9 +548,10 @@ function mergeDeviceApps(found, liveIp) {
   }
   const apps = [...byId.values()].sort(
     (a, b) =>
-      Number(b.conns > 0) - Number(a.conns > 0) ||
+      Number((b.active_conns || 0) > 0) - Number((a.active_conns || 0) > 0) ||
+      Number((b.conns || 0) > 0) - Number((a.conns || 0) > 0) ||
       (b.bytes || 0) - (a.bytes || 0) ||
-      (b.conns || 0) - (a.conns || 0) ||
+      (b.last_seen_ms || 0) - (a.last_seen_ms || 0) ||
       (b.dns_hits || 0) - (a.dns_hits || 0)
   )
   const l7Set = new Set([...(found?.l7_protos || []), ...(live ? [...live.l7Protos] : [])])
@@ -581,11 +559,29 @@ function mergeDeviceApps(found, liveIp) {
   return { apps, l7_protos: [...l7Set], ja4_count: ja4Count }
 }
 
-function formatAppPillMeta(app) {
-  if (Number(app?.bytes) > 0) return formatByteSize(app.bytes)
-  if (app?.protocols?.length) return app.protocols[0]
-  if (Number(app?.dns_hits) > 0) return `DNS ${app.dns_hits}`
+function formatAppRelativeTime(tsMs) {
+  const ts = Number(tsMs || 0)
+  if (!ts) return ''
+  const diffMin = Math.floor((Date.now() - ts) / 60000)
+  if (diffMin < 1) return '刚刚'
+  if (diffMin < 60) return `${diffMin}分钟前`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `${diffHr}小时前`
   return ''
+}
+
+function formatAppPillMeta(app) {
+  if (Number(app?.active_conns) > 0) {
+    const p = (app.protocols || []).find((x) => x !== 'DNS')
+    if (Number(app.bytes) > 0 && p) return `${formatByteSize(app.bytes)} · ${p}`
+    if (Number(app.bytes) > 0) return formatByteSize(app.bytes)
+    return p || '运行中'
+  }
+  if (Number(app?.bytes) > 0) return formatByteSize(app.bytes)
+  const rel = formatAppRelativeTime(app?.last_seen_ms)
+  if (Number(app?.dns_hits) > 0) return rel ? `DNS ${app.dns_hits} · ${rel}` : `DNS ${app.dns_hits}`
+  if (app?.protocols?.length) return app.protocols[0]
+  return rel
 }
 
 function formatAppTooltip(app) {
@@ -1018,102 +1014,6 @@ async function submitAddDevice() {
   })
 }
 
-/* ===================== 底层全局场景与自定义/保护规则 ===================== */
-const GLOBAL_SCENARIOS = [
-  {
-    key: 'telegram',
-    title: '全局 Telegram',
-    desc: '域名 + MTProto IP 双栈',
-    defaultOutbound: 'Proxy',
-    exprs: ['domain(geosite:telegram)', 'dip(geoip:telegram)'],
-  },
-  {
-    key: 'ai',
-    title: '全局 AI 智能服务',
-    desc: 'ChatGPT · Claude · Gemini · Grok · Perplexity · Cursor',
-    defaultOutbound: 'Proxy',
-    exprs: ['domain(geosite:openai, geosite:anthropic, geosite:google-gemini, geosite:xai, geosite:perplexity, geosite:cursor)'],
-  },
-  {
-    key: 'media',
-    title: '全局 主流流媒体',
-    desc: 'Disney+ · Netflix · YouTube · Spotify · TikTok · HBO 等',
-    defaultOutbound: 'Proxy',
-    exprs: [mediaGeositeExpr],
-  },
-  {
-    key: 'social',
-    title: '全局 社交与国际通讯',
-    desc: 'X · Discord · WhatsApp · Instagram · Reddit · LINE',
-    defaultOutbound: 'Proxy',
-    exprs: ['domain(geosite:x, geosite:discord, geosite:whatsapp, geosite:instagram, geosite:facebook, geosite:reddit, geosite:line)', 'dip(geoip:twitter)'],
-  },
-  {
-    key: 'dev',
-    title: '全局 开发者与生产力',
-    desc: 'GitHub · Google · Docker · Hugging Face',
-    defaultOutbound: 'Proxy',
-    exprs: ['domain(geosite:github, geosite:google, geosite:docker, geosite:huggingface)'],
-  },
-  {
-    key: 'cn',
-    title: '中国大陆直连',
-    desc: '国内域名与 IPv4 网段直连加速',
-    defaultOutbound: 'direct',
-    placement: 'cn',
-    exprs: ['domain(geosite:cn)', 'dip(geoip:cn)'],
-  },
-]
-
-function getScenarioRule(sc) {
-  return parsedRouting.value.rules.find((r) => matchesScenario(r.expr, sc)) || null
-}
-
-function insertScenarioRules(rules, sc, outbound) {
-  const existing = new Set(rules.map((r) => normalizeRuleExpr(r.expr)))
-  const items = sc.exprs.filter((e) => !existing.has(normalizeRuleExpr(e))).map((expr) => ({ expr, outbound, must: false }))
-  if (!items.length) return
-  if (sc.placement === 'cn') {
-    rules.push(...items)
-    return
-  }
-  const cnIdx = rules.findIndex((r) => r.expr.includes('geosite:cn') || r.expr.includes('geoip:cn'))
-  if (cnIdx >= 0) rules.splice(cnIdx, 0, ...items)
-  else rules.push(...items)
-}
-
-async function toggleScenario(sc) {
-  if (busy.value || !routingSource.value) return
-  busy.value = 'sc_' + sc.key
-  try {
-    const cur = parseRoutingDae(routingSource.value.content)
-    const active = cur.rules.some((r) => matchesScenario(r.expr, sc))
-    if (active) cur.rules = cur.rules.filter((r) => !matchesScenario(r.expr, sc))
-    else insertScenarioRules(cur.rules, sc, sc.defaultOutbound === 'Proxy' ? resolveDefaultProxyOutbound() : sc.defaultOutbound)
-    await writeRoutingRules(cur.rules, cur.fallback, cur.header)
-    showFlash(`${active ? '已停用' : '已启用'}「${sc.title}」`, 'ok', 2600)
-  } catch (e) {
-    showFlash('更新场景失败：' + e.message, 'bad', 0)
-  } finally {
-    busy.value = ''
-  }
-}
-
-async function changeScenarioOutbound(sc, outbound) {
-  if (busy.value || !routingSource.value) return
-  busy.value = 'sc_out_' + sc.key
-  try {
-    const cur = parseRoutingDae(routingSource.value.content)
-    cur.rules = cur.rules.map((r) => (matchesScenario(r.expr, sc) ? { ...r, outbound } : r))
-    await writeRoutingRules(cur.rules, cur.fallback, cur.header)
-    showFlash(`已更新「${sc.title}」走向`, 'ok', 2600)
-  } catch (e) {
-    showFlash('更新失败：' + e.message, 'bad', 0)
-  } finally {
-    busy.value = ''
-  }
-}
-
 /* ===================== 路由与 DNS 链路推演 ===================== */
 const testDomain = ref('https://www.netflix.com/watch')
 const testNetwork = ref('tcp')
@@ -1297,14 +1197,32 @@ async function refreshAll() {
   }
 }
 
+let livePollTimer = null
+
 onMounted(() => {
   loadLanDevices()
   if (!data.config?.sources?.length || !data.rules?.length) {
     Promise.allSettled([data.refreshConfig(), data.refreshRules(), data.refreshGroups()])
   }
-  if (!data.connections?.length && typeof data.refreshConnections === 'function') {
+  if (typeof data.refreshConnections === 'function') {
     data.refreshConnections().catch(() => null)
   }
+  livePollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (busy.value) return
+    loadLanDevices(false)
+    if (typeof data.refreshConnections === 'function') {
+      data.refreshConnections().catch(() => null)
+    }
+  }, 4000)
+})
+
+onBeforeUnmount(() => {
+  if (livePollTimer) {
+    clearInterval(livePollTimer)
+    livePollTimer = null
+  }
+  if (msgTimer) clearTimeout(msgTimer)
 })
 </script>
 
@@ -1426,22 +1344,27 @@ onMounted(() => {
                 <span v-if="dev.serviceEntries.length > 6" class="rl-cnt mono">+{{ dev.serviceEntries.length - 6 }}</span>
               </template>
               <span v-else class="rl-muted-hint">未细分平台 · 点击配置</span>
-              <div v-if="dev.apps?.length" class="rl-app-strip" @click.stop>
-                <button
-                  v-for="app in dev.apps.slice(0, 4)"
-                  :key="app.app_id"
-                  type="button"
-                  class="rl-app-pill"
-                  :class="app.outbound"
-                  :title="formatAppTooltip(app)"
-                  @click="openDeviceDrawer(dev)"
-                >
-                  <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="12" />
-                  <span v-else class="rl-app-dot" :class="app.category"></span>
-                  <span>{{ app.app_name }}</span>
-                  <span v-if="formatAppPillMeta(app)" class="rl-app-meta mono">{{ formatAppPillMeta(app) }}</span>
-                </button>
-                <span v-if="dev.apps.length > 4" class="rl-cnt mono" @click="openDeviceDrawer(dev)">+{{ dev.apps.length - 4 }}</span>
+              <div class="rl-app-strip" @click.stop>
+                <span class="rl-app-lbl">实时应用</span>
+                <template v-if="dev.apps?.length">
+                  <button
+                    v-for="app in dev.apps.slice(0, 6)"
+                    :key="app.app_id"
+                    type="button"
+                    class="rl-app-pill"
+                    :class="[app.outbound, { live: Number(app.active_conns) > 0 }]"
+                    :title="formatAppTooltip(app)"
+                    @click="openDeviceDrawer(dev)"
+                  >
+                    <span v-if="Number(app.active_conns) > 0" class="rl-live-dot"></span>
+                    <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="12" />
+                    <span v-else class="rl-app-dot" :class="app.category"></span>
+                    <span>{{ app.app_name }}</span>
+                    <span v-if="formatAppPillMeta(app)" class="rl-app-meta mono">{{ formatAppPillMeta(app) }}</span>
+                  </button>
+                  <span v-if="dev.apps.length > 6" class="rl-cnt mono" @click="openDeviceDrawer(dev)">+{{ dev.apps.length - 6 }}</span>
+                </template>
+                <span v-else class="rl-muted-hint">暂无应用流量</span>
               </div>
             </div>
 
@@ -1512,6 +1435,7 @@ onMounted(() => {
           <div class="rl-sec-title-row">
             <h2 class="rl-sec-title">局域网在线终端</h2>
             <span class="rl-cnt mono">{{ unconfiguredLanDevices.length }}</span>
+            <span class="rl-pill ok live-badge"><i class="dot"></i>实时识别</span>
           </div>
           <button type="button" class="rl-btn-sm" :disabled="lanLoading" @click="loadLanDevices(true)">
             {{ lanLoading ? '扫描中…' : '刷新终端' }}
@@ -1548,22 +1472,27 @@ onMounted(() => {
               <span v-if="(d.isCustomName || d.isAutoIdentified) && d.ip" class="rd-meta mono">{{ d.ip }}</span>
               <span v-if="d.mac" class="rd-meta mono">{{ d.mac }}</span>
               <span v-if="d.randomMac" class="rd-rand-tag mono" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
-              <div v-if="d.apps?.length" class="rl-app-strip inline">
-                <button
-                  v-for="app in d.apps.slice(0, 4)"
-                  :key="app.app_id"
-                  type="button"
-                  class="rl-app-pill"
-                  :class="app.outbound"
-                  :title="formatAppTooltip(app)"
-                  @click="openDeviceDrawer(d)"
-                >
-                  <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="12" />
-                  <span v-else class="rl-app-dot" :class="app.category"></span>
-                  <span>{{ app.app_name }}</span>
-                  <span v-if="formatAppPillMeta(app)" class="rl-app-meta mono">{{ formatAppPillMeta(app) }}</span>
-                </button>
-                <span v-if="d.apps.length > 4" class="rl-cnt mono">+{{ d.apps.length - 4 }}</span>
+              <div class="rl-app-strip inline">
+                <span class="rl-app-lbl">实时应用</span>
+                <template v-if="d.apps?.length">
+                  <button
+                    v-for="app in d.apps.slice(0, 6)"
+                    :key="app.app_id"
+                    type="button"
+                    class="rl-app-pill"
+                    :class="[app.outbound, { live: Number(app.active_conns) > 0 }]"
+                    :title="formatAppTooltip(app)"
+                    @click="openDeviceDrawer(d)"
+                  >
+                    <span v-if="Number(app.active_conns) > 0" class="rl-live-dot"></span>
+                    <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="12" />
+                    <span v-else class="rl-app-dot" :class="app.category"></span>
+                    <span>{{ app.app_name }}</span>
+                    <span v-if="formatAppPillMeta(app)" class="rl-app-meta mono">{{ formatAppPillMeta(app) }}</span>
+                  </button>
+                  <span v-if="d.apps.length > 6" class="rl-cnt mono" @click="openDeviceDrawer(d)">+{{ d.apps.length - 6 }}</span>
+                </template>
+                <span v-else class="rl-muted-hint">暂无应用流量</span>
               </div>
             </div>
 
@@ -1590,49 +1519,6 @@ onMounted(() => {
         <div v-else class="rl-empty subtle">
           {{ lanLoading ? '正在扫描局域网在线终端…' : '暂无未配置的局域网在线终端' }}
         </div>
-      </section>
-
-      <!-- 3. 全局兜底分流场景 -->
-      <section class="rl-sec">
-        <section class="rl-card">
-          <div class="rl-card-head">
-            <span class="rl-card-title">全局兜底分流场景</span>
-            <span class="rl-muted-hint">无设备专属匹配时按此全局规则分流</span>
-          </div>
-          <div class="rl-sc-list">
-            <div v-for="sc in GLOBAL_SCENARIOS" :key="sc.key" class="rl-sc-row">
-              <div class="rl-sc-info">
-                <span class="rl-sc-title">{{ sc.title }}</span>
-                <span class="rl-muted-hint">{{ sc.desc }}</span>
-              </div>
-              <div class="rl-sc-acts">
-                <select
-                  v-if="getScenarioRule(sc)"
-                  class="rl-select sm"
-                  :value="getScenarioRule(sc).outbound"
-                  :disabled="!!busy"
-                  @change="changeScenarioOutbound(sc, $event.target.value)"
-                >
-                  <option v-for="opt in scenarioOutboundOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-                  <option
-                    v-if="!scenarioOutboundOptions.some((o) => o.value === getScenarioRule(sc).outbound)"
-                    :value="getScenarioRule(sc).outbound"
-                  >
-                    {{ formatShortOutboundBadge(getScenarioRule(sc).outbound) }}
-                  </option>
-                </select>
-                <input
-                  type="checkbox"
-                  class="drawer-switch"
-                  role="switch"
-                  :checked="Boolean(getScenarioRule(sc))"
-                  :disabled="!!busy"
-                  @change="toggleScenario(sc)"
-                />
-              </div>
-            </div>
-          </div>
-        </section>
       </section>
     </div>
 
@@ -2453,50 +2339,26 @@ onMounted(() => {
   font-size: 10px;
   color: var(--ink-3);
 }
-
-/* 全局兜底分流场景卡片 */
-.rl-card {
-  border-radius: 13px;
-  border: 1px solid var(--line-soft);
-  background: var(--card-bg);
-  box-shadow: var(--card-shadow);
-  overflow: hidden;
+.rl-app-lbl {
+  font-size: 10.5px;
+  color: var(--ink-3);
+  margin-right: 2px;
 }
-
-.rl-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--line-soft);
-}
-
-.rl-card-title {
-  font-size: var(--fs-md);
-  font-weight: 650;
+.rl-app-pill.live {
+  border-color: color-mix(in srgb, var(--ok) 48%, var(--line-soft));
+  background: color-mix(in srgb, var(--ok) 10%, var(--sunk));
   color: var(--ink);
 }
-
-.rl-sc-list {
-  display: flex;
-  flex-direction: column;
+.rl-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 25%, transparent);
 }
-
-.rl-sc-row {
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line-soft);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+.live-badge {
+  font-size: 11px;
 }
-.rl-sc-row:last-child { border-bottom: none; }
-
-.rl-sc-info { display: flex; flex-direction: column; gap: 2px; }
-.rl-sc-title { font-size: var(--fs-sm); font-weight: 550; color: var(--ink); }
-.rl-sc-acts { display: flex; align-items: center; gap: 10px; }
 
 /* 弹窗 */
 .rl-modal-bg {

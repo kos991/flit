@@ -193,6 +193,17 @@ function formatAppOutboundTag(outbound) {
   return { text: '仅DNS', cls: 'dns' }
 }
 
+function formatRelativeTime(tsMs) {
+  const ts = Number(tsMs || 0)
+  if (!ts) return ''
+  const diffMin = Math.floor((Date.now() - ts) / 60000)
+  if (diffMin < 1) return '刚刚'
+  if (diffMin < 60) return `${diffMin}分钟前`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `${diffHr}小时前`
+  return ''
+}
+
 function handleKeydown(e) {
   if (e.key === 'Escape' && props.open) {
     if (editingName.value) {
@@ -401,6 +412,7 @@ onBeforeUnmount(() => {
                   <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="17" />
                   <span v-else class="dsd-app-dot" :class="app.category"></span>
                   <span class="dsd-svc-name">{{ app.app_name }}</span>
+                  <span v-if="Number(app.active_conns) > 0" class="dsd-live-pill">运行中</span>
                   <span class="dsd-app-ob" :class="formatAppOutboundTag(app.outbound).cls">
                     {{ formatAppOutboundTag(app.outbound).text }}
                   </span>
@@ -408,7 +420,11 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="dsd-svc-right">
                   <span class="dsd-app-stat mono">
-                    {{ Number(app.conns) > 0 ? `${formatAppBytes(app.bytes)} · ${app.conns}连接` : `DNS ${app.dns_hits || 0}次` }}
+                    {{
+                      Number(app.conns) > 0
+                        ? `${formatAppBytes(app.bytes)} · ${app.conns}连接`
+                        : `DNS ${app.dns_hits || 0}次${formatRelativeTime(app.last_seen_ms) ? ' · ' + formatRelativeTime(app.last_seen_ms) : ''}`
+                    }}
                   </span>
                   <select
                     v-if="app.service_key"
@@ -1038,6 +1054,15 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 100%;
+}
+.dsd-live-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent);
 }
 
 .dsd-svc-row {

@@ -1168,18 +1168,12 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
         Ok(t) => t,
         Err(r) => return r,
     };
-    let (lan_val, conns_res, dns_res) = tokio::join!(
+    let (lan_val, conns_res) = tokio::join!(
         host::lan_devices(),
         panel.request(
             Method::GET,
-            "/api/v1/connections?limit=300",
+            "/api/v1/connections?limit=300&include_recent=1",
             Some(&token),
-            None
-        ),
-        host::dns_json(
-            &panel.client,
-            Method::GET,
-            "/api/plugins/recorder/records?limit=1500",
             None
         ),
     );
@@ -1195,36 +1189,58 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
             by_key.insert(mac.clone(), (ip, mac));
         }
     }
-    let conns_arr = conns_res
-        .as_ref()
-        .ok()
-        .and_then(|v| v["connections"].as_array())
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    for c in conns_arr {
-        let ip = c["src_ip"].as_str().unwrap_or("").trim().to_string();
-        if !app_fp::is_lan_client_ip(&ip) {
-            continue;
+    let mut all_conns: Vec<Value> = Vec::new();
+    if let Ok(conns) = conns_res.as_ref() {
+        for key in ["connections", "recent"] {
+            for c in conns[key].as_array().into_iter().flatten() {
+                all_conns.push(c.clone());
+                let ip = c["src_ip"].as_str().unwrap_or("").trim().to_string();
+                if !app_fp::is_lan_client_ip(&ip) {
+                    continue;
+                }
+                let mac = c["mac"]
+                    .as_str()
+                    .and_then(routing::normalize_mac)
+                    .unwrap_or_default();
+                let map_key = if !mac.is_empty() {
+                    mac.clone()
+                } else {
+                    ip.clone()
+                };
+                by_key.entry(map_key).or_insert((ip, mac));
+            }
         }
-        let mac = c["mac"]
-            .as_str()
-            .and_then(routing::normalize_mac)
-            .unwrap_or_default();
-        let key = if !mac.is_empty() {
-            mac.clone()
-        } else {
-            ip.clone()
-        };
-        by_key.entry(key).or_insert((ip, mac));
     }
 
-    let dns_arr = dns_res
-        .as_ref()
-        .ok()
-        .and_then(|v| v["records"].as_array())
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let app_reports = app_fp::aggregate_device_apps(conns_arr, dns_arr);
+    let mut lan_ips: BTreeSet<String> = BTreeSet::new();
+    for (_, (ip, _)) in &by_key {
+        if app_fp::is_lan_client_ip(ip) {
+            lan_ips.insert(ip.clone());
+        }
+    }
+    let mut dns_tasks = tokio::task::JoinSet::new();
+    for ip in lan_ips.into_iter().take(24) {
+        let client = panel.client.clone();
+        dns_tasks.spawn(async move {
+            host::dns_json(
+                &client,
+                Method::GET,
+                &format!("/api/plugins/recorder/records?client_ip={ip}&limit=300"),
+                None,
+            )
+            .await
+            .ok()
+        });
+    }
+    let mut dns_records: Vec<Value> = Vec::new();
+    while let Some(res) = dns_tasks.join_next().await {
+        if let Ok(Some(val)) = res {
+            for r in val["records"].as_array().into_iter().flatten() {
+                dns_records.push(r.clone());
+            }
+        }
+    }
+    let app_reports = app_fp::aggregate_device_apps(&all_conns, &dns_records);
 
     let aliases = panel.sys.aliases.lock().unwrap().clone();
     let mut devices = Vec::with_capacity(by_key.len());

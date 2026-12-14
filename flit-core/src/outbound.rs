@@ -1361,11 +1361,16 @@ where
 
     let c_to_r = async {
         let mut buf = vec![0u8; 131_072];
+        let mut inspected = false;
         loop {
             let n = ar.read(&mut buf).await?;
             if n == 0 {
                 let _ = bw.shutdown().await;
                 return Ok::<(), std::io::Error>(());
+            }
+            if !inspected {
+                inspected = true;
+                guard.inspect_first_tcp_chunk(&buf[..n.min(4096)]);
             }
             bw.write_all(&buf[..n]).await?;
             guard.add_upload(n as u64);

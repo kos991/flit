@@ -1534,6 +1534,8 @@ impl ControlPlane {
                 let limit = query_param(query, "limit")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(200);
+                let include_recent = query_param(query, "include_recent")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                 let (tcp, udp) = self
                     .outbound
                     .connections
@@ -1548,18 +1550,23 @@ impl ControlPlane {
                         .then_with(|| a.id.cmp(&b.id))
                 });
                 let (tx, rx, active_c, total_c) = self.outbound.traffic_snapshot();
-                (
-                    200,
-                    json!({
-                        "tcp": tcp,
-                        "udp": udp,
-                        "connections": all,
-                        "active": active_c,
-                        "total": total_c,
-                        "upload_bytes": tx,
-                        "download_bytes": rx
-                    }),
-                )
+                let mut payload = json!({
+                    "tcp": tcp,
+                    "udp": udp,
+                    "connections": all,
+                    "active": active_c,
+                    "total": total_c,
+                    "upload_bytes": tx,
+                    "download_bytes": rx
+                });
+                if include_recent {
+                    let recent = self
+                        .outbound
+                        .connections
+                        .list_recent_flows_matching(limit, |flow| flow.state != "active");
+                    payload["recent"] = json!(recent);
+                }
+                (200, payload)
             }
             ("DELETE", "/api/v1/connections") => {
                 let src = query_param(query, "src").or_else(|| query_param(query, "src_ip"));

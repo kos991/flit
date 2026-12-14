@@ -2,7 +2,7 @@
 //! active/recent connections (SNI + JA4 + L7 DPI + IP CIDR) and OxiDNS query
 //! audit logs (including eBPF direct-bypassed domestic apps).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::Serialize;
@@ -23,9 +23,11 @@ pub(super) struct DeviceAppEntry {
     pub(super) category: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) service_key: Option<String>,
+    pub(super) active_conns: u64,
     pub(super) conns: u64,
     pub(super) bytes: u64,
     pub(super) dns_hits: u64,
+    pub(super) last_seen_ms: i64,
     pub(super) outbound: String,
     pub(super) protocols: Vec<String>,
     pub(super) ja4_samples: Vec<String>,
@@ -331,9 +333,11 @@ struct AppAcc {
     app_name: String,
     category: String,
     service_key: Option<String>,
+    active_conns: u64,
     conns: u64,
     bytes: u64,
     dns_hits: u64,
+    last_seen_ms: i64,
     has_proxy: bool,
     has_direct: bool,
     protocols: BTreeSet<String>,
@@ -375,8 +379,13 @@ pub(super) fn aggregate_device_apps(
     dns_records: &[Value],
 ) -> HashMap<String, DeviceAppReport> {
     let mut by_ip: HashMap<String, DeviceAcc> = HashMap::new();
+    let mut seen_conn_ids: HashSet<String> = HashSet::new();
 
     for c in conns {
+        let conn_id = c["id"].as_str().unwrap_or("").trim();
+        if !conn_id.is_empty() && !seen_conn_ids.insert(conn_id.to_string()) {
+            continue;
+        }
         let Some(ip) = c["src_ip"].as_str().and_then(normalize_ip_key) else {
             continue;
         };
@@ -428,6 +437,16 @@ pub(super) fn aggregate_device_apps(
             ..Default::default()
         });
         acc.conns += 1;
+        if c["state"].as_str().unwrap_or("active").eq_ignore_ascii_case("active") {
+            acc.active_conns += 1;
+        }
+        let conn_ts_ms = c["opened_at_unix"]
+            .as_i64()
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        if conn_ts_ms > acc.last_seen_ms {
+            acc.last_seen_ms = conn_ts_ms;
+        }
         acc.bytes += c["upload_bytes"].as_u64().unwrap_or(0)
             + c["download_bytes"].as_u64().unwrap_or(0);
 
@@ -467,10 +486,15 @@ pub(super) fn aggregate_device_apps(
         let Some(ip) = rec["client_ip"].as_str().and_then(normalize_ip_key) else {
             continue;
         };
+        let first_q_name = rec["questions_json"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|q| q["name"].as_str());
         let Some(dom) = rec["domain"]
             .as_str()
             .or_else(|| rec["qname"].as_str())
-            .map(str::trim)
+            .or(first_q_name)
+            .map(|s| s.trim().trim_end_matches('.'))
             .filter(|s| !s.is_empty())
         else {
             continue;
@@ -490,6 +514,14 @@ pub(super) fn aggregate_device_apps(
                 ..Default::default()
             });
         acc.dns_hits += 1;
+        let rec_ts_ms = rec["created_at_ms"]
+            .as_i64()
+            .or_else(|| rec["ts_ms"].as_i64())
+            .or_else(|| rec["timestamp_ms"].as_i64())
+            .unwrap_or(0);
+        if rec_ts_ms > acc.last_seen_ms {
+            acc.last_seen_ms = rec_ts_ms;
+        }
         acc.protocols.insert("DNS".to_string());
         acc.sources.insert("dns".to_string());
         push_unique_capped(&mut acc.sample_domains, dom, 3);
@@ -513,9 +545,11 @@ pub(super) fn aggregate_device_apps(
                     app_name: a.app_name,
                     category: a.category,
                     service_key: a.service_key,
+                    active_conns: a.active_conns,
                     conns: a.conns,
                     bytes: a.bytes,
                     dns_hits: a.dns_hits,
+                    last_seen_ms: a.last_seen_ms,
                     outbound,
                     protocols: a.protocols.into_iter().collect(),
                     ja4_samples: a.ja4_samples,
@@ -526,10 +560,11 @@ pub(super) fn aggregate_device_apps(
             .collect();
 
         apps.sort_by(|a, b| {
-            (b.conns > 0)
-                .cmp(&(a.conns > 0))
+            (b.active_conns > 0)
+                .cmp(&(a.active_conns > 0))
+                .then_with(|| (b.conns > 0).cmp(&(a.conns > 0)))
                 .then_with(|| b.bytes.cmp(&a.bytes))
-                .then_with(|| b.conns.cmp(&a.conns))
+                .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
                 .then_with(|| b.dns_hits.cmp(&a.dns_hits))
                 .then_with(|| a.app_id.cmp(&b.app_id))
         });
@@ -644,5 +679,63 @@ mod tests {
         let wechat = dev.apps.iter().find(|a| a.app_id == "wechat").unwrap();
         assert_eq!(wechat.dns_hits, 2);
         assert_eq!(wechat.outbound, "dns_only");
+    }
+
+    #[test]
+    fn parses_oxidns_questions_json_and_deduplicates_active_and_recent_conns() {
+        let conns = vec![
+            json!({
+                "id": "conn-1",
+                "state": "active",
+                "src_ip": "192.168.0.28",
+                "app_id": "youtube",
+                "app_name": "YouTube",
+                "outbound": "Proxy",
+                "upload_bytes": 1000,
+                "download_bytes": 4000,
+                "opened_at_unix": 1797231000,
+            }),
+            json!({
+                "id": "conn-1",
+                "state": "closed",
+                "src_ip": "192.168.0.28",
+                "app_id": "youtube",
+                "app_name": "YouTube",
+                "outbound": "Proxy",
+                "upload_bytes": 1000,
+                "download_bytes": 4000,
+                "opened_at_unix": 1797231000,
+            }),
+            json!({
+                "id": "conn-2",
+                "state": "closed",
+                "src_ip": "192.168.0.28",
+                "app_id": "openai",
+                "app_name": "ChatGPT",
+                "outbound": "Proxy",
+                "upload_bytes": 500,
+                "download_bytes": 1500,
+                "opened_at_unix": 1797231005,
+            }),
+        ];
+        let dns = vec![json!({
+            "client_ip": "192.168.0.28",
+            "created_at_ms": 1797231800000_i64,
+            "questions_json": [{ "name": "mask.apple-dns.net.", "qtype": "HTTPS", "qclass": "IN" }]
+        })];
+
+        let map = aggregate_device_apps(&conns, &dns);
+        let dev = &map["192.168.0.28"];
+        assert_eq!(dev.apps[0].app_id, "youtube");
+        assert_eq!(dev.apps[0].conns, 1);
+        assert_eq!(dev.apps[0].active_conns, 1);
+        assert_eq!(dev.apps[0].bytes, 5000);
+        assert_eq!(dev.apps[1].app_id, "openai");
+        assert_eq!(dev.apps[1].active_conns, 0);
+        assert_eq!(dev.apps[1].conns, 1);
+        let apple = dev.apps.iter().find(|a| a.app_id == "apple").unwrap();
+        assert_eq!(apple.dns_hits, 1);
+        assert_eq!(apple.last_seen_ms, 1797231800000_i64);
+        assert_eq!(apple.sample_domains, vec!["mask.apple-dns.net"]);
     }
 }
