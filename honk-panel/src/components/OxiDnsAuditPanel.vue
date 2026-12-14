@@ -29,6 +29,8 @@ const adguardCustomText = ref('')
 const customAllowText = ref('')
 const adguardCount = ref(0)
 const allowCount = ref(0)
+const subRuleCount = ref(0)
+const subEnabledCount = ref(0)
 const learnedList = ref([])
 const quickRuleBusy = ref('')
 
@@ -131,6 +133,11 @@ async function loadRules() {
     customAllowText.value = res?.custom_allow ?? ''
     adguardCount.value = Number(res?.adguard_custom_count || 0)
     allowCount.value = Number(res?.custom_allow_count || 0)
+    const subs = Array.isArray(res?.subscriptions) ? res.subscriptions : []
+    subEnabledCount.value = subs.filter((s) => s?.enabled).length
+    subRuleCount.value = subs
+      .filter((s) => s?.enabled)
+      .reduce((acc, s) => acc + Number(s?.rule_count || 0), 0)
     learnedList.value = Array.isArray(res?.learned_cn) ? res.learned_cn : []
   } catch (e) {
     rulesFeedback.value = { type: 'err', text: '读取规则失败：' + (e?.message || '未知错误') }
@@ -288,7 +295,7 @@ defineExpose({ refresh })
           @click="switchTab('rules')"
         >
           去广告规则与自学习
-          <span class="oa-tab-cnt mono">{{ adguardCount + allowCount }}</span>
+          <span class="oa-tab-cnt mono">{{ fmtNum(subRuleCount + adguardCount + allowCount + learnedList.length) }}</span>
         </button>
       </div>
 
@@ -526,6 +533,15 @@ defineExpose({ refresh })
 
     <!-- Tab 2: 自定义去广告规则、白名单与自学习域名 -->
     <template v-else>
+      <div class="oa-learned-box" style="margin-bottom: 10px">
+        <div class="oa-field-head" style="gap: 8px; flex-wrap: wrap">
+          <span class="oa-label">已订阅 AdGuard 规则集 <span class="mono oa-dim">(adguard_subs.txt)</span></span>
+          <span class="oa-pill mono">已启用 {{ subEnabledCount }} 源 · {{ fmtNum(subRuleCount) }} 条规则</span>
+        </div>
+        <p class="oa-hint" style="margin: 4px 0 0">
+          订阅源在上方「全局去广告拦截 → 规则详情」中增删与刷新；下方用于补充自定义规则、放行白名单和查看自学习域名。
+        </p>
+      </div>
       <div class="oa-rules-grid">
         <label class="oa-field">
           <div class="oa-field-head">

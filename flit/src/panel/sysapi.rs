@@ -1776,6 +1776,7 @@ pub(super) struct AuditQuery {
     status: Option<String>,
     client_ip: Option<String>,
     hours: Option<u32>,
+    include_local: Option<bool>,
 }
 
 fn load_cn_cidrs(path: &str) -> Vec<(u32, u32)> {
@@ -1865,6 +1866,33 @@ fn summarize_recorder_rows(
     let mut clients: HashMap<String, u64> = HashMap::new();
     let mut domain_counts: HashMap<String, u64> = HashMap::new();
     let mut blocked_counts: HashMap<String, u64> = HashMap::new();
+    let mut ip_selected_counts: HashMap<String, u64> = HashMap::new();
+
+    let in_window = |ts_ms: i64| -> bool {
+        if ts_ms <= 0 {
+            return true;
+        }
+        let after_cutoff = cutoff_ms <= 0 || ts_ms >= cutoff_ms;
+        let not_future = now_ms <= 0 || ts_ms <= now_ms + 60_000;
+        after_cutoff && not_future
+    };
+    let has_non_local = raw_records.iter().any(|r| {
+        let ts_ms = r["created_at_ms"]
+            .as_i64()
+            .or_else(|| r["ts_ms"].as_i64())
+            .or_else(|| r["timestamp_ms"].as_i64())
+            .unwrap_or(0);
+        let cip = r["client_ip"]
+            .as_str()
+            .or_else(|| r["client"].as_str())
+            .unwrap_or("")
+            .trim();
+        in_window(ts_ms) && !cip.is_empty() && cip != "127.0.0.1" && cip != "::1"
+    });
+    let hide_local_probes = has_non_local
+        && client_filter.is_empty()
+        && needle.is_empty()
+        && query.include_local != Some(true);
 
     for (idx, r) in raw_records.iter().enumerate() {
         let ts_ms = r["created_at_ms"]
@@ -1872,7 +1900,7 @@ fn summarize_recorder_rows(
             .or_else(|| r["ts_ms"].as_i64())
             .or_else(|| r["timestamp_ms"].as_i64())
             .unwrap_or(0);
-        if ts_ms > 0 && cutoff_ms > 0 && ts_ms < cutoff_ms {
+        if !in_window(ts_ms) {
             continue;
         }
         let first_q = r["questions_json"]
@@ -1928,7 +1956,9 @@ fn summarize_recorder_rows(
             || act_hint.contains("ad")
             || (answers.is_empty()
                 && elapsed_ms <= 2
-                && (rcode_u.contains("NXDOMAIN") || rcode_u.contains("NAME ERROR")))
+                && (rcode_u.contains("NXDOMAIN")
+                    || rcode_u.contains("NAME ERROR")
+                    || rcode_u.contains("NON-EXISTENT")))
         {
             "adblock"
         } else if act_hint.contains("nodata")
@@ -1948,6 +1978,11 @@ fn summarize_recorder_rows(
             "remote"
         };
 
+        if hide_local_probes && (client_ip == "127.0.0.1" || client_ip == "::1") && action != "adblock" {
+            continue;
+        }
+        let ip_selected = action == "cn" && qtype == "A" && !answers.is_empty();
+
         parsed_total += 1;
         elapsed_sum += elapsed_ms.max(0);
         match action {
@@ -1960,7 +1995,12 @@ fn summarize_recorder_rows(
             }
             "nodata" => nodata += 1,
             "cache" => cache_hits += 1,
-            "cn" => cn_cnt += 1,
+            "cn" => {
+                cn_cnt += 1;
+                if ip_selected && !domain.is_empty() {
+                    *ip_selected_counts.entry(domain.clone()).or_insert(0) += 1;
+                }
+            }
             _ => remote_cnt += 1,
         }
         if !client_ip.is_empty() {
@@ -1980,10 +2020,10 @@ fn summarize_recorder_rows(
             continue;
         }
         if status_filter != "all" {
-            let matched = if status_filter == "blocked" {
-                action == "adblock"
-            } else {
-                action == status_filter
+            let matched = match status_filter.as_str() {
+                "blocked" => action == "adblock",
+                "ip_selector" => ip_selected,
+                other => action == other,
             };
             if !matched {
                 continue;
@@ -1998,6 +2038,7 @@ fn summarize_recorder_rows(
                 "qtype": qtype,
                 "rcode": rcode,
                 "action": action,
+                "ip_selected": ip_selected,
                 "elapsed_ms": elapsed_ms,
                 "answers": answers,
                 "error": (!err_str.is_empty()).then_some(err_str),
@@ -2035,7 +2076,7 @@ fn summarize_recorder_rows(
             "unique_domains": domain_counts.len(),
             "top_domains": top_list(domain_counts),
             "top_blocked": top_list(blocked_counts),
-            "top_ip_selected": [],
+            "top_ip_selected": top_list(ip_selected_counts),
             "top_clients": top_list(clients),
         },
         "records": records,
@@ -2050,7 +2091,7 @@ pub(super) async fn dns_engine_audit(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let fetch_limit = query.limit.unwrap_or(100).max(500);
+    let fetch_limit = query.limit.unwrap_or(100).max(2000);
     let raw = host::dns_json(
         &panel.client,
         Method::GET,
@@ -3127,5 +3168,69 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
         assert_eq!(res["records"][1]["action"], "nodata");
         assert_eq!(res["summary"]["nodata_count"], 1);
         assert_eq!(res["summary"]["cn_count"], 1);
+        assert_eq!(res["summary"]["top_ip_selected"][0]["name"], "www.baidu.com");
+    }
+
+    #[test]
+    fn dns_audit_filters_probes_supports_ip_selector_and_non_existent_adblock() {
+        let now_ms = 1_800_000_100_000i64;
+        let rows = vec![
+            // Future bogus row from clock skew must be skipped.
+            serde_json::json!({
+                "id": 99,
+                "created_at_ms": now_ms + 3_600_000,
+                "elapsed_ms": 0,
+                "client_ip": "127.0.0.1",
+                "rcode": "No Error",
+                "questions_json": [{"name": "www.google.com.", "qtype": "A"}],
+                "answers_json": [{"rr_type": "A", "payload_text": "142.251.1.1"}]
+            }),
+            // Localhost probe cache hit should be hidden when LAN clients exist.
+            serde_json::json!({
+                "id": 12,
+                "created_at_ms": now_ms - 1_000,
+                "elapsed_ms": 0,
+                "client_ip": "127.0.0.1",
+                "rcode": "No Error",
+                "questions_json": [{"name": "captive.apple.com.", "qtype": "A"}],
+                "answers_json": [{"rr_type": "A", "payload_text": "17.253.1.1"}]
+            }),
+            // OxiDNS adblock NXDOMAIN uses "Non-Existent Domain" and must count even from 127.0.0.1.
+            serde_json::json!({
+                "id": 13,
+                "created_at_ms": now_ms - 2_000,
+                "elapsed_ms": 0,
+                "client_ip": "127.0.0.1",
+                "rcode": "Non-Existent Domain",
+                "questions_json": [{"name": "ad.doubleclick.net.", "qtype": "A"}],
+                "answers_json": []
+            }),
+            // LAN client CN query triggers ip_selector status & top_ip_selected.
+            serde_json::json!({
+                "id": 14,
+                "created_at_ms": now_ms - 3_000,
+                "elapsed_ms": 14,
+                "client_ip": "192.168.0.28",
+                "rcode": "No Error",
+                "questions_json": [{"name": "www.bilibili.com.", "qtype": "A"}],
+                "answers_json": [{"rr_type": "A", "payload_text": "180.101.51.73"}]
+            }),
+        ];
+        let cn = [(u32::from(std::net::Ipv4Addr::new(180, 101, 0, 0)), 0xffff_0000u32)];
+        let all = super::summarize_recorder_rows(&rows, &super::AuditQuery::default(), &cn, now_ms, 4096);
+        assert_eq!(all["summary"]["total_queries"], 2);
+        assert_eq!(all["summary"]["adblock_count"], 1);
+        assert_eq!(all["summary"]["cn_count"], 1);
+        assert_eq!(all["summary"]["top_blocked"][0]["name"], "ad.doubleclick.net");
+        assert_eq!(all["summary"]["top_ip_selected"][0]["name"], "www.bilibili.com");
+
+        let ip_sel_q = super::AuditQuery {
+            status: Some("ip_selector".to_string()),
+            ..Default::default()
+        };
+        let ip_sel = super::summarize_recorder_rows(&rows, &ip_sel_q, &cn, now_ms, 4096);
+        assert_eq!(ip_sel["records"].as_array().unwrap().len(), 1);
+        assert_eq!(ip_sel["records"][0]["domain"], "www.bilibili.com");
+        assert_eq!(ip_sel["records"][0]["ip_selected"], true);
     }
 }

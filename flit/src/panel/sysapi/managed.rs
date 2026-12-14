@@ -20,7 +20,10 @@ fn prepend(seq: &mut Vec<Value>, rule: Value) {
                 || s["matches"].as_array().and_then(|a| a.last())
                     == rule["matches"].as_array().and_then(|a| a.last()))
     }) {
-        let at = seq.iter().take_while(|s| s["exec"] == "$metrics").count();
+        let at = seq
+            .iter()
+            .take_while(|s| s["exec"] == "$metrics" || s["exec"] == "$recorder")
+            .count();
         seq.insert(at, rule);
     }
 }
@@ -213,6 +216,18 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             json!({"path":"/var/lib/flit/oxidns/queries.db","retention_days":7,"cleanup_interval_hours":1}),
         );
         prepend(steps(plugins, "seq_main")?, json!({"exec":"$recorder"}));
+    }
+    // Keep $recorder ahead of short-circuiting $block_ads/$block_nodata steps so blocked queries are audited.
+    if let Some(seq) = steps(plugins, "seq_main")
+        && let Some(rec_pos) = seq.iter().position(|s| s["exec"] == "$recorder")
+        && let Some(block_pos) = seq
+            .iter()
+            .position(|s| s["exec"] == "$block_ads" || s["exec"] == "$block_nodata")
+        && rec_pos > block_pos
+    {
+        let rec_step = seq.remove(rec_pos);
+        let insert_at = seq.iter().take_while(|s| s["exec"] == "$metrics").count();
+        seq.insert(insert_at, rec_step);
     }
     if guard && set("ip_selector_enabled") {
         add(

@@ -32,11 +32,11 @@ if [ -d /run/systemd/system ] && { [ "$1" = remove ] || { [ "$1" = upgrade ] && 
 fi
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     /usr/bin/flit network recover
-    systemctl disable --now flit-netwatch.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service
+    systemctl disable --now flit-adblock-refresh.timer flit-netwatch.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service
 fi
 "#;
 
-const UNITS: [(&str, &str); 7] = [
+const UNITS: [(&str, &str); 9] = [
     (
         "flit-extra@.service",
         include_str!("../systemd/flit-extra@.service"),
@@ -64,6 +64,14 @@ const UNITS: [(&str, &str); 7] = [
     (
         "flit-network-recover.service",
         include_str!("../systemd/flit-network-recover.service"),
+    ),
+    (
+        "flit-adblock-refresh.service",
+        include_str!("../systemd/flit-adblock-refresh.service"),
+    ),
+    (
+        "flit-adblock-refresh.timer",
+        include_str!("../systemd/flit-adblock-refresh.timer"),
     ),
 ];
 

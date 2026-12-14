@@ -1341,7 +1341,7 @@ where
     };
 
     let c_to_r = async {
-        let mut buf = [0u8; 32768];
+        let mut buf = vec![0u8; 131_072];
         loop {
             let n = ar.read(&mut buf).await?;
             if n == 0 {
@@ -1355,7 +1355,7 @@ where
     };
 
     let r_to_c = async {
-        let mut buf = [0u8; 32768];
+        let mut buf = vec![0u8; 131_072];
         loop {
             let n = br.read(&mut buf).await?;
             if n == 0 {

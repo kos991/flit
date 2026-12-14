@@ -39,7 +39,8 @@ SERVICES="${FLIT_NETWATCH_SERVICES:-$CORE_UNIT $DNS_UNIT $PANEL_UNIT}"
 
 mkdir -p "$LOG_DIR" || echo "flit-netwatch: warn: failed to create $LOG_DIR" >&2
 
-ms_now() { date +%s%3N; }
+ms_now() { awk '{printf "%.0f\n", $1*1000}' /proc/uptime 2>/dev/null || date +%s%3N; }
+mono_sec() { awk '{print int($1)}' /proc/uptime 2>/dev/null || date +%s; }
 
 probe() {
     # sets globals: R_* (result) and T_* (ms)
@@ -158,7 +159,7 @@ last_hb=0
 last_snap=0
 while true; do
     probe
-    now=$(date +%s)
+    now=$(mono_sec)
     if [ -n "$FAILS" ]; then
         rotate_hb
         { printf 'FAIL '; summary_line; } >> "$HB" 2>/dev/null || true

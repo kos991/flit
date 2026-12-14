@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily 04:05 AdGuard rule refresh for Flit OxiDNS
+
+[Timer]
+OnCalendar=*-*-* 04:05:00
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

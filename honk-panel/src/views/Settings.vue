@@ -7,6 +7,7 @@ import { saveUiMeta } from '../api/updater'
 import {
   AUTONOMOUS_FOUNDATION_SUMMARY,
   buildAutonomousFeatureRows,
+  buildFoundationSummary,
   confirmOperation,
   formatAutopilotBadge,
 } from '../settings'
@@ -209,6 +210,17 @@ const featureRows = computed(() =>
     toggles: toggles.value,
   })
 )
+
+const foundationSummary = computed(() => {
+  if (!compState.value) return AUTONOMOUS_FOUNDATION_SUMMARY
+  return (
+    buildFoundationSummary({
+      toggles: toggles.value,
+      core7: core7Info.value,
+      kernel: kernelProfile.value?.release,
+    }) || AUTONOMOUS_FOUNDATION_SUMMARY
+  )
+})
 
 /* ---- 功能偏好内联详情：去广告规则/订阅/拦截记录 & CDN 边缘优选记录 ---- */
 const prefPanel = ref('') // '' | 'adblock' | 'ip_selector'
@@ -1094,7 +1106,7 @@ onBeforeUnmount(() => {
           <path d="M12 3l7 4v5c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V7l7-4z" />
           <path d="m9.5 12 1.8 1.8 3.5-3.6" />
         </svg>
-        <span>{{ AUTONOMOUS_FOUNDATION_SUMMARY }}</span>
+        <span>{{ foundationSummary }}</span>
       </div>
     </section>
 

@@ -145,7 +145,35 @@ export function normalizeOrigin(value) {
 }
 
 export const AUTONOMOUS_FOUNDATION_SUMMARY =
-  '已内置常驻全自动底座：core7 Linux 7.x 零 iptables 数据面 · OxiDNS 双核接管 + L1 内核缓存 · bpf_arena 零拷贝投影 · CN-IP 防污染与自学习 · QUIC 智能阻断 · BBR+CAKE · 04:00 无感热更新'
+  '已内置常驻全自动底座：flit-core Linux 7.x 零 iptables 数据面 · OxiDNS 双核接管 · bpf_arena 零拷贝投影 · CN-IP 防污染与自学习 · BBR+CAKE'
+
+export function buildFoundationSummary({ toggles = {}, core7 = {}, kernel = '' } = {}) {
+  const tg = toggles || {}
+  const rel = String(kernel || '').trim()
+  const verMatch = rel.match(/^(\d+\.\d+)/)
+  const kernelLabel = verMatch ? verMatch[1] : '7.x'
+  const parts = [`flit-core Linux ${kernelLabel} 零 iptables 数据面`]
+  if (tg.oxidns_enabled !== false) {
+    const l1On = Boolean(core7?.netkit_active) || Number(core7?.dns_l1_hits || 0) > 0
+    parts.push(l1On ? 'OxiDNS 双核接管 + L1 内核缓存' : 'OxiDNS 双核接管')
+  }
+  if (core7?.proj_hits != null) {
+    parts.push('bpf_arena 零拷贝投影')
+  }
+  if (tg.cn_ip_guard) {
+    parts.push(tg.learn_domain_enabled ? 'CN-IP 防污染与自学习' : 'CN-IP 防污染')
+  }
+  if (tg.quic_reject_enabled) {
+    parts.push('QUIC 智能阻断')
+  }
+  if (tg.kernel_net_enabled) {
+    parts.push('BBR+CAKE')
+  }
+  if (tg.cn_ip_auto_update) {
+    parts.push('04:00 定时热更新')
+  }
+  return `当前全自动底座：${parts.join(' · ')}`
+}
 
 export function buildAutonomousFeatureRows({ proxyRunning = true, toggles = {} } = {}) {
   const tg = toggles || {}

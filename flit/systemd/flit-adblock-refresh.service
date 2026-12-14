@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh enabled OxiDNS AdGuard subscriptions cleanly
+After=network-online.target flit-panel.service flit-oxidns.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'if [ -s /var/lib/flit-panel/adblock-subs.json ] && [ -r /var/lib/flit/state/guardian.token ]; then TOK=$(tr -d "\r\n" < /var/lib/flit/state/guardian.token); exec /usr/bin/curl -fsS --max-time 60 -X POST -H "Authorization: Bearer $TOK" http://127.0.0.1:80/sys/dns-engine/adblock-subscriptions/refresh >/dev/null; fi'

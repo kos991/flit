@@ -216,6 +216,7 @@ test('Settings.vue and App.vue preserve 4 top-level pages, remove manual sync bu
   // Autonomous foundation strip & 8-component health grid & collapsible maintenance section
   assert.ok(AUTONOMOUS_FOUNDATION_SUMMARY.includes('OxiDNS 双核接管'))
   assert.ok(settingsSfc.includes('AUTONOMOUS_FOUNDATION_SUMMARY'))
+  assert.ok(settingsSfc.includes('buildFoundationSummary'))
   assert.ok(settingsSfc.includes('组件运行状态'))
   assert.ok(settingsSfc.includes('高级与系统维护'))
   assert.ok(settingsSfc.includes('立即更新规则库'))

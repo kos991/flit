@@ -9,7 +9,7 @@ use axum::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Panel, err_resp, host, iso_now, json_resp, require_auth};
+use super::{Panel, err_resp, iso_now, json_resp, require_auth};
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Check {

@@ -158,6 +158,8 @@ pub struct ControlPlane {
     pub manual_selected: RwLock<bool>,
     pub suspended: RwLock<bool>,
     pub active_fail_streak: RwLock<u32>,
+    pub preferred_node_id: RwLock<Option<Uuid>>,
+    pub preferred_recover_streak: RwLock<u32>,
     config_files: Arc<ConfigFiles>,
     config_updates: tokio::sync::Mutex<()>,
     provider_fetches: tokio::sync::Semaphore,
@@ -246,6 +248,8 @@ impl ControlPlane {
             manual_selected: RwLock::new(false),
             suspended: RwLock::new(false),
             active_fail_streak: RwLock::new(0),
+            preferred_node_id: RwLock::new(Some(active_id)),
+            preferred_recover_streak: RwLock::new(0),
             config_files,
             config_updates: tokio::sync::Mutex::new(()),
             provider_fetches: tokio::sync::Semaphore::new(4),
@@ -372,6 +376,51 @@ impl ControlPlane {
             .is_some_and(|(_, nh)| nh.alive);
         if active_alive {
             *self.active_fail_streak.write().unwrap() = 0;
+            let manual = *self.manual_selected.read().unwrap();
+            let pref_id = *self.preferred_node_id.read().unwrap();
+            if !manual
+                && let Some(pref_id) = pref_id
+                && pref_id != active_id
+                && candidates.iter().any(|(id, ..)| *id == pref_id)
+                && results.iter().any(|(id, nh)| *id == pref_id && nh.alive)
+            {
+                let l7 = probe_http_target(
+                    Arc::clone(&self.outbound.registry),
+                    self.outbound.current_generation(),
+                    pref_id,
+                )
+                .await;
+                if l7.alive {
+                    let l7_ms = l7.latency_ms.unwrap_or(0);
+                    self.node_health.write().unwrap().insert(pref_id, l7);
+                    let recover_streak = {
+                        let mut s = self.preferred_recover_streak.write().unwrap();
+                        *s = s.saturating_add(1);
+                        *s
+                    };
+                    if recover_streak >= 3 && self.outbound.switch_active_node(&pref_id.to_string()) {
+                        let (_, new_name, _) = self.outbound.active_node();
+                        eprintln!(
+                            "core7 auto-failback: {new_name} passed {recover_streak} L7 probes -> restored primary (l7={l7_ms}ms)"
+                        );
+                        *self.preferred_recover_streak.write().unwrap() = 0;
+                        if honk_outbound::util::proxy_tcp_profile() == honk_outbound::util::ProxyTcpProfile::Configured
+                            && let Some(ref bpf) = self.bpf
+                        {
+                            self.outbound.destroy_node_sockets(bpf, active_id);
+                        }
+                        let ob = Arc::clone(&self.outbound);
+                        tokio::spawn(async move {
+                            ob.warm_carriers_with_retry().await;
+                        });
+                    }
+                } else {
+                    self.node_health.write().unwrap().insert(pref_id, l7);
+                    *self.preferred_recover_streak.write().unwrap() = 0;
+                }
+            } else if pref_id == Some(active_id) {
+                *self.preferred_recover_streak.write().unwrap() = 0;
+            }
         } else {
             let streak = {
                 let mut s = self.active_fail_streak.write().unwrap();
@@ -665,8 +714,16 @@ impl ControlPlane {
         let rule_count = self.outbound.apply_gateway(prepared, self.bpf.as_deref());
         self.arena.set_userspace_policy(self.outbound.userspace_policy());
         let active_id = self.outbound.active_node().0;
+        let candidates = self.outbound.candidate_nodes_snapshot();
+        {
+            let mut pref = self.preferred_node_id.write().unwrap();
+            if pref.is_none_or(|pid| !candidates.iter().any(|(id, ..)| *id == pid)) {
+                *pref = Some(active_id);
+                *self.preferred_recover_streak.write().unwrap() = 0;
+            }
+        }
         let mut health = self.node_health.write().unwrap();
-        for (id, _, _, _, _) in self.outbound.candidate_nodes_snapshot() {
+        for (id, _, _, _, _) in candidates {
             health.entry(id).or_insert_with(|| NodeHealth::pending(id == active_id));
         }
         let outbound = Arc::clone(&self.outbound);
@@ -1636,6 +1693,8 @@ impl ControlPlane {
                     *self.manual_selected.write().unwrap() = true;
                     self.outbound.set_manual_pinned(true);
                     let (id, name, _) = self.outbound.active_node();
+                    *self.preferred_node_id.write().unwrap() = Some(id);
+                    *self.preferred_recover_streak.write().unwrap() = 0;
                     if id != old_id
                         && let Some(ref bpf) = self.bpf
                     {
@@ -1654,6 +1713,8 @@ impl ControlPlane {
                 *self.manual_selected.write().unwrap() = false;
                 self.outbound.set_manual_pinned(false);
                 let (id, name, _) = self.outbound.active_node();
+                *self.preferred_node_id.write().unwrap() = Some(id);
+                *self.preferred_recover_streak.write().unwrap() = 0;
                 (200, json!({ "ok": true, "mode": "auto", "member_id": id.to_string(), "member_name": name }))
             }
             ("GET", "/api/v1/protection") => {
