@@ -1,6 +1,7 @@
 mod managed;
 pub(crate) mod admin;
 mod app_fp;
+mod device_fp;
 mod engine;
 pub(super) mod dns;
 pub(super) mod doctor;
@@ -58,6 +59,7 @@ pub(super) struct SysState {
     aliases: Arc<Mutex<HashMap<String, String>>>,
     wan_cache: Arc<Mutex<Option<(Instant, Value)>>>,
     geo_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    device_probe_cache: Arc<Mutex<Option<(Instant, device_fp::LanProbeSnapshot)>>>,
     dns_rules_lock: Arc<tokio::sync::Mutex<()>>,
     adblock_enabled: Arc<Mutex<bool>>,
     ip_selector_enabled: Arc<Mutex<bool>>,
@@ -99,6 +101,7 @@ impl SysState {
             aliases: Arc::new(Mutex::new(aliases)),
             wan_cache: Arc::default(),
             geo_cache: Arc::default(),
+            device_probe_cache: Arc::default(),
             dns_rules_lock: Arc::default(),
             adblock_enabled: Arc::new(Mutex::new(prefs.adblock_enabled)),
             ip_selector_enabled: Arc::new(Mutex::new(prefs.ip_selector_enabled)),
@@ -1120,54 +1123,19 @@ fn find_nexttrace() -> Option<&'static str> {
     None
 }
 
-fn is_random_mac(mac: &str) -> bool {
-    let Some(first_hex) = mac.split(':').next() else {
-        return false;
-    };
-    u8::from_str_radix(first_hex, 16)
-        .map(|b| (b & 0x02) != 0 && (b & 0x01) == 0)
-        .unwrap_or(false)
-}
-
-fn guess_oui_brand(mac: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    // Returns (brand, vendor, device_type)
-    let prefix = mac.get(0..8)?.to_ascii_lowercase();
-    match prefix.as_str() {
-        "00:03:93" | "00:1c:b3" | "28:cf:da" | "3c:15:c2" | "54:26:96" | "a4:83:e7"
-        | "ac:bc:32" | "bc:92:6b" | "d0:25:98" | "dc:a9:04" | "f0:18:98" | "f4:5c:89" => {
-            Some(("apple", "Apple Inc.", "phone"))
-        }
-        "00:0c:29" | "00:50:56" => Some(("vmware", "VMware", "vm")),
-        "08:00:27" => Some(("virtualbox", "Oracle VirtualBox", "vm")),
-        "52:54:00" => Some(("qemu", "QEMU / KVM", "vm")),
-        "b8:27:eb" | "dc:a6:32" | "e4:5f:01" | "2c:cf:67" => {
-            Some(("raspberrypi", "Raspberry Pi", "router"))
-        }
-        "00:11:32" | "90:09:d0" => Some(("synology", "Synology NAS", "nas")),
-        "28:6c:07" | "34:ce:00" | "64:cc:2e" | "7c:1d:d9" | "f8:a4:5f" => {
-            Some(("xiaomi", "Xiaomi", "phone"))
-        }
-        "00:e0:fc" | "24:09:95" | "48:46:fb" | "88:ce:fa" | "dc:d9:16" => {
-            Some(("huawei", "Huawei", "phone"))
-        }
-        "00:15:5d" => Some(("microsoft", "Microsoft Hyper-V", "vm")),
-        "00:1a:11" | "3c:5a:b4" | "54:60:09" | "f4:f5:d8" => {
-            Some(("google", "Google", "phone"))
-        }
-        "00:16:3e" => Some(("xen", "Xen / Linux", "vm")),
-        "00:1b:21" | "3c:97:0e" | "8c:8d:28" | "a0:36:9f" => {
-            Some(("intel", "Intel Corporate", "desktop"))
-        }
-        "00:e0:4c" | "52:54:ab" => Some(("realtek", "Realtek", "desktop")),
-        _ => None,
-    }
-}
-
-pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+pub(super) async fn trace_devices(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let token = match require_auth(&panel, &headers).await {
         Ok(t) => t,
         Err(r) => return r,
     };
+    let force_refresh = matches!(
+        q.get("refresh").map(String::as_str),
+        Some("1" | "true" | "yes")
+    );
     let (lan_val, conns_res) = tokio::join!(
         host::lan_devices(),
         panel.request(
@@ -1218,29 +1186,65 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
             lan_ips.insert(ip.clone());
         }
     }
-    let mut dns_tasks = tokio::task::JoinSet::new();
-    for ip in lan_ips.into_iter().take(24) {
-        let client = panel.client.clone();
-        dns_tasks.spawn(async move {
-            host::dns_json(
-                &client,
-                Method::GET,
-                &format!("/api/plugins/recorder/records?client_ip={ip}&limit=300"),
-                None,
-            )
-            .await
+    let lan_ip_vec: Vec<String> = lan_ips.into_iter().take(24).collect();
+
+    let cached_probe = if !force_refresh {
+        panel
+            .sys
+            .device_probe_cache
+            .lock()
             .ok()
-        });
-    }
-    let mut dns_records: Vec<Value> = Vec::new();
-    while let Some(res) = dns_tasks.join_next().await {
-        if let Ok(Some(val)) = res {
-            for r in val["records"].as_array().into_iter().flatten() {
-                dns_records.push(r.clone());
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(15))
+                    .map(|(_, snap)| snap.clone())
+            })
+    } else {
+        None
+    };
+
+    let dns_fut = async {
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        for ip in lan_ip_vec.iter().cloned() {
+            let client = panel.client.clone();
+            dns_tasks.spawn(async move {
+                host::dns_json(
+                    &client,
+                    Method::GET,
+                    &format!("/api/plugins/recorder/records?client_ip={ip}&limit=300"),
+                    None,
+                )
+                .await
+                .ok()
+            });
+        }
+        let mut dns_records: Vec<Value> = Vec::new();
+        while let Some(res) = dns_tasks.join_next().await {
+            if let Ok(Some(val)) = res {
+                for r in val["records"].as_array().into_iter().flatten() {
+                    dns_records.push(r.clone());
+                }
             }
         }
-    }
+        dns_records
+    };
+
+    let probe_fut = async {
+        if let Some(snap) = cached_probe {
+            snap
+        } else {
+            let snap = device_fp::probe_lan_snapshot(&lan_ip_vec).await;
+            if let Ok(mut guard) = panel.sys.device_probe_cache.lock() {
+                *guard = Some((Instant::now(), snap.clone()));
+            }
+            snap
+        }
+    };
+
+    let (dns_records, probe_snap) = tokio::join!(dns_fut, probe_fut);
     let app_reports = app_fp::aggregate_device_apps(&all_conns, &dns_records);
+    let dns_behavior = device_fp::analyze_dns_behavior(&dns_records);
 
     let aliases = panel.sys.aliases.lock().unwrap().clone();
     let mut devices = Vec::with_capacity(by_key.len());
@@ -1250,20 +1254,17 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
             .or_else(|| aliases.get(&ip))
             .cloned()
             .unwrap_or_default();
-        let random_mac = !mac.is_empty() && is_random_mac(&mac);
-        let oui = if !mac.is_empty() && !random_mac {
-            guess_oui_brand(&mac)
-        } else {
-            None
-        };
-        let (brand, vendor, dtype) = oui.unwrap_or(("", "", "desktop"));
-        let display_name = if !alias.is_empty() {
-            alias.clone()
-        } else if !vendor.is_empty() {
-            format!("{vendor} ({ip})")
-        } else {
-            ip.clone()
-        };
+        let is_gateway = !probe_snap.default_gw.is_empty() && ip == probe_snap.default_gw;
+        let fp = device_fp::fuse_device_fingerprint(device_fp::FingerprintInputs {
+            ip: &ip,
+            mac: &mac,
+            alias: &alias,
+            is_gateway,
+            service_hint: probe_snap.service_by_ip.get(&ip),
+            mdns: probe_snap.mdns_by_ip.get(&ip),
+            netbios: probe_snap.netbios_by_ip.get(&ip).map(String::as_str),
+            dns: dns_behavior.get(&ip),
+        });
         let report = app_reports.get(&ip);
         let apps = report.map(|r| r.apps.as_slice()).unwrap_or(&[]);
         let l7_protos = report.map(|r| r.l7_protos.as_slice()).unwrap_or(&[]);
@@ -1272,13 +1273,17 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
             "ip": ip,
             "mac": mac,
             "alias": alias,
-            "brand": brand,
-            "vendor": vendor,
-            "device_type": dtype,
-            "display_name": display_name,
-            "random_mac": random_mac,
-            "confidence": if !alias.is_empty() || !brand.is_empty() { "high" } else { "low" },
-            "sources": ["neigh"],
+            "brand": fp.brand,
+            "vendor": fp.vendor,
+            "model": fp.model,
+            "os": fp.os,
+            "device_type": fp.device_type,
+            "hostname": fp.hostname,
+            "display_name": fp.display_name,
+            "random_mac": fp.random_mac,
+            "confidence": fp.confidence,
+            "evidence": fp.evidence,
+            "sources": fp.sources,
             "apps": apps,
             "l7_protos": l7_protos,
             "ja4_count": ja4_count,
