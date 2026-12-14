@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::contracts::FlowQosSummary;
 use crate::datapath::qos_classifier::{self, Binding, FlowQos};
+use crate::fingerprint::FlowFingerprint;
 use honk_core::routing::ConnectionInfo;
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -43,6 +44,8 @@ pub struct ConnectionView {
     pub state: &'static str,
     pub dial: Option<DialEvidence>,
     #[serde(flatten)]
+    pub fingerprint: FlowFingerprint,
+    #[serde(flatten)]
     pub qos: FlowQosSummary,
 }
 
@@ -69,6 +72,7 @@ struct FlowMeta {
     opened_at_unix: u64,
     opened_at: Instant,
     dial: Option<DialEvidence>,
+    fingerprint: FlowFingerprint,
 }
 
 struct RunningFlow {
@@ -108,6 +112,7 @@ impl RunningFlow {
             duration_ms: self.meta.opened_at.elapsed().as_millis() as u64,
             state,
             dial: self.meta.dial,
+            fingerprint: self.meta.fingerprint.clone(),
             qos: self.qos.summary(),
         }
     }
@@ -150,6 +155,7 @@ impl ConnectionGuard<'_> {
 }
 
 impl Connections {
+    #[allow(dead_code)]
     pub fn track<'a>(
         &'a self,
         flow: &ConnectionInfo,
@@ -158,6 +164,28 @@ impl Connections {
         matched_rule: &str,
         dial: Option<DialEvidence>,
         binding: Binding,
+    ) -> (ConnectionGuard<'a>, oneshot::Receiver<()>) {
+        self.track_with_fingerprint(
+            flow,
+            outbound,
+            chain,
+            matched_rule,
+            dial,
+            binding,
+            FlowFingerprint::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_with_fingerprint<'a>(
+        &'a self,
+        flow: &ConnectionInfo,
+        outbound: &str,
+        chain: Vec<String>,
+        matched_rule: &str,
+        dial: Option<DialEvidence>,
+        binding: Binding,
+        fingerprint: FlowFingerprint,
     ) -> (ConnectionGuard<'a>, oneshot::Receiver<()>) {
         let id = Uuid::new_v4();
         let qos = Arc::new(binding.start());
@@ -186,6 +214,7 @@ impl Connections {
             opened_at_unix: now_unix,
             opened_at: Instant::now(),
             dial,
+            fingerprint,
         };
 
         self.flows.lock().unwrap().insert(
@@ -251,6 +280,7 @@ impl Connections {
             state: "rejected",
             qos: qos_classifier::rejected(flow),
             dial: None,
+            fingerprint: FlowFingerprint::default(),
         };
         let mut recent = self.recent.lock().unwrap();
         if recent.len() >= MAX_RECENT_FLOWS {

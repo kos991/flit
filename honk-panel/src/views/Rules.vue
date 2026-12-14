@@ -42,12 +42,7 @@ const STASH_DEVICE_RULES_KEY = 'honk_stashed_device_rules_v1'
 const mediaGeositeExpr = `domain(${granularServices.filter((s) => s.group === 'media').map((s) => `geosite:${s.geosite}`).join(', ')})`
 
 /* ===================== 页面模式与通知 ===================== */
-const advancedOpen = ref(route.query?.debug === '1')
 const showTestModal = ref(route.query?.explain === '1')
-const advancedTab = ref('rules') // 'rules' | 'files'
-const ruleViewMode = ref('semantic') // 'semantic' | 'code'
-const showSystemRules = ref(false)
-const ruleSearch = ref('')
 const refreshing = ref(false)
 const busy = ref('')
 const msg = ref('')
@@ -66,16 +61,11 @@ function showFlash(text, kind = 'ok', durationMs = 3000) {
 }
 
 watch(
-  () => [route.query?.debug, route.query?.tab, route.query?.explain],
-  ([d, t, ex]) => {
+  () => [route.query?.tab, route.query?.explain],
+  ([t, ex]) => {
     if (t === 'dns') {
       router.replace('/settings')
       return
-    }
-    if (d === '1') advancedOpen.value = true
-    if (t === 'files') {
-      advancedOpen.value = true
-      advancedTab.value = 'files'
     }
     if (ex === '1' || ex === 'true') {
       showTestModal.value = true
@@ -317,10 +307,9 @@ const scenarioOutboundOptions = computed(() => {
   return dedupeOutboundOptions(list)
 })
 
-function outboundPillClass(outbound) {
-  if (outbound === 'direct') return 'ok'
-  if (outbound === 'block' || isRejectOutbound(outbound)) return 'bad'
-  return 'proxy'
+function outboundLabelOnly(outbound) {
+  if (!outbound || outbound === 'none') return '跟随全局分流'
+  return formatOutboundBadge(outbound)
 }
 
 function formatOutboundBadge(outbound) {
@@ -493,6 +482,122 @@ function inferDeviceIconKind(label = '') {
   return 'device'
 }
 
+function isLoopbackIp(ip) {
+  const s = String(ip || '').trim().toLowerCase()
+  return !s || s === '::1' || s === '0.0.0.0' || s === '::' || s.startsWith('127.')
+}
+
+const liveAppsByIp = computed(() => {
+  const out = new Map()
+  for (const c of data.connections || []) {
+    const ip = String(c?.src_ip || '').trim().toLowerCase()
+    if (!ip || isLoopbackIp(ip)) continue
+    let devEntry = out.get(ip)
+    if (!devEntry) {
+      devEntry = { apps: new Map(), l7Protos: new Set(), ja4Set: new Set() }
+      out.set(ip, devEntry)
+    }
+    const l7 = String(c?.l7_proto || '').trim().toUpperCase()
+    if (l7) devEntry.l7Protos.add(l7)
+    const ja4 = String(c?.ja4 || '').trim()
+    if (ja4) devEntry.ja4Set.add(ja4)
+    const appId = String(c?.app_id || '').trim()
+    if (!appId) continue
+    let app = devEntry.apps.get(appId)
+    if (!app) {
+      app = {
+        app_id: appId,
+        app_name: String(c?.app_name || appId),
+        category: String(c?.app_category || 'app'),
+        service_key: granularServices.some((s) => s.key === appId) ? appId : null,
+        conns: 0,
+        bytes: 0,
+        dns_hits: 0,
+        outbound: 'proxy',
+        has_proxy: false,
+        has_direct: false,
+        protocols: new Set(),
+        ja4_samples: [],
+        sample_domains: [],
+      }
+      devEntry.apps.set(appId, app)
+    }
+    app.conns += 1
+    app.bytes += (Number(c?.upload_bytes) || 0) + (Number(c?.download_bytes) || 0)
+    const ob = String(c?.outbound || '').trim().toLowerCase()
+    if (ob === 'direct') app.has_direct = true
+    else if (ob && ob !== 'block' && !ob.startsWith('reject')) app.has_proxy = true
+    if (l7) app.protocols.add(l7)
+    if (ja4 && app.ja4_samples.length < 2 && !app.ja4_samples.includes(ja4)) app.ja4_samples.push(ja4)
+    const dom = String(c?.domain || '').trim()
+    if (dom && app.sample_domains.length < 3 && !app.sample_domains.includes(dom)) app.sample_domains.push(dom)
+  }
+  return out
+})
+
+function mergeDeviceApps(found, liveIp) {
+  const byId = new Map()
+  for (const a of found?.apps || []) {
+    if (!a?.app_id) continue
+    byId.set(a.app_id, {
+      ...a,
+      protocols: [...(a.protocols || [])],
+      ja4_samples: [...(a.ja4_samples || [])],
+      sample_domains: [...(a.sample_domains || [])],
+    })
+  }
+  const live = liveIp ? liveAppsByIp.value.get(String(liveIp).trim().toLowerCase()) : null
+  if (live) {
+    for (const [id, la] of live.apps.entries()) {
+      const prev = byId.get(id)
+      const protos = new Set([...(prev?.protocols || []), ...la.protocols])
+      const ja4s = [...new Set([...(prev?.ja4_samples || []), ...la.ja4_samples])].slice(0, 2)
+      const doms = [...new Set([...(prev?.sample_domains || []), ...la.sample_domains])].slice(0, 3)
+      const ob = la.has_proxy && la.has_direct ? 'mixed' : la.has_proxy ? 'proxy' : la.has_direct ? 'direct' : prev?.outbound || 'dns_only'
+      byId.set(id, {
+        app_id: id,
+        app_name: la.app_name || prev?.app_name || id,
+        category: la.category || prev?.category || 'app',
+        service_key: la.service_key || prev?.service_key || null,
+        conns: Math.max(Number(prev?.conns || 0), la.conns),
+        bytes: Math.max(Number(prev?.bytes || 0), la.bytes),
+        dns_hits: Number(prev?.dns_hits || 0),
+        outbound: ob,
+        protocols: [...protos],
+        ja4_samples: ja4s,
+        sample_domains: doms,
+      })
+    }
+  }
+  const apps = [...byId.values()].sort(
+    (a, b) =>
+      Number(b.conns > 0) - Number(a.conns > 0) ||
+      (b.bytes || 0) - (a.bytes || 0) ||
+      (b.conns || 0) - (a.conns || 0) ||
+      (b.dns_hits || 0) - (a.dns_hits || 0)
+  )
+  const l7Set = new Set([...(found?.l7_protos || []), ...(live ? [...live.l7Protos] : [])])
+  const ja4Count = Math.max(Number(found?.ja4_count || 0), live?.ja4Set?.size || 0)
+  return { apps, l7_protos: [...l7Set], ja4_count: ja4Count }
+}
+
+function formatAppPillMeta(app) {
+  if (Number(app?.bytes) > 0) return formatByteSize(app.bytes)
+  if (app?.protocols?.length) return app.protocols[0]
+  if (Number(app?.dns_hits) > 0) return `DNS ${app.dns_hits}`
+  return ''
+}
+
+function formatAppTooltip(app) {
+  const parts = [app.app_name]
+  if (app.protocols?.length) parts.push(`协议: ${app.protocols.join('/')}`)
+  if (Number(app.conns) > 0) parts.push(`${app.conns} 连接 · ${formatByteSize(app.bytes)}`)
+  if (Number(app.dns_hits) > 0) parts.push(`DNS ${app.dns_hits} 次`)
+  if (app.ja4_samples?.length) parts.push(`JA4: ${app.ja4_samples[0]}`)
+  if (app.sample_domains?.length) parts.push(`域名: ${app.sample_domains.join(', ')}`)
+  return parts.join(' | ')
+}
+
 const clientTrafficByIp = computed(() => {
   const topo = buildClientTopology(data.connections || [], 200)
   const out = new Map()
@@ -568,6 +673,7 @@ const configuredDevices = computed(() => {
         kind: isMac ? 'mac' : 'ip',
       })
       const stats = statsForIp(liveIp)
+      const fp = mergeDeviceApps(found, liveIp)
       map[id] = {
         id,
         kind: isMac ? 'mac' : 'ip',
@@ -575,6 +681,7 @@ const configuredDevices = computed(() => {
         mac: liveMac || null,
         ip: liveIp || null,
         ...pres,
+        ...fp,
         online: Boolean(found) || stats.conns > 0,
         stats,
         services: {},
@@ -616,7 +723,7 @@ const unconfiguredLanDevices = computed(() => {
     const m = d.mac?.toLowerCase() || ''
     const ip = d.ip?.trim() || ''
     const ipLow = ip.toLowerCase()
-    if (!m && !ipLow) continue
+    if ((!m && !ipLow) || isLoopbackIp(ip)) continue
     if ((m && macSet.has(m)) || (ipLow && ipSet.has(ipLow))) continue
     const id = m ? `mac:${m}` : `ip:${ipLow}`
     if (seen.has(id)) continue
@@ -628,6 +735,7 @@ const unconfiguredLanDevices = computed(() => {
       liveMac: m,
       kind: m ? 'mac' : 'ip',
     })
+    const fp = mergeDeviceApps(d, ip)
     list.push({
       id,
       kind: m ? 'mac' : 'ip',
@@ -635,6 +743,7 @@ const unconfiguredLanDevices = computed(() => {
       mac: m || null,
       ip: ip || null,
       ...pres,
+      ...fp,
       online: true,
       stats: statsForIp(ip),
       services: {},
@@ -901,6 +1010,7 @@ async function submitAddDevice() {
     ip: liveIp || null,
     label: resolved.name,
     isCustomName: resolved.isCustom,
+    ...mergeDeviceApps(matchedLan, liveIp),
     online: Boolean(matchedLan),
     stats: statsForIp(liveIp),
     services: {},
@@ -1004,179 +1114,7 @@ async function changeScenarioOutbound(sc, outbound) {
   }
 }
 
-const nonDeviceRules = computed(() =>
-  parsedRouting.value.rules
-    .map((r, index) => ({ ...r, index }))
-    .filter((r) => !parseDeviceRule(r.expr))
-)
-
-const systemRuleCount = computed(() => nonDeviceRules.value.filter((r) => isDualCoreRule(r)).length)
-
-function matchesRuleSearch(r) {
-  const q = ruleSearch.value.trim().toLowerCase()
-  return !q || `${r.expr} ${r.outbound} ${semanticTitle(r)}`.toLowerCase().includes(q)
-}
-
-const rawRuleRows = computed(() => nonDeviceRules.value.filter(matchesRuleSearch))
-
-const customRuleRows = computed(() => nonDeviceRules.value.filter((r) => !isDualCoreRule(r)).filter(matchesRuleSearch))
-
-const displayedRuleRows = computed(() => (showSystemRules.value ? rawRuleRows.value : customRuleRows.value))
-
-function isDualCoreRule(rule) {
-  return isTopProtectionRule(rule) || isPreservedProtectionRule(rule)
-}
-
-function semanticTitle(rule) {
-  const expr = String(rule?.expr || '').trim()
-  if (/pname\([^)]*\boxidns\b/i.test(expr)) {
-    return /\bdport\s*\(\s*53\s*\)/i.test(expr)
-      ? 'OxiDNS :53 引导防回环（DoH 走代理）'
-      : 'OxiDNS 前置引擎全直连（防回环）'
-  }
-  if (/pname\([^)]*\bmosdns\b/i.test(expr)) return 'mosdns 本地回环保护'
-  if (/pname\([^)]*\bnexttrace\b/i.test(expr)) return '路由诊断工具直连'
-  if (/\bdport\s*\(\s*53\s*\)/i.test(expr) && /\bsip\s*\(/i.test(expr)) return '局域网 :53 放行至 nftables 劫持'
-  if (/^dip\s*\(\s*(?:\d{1,3}\.){3}\d{1,3}\s*\)$/i.test(expr)) return '网关本机管理直连'
-  if (expr === 'dip(geoip:private)') return '局域网私网网段直连'
-  if (/l4proto\(\s*udp\s*\)/i.test(expr) && /dport\(\s*443\s*\)/i.test(expr)) {
-    return isRejectOutbound(rule?.outbound) || rule?.outbound === 'block'
-      ? '阻断 QUIC (UDP 443 快速回退)'
-      : 'QUIC / UDP 443 直连回落'
-  }
-  if (/^domain\([^)]*\bsuffix:/i.test(expr) && rule?.must) return '代理节点域名直连保护'
-  if (expr.includes('geosite:cn')) return '中国大陆域名直连'
-  if (expr === 'dip(geoip:cn)') return '中国大陆 IP 直连'
-  if (expr.includes('geosite:telegram') || expr === 'dip(geoip:telegram)') return 'Telegram 专属分流'
-  if (/^domain\(/.test(expr)) return '自定义域名规则'
-  if (/^dip\(/.test(expr)) return '自定义目标 IP 规则'
-  if (/^dport\(/.test(expr)) return '自定义端口规则'
-  return '自定义规则'
-}
-
-const openEditIdx = ref(null)
-const editExpr = ref('')
-const editOutbound = ref('direct')
-const editMust = ref(false)
-
-function toggleRuleEdit(r) {
-  if (openEditIdx.value === r.index) {
-    openEditIdx.value = null
-    return
-  }
-  openEditIdx.value = r.index
-  editExpr.value = r.expr
-  editOutbound.value = r.outbound
-  editMust.value = Boolean(r.must)
-}
-
-async function saveRuleEdit(idx) {
-  if (busy.value || !routingSource.value || !editExpr.value.trim()) return
-  busy.value = 'edit_' + idx
-  try {
-    const cur = parseRoutingDae(routingSource.value.content)
-    if (idx >= 0 && idx < cur.rules.length) {
-      cur.rules[idx] = { expr: editExpr.value.trim(), outbound: editOutbound.value, must: editMust.value }
-    }
-    const flushed = await writeRoutingRules(cur.rules, cur.fallback, cur.header, { validate: true, flushAll: true })
-    openEditIdx.value = null
-    showFlash(`规则已校验保存${formatCutoverSuffix(flushed)}`, 'ok', 2800)
-  } catch (e) {
-    showFlash('保存失败：' + e.message, 'bad', 0)
-  } finally {
-    busy.value = ''
-  }
-}
-
-async function deleteRawRule(r) {
-  if (busy.value || !routingSource.value) return
-  const warn = isTopProtectionRule(r)
-    ? `警告：「${semanticTitle(r)}」属于双核防回环/劫持保护规则，删除可能导致 DNS 异常！确定删除？`
-    : `确定删除规则「${r.expr}」？`
-  if (!confirm(warn)) return
-  busy.value = 'delr_' + r.index
-  try {
-    const cur = parseRoutingDae(routingSource.value.content)
-    if (r.index >= 0 && r.index < cur.rules.length) cur.rules.splice(r.index, 1)
-    const flushed = await writeRoutingRules(cur.rules, cur.fallback, cur.header, { flushAll: true })
-    openEditIdx.value = null
-    showFlash(`规则已删除${formatCutoverSuffix(flushed)}`, 'ok', 2800)
-  } catch (e) {
-    showFlash('删除失败：' + e.message, 'bad', 0)
-  } finally {
-    busy.value = ''
-  }
-}
-
-/* 添加自定义规则弹窗 */
-const showAddRuleModal = ref(false)
-const newRuleExpr = ref('')
-const newRuleOutbound = ref('Proxy')
-const newRuleMust = ref(false)
-const ruleExprPresets = [
-  { val: 'domain(suffix:example.com)', label: '指定域名后缀' },
-  { val: 'domain(geosite:steam)', label: 'Steam' },
-  { val: 'dip(geoip:us)', label: '美国 IP' },
-  { val: 'dport(853)', label: '阻断 DoT (853)' },
-  { val: 'l4proto(udp) && dport(443)', label: '阻断 QUIC (UDP 443)' },
-]
-
-function openAddRuleModal() {
-  newRuleExpr.value = ''
-  newRuleOutbound.value = resolveDefaultProxyOutbound()
-  newRuleMust.value = false
-  showAddRuleModal.value = true
-}
-
-async function submitAddRule() {
-  if (busy.value || !newRuleExpr.value.trim() || !routingSource.value) return
-  busy.value = 'add_rule'
-  try {
-    const cur = parseRoutingDae(routingSource.value.content)
-    const nextRule = { expr: newRuleExpr.value.trim(), outbound: newRuleOutbound.value, must: newRuleMust.value }
-    const cnIdx = cur.rules.findIndex((r) => r.expr.includes('geosite:cn') || r.expr.includes('geoip:cn'))
-    if (cnIdx >= 0) cur.rules.splice(cnIdx, 0, nextRule)
-    else cur.rules.push(nextRule)
-    const flushed = await writeRoutingRules(cur.rules, cur.fallback, cur.header, { validate: true, flushAll: true })
-    showAddRuleModal.value = false
-    showFlash(`自定义规则已添加${formatCutoverSuffix(flushed)}`, 'ok', 2800)
-  } catch (e) {
-    showFlash('添加失败：' + e.message, 'bad', 0)
-  } finally {
-    busy.value = ''
-  }
-}
-
-/* 代码视图 */
-const codeDraft = ref('')
-const codeDirty = ref(false)
-watch(
-  () => routingSource.value?.content,
-  (c) => {
-    if (!codeDirty.value) codeDraft.value = c || ''
-  },
-  { immediate: true }
-)
-
-async function saveCodeDraft() {
-  if (busy.value || !routingSource.value) return
-  busy.value = 'save_code'
-  try {
-    await validateRoutingContent(codeDraft.value)
-    const res = await api.writeConfigSource(routingSource.value.id, codeDraft.value, '*')
-    await waitForSave(res, api.waitOperation)
-    const flushed = await data.flushConnections({ all: true })
-    await Promise.all([data.refreshConfig(), data.refreshRules()])
-    codeDirty.value = false
-    showFlash(`30-routing.dae 已校验保存${formatCutoverSuffix(flushed)}`, 'ok', 2800)
-  } catch (e) {
-    showFlash('保存失败：' + e.message, 'bad', 0)
-  } finally {
-    busy.value = ''
-  }
-}
-
-/* ===================== 双核路由与 DNS 链路推演 ===================== */
+/* ===================== 路由与 DNS 链路推演 ===================== */
 const testDomain = ref('https://www.netflix.com/watch')
 const testNetwork = ref('tcp')
 const testPort = ref(443)
@@ -1403,17 +1341,6 @@ onMounted(() => {
           </svg>
           <span>路由推演</span>
         </button>
-        <button
-          type="button"
-          class="rl-btn"
-          :class="{ active: advancedOpen }"
-          @click="advancedOpen = !advancedOpen"
-        >
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m16 18 6-6-6-6M8 6l-6 6 6 6" />
-          </svg>
-          <span>{{ advancedOpen ? '返回设备视图' : '底层规则' }}</span>
-        </button>
         <button type="button" class="primary rl-btn" @click="openAddDeviceModal">+ 添加设备</button>
       </div>
     </header>
@@ -1421,9 +1348,9 @@ onMounted(() => {
     <div v-if="msg" class="rl-alert" :class="msgKind" role="status">{{ msg }}</div>
 
     <!-- ==================================================================
-         视图 A：日常设备分流主视图
+         日常设备分流 + 应用指纹 + 全局兜底场景
          ================================================================== -->
-    <div v-if="!advancedOpen" class="rl-main">
+    <div class="rl-main">
       <!-- 1. 已配置设备 -->
       <section class="rl-sec">
         <div class="rl-sec-head">
@@ -1499,6 +1426,23 @@ onMounted(() => {
                 <span v-if="dev.serviceEntries.length > 6" class="rl-cnt mono">+{{ dev.serviceEntries.length - 6 }}</span>
               </template>
               <span v-else class="rl-muted-hint">未细分平台 · 点击配置</span>
+              <div v-if="dev.apps?.length" class="rl-app-strip" @click.stop>
+                <button
+                  v-for="app in dev.apps.slice(0, 4)"
+                  :key="app.app_id"
+                  type="button"
+                  class="rl-app-pill"
+                  :class="app.outbound"
+                  :title="formatAppTooltip(app)"
+                  @click="openDeviceDrawer(dev)"
+                >
+                  <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="12" />
+                  <span v-else class="rl-app-dot" :class="app.category"></span>
+                  <span>{{ app.app_name }}</span>
+                  <span v-if="formatAppPillMeta(app)" class="rl-app-meta mono">{{ formatAppPillMeta(app) }}</span>
+                </button>
+                <span v-if="dev.apps.length > 4" class="rl-cnt mono" @click="openDeviceDrawer(dev)">+{{ dev.apps.length - 4 }}</span>
+              </div>
             </div>
 
             <!-- 中右：实时流量与连接 -->
@@ -1604,6 +1548,23 @@ onMounted(() => {
               <span v-if="(d.isCustomName || d.isAutoIdentified) && d.ip" class="rd-meta mono">{{ d.ip }}</span>
               <span v-if="d.mac" class="rd-meta mono">{{ d.mac }}</span>
               <span v-if="d.randomMac" class="rd-rand-tag mono" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
+              <div v-if="d.apps?.length" class="rl-app-strip inline">
+                <button
+                  v-for="app in d.apps.slice(0, 4)"
+                  :key="app.app_id"
+                  type="button"
+                  class="rl-app-pill"
+                  :class="app.outbound"
+                  :title="formatAppTooltip(app)"
+                  @click="openDeviceDrawer(d)"
+                >
+                  <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="12" />
+                  <span v-else class="rl-app-dot" :class="app.category"></span>
+                  <span>{{ app.app_name }}</span>
+                  <span v-if="formatAppPillMeta(app)" class="rl-app-meta mono">{{ formatAppPillMeta(app) }}</span>
+                </button>
+                <span v-if="d.apps.length > 4" class="rl-cnt mono">+{{ d.apps.length - 4 }}</span>
+              </div>
             </div>
 
             <div class="rl-lan-mid mono">
@@ -1630,23 +1591,9 @@ onMounted(() => {
           {{ lanLoading ? '正在扫描局域网在线终端…' : '暂无未配置的局域网在线终端' }}
         </div>
       </section>
-    </div>
 
-    <!-- ==================================================================
-         视图 B：底层规则与配置源（清晰的职责边界 + 双核保护可见）
-         ================================================================== -->
-    <div v-else class="rl-main">
-      <nav class="rl-subtabs">
-        <button type="button" :class="{ active: advancedTab === 'rules' }" @click="advancedTab = 'rules'">
-          全局场景与自定义规则 <span class="mono">({{ customRuleRows.length }})</span>
-        </button>
-        <button type="button" :class="{ active: advancedTab === 'files' }" @click="advancedTab = 'files'">
-          配置源只读预览 <span class="mono">({{ data.config?.sources?.length || 0 }})</span>
-        </button>
-      </nav>
-
-      <template v-if="advancedTab === 'rules'">
-        <!-- 全局兜底场景 -->
+      <!-- 3. 全局兜底分流场景 -->
+      <section class="rl-sec">
         <section class="rl-card">
           <div class="rl-card-head">
             <span class="rl-card-title">全局兜底分流场景</span>
@@ -1686,105 +1633,7 @@ onMounted(() => {
             </div>
           </div>
         </section>
-
-        <!-- 自定义规则与系统保护规则 -->
-        <section class="rl-card">
-          <div class="rl-card-head">
-            <div class="rl-sec-title-row">
-              <span class="rl-card-title">自定义规则</span>
-              <span class="rl-cnt mono">{{ displayedRuleRows.length }}</span>
-            </div>
-            <div class="rl-head-right">
-              <input v-if="ruleViewMode === 'semantic'" v-model="ruleSearch" class="rl-search" placeholder="搜索规则…" />
-              <button
-                v-if="ruleViewMode === 'semantic' && systemRuleCount > 0"
-                type="button"
-                class="rl-btn-sm"
-                :class="{ active: showSystemRules }"
-                @click="showSystemRules = !showSystemRules"
-              >
-                {{ showSystemRules ? '隐藏系统规则' : `系统规则 (${systemRuleCount})` }}
-              </button>
-              <div class="rl-mode-capsule sm">
-                <button type="button" class="rl-mode-btn" :class="{ active: ruleViewMode === 'semantic' }" @click="ruleViewMode = 'semantic'">语义</button>
-                <button type="button" class="rl-mode-btn" :class="{ active: ruleViewMode === 'code' }" @click="ruleViewMode = 'code'">代码</button>
-              </div>
-              <button type="button" class="rl-btn-sm primary" @click="openAddRuleModal">+ 添加规则</button>
-            </div>
-          </div>
-
-          <div v-if="ruleViewMode === 'code'" class="rl-code-box">
-            <textarea v-model="codeDraft" class="rl-textarea mono" rows="14" spellcheck="false" @input="codeDirty = true"></textarea>
-            <div class="rl-code-foot">
-              <button type="button" class="rl-btn-sm" :disabled="!codeDirty || !!busy" @click="codeDraft = routingSource?.content || ''; codeDirty = false">还原</button>
-              <button type="button" class="rl-btn-sm primary" :disabled="!codeDirty || !!busy" @click="saveCodeDraft">
-                {{ busy === 'save_code' ? '校验保存中…' : '校验并保存生效' }}
-              </button>
-            </div>
-          </div>
-
-          <div v-else class="rl-raw-list">
-            <div v-for="r in displayedRuleRows" :key="r.index" class="rl-raw-row">
-              <div class="rl-raw-main" @click="toggleRuleEdit(r)">
-                <span class="mono rl-muted-hint">#{{ r.index }}</span>
-                <span class="rl-pill" :class="isDualCoreRule(r) ? 'ok' : ''">
-                  {{ isDualCoreRule(r) ? '系统保护' : '规则' }}
-                </span>
-                <span class="rl-raw-title">{{ semanticTitle(r) }}</span>
-                <code class="rl-raw-expr mono">{{ r.expr }}</code>
-                <span class="rl-pill" :class="outboundPillClass(r.outbound)">
-                  {{ formatShortOutboundBadge(r.outbound) }}{{ r.must ? ' (强制)' : '' }}
-                </span>
-              </div>
-
-              <div v-if="openEditIdx === r.index" class="rl-raw-editor">
-                <input v-model="editExpr" class="rl-input mono" style="flex: 1" />
-                <select v-model="editOutbound" class="rl-select sm">
-                  <option v-for="opt in scenarioOutboundOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-                  <option
-                    v-if="editOutbound && !scenarioOutboundOptions.some((o) => o.value === editOutbound)"
-                    :value="editOutbound"
-                  >
-                    {{ formatShortOutboundBadge(editOutbound) }}
-                  </option>
-                </select>
-                <label class="rl-check">
-                  <input v-model="editMust" type="checkbox" />
-                  <span>must</span>
-                </label>
-                <button type="button" class="rl-btn-sm danger" :disabled="!!busy" @click="deleteRawRule(r)">删除</button>
-                <button type="button" class="rl-btn-sm primary" :disabled="!!busy" @click="saveRuleEdit(r.index)">保存</button>
-              </div>
-            </div>
-
-            <div v-if="!displayedRuleRows.length" class="rl-raw-row">
-              <div class="rl-raw-main">
-                <span class="rl-muted-hint">暂无自定义规则</span>
-              </div>
-            </div>
-
-            <div class="rl-raw-row fallback">
-              <div class="rl-raw-main">
-                <span class="mono rl-muted-hint">↳</span>
-                <span class="rl-raw-title">默认兜底出站</span>
-                <code class="rl-raw-expr mono">fallback: {{ parsedRouting.fallback }}</code>
-                <span class="rl-pill" :class="outboundPillClass(parsedRouting.fallback)">{{ formatShortOutboundBadge(parsedRouting.fallback) }}</span>
-              </div>
-            </div>
-          </div>
-        </section>
-      </template>
-
-      <!-- 配置源只读预览 -->
-      <template v-else>
-        <section v-for="s in data.config?.sources || []" :key="s.id || s.path" class="rl-card">
-          <div class="rl-card-head">
-            <span class="rl-card-title mono">{{ s.path }}</span>
-            <span class="rl-pill mono">{{ s.bytes }} B · {{ s.writable ? '可写' : '只读' }}</span>
-          </div>
-          <pre class="rl-pre mono">{{ s.content }}</pre>
-        </section>
-      </template>
+      </section>
     </div>
 
     <!-- 右侧滑出：单设备细分抽屉 -->
@@ -1863,46 +1712,6 @@ onMounted(() => {
           <button type="button" class="primary rl-btn" :disabled="!canSubmitDevice || !!busy" @click="submitAddDevice">
             下一步：配置细分
           </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 弹窗：添加自定义规则 -->
-    <div v-if="showAddRuleModal" class="rl-modal-bg" @click.self="showAddRuleModal = false">
-      <div class="rl-modal" role="dialog" aria-modal="true" aria-label="添加自定义规则">
-        <div class="rl-modal-head">
-          <h3>添加自定义路由规则</h3>
-          <button type="button" class="rl-btn-sm" @click="showAddRuleModal = false">×</button>
-        </div>
-        <div class="rl-modal-body">
-          <label class="rl-field">
-            <span class="rl-field-lbl">规则表达式</span>
-            <input v-model="newRuleExpr" class="mono" placeholder="domain(suffix:example.com) 或 dip(1.2.3.4/32)" />
-          </label>
-          <div class="rl-chip-wrap">
-            <button v-for="p in ruleExprPresets" :key="p.val" type="button" class="rl-chip" @click="newRuleExpr = p.val">
-              + {{ p.label }}
-            </button>
-          </div>
-          <div class="rl-modal-grid">
-            <label class="rl-field">
-              <span class="rl-field-lbl">出站走向</span>
-              <select v-model="newRuleOutbound">
-                <option v-for="opt in scenarioOutboundOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-              </select>
-            </label>
-            <label class="rl-field">
-              <span class="rl-field-lbl">强制生效 (must)</span>
-              <select :value="newRuleMust ? 'yes' : 'no'" @change="newRuleMust = $event.target.value === 'yes'">
-                <option value="no">否（标准）</option>
-                <option value="yes">是（强制）</option>
-              </select>
-            </label>
-          </div>
-        </div>
-        <div class="rl-modal-foot">
-          <button type="button" class="rl-btn" @click="showAddRuleModal = false">取消</button>
-          <button type="button" class="primary rl-btn" :disabled="!newRuleExpr.trim() || !!busy" @click="submitAddRule">添加并生效</button>
         </div>
       </div>
     </div>
@@ -2596,23 +2405,56 @@ onMounted(() => {
   text-align: center;
 }
 
-/* 底层规则视图 */
-.rl-subtabs {
+/* 应用流量指纹胶囊 */
+.rl-app-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  width: 100%;
+  margin-top: 2px;
+}
+.rl-app-strip.inline {
+  margin-top: 4px;
+}
+.rl-app-pill {
   display: inline-flex;
-  gap: 6px;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
 }
-.rl-subtabs button {
-  padding: 5px 12px;
-  border-radius: 8px;
-  font-size: var(--fs-xs);
+.rl-app-pill:hover { border-color: var(--accent); color: var(--ink); }
+.rl-app-pill.proxy,
+.rl-app-pill.mixed {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line-soft));
+  background: color-mix(in srgb, var(--accent) 6%, var(--sunk));
 }
-.rl-subtabs button.active {
-  background: var(--accent-wash);
-  border-color: var(--accent);
-  color: var(--ink);
-  font-weight: 600;
+.rl-app-pill.direct {
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--line-soft));
+  background: color-mix(in srgb, var(--ok) 6%, var(--sunk));
+}
+.rl-app-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+.rl-app-dot.cn_app { background: var(--ok); }
+.rl-app-dot.proto,
+.rl-app-dot.game { background: var(--accent); }
+.rl-app-meta {
+  font-size: 10px;
+  color: var(--ink-3);
 }
 
+/* 全局兜底分流场景卡片 */
 .rl-card {
   border-radius: 13px;
   border: 1px solid var(--line-soft);
@@ -2637,81 +2479,24 @@ onMounted(() => {
   color: var(--ink);
 }
 
-.rl-sc-list,
-.rl-raw-list {
+.rl-sc-list {
   display: flex;
   flex-direction: column;
 }
 
-.rl-sc-row,
-.rl-raw-row {
+.rl-sc-row {
   padding: 10px 16px;
   border-bottom: 1px solid var(--line-soft);
-}
-.rl-sc-row:last-child,
-.rl-raw-row:last-child { border-bottom: none; }
-
-.rl-sc-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
+.rl-sc-row:last-child { border-bottom: none; }
 
 .rl-sc-info { display: flex; flex-direction: column; gap: 2px; }
 .rl-sc-title { font-size: var(--fs-sm); font-weight: 550; color: var(--ink); }
 .rl-sc-acts { display: flex; align-items: center; gap: 10px; }
-
-.rl-raw-main {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  cursor: pointer;
-}
-.rl-raw-title { font-size: var(--fs-sm); font-weight: 550; color: var(--ink); }
-.rl-raw-expr {
-  flex: 1;
-  min-width: 180px;
-  font-size: var(--fs-xs);
-  color: var(--ink-2);
-  word-break: break-all;
-}
-
-.rl-raw-editor {
-  margin-top: 10px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.rl-check { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); color: var(--ink-2); }
-.rl-search { width: 170px; }
-
-.rl-code-box {
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.rl-textarea {
-  width: 100%;
-  box-sizing: border-box;
-  font-size: var(--fs-xs);
-  line-height: 1.55;
-}
-.rl-code-foot { display: flex; justify-content: flex-end; gap: 8px; }
-
-.rl-pre {
-  margin: 0;
-  padding: 12px 16px;
-  max-height: 360px;
-  overflow: auto;
-  font-size: var(--fs-xs);
-  line-height: 1.5;
-  background: var(--sunk);
-  color: var(--ink-2);
-}
 
 /* 弹窗 */
 .rl-modal-bg {

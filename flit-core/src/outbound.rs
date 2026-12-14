@@ -31,6 +31,7 @@ use crate::contracts::{DeviceFastPathRule, FastPathDecision, FastPathPlan};
 use crate::bpf_ffi::Core7Bpf;
 use crate::connections::{ConnectionGuard, Connections};
 use crate::datapath::qos_classifier::Binding;
+use crate::fingerprint::{self, FlowFingerprint};
 use crate::geodata::CnDomainMatcher;
 use crate::projection::{ProjectionBridge, monotonic_now_ns};
 
@@ -328,6 +329,32 @@ impl Core7Outbound {
     }
 
     pub fn route(&self, flow: &ConnectionInfo) -> (String, String, Option<u32>) {
+        if let Some(pname) = flow.process_name.as_deref() {
+            if (pname.eq_ignore_ascii_case("oxidns") || pname.eq_ignore_ascii_case("mosdns"))
+                && flow.dst_port == 53
+            {
+                return ("direct".to_string(), "builtin:oxidns_dns".to_string(), None);
+            }
+            if pname.eq_ignore_ascii_case("nexttrace") {
+                return ("direct".to_string(), "builtin:nexttrace".to_string(), None);
+            }
+        }
+        if is_builtin_direct_ip(flow.dst_ip) {
+            return ("direct".to_string(), "builtin:private_ip".to_string(), None);
+        }
+        if let IpAddr::V4(v4) = flow.dst_ip.to_canonical() {
+            let is_proxy_ip = self.proxy_server_ips.read().unwrap().contains(&v4)
+                || self
+                    .resolved_node_ips
+                    .read()
+                    .unwrap()
+                    .values()
+                    .any(|ips| ips.contains(&v4));
+            if is_proxy_ip {
+                return ("direct".to_string(), "builtin:proxy_server_ip".to_string(), None);
+            }
+        }
+
         let router_opt = self.router.read().unwrap().clone();
         let mode = self.mode.load(Ordering::Acquire);
         let decision = router_opt.as_ref().map(|router| {
@@ -842,53 +869,6 @@ async fn handle_socks5_client(
     relay_proxy_listener(client, ps, target_addr, target_domain, &outbound).await
 }
 
-fn extract_tls_sni(buf: &[u8]) -> Option<String> {
-    if buf.len() < 44 || buf[0] != 0x16 || buf[5] != 0x01 {
-        return None;
-    }
-    let mut pos = 43usize;
-    if pos >= buf.len() {
-        return None;
-    }
-    let sid_len = buf[pos] as usize;
-    pos += 1 + sid_len;
-    if pos + 2 > buf.len() {
-        return None;
-    }
-    let cs_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-    pos += 2 + cs_len;
-    if pos >= buf.len() {
-        return None;
-    }
-    let comp_len = buf[pos] as usize;
-    pos += 1 + comp_len;
-    if pos + 2 > buf.len() {
-        return None;
-    }
-    let ext_total = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-    pos += 2;
-    let ext_end = (pos + ext_total).min(buf.len());
-    while pos + 4 <= ext_end {
-        let etype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        let elen = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-        pos += 4;
-        if pos + elen > ext_end {
-            break;
-        }
-        if etype == 0x0000 && elen >= 5 {
-            let ntype = buf[pos + 2];
-            let nlen = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
-            if ntype == 0 && pos + 5 + nlen <= ext_end {
-                return std::str::from_utf8(&buf[pos + 5..pos + 5 + nlen])
-                    .ok()
-                    .map(|s| s.to_ascii_lowercase());
-            }
-        }
-        pos += elen;
-    }
-    None
-}
-
 fn http_host(data: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(data).ok()?;
     let mut headers = text.split("\r\n");
@@ -942,7 +922,9 @@ async fn handle_tproxy_client(
     let mut peek_buf = [0u8; 1024];
     let sni = match tokio::time::timeout(Duration::from_millis(200), client.peek(&mut peek_buf)).await
     {
-        Ok(Ok(n)) if n > 0 => extract_tls_sni(&peek_buf[..n]),
+        Ok(Ok(n)) if n > 0 => {
+            fingerprint::parse_tls_client_hello(&peek_buf[..n]).and_then(|h| h.sni)
+        }
         _ => None,
     };
 
@@ -987,8 +969,9 @@ async fn relay_proxy_listener(
         dscp: None,
     };
     let binding = Binding::new(&flow, None, ps.raw_fd());
-    let (guard, cancel) = outbound.connections.track(
-        &flow, "Proxy", vec!["Proxy".into()], "listener", None, binding,
+    let fp = fingerprint::inspect_tcp(None, flow.domain.as_deref(), dst.ip(), dst.port());
+    let (guard, cancel) = outbound.connections.track_with_fingerprint(
+        &flow, "Proxy", vec!["Proxy".into()], "listener", None, binding, fp,
     );
     copy_bidirectional_counted(client, &mut ps.stream, &guard, outbound, false, cancel).await?;
     Ok(())
@@ -1095,9 +1078,10 @@ async fn handle_gateway_tcp(
                 outbound.mode.load(Ordering::Acquire),
                 &connection,
             ));
+    let mut pre_fp: Option<FlowFingerprint> = None;
     if need_peek {
         let mut peek_buf = [0u8; 4096];
-        connection.domain = match tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_millis(150),
             client.peek(&mut peek_buf),
         )
@@ -1118,12 +1102,46 @@ async fn handle_gateway_tcp(
                 };
                 #[cfg(not(target_os = "linux"))]
                 let cached: Option<String> = None;
-                let tls_sni = cached.or_else(|| extract_tls_sni(data));
-                tls_sni.or_else(|| http_host(data))
+                let tls_sni = cached.or_else(|| {
+                    fingerprint::parse_tls_client_hello(data).and_then(|h| h.sni)
+                });
+                connection.domain = tls_sni.or_else(|| http_host(data));
+                pre_fp = Some(fingerprint::inspect_tcp(
+                    Some(data),
+                    connection.domain.as_deref(),
+                    orig_dst.ip(),
+                    orig_dst.port(),
+                ));
             }
-            _ => None,
-        };
+            _ => {
+                connection.domain = None;
+            }
+        }
     }
+    let fp = match pre_fp {
+        Some(fp) => fp,
+        None => {
+            let mut sniff_buf = [0u8; 2048];
+            let peek_n = if !need_peek {
+                std::future::poll_fn(|cx| {
+                    let mut rb = tokio::io::ReadBuf::new(&mut sniff_buf);
+                    match client.poll_peek(cx, &mut rb) {
+                        std::task::Poll::Ready(Ok(n)) if n > 0 => std::task::Poll::Ready(Some(n)),
+                        _ => std::task::Poll::Ready(None),
+                    }
+                })
+                .await
+            } else {
+                None
+            };
+            fingerprint::inspect_tcp(
+                peek_n.map(|n| &sniff_buf[..n]),
+                connection.domain.as_deref(),
+                orig_dst.ip(),
+                orig_dst.port(),
+            )
+        }
+    };
     let domain = connection.domain.clone();
     if is_fake_ip && domain.is_none() {
         bail!("ignoring unroutable Fake-IP {orig_dst} without a domain");
@@ -1183,13 +1201,14 @@ async fn handle_gateway_tcp(
         };
         let (up, binding) = direct_connection(direct_target, mark, &connection).await?;
         let _ = up.set_nodelay(true);
-        let (conn_guard, cancel) = outbound.connections.track(
+        let (conn_guard, cancel) = outbound.connections.track_with_fingerprint(
             &connection,
             "direct",
             vec!["direct".to_string()],
             &matched_rule,
             None,
             binding,
+            fp,
         );
         relay_direct(&bpf, client, up, &conn_guard, &outbound, cancel).await;
         return Ok(());
@@ -1291,8 +1310,8 @@ async fn handle_gateway_tcp(
     // Borrow the stream during relay. The guard resets the outer socket
     // before dropping the stream can return its owner to a pool.
     let binding = Binding::new(&connection, None, ps.raw_fd());
-    let (conn_guard, cancel) = outbound.connections.track(
-        &connection, &target, chain, &matched_rule, Some(dial), binding,
+    let (conn_guard, cancel) = outbound.connections.track_with_fingerprint(
+        &connection, &target, chain, &matched_rule, Some(dial), binding, fp,
     );
 
     if let Err(err) =
@@ -1695,6 +1714,26 @@ async fn drain_half_with_pipe(
     }
 }
 
+fn is_builtin_direct_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+        }
+    }
+}
+
 fn is_fake_ip_v4(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
 }
@@ -1800,6 +1839,12 @@ pub async fn serve_lan_udp_transparent(
                 next_session_id = next_session_id.wrapping_add(1);
                 let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
                 let first_len = payload.len();
+                let udp_fp = fingerprint::inspect_udp(
+                    &payload,
+                    conn_info.domain.as_deref(),
+                    orig_dst.ip(),
+                    orig_dst.port(),
+                );
                 let _ = tx.try_send(payload);
 
                 if target_low == "direct" {
@@ -1826,6 +1871,7 @@ pub async fn serve_lan_udp_transparent(
                             conn_info,
                             matched_rule,
                             mark,
+                            udp_fp,
                             rx,
                             ob_c,
                             sessions_c,
@@ -1873,6 +1919,7 @@ pub async fn serve_lan_udp_transparent(
                             conn_info,
                             matched_rule,
                             mark,
+                            udp_fp,
                             rx,
                             ob_c,
                             sessions_c,
@@ -1909,6 +1956,7 @@ pub async fn serve_lan_udp_transparent(
                         uses_active_proxy,
                         node_id,
                         node_name,
+                        udp_fp,
                         rx,
                         ob_c,
                         sessions_c,
@@ -1938,6 +1986,7 @@ async fn run_lan_udp_direct_session(
     conn_info: ConnectionInfo,
     matched_rule: String,
     mark: Option<u32>,
+    fp: FlowFingerprint,
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     outbound: Arc<Core7Outbound>,
     sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpSessionEntry>>>,
@@ -1967,13 +2016,14 @@ async fn run_lan_udp_direct_session(
         }
     }
 
-    let (conn_guard, mut cancel) = outbound.connections.track(
+    let (conn_guard, mut cancel) = outbound.connections.track_with_fingerprint(
         &conn_info,
         "direct",
         vec!["direct".to_string()],
         &matched_rule,
         None,
         Binding::new(&conn_info, Some(first_len), Some(sock.as_raw_fd())),
+        fp,
     );
 
     let mut packets = Vec::with_capacity(crate::datapath::udp_batch::LIMIT);
@@ -2050,6 +2100,7 @@ async fn run_lan_udp_proxy_session(
     allow_fallback: bool,
     node_id: Uuid,
     node_name: String,
+    fp: FlowFingerprint,
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     outbound: Arc<Core7Outbound>,
     sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpSessionEntry>>>,
@@ -2118,13 +2169,14 @@ async fn run_lan_udp_proxy_session(
         vec![target.clone(), used_name.clone()]
     };
     // PacketTransport may multiplex many flows and exports no exclusive FD.
-    let (conn_guard, mut cancel) = outbound.connections.track(
+    let (conn_guard, mut cancel) = outbound.connections.track_with_fingerprint(
         &conn_info,
         &target,
         chain,
         &matched_rule,
         None,
         Binding::new(&conn_info, Some(first_len), None),
+        fp,
     );
 
     let mut rbuf = vec![0u8; 65536];
@@ -2574,5 +2626,100 @@ routing {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(probe.tclass_v6().unwrap() & 0xfc, 0);
+    }
+
+    #[test]
+    fn builtin_protection_invariants_hold_even_under_global_proxy_mode() {
+        let mut diags = Vec::new();
+        let config = honk_config::parser::parse_dae_sources(
+            &[(
+                std::path::PathBuf::from("test.dae"),
+                Arc::from("node {\n test-node: 'socks5://203.0.113.10:443'\n}\ngroup {\n Proxy {\n }\n}\nrouting {\n fallback: Proxy\n}\n"),
+            )],
+            honk_config::parser::SourceLimits::DEFAULT,
+            &mut diags,
+        )
+        .unwrap()
+        .config;
+        let node = config.nodes[0].clone();
+        let (router, _) = compile_test_router("routing {\n fallback: Proxy\n}");
+        let outbound = Core7Outbound {
+            registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            generation: RwLock::new(Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap())),
+            active: Arc::new(RwLock::new((node.id, node.name.clone(), node.protocol()))),
+            selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
+            healthy_order: RwLock::new(vec![node.id]),
+            mux_warm_carriers: 1,
+            proxy_server_ips: RwLock::new(vec![Ipv4Addr::new(203, 0, 113, 10)]),
+            candidate_nodes: RwLock::new(vec![(
+                node.id,
+                node.name.clone(),
+                node.protocol(),
+                node.host.clone(),
+                node.port,
+            )]),
+            resolved_node_ips: RwLock::new(HashMap::new()),
+            active_dial_fail_streak: AtomicU32::new(0),
+            manual_pinned: AtomicBool::new(false),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            direct_tx_bytes: AtomicU64::new(0),
+            direct_rx_bytes: AtomicU64::new(0),
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            connections: Connections::default(),
+            router: RwLock::new(Some(Arc::new(router))),
+            rule_expressions: RwLock::new(Vec::new()),
+            groups: RwLock::new(Arc::new(GroupManager::new(&config.groups, &config.nodes))),
+            mode: AtomicU32::new(2), // global proxy mode
+            config_gen: AtomicU64::new(1),
+            arp_cache: Mutex::new((Instant::now(), HashMap::new())),
+        };
+
+        let make_flow = |dst_ip: IpAddr, dst_port: u16, process: Option<&str>| ConnectionInfo {
+            domain: None,
+            dst_ip,
+            dst_port,
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 28)),
+            src_port: 54321,
+            protocol: "tcp",
+            process_name: process.map(str::to_string),
+            mac: None,
+            dscp: None,
+        };
+
+        // OxiDNS port 53 forced direct, port 443 DoH follows Proxy in global mode
+        assert_eq!(
+            outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53, Some("oxidns"))),
+            ("direct".to_string(), "builtin:oxidns_dns".to_string(), None)
+        );
+        assert_eq!(
+            outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443, Some("oxidns"))),
+            ("Proxy".to_string(), "全局代理".to_string(), None)
+        );
+        // nexttrace forced direct
+        assert_eq!(
+            outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443, Some("nexttrace"))),
+            ("direct".to_string(), "builtin:nexttrace".to_string(), None)
+        );
+        // RFC1918 / loopback / multicast / ULA forced direct; Fake-IP 198.18.0.1 is NOT bypassed
+        assert_eq!(
+            outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)), 80, None)),
+            ("direct".to_string(), "builtin:private_ip".to_string(), None)
+        );
+        assert_eq!(
+            outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)), 5353, None)),
+            ("direct".to_string(), "builtin:private_ip".to_string(), None)
+        );
+        assert!(!is_builtin_direct_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert_eq!(
+            outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 443, None)),
+            ("Proxy".to_string(), "全局代理".to_string(), None)
+        );
+        // Proxy server IP forced direct even under global proxy mode
+        assert_eq!(
+            outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 443, None)),
+            ("direct".to_string(), "builtin:proxy_server_ip".to_string(), None)
+        );
     }
 }

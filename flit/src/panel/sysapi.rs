@@ -1,5 +1,6 @@
 mod managed;
 pub(crate) mod admin;
+mod app_fp;
 mod engine;
 pub(super) mod dns;
 pub(super) mod doctor;
@@ -1167,12 +1168,18 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
         Ok(t) => t,
         Err(r) => return r,
     };
-    let (lan_val, conns_res) = tokio::join!(
+    let (lan_val, conns_res, dns_res) = tokio::join!(
         host::lan_devices(),
         panel.request(
             Method::GET,
-            "/api/v1/connections?limit=200",
+            "/api/v1/connections?limit=300",
             Some(&token),
+            None
+        ),
+        host::dns_json(
+            &panel.client,
+            Method::GET,
+            "/api/plugins/recorder/records?limit=1500",
             None
         ),
     );
@@ -1184,27 +1191,40 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
             .as_str()
             .and_then(routing::normalize_mac)
             .unwrap_or_default();
-        if !ip.is_empty() && !mac.is_empty() {
+        if app_fp::is_lan_client_ip(&ip) && !mac.is_empty() {
             by_key.insert(mac.clone(), (ip, mac));
         }
     }
-    if let Ok(conns) = conns_res {
-        for c in conns["connections"].as_array().into_iter().flatten() {
-            let ip = c["src_ip"].as_str().unwrap_or("").trim().to_string();
-            let mac = c["mac"]
-                .as_str()
-                .and_then(routing::normalize_mac)
-                .unwrap_or_default();
-            if !ip.is_empty() {
-                let key = if !mac.is_empty() {
-                    mac.clone()
-                } else {
-                    ip.clone()
-                };
-                by_key.entry(key).or_insert((ip, mac));
-            }
+    let conns_arr = conns_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v["connections"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for c in conns_arr {
+        let ip = c["src_ip"].as_str().unwrap_or("").trim().to_string();
+        if !app_fp::is_lan_client_ip(&ip) {
+            continue;
         }
+        let mac = c["mac"]
+            .as_str()
+            .and_then(routing::normalize_mac)
+            .unwrap_or_default();
+        let key = if !mac.is_empty() {
+            mac.clone()
+        } else {
+            ip.clone()
+        };
+        by_key.entry(key).or_insert((ip, mac));
     }
+
+    let dns_arr = dns_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v["records"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let app_reports = app_fp::aggregate_device_apps(conns_arr, dns_arr);
 
     let aliases = panel.sys.aliases.lock().unwrap().clone();
     let mut devices = Vec::with_capacity(by_key.len());
@@ -1228,6 +1248,10 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
         } else {
             ip.clone()
         };
+        let report = app_reports.get(&ip);
+        let apps = report.map(|r| r.apps.as_slice()).unwrap_or(&[]);
+        let l7_protos = report.map(|r| r.l7_protos.as_slice()).unwrap_or(&[]);
+        let ja4_count = report.map(|r| r.ja4_count).unwrap_or(0);
         devices.push(json!({
             "ip": ip,
             "mac": mac,
@@ -1239,6 +1263,9 @@ pub(super) async fn trace_devices(State(panel): State<Panel>, headers: HeaderMap
             "random_mac": random_mac,
             "confidence": if !alias.is_empty() || !brand.is_empty() { "high" } else { "low" },
             "sources": ["neigh"],
+            "apps": apps,
+            "l7_protos": l7_protos,
+            "ja4_count": ja4_count,
         }));
     }
 

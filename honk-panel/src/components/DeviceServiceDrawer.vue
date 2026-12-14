@@ -177,6 +177,22 @@ function clearAllConfiguredServices() {
   emit('clear-all-services', { device: props.device, serviceKeys: keys })
 }
 
+function formatAppBytes(bytes) {
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`
+  if (n >= 1048576) return `${(n / 1048576).toFixed(n >= 104857600 ? 0 : 1)} MB`
+  if (n >= 1024) return `${(n / 1024).toFixed(n >= 102400 ? 0 : 1)} KB`
+  return `${Math.round(n)} B`
+}
+
+function formatAppOutboundTag(outbound) {
+  if (outbound === 'proxy') return { text: '代理', cls: 'proxy' }
+  if (outbound === 'direct') return { text: '直连', cls: 'direct' }
+  if (outbound === 'mixed') return { text: '混合', cls: 'mixed' }
+  return { text: '仅DNS', cls: 'dns' }
+}
+
 function handleKeydown(e) {
   if (e.key === 'Escape' && props.open) {
     if (editingName.value) {
@@ -364,6 +380,58 @@ onBeforeUnmount(() => {
                 >
                   ×
                 </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2.5 应用流量指纹 -->
+        <section v-if="device.apps?.length" class="dsd-card">
+          <div class="dsd-card-head">
+            <div class="dsd-head-title-row">
+              <h3>应用流量指纹</h3>
+              <span class="dsd-count mono">{{ device.apps.length }}</span>
+            </div>
+            <span v-if="device.ja4_count > 0" class="dsd-hint mono">{{ device.ja4_count }} 个 JA4</span>
+          </div>
+          <div class="dsd-app-list">
+            <div v-for="app in device.apps" :key="app.app_id" class="dsd-app-row">
+              <div class="dsd-app-top">
+                <div class="dsd-svc-left">
+                  <ServiceIcon v-if="app.service_key" :name="app.service_key" :size="17" />
+                  <span v-else class="dsd-app-dot" :class="app.category"></span>
+                  <span class="dsd-svc-name">{{ app.app_name }}</span>
+                  <span class="dsd-app-ob" :class="formatAppOutboundTag(app.outbound).cls">
+                    {{ formatAppOutboundTag(app.outbound).text }}
+                  </span>
+                  <span v-for="p in (app.protocols || []).slice(0, 3)" :key="p" class="dsd-proto-pill mono">{{ p }}</span>
+                </div>
+                <div class="dsd-svc-right">
+                  <span class="dsd-app-stat mono">
+                    {{ Number(app.conns) > 0 ? `${formatAppBytes(app.bytes)} · ${app.conns}连接` : `DNS ${app.dns_hits || 0}次` }}
+                  </span>
+                  <select
+                    v-if="app.service_key"
+                    class="dsd-select sm"
+                    :value="device.services?.[app.service_key] || 'none'"
+                    :disabled="!!busy"
+                    :aria-label="`${app.app_name} 出口`"
+                    @change="onServiceChange(app.service_key, $event.target.value)"
+                  >
+                    <option value="none">跟随默认</option>
+                    <option v-for="opt in serviceOptions" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                </div>
+              </div>
+              <div v-if="app.ja4_samples?.length || app.sample_domains?.length" class="dsd-app-sub mono">
+                <span v-for="j in app.ja4_samples || []" :key="j" class="dsd-ja4-pill" :title="`JA4: ${j}`">
+                  JA4 {{ j.slice(0, 18) }}…
+                </span>
+                <span v-if="app.sample_domains?.length" class="dsd-app-doms" :title="app.sample_domains.join(', ')">
+                  {{ app.sample_domains.join(' · ') }}
+                </span>
               </div>
             </div>
           </div>
@@ -895,10 +963,81 @@ onBeforeUnmount(() => {
 }
 
 .dsd-pinned-list,
-.dsd-svc-list {
+.dsd-svc-list,
+.dsd-app-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.dsd-app-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--sunk) 35%, var(--card-bg));
+}
+.dsd-app-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dsd-app-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--ink-3);
+}
+.dsd-app-dot.cn_app { background: var(--ok); }
+.dsd-app-dot.proto,
+.dsd-app-dot.game { background: var(--accent); }
+.dsd-app-ob {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line-soft);
+  color: var(--ink-2);
+}
+.dsd-app-ob.proxy,
+.dsd-app-ob.mixed { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 36%, var(--line-soft)); }
+.dsd-app-ob.direct { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 36%, var(--line-soft)); }
+.dsd-proto-pill {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--subtle-fill);
+  color: var(--ink-3);
+}
+.dsd-app-stat {
+  font-size: var(--fs-2xs);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.dsd-app-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+.dsd-ja4-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--sunk);
+  border: 1px solid var(--line-soft);
+  color: var(--ink-2);
+}
+.dsd-app-doms {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .dsd-svc-row {

@@ -8,6 +8,7 @@ mod contracts;
 mod datapath;
 #[allow(dead_code)]
 mod diagnostics;
+mod fingerprint;
 mod gateway_route;
 mod geodata;
 #[allow(dead_code)]
