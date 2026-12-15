@@ -282,6 +282,7 @@ pub(super) fn render_sysctl_profile(
     params.insert("net.ipv4.conf.default.rp_filter".into(), "0".into());
     params.insert("net.ipv4.conf.all.send_redirects".into(), "0".into());
     params.insert("net.ipv4.conf.default.send_redirects".into(), "0".into());
+    params.insert("net.ipv4.icmp_ratelimit".into(), "10".into());
 
     let mut content = format!("# Managed by Flit gateway ({resolved}, {bw}Mbps, {rtt}ms RTT)\n");
     for (k, v) in &params {
@@ -497,6 +498,7 @@ mod tests {
             "131072"
         );
         assert_eq!(params.get("net.ipv4.conf.all.rp_filter").unwrap(), "0");
+        assert_eq!(params.get("net.ipv4.icmp_ratelimit").unwrap(), "10");
         assert!(content.contains("net.ipv4.ip_forward = 1"));
         assert!(content.contains("net.ipv4.tcp_autocorking = 0"));
 

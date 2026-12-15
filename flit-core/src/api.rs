@@ -139,6 +139,178 @@ struct IdempotentRequest {
     response: tokio::sync::OnceCell<(Instant, (u16, Value))>,
 }
 
+#[derive(Debug, Default)]
+struct AutoSelector {
+    tcp_ewma_ms: HashMap<Uuid, f64>,
+    better_candidate: Option<(Uuid, u32)>,
+    last_switch: Option<Instant>,
+    l7_backoff_until: HashMap<Uuid, Instant>,
+}
+
+impl AutoSelector {
+    const EWMA_ALPHA: f64 = 0.3;
+    const QUALITY_SWITCH_COOLDOWN: Duration = Duration::from_secs(60);
+    const L7_REJECT_BACKOFF: Duration = Duration::from_secs(300);
+    const DEGRADED_L7_MS: u64 = 800;
+    const MIN_IMPROVEMENT_MS: f64 = 40.0;
+    const MAX_RELATIVE_RATIO: f64 = 0.75;
+    const NORMAL_STREAK_REQUIRED: u32 = 3;
+    const DEGRADED_STREAK_REQUIRED: u32 = 2;
+    const L7_IMPROVEMENT_MS: u64 = 40;
+
+    fn observe_samples(&mut self, tcp_samples: &[(Uuid, Option<u64>)]) {
+        let present: HashSet<Uuid> = tcp_samples.iter().map(|(id, _)| *id).collect();
+        self.tcp_ewma_ms.retain(|id, _| present.contains(id));
+        for &(id, sample) in tcp_samples {
+            match sample {
+                Some(ms) => {
+                    let next = match self.tcp_ewma_ms.get(&id) {
+                        Some(&prev) => {
+                            (1.0 - Self::EWMA_ALPHA) * prev + Self::EWMA_ALPHA * (ms as f64)
+                        }
+                        None => ms as f64,
+                    };
+                    self.tcp_ewma_ms.insert(id, next);
+                }
+                None => {
+                    self.tcp_ewma_ms.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn decide(
+        &mut self,
+        now: Instant,
+        active_id: Uuid,
+        active_l7_ms: Option<u64>,
+        active_l7_failed_once: bool,
+    ) -> Option<Uuid> {
+        if self
+            .last_switch
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::QUALITY_SWITCH_COOLDOWN)
+        {
+            self.better_candidate = None;
+            return None;
+        }
+
+        let Some((best_id, best_ewma)) = self
+            .tcp_ewma_ms
+            .iter()
+            .filter(|&(&id, _)| {
+                id != active_id
+                    && self
+                        .l7_backoff_until
+                        .get(&id)
+                        .is_none_or(|&until| until <= now)
+            })
+            .min_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)))
+            .map(|(&id, &ewma)| (id, ewma))
+        else {
+            self.better_candidate = None;
+            return None;
+        };
+
+        let active_tcp = self.tcp_ewma_ms.get(&active_id).copied();
+        let active_degraded =
+            active_l7_failed_once || active_l7_ms.is_some_and(|ms| ms >= Self::DEGRADED_L7_MS);
+        let is_better = if active_degraded {
+            best_ewma < 500.0
+                && (active_l7_ms.is_some_and(|ms| ms >= Self::DEGRADED_L7_MS)
+                    || active_l7_failed_once
+                    || active_tcp.is_none_or(|a| best_ewma + 20.0 < a))
+        } else {
+            active_tcp.is_none_or(|a| {
+                best_ewma + Self::MIN_IMPROVEMENT_MS <= a
+                    && best_ewma <= a * Self::MAX_RELATIVE_RATIO
+            })
+        };
+
+        if !is_better {
+            self.better_candidate = None;
+            return None;
+        }
+
+        let streak = match self.better_candidate {
+            Some((prev_id, count)) if prev_id == best_id => count.saturating_add(1),
+            _ => 1,
+        };
+        self.better_candidate = Some((best_id, streak));
+
+        let needed = if active_degraded {
+            Self::DEGRADED_STREAK_REQUIRED
+        } else {
+            Self::NORMAL_STREAK_REQUIRED
+        };
+        (streak >= needed).then_some(best_id)
+    }
+
+    #[cfg(test)]
+    fn update_and_decide(
+        &mut self,
+        now: Instant,
+        active_id: Uuid,
+        active_l7_ms: Option<u64>,
+        active_l7_failed_once: bool,
+        tcp_samples: &[(Uuid, Option<u64>)],
+    ) -> Option<Uuid> {
+        self.observe_samples(tcp_samples);
+        self.decide(now, active_id, active_l7_ms, active_l7_failed_once)
+    }
+
+    fn should_accept_l7(active_l7_ms: Option<u64>, cand_l7_ms: Option<u64>) -> bool {
+        let Some(cand) = cand_l7_ms else {
+            return false;
+        };
+        let Some(act) = active_l7_ms else {
+            return true;
+        };
+        if act >= Self::DEGRADED_L7_MS {
+            cand < act
+        } else {
+            cand.saturating_add(Self::L7_IMPROVEMENT_MS) <= act
+        }
+    }
+
+    fn record_switch(&mut self, now: Instant) {
+        self.last_switch = Some(now);
+        self.better_candidate = None;
+    }
+
+    fn record_l7_reject(&mut self, id: Uuid, now: Instant) {
+        self.l7_backoff_until.insert(id, now + Self::L7_REJECT_BACKOFF);
+        self.better_candidate = None;
+    }
+
+    fn reset_transient(&mut self) {
+        self.better_candidate = None;
+        self.l7_backoff_until.clear();
+        self.last_switch = None;
+    }
+
+    fn ranked_healthy_ids(
+        &self,
+        results: &[(Uuid, NodeHealth)],
+        tcp_latencies: &HashMap<Uuid, Option<u64>>,
+    ) -> Vec<Uuid> {
+        let mut ranked: Vec<(u64, Uuid)> = results
+            .iter()
+            .filter(|(_, nh)| nh.alive)
+            .map(|(id, _)| {
+                let score = self
+                    .tcp_ewma_ms
+                    .get(id)
+                    .map(|&v| (v * 1000.0) as u64)
+                    .or_else(|| tcp_latencies.get(id).copied().flatten().map(|ms| ms * 1000))
+                    .unwrap_or(u64::MAX);
+                (score, *id)
+            })
+            .collect();
+        ranked.sort_by_key(|&(score, id)| (score, id));
+        ranked.into_iter().map(|(_, id)| id).collect()
+    }
+}
+
 pub struct ControlPlane {
     pub outbound: Arc<Core7Outbound>,
     pub bpf: Option<Arc<Core7Bpf>>,
@@ -160,6 +332,7 @@ pub struct ControlPlane {
     pub active_fail_streak: RwLock<u32>,
     pub preferred_node_id: RwLock<Option<Uuid>>,
     pub preferred_recover_streak: RwLock<u32>,
+    auto_selector: std::sync::Mutex<AutoSelector>,
     config_files: Arc<ConfigFiles>,
     config_updates: tokio::sync::Mutex<()>,
     provider_fetches: tokio::sync::Semaphore,
@@ -250,6 +423,7 @@ impl ControlPlane {
             active_fail_streak: RwLock::new(0),
             preferred_node_id: RwLock::new(Some(active_id)),
             preferred_recover_streak: RwLock::new(0),
+            auto_selector: std::sync::Mutex::new(AutoSelector::default()),
             config_files,
             config_updates: tokio::sync::Mutex::new(()),
             provider_fetches: tokio::sync::Semaphore::new(4),
@@ -358,68 +532,33 @@ impl ControlPlane {
             }
         }
 
-        // Update sorted healthy fallback list in outbound engine
-        let mut alive_ranked: Vec<(u64, Uuid)> = results
+        // Update smoothed EWMA latency state and sorted healthy fallback list in outbound engine
+        let tcp_samples: Vec<(Uuid, Option<u64>)> = candidates
             .iter()
-            .filter(|(_, nh)| nh.alive)
-            .map(|(id, _)| (tcp_latencies.get(id).copied().flatten().unwrap_or(u64::MAX), *id))
+            .map(|(id, ..)| (*id, tcp_latencies.get(id).copied().flatten()))
             .collect();
-        alive_ranked.sort_by_key(|x| x.0);
-        let healthy_ids: Vec<Uuid> = alive_ranked.iter().map(|x| x.1).collect();
+        let healthy_ids = {
+            let mut selector = self.auto_selector.lock().unwrap();
+            selector.observe_samples(&tcp_samples);
+            selector.ranked_healthy_ids(&results, &tcp_latencies)
+        };
         self.outbound.set_healthy_order(healthy_ids.clone());
 
-        // Automatic failover when active node fails 2 consecutive L7 probes (unless manually pinned).
-        // L7-verify backup candidates before switching so we never fail over onto a fake-alive node!
+        let manual = *self.manual_selected.read().unwrap();
         let active_alive = results
             .iter()
             .find(|(id, _)| *id == active_id)
             .is_some_and(|(_, nh)| nh.alive);
         if active_alive {
             *self.active_fail_streak.write().unwrap() = 0;
-            let manual = *self.manual_selected.read().unwrap();
-            let pref_id = *self.preferred_node_id.read().unwrap();
-            if !manual
-                && let Some(pref_id) = pref_id
-                && pref_id != active_id
-                && candidates.iter().any(|(id, ..)| *id == pref_id)
-                && results.iter().any(|(id, nh)| *id == pref_id && nh.alive)
-            {
-                let l7 = probe_http_target(
-                    Arc::clone(&self.outbound.registry),
-                    self.outbound.current_generation(),
-                    pref_id,
-                )
-                .await;
-                if l7.alive {
-                    let l7_ms = l7.latency_ms.unwrap_or(0);
-                    self.node_health.write().unwrap().insert(pref_id, l7);
-                    let recover_streak = {
-                        let mut s = self.preferred_recover_streak.write().unwrap();
-                        *s = s.saturating_add(1);
-                        *s
-                    };
-                    if recover_streak >= 3 && self.outbound.switch_active_node(&pref_id.to_string()) {
-                        let (_, new_name, _) = self.outbound.active_node();
-                        eprintln!(
-                            "core7 auto-failback: {new_name} passed {recover_streak} L7 probes -> restored primary (l7={l7_ms}ms)"
-                        );
-                        *self.preferred_recover_streak.write().unwrap() = 0;
-                        if honk_outbound::util::proxy_tcp_profile() == honk_outbound::util::ProxyTcpProfile::Configured
-                            && let Some(ref bpf) = self.bpf
-                        {
-                            self.outbound.destroy_node_sockets(bpf, active_id);
-                        }
-                        let ob = Arc::clone(&self.outbound);
-                        tokio::spawn(async move {
-                            ob.warm_carriers_with_retry().await;
-                        });
-                    }
-                } else {
-                    self.node_health.write().unwrap().insert(pref_id, l7);
-                    *self.preferred_recover_streak.write().unwrap() = 0;
-                }
-            } else if pref_id == Some(active_id) {
-                *self.preferred_recover_streak.write().unwrap() = 0;
+            *self.preferred_recover_streak.write().unwrap() = 0;
+            if !manual {
+                let active_l7_ms = results
+                    .iter()
+                    .find(|(id, _)| *id == active_id)
+                    .and_then(|(_, nh)| nh.latency_ms);
+                self.try_quality_switch(active_id, &active_name, active_l7_ms, false)
+                    .await;
             }
         } else {
             let streak = {
@@ -427,9 +566,14 @@ impl ControlPlane {
                 *s = s.saturating_add(1);
                 *s
             };
-            let manual = *self.manual_selected.read().unwrap();
-            if streak >= 2 && !manual {
-                for (_, cand_id) in alive_ranked.into_iter().filter(|(_, id)| *id != active_id) {
+            let switched_early = if !manual && streak == 1 {
+                self.try_quality_switch(active_id, &active_name, None, true)
+                    .await
+            } else {
+                false
+            };
+            if !switched_early && streak >= 2 && !manual {
+                for cand_id in healthy_ids.into_iter().filter(|&id| id != active_id) {
                     if !candidates.iter().any(|(id, ..)| *id == cand_id) {
                         continue;
                     }
@@ -445,26 +589,79 @@ impl ControlPlane {
                     }
                     let l7_ms = l7.latency_ms.unwrap_or(0);
                     self.node_health.write().unwrap().insert(cand_id, l7);
-                    if self.outbound.switch_active_node(&cand_id.to_string()) {
-                        let (_, new_name, _) = self.outbound.active_node();
-                        eprintln!(
-                            "core7 auto-failover: {active_name} failed {streak} L7 probes -> switched to {new_name} (l7={l7_ms}ms)"
-                        );
-                        *self.active_fail_streak.write().unwrap() = 0;
-                        if honk_outbound::util::proxy_tcp_profile() == honk_outbound::util::ProxyTcpProfile::Configured
-                            && let Some(ref bpf) = self.bpf
-                        {
-                            self.outbound.destroy_node_sockets(bpf, active_id);
-                        }
-                        let ob = Arc::clone(&self.outbound);
-                        tokio::spawn(async move {
-                            ob.warm_carriers_with_retry().await;
-                        });
+                    let reason = format!("failover streak={streak} l7={l7_ms}ms");
+                    if self.apply_auto_switch(active_id, &active_name, cand_id, &reason) {
                         break;
                     }
                 }
             }
         }
+    }
+
+    fn apply_auto_switch(&self, old_id: Uuid, old_name: &str, cand_id: Uuid, reason: &str) -> bool {
+        if !self.outbound.switch_active_node(&cand_id.to_string()) {
+            return false;
+        }
+        let (_, new_name, _) = self.outbound.active_node();
+        eprintln!("core7 auto-select: {old_name} -> {new_name} ({reason})");
+        *self.active_fail_streak.write().unwrap() = 0;
+        *self.preferred_node_id.write().unwrap() = Some(cand_id);
+        *self.preferred_recover_streak.write().unwrap() = 0;
+        self.auto_selector
+            .lock()
+            .unwrap()
+            .record_switch(Instant::now());
+        if honk_outbound::util::proxy_tcp_profile()
+            == honk_outbound::util::ProxyTcpProfile::Configured
+            && let Some(ref bpf) = self.bpf
+        {
+            self.outbound.destroy_node_sockets(bpf, old_id);
+        }
+        let ob = Arc::clone(&self.outbound);
+        tokio::spawn(async move {
+            ob.warm_carriers_with_retry().await;
+        });
+        true
+    }
+
+    async fn try_quality_switch(
+        &self,
+        active_id: Uuid,
+        active_name: &str,
+        active_l7_ms: Option<u64>,
+        active_l7_failed_once: bool,
+    ) -> bool {
+        let cand_id = self.auto_selector.lock().unwrap().decide(
+            Instant::now(),
+            active_id,
+            active_l7_ms,
+            active_l7_failed_once,
+        );
+        let Some(cand_id) = cand_id else {
+            return false;
+        };
+        let l7 = probe_http_target(
+            Arc::clone(&self.outbound.registry),
+            self.outbound.current_generation(),
+            cand_id,
+        )
+        .await;
+        let cand_l7_ms = if l7.alive { l7.latency_ms } else { None };
+        self.node_health.write().unwrap().insert(cand_id, l7);
+        if AutoSelector::should_accept_l7(active_l7_ms, cand_l7_ms) {
+            let cand_ms = cand_l7_ms.unwrap_or(0);
+            let reason = match active_l7_ms {
+                Some(act) => format!("min_moving_avg l7={cand_ms}ms vs {act}ms"),
+                None => format!("min_moving_avg l7={cand_ms}ms after active failure"),
+            };
+            return self.apply_auto_switch(active_id, active_name, cand_id, &reason);
+        }
+        self.auto_selector
+            .lock()
+            .unwrap()
+            .record_l7_reject(cand_id, Instant::now());
+        eprintln!("core7 auto-select: skipped candidate {cand_id} after L7 check; backoff 300s");
+        false
     }
 
     fn is_authorized(&self, token: Option<&str>) -> bool {
@@ -1702,6 +1899,7 @@ impl ControlPlane {
                     let (id, name, _) = self.outbound.active_node();
                     *self.preferred_node_id.write().unwrap() = Some(id);
                     *self.preferred_recover_streak.write().unwrap() = 0;
+                    self.auto_selector.lock().unwrap().reset_transient();
                     if id != old_id
                         && let Some(ref bpf) = self.bpf
                     {
@@ -1722,6 +1920,7 @@ impl ControlPlane {
                 let (id, name, _) = self.outbound.active_node();
                 *self.preferred_node_id.write().unwrap() = Some(id);
                 *self.preferred_recover_streak.write().unwrap() = 0;
+                self.auto_selector.lock().unwrap().reset_transient();
                 (200, json!({ "ok": true, "mode": "auto", "member_id": id.to_string(), "member_name": name }))
             }
             ("GET", "/api/v1/protection") => {
@@ -2526,5 +2725,173 @@ mod probe_status_tests {
             ..policy
         };
         assert!(validate_protection_policy(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod auto_selector_tests {
+    use super::*;
+
+    #[test]
+    fn small_rtt_jitter_never_flaps() {
+        let mut sel = AutoSelector::default();
+        let active = Uuid::from_u128(1);
+        let backup = Uuid::from_u128(2);
+        let t0 = Instant::now();
+
+        for i in 0..10 {
+            let now = t0 + Duration::from_secs(i * 8);
+            let decision = sel.update_and_decide(
+                now,
+                active,
+                Some(200),
+                false,
+                &[(active, Some(143)), (backup, Some(138))],
+            );
+            assert_eq!(decision, None);
+        }
+    }
+
+    #[test]
+    fn sustained_advantage_requires_three_samples_and_respects_cooldown() {
+        let mut sel = AutoSelector::default();
+        let active = Uuid::from_u128(1);
+        let fast = Uuid::from_u128(2);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            sel.update_and_decide(t0, active, Some(180), false, &[(active, Some(140)), (fast, Some(40))]),
+            None
+        );
+        assert_eq!(
+            sel.update_and_decide(
+                t0 + Duration::from_secs(8),
+                active,
+                Some(180),
+                false,
+                &[(active, Some(140)), (fast, Some(40))]
+            ),
+            None
+        );
+        assert_eq!(
+            sel.update_and_decide(
+                t0 + Duration::from_secs(16),
+                active,
+                Some(180),
+                false,
+                &[(active, Some(140)), (fast, Some(40))]
+            ),
+            Some(fast)
+        );
+
+        let switch_at = t0 + Duration::from_secs(16);
+        sel.record_switch(switch_at);
+        // Immediately after switching, even a much faster alternative is held back by 60s cooldown.
+        for offset in [24, 32, 40, 48] {
+            assert_eq!(
+                sel.update_and_decide(
+                    t0 + Duration::from_secs(offset),
+                    fast,
+                    Some(100),
+                    false,
+                    &[(fast, Some(100)), (active, Some(15))]
+                ),
+                None
+            );
+        }
+        // After cooldown expires (at t0 + 76s), 3 consecutive samples trigger switch.
+        for (idx, offset) in [76, 84].into_iter().enumerate() {
+            assert_eq!(
+                sel.update_and_decide(
+                    t0 + Duration::from_secs(offset),
+                    fast,
+                    Some(100),
+                    false,
+                    &[(fast, Some(100)), (active, Some(15))]
+                ),
+                None,
+                "streak step {idx} should not switch yet"
+            );
+        }
+        assert_eq!(
+            sel.update_and_decide(
+                t0 + Duration::from_secs(92),
+                fast,
+                Some(100),
+                false,
+                &[(fast, Some(100)), (active, Some(15))]
+            ),
+            Some(active)
+        );
+    }
+
+    #[test]
+    fn degraded_active_l7_or_single_failure_switches_in_two_samples() {
+        let mut sel = AutoSelector::default();
+        let active = Uuid::from_u128(1);
+        let backup = Uuid::from_u128(2);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            sel.update_and_decide(
+                t0,
+                active,
+                Some(900),
+                false,
+                &[(active, Some(140)), (backup, Some(138))]
+            ),
+            None
+        );
+        assert_eq!(
+            sel.update_and_decide(
+                t0 + Duration::from_secs(8),
+                active,
+                None,
+                true,
+                &[(active, Some(140)), (backup, Some(138))]
+            ),
+            Some(backup)
+        );
+    }
+
+    #[test]
+    fn l7_reject_applies_backoff_without_blocking_other_backups() {
+        assert!(!AutoSelector::should_accept_l7(Some(150), None));
+        assert!(!AutoSelector::should_accept_l7(Some(150), Some(180)));
+        assert!(!AutoSelector::should_accept_l7(Some(150), Some(120)));
+        assert!(AutoSelector::should_accept_l7(Some(150), Some(110)));
+        assert!(AutoSelector::should_accept_l7(Some(850), Some(700)));
+        assert!(AutoSelector::should_accept_l7(None, Some(250)));
+
+        let mut sel = AutoSelector::default();
+        let active = Uuid::from_u128(1);
+        let bad_l7 = Uuid::from_u128(2);
+        let good_b = Uuid::from_u128(3);
+        let t0 = Instant::now();
+
+        sel.record_l7_reject(bad_l7, t0);
+        for step in 1..=2 {
+            assert_eq!(
+                sel.update_and_decide(
+                    t0 + Duration::from_secs(step * 8),
+                    active,
+                    Some(200),
+                    false,
+                    &[(active, Some(140)), (bad_l7, Some(30)), (good_b, Some(50))]
+                ),
+                None
+            );
+        }
+        // bad_l7 is backed off for 300s, so good_b wins on sample 3.
+        assert_eq!(
+            sel.update_and_decide(
+                t0 + Duration::from_secs(24),
+                active,
+                Some(200),
+                false,
+                &[(active, Some(140)), (bad_l7, Some(30)), (good_b, Some(50))]
+            ),
+            Some(good_b)
+        );
     }
 }

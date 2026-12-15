@@ -654,9 +654,11 @@ impl Core7Outbound {
         alive.sort_by_key(|x| x.0);
         self.set_healthy_order(alive.iter().map(|x| x.1).collect());
 
-        if let Some((rtt, id, name, proto)) = alive.iter().find(|x| x.1 == pref_id) {
+        if self.is_manual_pinned()
+            && let Some((rtt, id, name, proto)) = alive.iter().find(|x| x.1 == pref_id)
+        {
             eprintln!(
-                "flit-core verified preferred node alive: {} ({:?}, tcp_rtt={:.1} ms)",
+                "flit-core verified pinned node alive: {} ({:?}, tcp_rtt={:.1} ms)",
                 name,
                 proto,
                 rtt.as_secs_f64() * 1000.0
@@ -666,7 +668,7 @@ impl Core7Outbound {
         }
         if let Some((rtt, id, name, proto)) = alive.into_iter().next() {
             eprintln!(
-                "flit-core boot failover to fastest alive node: {} ({:?}, tcp_rtt={:.1} ms)",
+                "flit-core boot auto-selected fastest alive node: {} ({:?}, tcp_rtt={:.1} ms)",
                 name,
                 proto,
                 rtt.as_secs_f64() * 1000.0

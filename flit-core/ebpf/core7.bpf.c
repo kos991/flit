@@ -868,7 +868,7 @@ static __noinline int proxy_lan_ipv6(struct __sk_buff *skb, struct bpf_dynptr *d
     tuple.ipv6.sport = ports[0];
     tuple.ipv6.dport = ports[1];
     __u16 port = bpf_ntohs(ports[1]);
-    if (port == 53 || (proto == IPPROTO_UDP_VAL && port == 123))
+    if (port == 53 || (proto == IPPROTO_UDP_VAL && (port == 123 || port == 443)))
         return TCX_NEXT;
 
     int established = proto == IPPROTO_TCP_VAL ? assign_lan_tcp(skb, &tuple, sizeof(tuple.ipv6)) : 0;
@@ -1090,8 +1090,12 @@ int core7_netkit_peer(struct __sk_buff *skb)
         int established = assign_lan_tcp(skb, &tuple, sizeof(tuple.ipv4));
         if (established)
             return deliver_lan(skb, a, 0, established);
-    } else if (port == 443 && quic_initial_header(&dptr, l4_off + sizeof(struct udphdr), skb->len)) {
-        __sync_fetch_and_add(&a->hdr.dynptr_quic_hits, 1);
+    } else if (port == 443) {
+        if (quic_initial_header(&dptr, l4_off + sizeof(struct udphdr), skb->len))
+            __sync_fetch_and_add(&a->hdr.dynptr_quic_hits, 1);
+        /* Leave UDP/443 unmarked so nft flit_quic forward chain sends real ICMP
+         * Port Unreachable instead of silent-dropping in TPROXY input. */
+        return TCX_NEXT;
     }
 
     if (direct)
