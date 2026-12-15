@@ -15,30 +15,135 @@ const DNS: &str = "flit-oxidns.service";
 const PANEL: &str = "flit-panel.service";
 const UNITS: [&str; 3] = [CORE, DNS, PANEL];
 const CONFIG: &str = "/etc/flit";
+const SYSCTL_PATH: &str = "/etc/sysctl.d/99-flit-tcp.conf";
+
+const AUX_ENABLE_UNITS: [&str; 7] = [
+    "flit-network-recover.service",
+    "flit-single-arm-nat.service",
+    "flit-extra@quic.service",
+    "flit-extra@packets.service",
+    "flit-extra@route.service",
+    "flit-netwatch.service",
+    "flit-adblock-refresh.timer",
+];
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AutoSetupOptions {
+    pub interface: Option<String>,
+    pub address: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupCommand {
+    Legacy {
+        interface: String,
+        address: String,
+        config: PathBuf,
+        username: String,
+    },
+    Auto(AutoSetupOptions),
+}
+
+pub fn parse_setup_args(args: &[String]) -> Result<SetupCommand> {
+    if args.len() == 4 && args.iter().all(|a| !a.starts_with('-')) {
+        return Ok(SetupCommand::Legacy {
+            interface: args[0].clone(),
+            address: args[1].clone(),
+            config: PathBuf::from(&args[2]),
+            username: args[3].clone(),
+        });
+    }
+    if !args.iter().any(|a| a == "--auto") {
+        bail!(
+            "usage: flit setup --auto [--iface <if>] [--ip <ipv4>] OR flit setup <lan-if> <gateway-ipv4> <config-directory> <username>"
+        );
+    }
+
+    let mut opts = AutoSetupOptions::default();
+    let mut positional_ignored = 0usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--auto" => i += 1,
+            "--iface" => {
+                let val = args.get(i + 1).context("--iface requires a value")?;
+                opts.interface = Some(val.clone());
+                i += 2;
+            }
+            "--ip" => {
+                let val = args.get(i + 1).context("--ip requires a value")?;
+                opts.address = Some(val.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => bail!("unknown setup flag {other}"),
+            _ if positional_ignored == 0 => {
+                // Allow optional trailing username (`flit setup --auto admin`) for script compatibility;
+                // Web UI wizard handles first-time admin creation cleanly.
+                positional_ignored += 1;
+                i += 1;
+            }
+            other => bail!("unexpected setup argument {other}"),
+        }
+    }
+    Ok(SetupCommand::Auto(opts))
+}
+
+pub fn run_cli(args: &[String]) -> Result<()> {
+    match parse_setup_args(args)? {
+        SetupCommand::Legacy {
+            interface,
+            address,
+            config,
+            username,
+        } => run(&interface, &address, &config, &username),
+        SetupCommand::Auto(opts) => run_auto(opts),
+    }
+}
+
+pub fn run_auto(opts: AutoSetupOptions) -> Result<()> {
+    ensure!(cfg!(target_os = "linux"), "gateway setup requires Linux");
+    let (interface, address, subnet_cidr) =
+        detect_network_defaults(opts.interface.as_deref(), opts.address.as_deref())?;
+    let address_str = address.to_string();
+    preflight_host(&interface, address)?;
+
+    let config = Path::new(CONFIG);
+    ensure!(
+        !config.try_exists()? || fs::read_dir(config)?.next().is_none(),
+        "{CONFIG} is already populated; use `flit service reload` or migrate existing configuration"
+    );
+
+    let stage = tempfile::Builder::new()
+        .prefix(".flit-setup-")
+        .tempdir_in("/etc")?;
+    render_default_config_tree(stage.path(), &interface, address, &subnet_cidr)?;
+
+    let geoip_dat = Path::new("/var/lib/flit/geoip.dat");
+    if geoip_dat.is_file() {
+        checked(
+            Command::new("/usr/bin/flit-core")
+                .arg("export-cn-ip")
+                .arg(geoip_dat)
+                .arg(stage.path().join("oxidns/cn_ip.txt")),
+        )?;
+    }
+
+    validate_staged_gateway(stage.path())?;
+    fs::rename(stage.path(), config).context("install default Flit configuration")?;
+    install_sysctl_defaults()?;
+    checked(Command::new("systemctl").arg("daemon-reload"))?;
+    start_and_enable_services(true)?;
+
+    println!(
+        "Flit gateway is ready on {interface} ({address_str}, NAT {subnet_cidr}). Open http://{address_str}/ in a browser to create the administrator account and add nodes."
+    );
+    Ok(())
+}
 
 pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Result<()> {
     ensure!(cfg!(target_os = "linux"), "gateway setup requires Linux");
-    ensure!(
-        !interface.is_empty()
-            && interface.len() <= 15
-            && !interface.starts_with('-')
-            && interface
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
-        "invalid LAN interface name"
-    );
-    let address: Ipv4Addr = address.parse().context("invalid gateway IPv4 address")?;
-    verify_interface(interface, address)?;
-    for unit in UNITS {
-        ensure!(!active(unit)?, "{unit} is already running");
-    }
-    for port in [80, 9526, 9527] {
-        std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
-            .with_context(|| format!("TCP port {port} is unavailable"))?;
-    }
-    std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 53)).context("UDP port 53 is unavailable")?;
-    std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 53))
-        .context("TCP port 53 is unavailable")?;
+    let address_ip: Ipv4Addr = address.parse().context("invalid gateway IPv4 address")?;
+    preflight_host(interface, address_ip)?;
 
     let config = Path::new(CONFIG);
     let stage = tempfile::Builder::new()
@@ -47,20 +152,7 @@ pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Res
     let files = stage_config(source, stage.path())?;
     let environment = format!("FLIT_LAN_INTERFACE={interface}\nFLIT_GATEWAY_IPV4={address}\n");
     fs::write(stage.path().join("gateway.env"), &environment)?;
-    checked(
-        Command::new("/usr/bin/flit-core")
-            .arg("check-config")
-            .arg(stage.path().join("config.dae")),
-    )?;
-    checked(
-        Command::new("/usr/lib/flit/oxidns")
-            .arg("check")
-            .arg("-c")
-            .arg(stage.path().join("oxidns.yaml"))
-            .args(["-d", "/var/lib/flit/oxidns"]),
-    )?;
-    checked(Command::new("systemctl").args(["start", "sys-kernel-tracing.mount"]))?;
-    checked(Command::new("/usr/bin/flit-core").arg("check-gateway-load"))?;
+    validate_staged_gateway(stage.path())?;
 
     if config.try_exists()? && fs::read_dir(config)?.next().is_some() {
         for file in files
@@ -85,7 +177,57 @@ pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Res
         crate::init_admin(username)?;
     }
     checked(Command::new("systemctl").arg("daemon-reload"))?;
+    start_and_enable_services(false)
+}
 
+fn validate_interface_name(interface: &str) -> Result<()> {
+    ensure!(
+        !interface.is_empty()
+            && interface.len() <= 15
+            && !interface.starts_with('-')
+            && interface
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)),
+        "invalid LAN interface name"
+    );
+    Ok(())
+}
+
+fn preflight_host(interface: &str, address: Ipv4Addr) -> Result<()> {
+    validate_interface_name(interface)?;
+    verify_interface(interface, address)?;
+    for unit in UNITS {
+        ensure!(!active(unit)?, "{unit} is already running");
+    }
+    for port in [80, 9526, 9527] {
+        std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+            .with_context(|| format!("TCP port {port} is unavailable"))?;
+    }
+    std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 53)).context("UDP port 53 is unavailable")?;
+    std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 53))
+        .context("TCP port 53 is unavailable")?;
+    Ok(())
+}
+
+fn validate_staged_gateway(stage: &Path) -> Result<()> {
+    checked(
+        Command::new("/usr/bin/flit-core")
+            .arg("check-config")
+            .arg(stage.join("config.dae")),
+    )?;
+    checked(
+        Command::new("/usr/lib/flit/oxidns")
+            .arg("check")
+            .arg("-c")
+            .arg(stage.join("oxidns.yaml"))
+            .args(["-d", "/var/lib/flit/oxidns"]),
+    )?;
+    checked(Command::new("systemctl").args(["start", "sys-kernel-tracing.mount"]))?;
+    checked(Command::new("/usr/bin/flit-core").arg("check-gateway-load"))?;
+    Ok(())
+}
+
+fn start_and_enable_services(enable_auxiliary: bool) -> Result<()> {
     let mut started = Vec::new();
     let result = (|| {
         started.push(CORE);
@@ -107,6 +249,25 @@ pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Res
                 .args(UNITS)
                 .arg("flit-network-recover.service"),
         )?;
+        if enable_auxiliary {
+            for unit in AUX_ENABLE_UNITS {
+                if let Err(err) = checked(Command::new("systemctl").args(["enable", unit])) {
+                    eprintln!("warn: failed to enable {unit}: {err:#}");
+                    continue;
+                }
+                if unit == "flit-extra@route.service" {
+                    // Route hints may fail if DHCP installed non-standard default route metrics; keep non-fatal.
+                    if let Err(err) = checked(Command::new("systemctl").args(["start", unit])) {
+                        eprintln!("warn: {unit} skipped on this route: {err:#}");
+                    }
+                } else {
+                    started.push(unit);
+                    if let Err(err) = checked(Command::new("systemctl").args(["start", unit])) {
+                        eprintln!("warn: failed to start {unit}: {err:#}");
+                    }
+                }
+            }
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -118,6 +279,423 @@ pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Res
         }
     }
     result
+}
+
+fn install_sysctl_defaults() -> Result<()> {
+    let path = Path::new(SYSCTL_PATH);
+    if !path.exists() {
+        let (_, content, _, _) =
+            crate::panel::sysapi::tune::render_sysctl_profile("auto", 0, 0, "bbr", "cake")
+                .map_err(anyhow::Error::msg)?;
+        fs::write(path, content).with_context(|| format!("write {SYSCTL_PATH}"))?;
+    }
+    if let Err(err) = checked(Command::new("sysctl").args(["-p", SYSCTL_PATH])) {
+        eprintln!("warn: some sysctl keys were rejected by kernel ({err:#})");
+    }
+    let fwd = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+    if fwd.trim() != "1" {
+        checked(Command::new("sysctl").args(["-w", "net.ipv4.ip_forward=1"]))?;
+    }
+    Ok(())
+}
+
+fn compute_subnet_cidr(ip: Ipv4Addr, prefix: u8) -> String {
+    let prefix = prefix.min(32);
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let network = Ipv4Addr::from(u32::from(ip) & mask);
+    format!("{network}/{prefix}")
+}
+
+fn detect_network_defaults(
+    iface_override: Option<&str>,
+    ip_override: Option<&str>,
+) -> Result<(String, Ipv4Addr, String)> {
+    let iface = match iface_override {
+        Some(name) => name.trim().to_string(),
+        None => {
+            let routes = Command::new("ip")
+                .args(["-j", "-4", "route", "show", "default"])
+                .output()
+                .context("inspect default IPv4 route")?;
+            ensure!(routes.status.success(), "ip route show default failed");
+            let list: Vec<Value> = serde_json::from_slice(&routes.stdout)?;
+            list.iter()
+                .find_map(|r| r["dev"].as_str().map(str::to_string))
+                .context("cannot auto-detect default interface; pass --iface <if>")?
+        }
+    };
+    validate_interface_name(&iface)?;
+
+    let desired_ip: Option<Ipv4Addr> = ip_override
+        .map(|s| s.parse::<Ipv4Addr>().context("invalid --ip address"))
+        .transpose()?;
+
+    let addrs = Command::new("ip")
+        .args(["-j", "-4", "address", "show", "dev", &iface])
+        .output()
+        .with_context(|| format!("inspect IPv4 address on {iface}"))?;
+    ensure!(addrs.status.success(), "cannot inspect interface {iface}");
+    let ifaces: Vec<Value> = serde_json::from_slice(&addrs.stdout)?;
+    let info = ifaces
+        .iter()
+        .filter_map(|entry| entry["addr_info"].as_array())
+        .flatten()
+        .filter(|a| a["family"].as_str() == Some("inet"))
+        .find(|a| {
+            let local = a["local"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok());
+            match desired_ip {
+                Some(want) => local == Some(want),
+                None => local.is_some() && a["scope"].as_str() == Some("global"),
+            }
+        })
+        .with_context(|| format!("no matching IPv4 address found on {iface}"))?;
+
+    let ip: Ipv4Addr = info["local"]
+        .as_str()
+        .context("missing local IPv4 address")?
+        .parse()?;
+    let prefix = info["prefixlen"].as_u64().unwrap_or(24) as u8;
+    Ok((iface, ip, compute_subnet_cidr(ip, prefix)))
+}
+
+pub(crate) fn render_default_config_tree(
+    stage: &Path,
+    iface: &str,
+    gw_ip: Ipv4Addr,
+    subnet_cidr: &str,
+) -> Result<()> {
+    fs::create_dir_all(stage.join("config.d"))?;
+    fs::create_dir_all(stage.join("oxidns"))?;
+
+    fs::write(
+        stage.join("gateway.env"),
+        format!("FLIT_LAN_INTERFACE={iface}\nFLIT_GATEWAY_IPV4={gw_ip}\n"),
+    )?;
+    fs::write(stage.join("link-profile"), "de-gwd\n")?;
+
+    let config_dae = format!(
+        r#"# flit entry config
+# split files live in config.d/ and are managed by the panel
+
+include {{
+    config.d/*.dae
+}}
+
+global {{
+    wan_interface: {iface}
+    lan_interface: {iface}
+    log_level: info
+    dial_mode: domain
+    auto_config_kernel_parameter: true
+    bootstrap_resolver: '223.5.5.5:53'
+    fallback_resolver: '119.29.29.29:53'
+    external_dns_projection_listen: '127.0.0.1:9526'
+    preconnect_node_count: 16
+    udp_warm_node_count: 2
+    max_concurrent_dials: 256
+    mux_warm_carriers: 8
+    external_dns_projection_seed_db: '/var/lib/flit/oxidns/queries.db'
+}}
+
+node {{
+}}
+
+subscription {{
+}}
+"#
+    );
+    fs::write(stage.join("config.dae"), config_dae)?;
+
+    fs::write(
+        stage.join("config.d/10-nodes.dae"),
+        "# managed: nodes\nnode {\n}\n\nsubscription {\n}\n",
+    )?;
+
+    fs::write(
+        stage.join("config.d/20-groups.dae"),
+        "# managed: groups\ngroup {\n    Proxy {\n        filter: name(direct)\n        policy: min_moving_avg\n    }\n}\n",
+    )?;
+
+    let routing_dae = format!(
+        r#"# managed: routing
+routing {{
+    pname(oxidns) && dport(53) -> direct(must)
+    pname(nexttrace) -> direct(must)
+    dip({gw_ip}) -> direct(must)
+    sip({subnet_cidr}) && !sip({gw_ip}) && dport(53) -> direct(must)
+    dip(geoip:private) -> direct(must)
+    l4proto(udp) && dport(443) -> direct(must)
+    dip(224.0.0.0/3, 'ff00::/8') -> direct(must)
+    dip(geoip:cn) -> direct
+    fallback: Proxy
+}}
+"#
+    );
+    fs::write(stage.join("config.d/30-routing.dae"), routing_dae)?;
+
+    let single_arm_nft = format!(
+        r#"table inet flit_nat {{
+  chain prerouting {{
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname "{iface}" ip saddr {subnet_cidr} ip daddr != {gw_ip} meta l4proto {{ udp, tcp }} th dport 53 counter redirect to :53
+  }}
+  chain postrouting {{
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "{iface}" ip saddr {subnet_cidr} masquerade
+  }}
+}}
+"#
+    );
+    fs::write(stage.join("single-arm-nat.nft"), single_arm_nft)?;
+
+    for f in [
+        "oxidns/custom_allow.txt",
+        "oxidns/adguard_custom.txt",
+        "oxidns/learned_cn.txt",
+        "oxidns/cn_ip.txt",
+    ] {
+        fs::write(stage.join(f), "")?;
+    }
+
+    let oxidns_yaml = r#"api:
+  http:
+    listen: 127.0.0.1:9099
+log:
+  level: warn
+plugins:
+- args:
+    file: /var/lib/flit/geosite.dat
+    selectors:
+    - cn
+    - apple-cn
+    - tencent
+  tag: geosite_cn
+  type: geosite
+- args:
+    file: /var/lib/flit/geosite.dat
+    selectors:
+    - geolocation-!cn
+  tag: geosite_global
+  type: geosite
+- args:
+    files:
+    - /etc/flit/oxidns/cn_ip.txt
+    ips:
+    - 10.0.0.0/8
+    - 100.64.0.0/10
+    - 127.0.0.0/8
+    - 169.254.0.0/16
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+  tag: cn_ip
+  type: ip_set
+- args:
+    async: true
+    error_mode: continue
+    json:
+      qname: ${qname}
+      qtype: ${qtype_name}
+      rcode: ${rcode_name}
+      resp_ip: ${resp_ip}
+      ttl: 7200
+    method: POST
+    phase: after
+    timeout: 150ms
+    url: http://127.0.0.1:9526/projection
+  tag: push_honk_projection
+  type: http_request
+- args:
+    concurrent: 3
+    response_selection: balanced
+    upstreams:
+    - addr: 223.5.5.5:53
+    - addr: 119.29.29.29:53
+    - addr: 180.76.76.76:53
+  tag: forward_cn
+  type: forward
+- args:
+    concurrent: 2
+    response_selection: balanced
+    upstreams:
+    - addr: https://1.1.1.1/dns-query
+    - addr: https://8.8.8.8/dns-query
+  tag: forward_remote
+  type: forward
+- args:
+    cache_negative: true
+    dump_file: /var/lib/flit/oxidns/main_cache.dump
+    dump_interval: 300
+    lazy_cache_ttl: 86400
+    size: 32768
+  tag: main_cache
+  type: cache
+- args:
+  - exec: $metrics
+  - exec: $recorder
+  - exec: $block_ads
+    matches:
+    - '!qname $custom_allow'
+    - qname $geosite_ads
+  - exec: $block_ads
+    matches:
+    - '!qname $custom_allow'
+    - qname $adguard_custom
+  - exec: $block_nodata
+    matches: qtype AAAA HTTPS SVCB
+  - exec: $push_honk_projection
+  - exec: $main_cache
+  - exec: accept
+    matches: has_resp
+  - exec: $fallback_cn
+    matches: qname $learned_cn
+  - exec: accept
+    matches: has_resp
+  - exec: $fallback_cn
+    matches: qname $geosite_cn
+  - exec: accept
+    matches: has_resp
+  - exec: $forward_remote
+    matches: qname $geosite_global
+  - exec: accept
+    matches: has_resp
+  - exec: $seq_unknown_zero_leak
+  tag: seq_main
+  type: sequence
+- args:
+    entry: seq_main
+    listen: 0.0.0.0:53
+  tag: udp_main
+  type: udp_server
+- args:
+    entry: seq_main
+    listen: 0.0.0.0:53
+  tag: tcp_main
+  type: tcp_server
+- args:
+  - exec: $forward_cn
+  - exec: $cn_ip_selector
+    matches: resp_ip $cn_ip
+  - exec: accept
+    matches: resp_ip $cn_ip
+  - exec: drop_resp
+  tag: seq_cn_verified
+  type: sequence
+- args:
+    always_standby: false
+    primary: seq_cn_verified
+    secondary: forward_remote
+    threshold: 150
+  tag: fallback_cn
+  type: fallback
+- args:
+  - exec: $learn_cn
+  - exec: $forward_cn
+  - exec: $cn_ip_selector
+    matches: resp_ip $cn_ip
+  - exec: accept
+  tag: seq_promote_cn
+  type: sequence
+- args:
+  - exec: $forward_remote
+  - exec: $seq_promote_cn
+    matches: resp_ip $cn_ip
+  - exec: accept
+  tag: seq_unknown_zero_leak
+  type: sequence
+- args:
+    path: /etc/flit/oxidns/learned_cn.txt
+  tag: learned_cn
+  type: dynamic_domain_set
+- args:
+    answer_required: true
+    error_mode: continue
+    phase: after
+    provider: learned_cn
+    qtypes:
+    - A
+    questions: first
+    rule_kind: domain
+    success_only: true
+  tag: learn_cn
+  type: learn_domain
+- args:
+    mode: nodata
+    short_circuit: true
+  tag: block_nodata
+  type: black_hole
+- args:
+    cleanup_interval_hours: 1
+    path: /var/lib/flit/oxidns/queries.db
+    retention_days: 3
+  tag: recorder
+  type: query_recorder
+- args:
+    files:
+    - /etc/flit/oxidns/custom_allow.txt
+  tag: custom_allow
+  type: domain_set
+- args:
+    file: /var/lib/flit/geosite.dat
+    selectors:
+    - category-ads-all
+  tag: geosite_ads
+  type: geosite
+- args:
+    files:
+    - /etc/flit/oxidns/adguard_custom.txt
+  tag: adguard_custom
+  type: adguard_rule
+- args:
+    mode: nxdomain
+    short_circuit: true
+  tag: block_ads
+  type: black_hole
+- args:
+    cache:
+      enabled: true
+    probe_methods:
+    - tcp:443
+    selection_mode: best_within_budget
+  tag: cn_ip_selector
+  type: ip_selector
+- args:
+    name: main
+  tag: metrics
+  type: metrics_collector
+- args:
+    downloads:
+    - dir: /etc/flit/oxidns
+      filename: cn_ip.txt
+      url: https://cdn.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute
+    startup_if_missing: false
+    timeout: 30s
+  tag: dl_cnip
+  type: download
+- args:
+  - $cn_ip
+  tag: reload_cnip
+  type: reload_provider
+- args:
+  - exec: $dl_cnip
+  - exec: $reload_cnip
+  tag: seq_update_cnip
+  type: sequence
+- args:
+    jobs:
+    - executors:
+      - $seq_update_cnip
+      name: refresh_cn_ip
+      schedule: 0 4 * * *
+    timezone: Asia/Shanghai
+  tag: daily_cron
+  type: cron
+"#;
+    fs::write(stage.join("oxidns.yaml"), oxidns_yaml)?;
+    Ok(())
 }
 
 fn stage_config(source: &Path, stage: &Path) -> Result<Vec<PathBuf>> {
@@ -235,5 +813,83 @@ pub(crate) fn wait_for_http(
         }
         ensure!(Instant::now() < deadline, "{url} did not become ready");
         thread::sleep(Duration::from_millis(350));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_and_auto_setup_args() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_setup_args(&s(&["ens192", "192.168.0.138", "/tmp/cfg", "admin"])).unwrap(),
+            SetupCommand::Legacy {
+                interface: "ens192".into(),
+                address: "192.168.0.138".into(),
+                config: PathBuf::from("/tmp/cfg"),
+                username: "admin".into(),
+            }
+        );
+        assert_eq!(
+            parse_setup_args(&s(&["--auto"])).unwrap(),
+            SetupCommand::Auto(AutoSetupOptions::default())
+        );
+        assert_eq!(
+            parse_setup_args(&s(&["--auto", "admin", "--iface", "eth0", "--ip", "10.0.0.2"])).unwrap(),
+            SetupCommand::Auto(AutoSetupOptions {
+                interface: Some("eth0".into()),
+                address: Some("10.0.0.2".into()),
+            })
+        );
+        assert!(parse_setup_args(&s(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn computes_subnet_cidr_and_renders_valid_default_tree() {
+        assert_eq!(
+            compute_subnet_cidr(Ipv4Addr::new(192, 168, 0, 138), 24),
+            "192.168.0.0/24"
+        );
+        assert_eq!(
+            compute_subnet_cidr(Ipv4Addr::new(10, 12, 34, 56), 20),
+            "10.12.32.0/20"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let gw = Ipv4Addr::new(192, 168, 1, 2);
+        render_default_config_tree(dir.path(), "eth0", gw, "192.168.1.0/24").unwrap();
+
+        let loaded = flit_config::ConfigFiles::open(&dir.path().join("config.dae"))
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(loaded.config.global.lan_interface, vec!["eth0"]);
+        assert!(
+            std::fs::read_to_string(dir.path().join("config.d/30-routing.dae"))
+                .unwrap()
+                .contains("dip(geoip:cn) -> direct")
+        );
+        let nat = std::fs::read_to_string(dir.path().join("single-arm-nat.nft")).unwrap();
+        assert!(nat.contains("192.168.1.0/24") && nat.contains("192.168.1.2"));
+
+        let oxidns: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(dir.path().join("oxidns.yaml")).unwrap())
+                .unwrap();
+        let plugins = oxidns["plugins"].as_sequence().unwrap();
+        let seq = plugins
+            .iter()
+            .find(|p| p["tag"] == "seq_main")
+            .unwrap()["args"]
+            .as_sequence()
+            .unwrap();
+        let pos_cn = seq.iter().position(|r| r["matches"] == "qname $geosite_cn").unwrap();
+        let pos_gl = seq.iter().position(|r| r["matches"] == "qname $geosite_global").unwrap();
+        assert!(pos_cn < pos_gl);
+        let cache = plugins.iter().find(|p| p["tag"] == "main_cache").unwrap();
+        assert_eq!(cache["args"]["size"], 32768);
+        let rec = plugins.iter().find(|p| p["tag"] == "recorder").unwrap();
+        assert_eq!(rec["args"]["retention_days"], 3);
     }
 }

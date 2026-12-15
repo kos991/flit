@@ -9,7 +9,7 @@ pub(super) mod explain;
 pub(super) mod kernel;
 pub(super) mod netbird;
 pub(super) mod trace;
-pub(super) mod tune;
+pub(crate) mod tune;
 
 pub(super) use explain::explain_route;
 
@@ -1111,6 +1111,7 @@ pub(super) async fn trace_healthz() -> Response {
 
 fn find_nexttrace() -> Option<&'static str> {
     for p in [
+        "/usr/lib/flit/nexttrace",
         "/var/lib/flit/tools/nexttrace",
         "/var/lib/honk/tools/nexttrace",
         "/usr/local/bin/nexttrace",

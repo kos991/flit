@@ -478,6 +478,10 @@ impl ControlPlane {
     pub async fn probe_all_nodes(&self) {
         let (active_id, active_name, _) = self.outbound.active_node();
         let candidates = self.outbound.candidate_nodes_snapshot();
+        if candidates.is_empty() {
+            self.outbound.set_healthy_order(Vec::new());
+            return;
+        }
         let mut futs = Vec::new();
         for (id, _name, proto, host, port) in candidates.clone() {
             let reg = Arc::clone(&self.outbound.registry);
@@ -662,6 +666,26 @@ impl ControlPlane {
             .record_l7_reject(cand_id, Instant::now());
         eprintln!("core7 auto-select: skipped candidate {cand_id} after L7 check; backoff 300s");
         false
+    }
+
+    fn issue_session_response(&self) -> (u16, Value) {
+        let tok = format!("hnk1_usr_{}", Uuid::new_v4().simple());
+        let now = now_unix();
+        let expires_at = now + 86_400;
+        {
+            let mut sessions = self.sessions.write().unwrap();
+            sessions.retain(|_, expiry| *expiry > now);
+            sessions.insert(tok.clone(), expires_at);
+        }
+        (
+            200,
+            json!({
+                "token": tok,
+                "access_token": tok,
+                "token_type": "Bearer",
+                "expires_at": iso_timestamp(expires_at)
+            }),
+        )
     }
 
     fn is_authorized(&self, token: Option<&str>) -> bool {
@@ -1369,13 +1393,14 @@ impl ControlPlane {
         let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
 
         if method == "GET" && (path == "/api" || path == "/api/") {
+            let setup_required = !admin_is_initialized(Path::new(ADMIN_DB_PATH));
             return (
                 200,
                 json!({
                     "api_major": 1,
                     "name": "flit-core",
                     "engine": "flit-core",
-                    "auth": { "mode": "password", "setup_required": false },
+                    "auth": { "mode": "password", "setup_required": setup_required },
                     "links": {
                         "auth_login": "/api/v1/auth/login",
                         "auth_setup": "/api/v1/auth/setup"
@@ -1394,20 +1419,17 @@ impl ControlPlane {
                     json!({ "error": { "code": "invalid_credentials", "message": "invalid username or password" } }),
                 );
             }
-            let tok = format!("hnk1_usr_{}", Uuid::new_v4().simple());
-            let now = now_unix();
-            let expires_at = now + 86_400;
-            {
-                let mut sessions = self.sessions.write().unwrap();
-                sessions.retain(|_, expiry| *expiry > now);
-                sessions.insert(tok.clone(), expires_at);
-            }
-            return (200, json!({
-                "token": tok,
-                "access_token": tok,
-                "token_type": "Bearer",
-                "expires_at": iso_timestamp(expires_at)
-            }));
+            return self.issue_session_response();
+        }
+
+        if method == "POST" && path == "/api/v1/auth/setup" {
+            let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            let username = req.get("username").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let password = req.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            return match setup_initial_admin(Path::new(ADMIN_DB_PATH), username, password) {
+                Ok(()) => self.issue_session_response(),
+                Err((status, code, msg)) => api_error(status, code, msg),
+            };
         }
 
         let token = auth_hdr.and_then(bearer_token);
@@ -2159,8 +2181,64 @@ async fn probe_tcp_endpoint(host: &str, port: u16, protocol: NodeProtocol) -> No
     NodeHealth::measured(ProbeKind::TcpConnect, result)
 }
 
+const ADMIN_DB_PATH: &str = "/var/lib/flit/state/flit.db";
+
+fn admin_is_initialized(path: &Path) -> bool {
+    flit_auth::is_initialized(path).unwrap_or(false)
+}
+
+fn setup_initial_admin(
+    path: &Path,
+    username: &str,
+    password: &str,
+) -> Result<(), (u16, &'static str, String)> {
+    if admin_is_initialized(path) {
+        return Err((
+            409,
+            "already_initialized",
+            "administrator is already configured".into(),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent);
+        }
+        #[cfg(not(unix))]
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path);
+    }
+    match flit_auth::initialize(path, username, password) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if admin_is_initialized(path) {
+                Err((
+                    409,
+                    "already_initialized",
+                    "administrator is already configured".into(),
+                ))
+            } else {
+                Err((400, "invalid_request", err.to_string()))
+            }
+        }
+    }
+}
+
 fn verify_admin_password_db(username: &str, password: &str) -> bool {
-    flit_auth::verify(Path::new("/var/lib/flit/state/flit.db"), username, password).unwrap_or(false)
+    flit_auth::verify(Path::new(ADMIN_DB_PATH), username, password).unwrap_or(false)
 }
 
 fn now_unix() -> u64 {
@@ -2893,5 +2971,25 @@ mod auto_selector_tests {
             ),
             Some(good_b)
         );
+    }
+
+    #[test]
+    fn initial_admin_setup_runs_once_validates_password_and_rejects_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state/flit.db");
+        assert!(!admin_is_initialized(&db));
+
+        let err_short = setup_initial_admin(&db, "admin", "short").unwrap_err();
+        assert_eq!(err_short.0, 400);
+        assert!(!admin_is_initialized(&db));
+
+        setup_initial_admin(&db, "admin", "goodpass123").unwrap();
+        assert!(admin_is_initialized(&db));
+        assert!(flit_auth::verify(&db, "admin", "goodpass123").unwrap());
+
+        let err_dup = setup_initial_admin(&db, "admin", "otherpass123").unwrap_err();
+        assert_eq!(err_dup.0, 409);
+        assert_eq!(err_dup.1, "already_initialized");
+        assert!(flit_auth::verify(&db, "admin", "goodpass123").unwrap());
     }
 }

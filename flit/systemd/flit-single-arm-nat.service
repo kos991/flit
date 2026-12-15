@@ -1,0 +1,15 @@
+[Unit]
+Description=Flit single-arm gateway NAT masquerade and LAN DNS hijack
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/flit/single-arm-nat.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/nft delete table inet flit_nat
+ExecStart=/usr/sbin/nft -f /etc/flit/single-arm-nat.nft
+ExecStop=-/usr/sbin/nft delete table inet flit_nat
+
+[Install]
+WantedBy=multi-user.target

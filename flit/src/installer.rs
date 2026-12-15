@@ -55,6 +55,7 @@ pub fn install(args: &[String]) -> Result<()> {
         cfg!(target_os = "linux"),
         "the bundled Flit installer requires Debian Linux"
     );
+    crate::setup::parse_setup_args(args)?;
     let mut executable = File::open(std::env::current_exe()?)?;
     let staging = tempfile::Builder::new().prefix("flit-install-").tempdir()?;
     let path = staging.path().join("flit-gateway.deb");

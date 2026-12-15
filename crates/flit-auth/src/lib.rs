@@ -42,6 +42,16 @@ pub fn is_initialized(path: &Path) -> Result<bool> {
 }
 
 pub fn initialize(path: &Path, username: &str, password: &str) -> Result<()> {
+    let record = build_record(username, password)?;
+    store_record(path, &record, false)
+}
+
+pub fn reset(path: &Path, username: &str, password: &str) -> Result<()> {
+    let record = build_record(username, password)?;
+    store_record(path, &record, true)
+}
+
+fn build_record(username: &str, password: &str) -> Result<Record> {
     ensure!(
         (3..=64).contains(&username.len())
             && username
@@ -65,31 +75,32 @@ pub fn initialize(path: &Path, username: &str, password: &str) -> Result<()> {
         password.as_bytes(),
         &mut hash,
     );
-    let record = Record {
+    Ok(Record {
         version: 1,
         username: username.into(),
         algorithm: "pbkdf2-hmac-sha256".into(),
         iterations: ITERATIONS.get(),
         salt: URL_SAFE_NO_PAD.encode(salt),
         hash: URL_SAFE_NO_PAD.encode(hash),
-    };
-    store_record(path, &record)
+    })
 }
 
 pub fn import_admin(source: &Path, destination: &Path) -> Result<()> {
     let record = read_record(source)?;
     validate_record(&record)?;
-    store_record(destination, &record)
+    store_record(destination, &record, false)
 }
 
-fn store_record(path: &Path, record: &Record) -> Result<()> {
+fn store_record(path: &Path, record: &Record, replace: bool) -> Result<()> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS admin (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record)<=4096))")?;
-    tx.execute(
-        "INSERT INTO admin(id, record) VALUES(1, ?1)",
-        [serde_json::to_string(&record)?],
-    )?;
+    let sql = if replace {
+        "INSERT OR REPLACE INTO admin(id, record) VALUES(1, ?1)"
+    } else {
+        "INSERT INTO admin(id, record) VALUES(1, ?1)"
+    };
+    tx.execute(sql, [serde_json::to_string(&record)?])?;
     tx.commit()?;
     Ok(())
 }
@@ -135,4 +146,28 @@ fn validate_record(record: &Record) -> Result<([u8; 16], [u8; 32])> {
         "invalid credential record"
     );
     Ok((salt.try_into().unwrap(), hash.try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_is_once_and_reset_overwrites() {
+        let dir = std::env::temp_dir().join(format!("flit_auth_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("flit.db");
+        assert!(!is_initialized(&db).unwrap());
+
+        initialize(&db, "admin", "password123").unwrap();
+        assert!(is_initialized(&db).unwrap());
+        assert!(verify(&db, "admin", "password123").unwrap());
+        assert!(initialize(&db, "admin", "otherpass1").is_err());
+
+        reset(&db, "newadmin", "newpass456").unwrap();
+        assert!(!verify(&db, "admin", "password123").unwrap());
+        assert!(verify(&db, "newadmin", "newpass456").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

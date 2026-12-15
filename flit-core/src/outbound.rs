@@ -43,6 +43,7 @@ pub struct PreparedGateway {
     groups: Arc<GroupManager>,
     generation: Arc<OutboundRuntimeRegistry>,
     candidates: Vec<CandidateNode>,
+    direct_id: Uuid,
 }
 
 pub struct Core7Outbound {
@@ -93,15 +94,19 @@ impl Core7Outbound {
         crate::providers::populate(&mut config).await;
         config.ensure_builtin_nodes();
 
+        let direct_id = config
+            .nodes
+            .iter()
+            .find(|n| n.protocol() == NodeProtocol::Direct)
+            .map(|n| n.id)
+            .unwrap_or_else(Uuid::nil);
+
         let candidates: Vec<_> = config
             .nodes
             .iter()
             .filter(|n| !matches!(n.protocol(), NodeProtocol::Direct | NodeProtocol::Block))
             .map(|n| (n.id, n.name.clone(), n.protocol(), n.host.clone(), n.port))
             .collect();
-        if candidates.is_empty() {
-            bail!("no proxy nodes found in the Flit configuration");
-        }
 
         Ok(PreparedGateway {
             router: Arc::new(Router::from_config(&config.routing).context("compile routing rules")?),
@@ -109,6 +114,7 @@ impl Core7Outbound {
             groups: Arc::new(GroupManager::new(&config.groups, &config.nodes)),
             generation: Arc::new(OutboundRuntimeRegistry::build(&config.nodes)?),
             candidates,
+            direct_id,
         })
     }
 
@@ -142,20 +148,23 @@ impl Core7Outbound {
             let mut cands = self.candidate_nodes.write().unwrap();
             let mut active = self.active.write().unwrap();
             let cur_name = active.1.clone();
-            let next_active = prepared
-                .candidates
-                .iter()
-                .find(|(_, name, _, _, _)| name.eq_ignore_ascii_case(&cur_name))
-                .or_else(|| prepared.candidates.first())
-                .map(|(id, name, proto, _, _)| (*id, name.clone(), *proto));
+            let next_active = if prepared.candidates.is_empty() {
+                (prepared.direct_id, "direct".to_string(), NodeProtocol::Direct)
+            } else {
+                prepared
+                    .candidates
+                    .iter()
+                    .find(|(_, name, _, _, _)| name.eq_ignore_ascii_case(&cur_name))
+                    .or_else(|| prepared.candidates.first())
+                    .map(|(id, name, proto, _, _)| (*id, name.clone(), *proto))
+                    .unwrap()
+            };
             let old_gen = std::mem::replace(
                 &mut *self.generation.write().unwrap(),
                 prepared.generation,
             );
             *cands = prepared.candidates;
-            if let Some(na) = next_active {
-                *active = na;
-            }
+            *active = next_active;
             old_gen
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -184,23 +193,35 @@ impl Core7Outbound {
             .iter()
             .filter(|n| !matches!(n.protocol(), NodeProtocol::Direct | NodeProtocol::Block))
             .collect();
-        if proxy_nodes.is_empty() {
-            bail!("no proxy nodes found in {}", config_path.display());
-        }
-
-        let selected = if let Some(name) = preferred_node {
-            proxy_nodes
+        let (selected_id, selected_name, selected_proto) = if proxy_nodes.is_empty() {
+            if let Some(name) = preferred_node {
+                bail!("node '{name}' not found in {}", config_path.display());
+            }
+            let direct_id = config
+                .nodes
+                .iter()
+                .find(|n| n.protocol() == NodeProtocol::Direct)
+                .map(|n| n.id)
+                .unwrap_or_else(Uuid::nil);
+            eprintln!(
+                "flit-core standby direct mode: no proxy nodes configured yet (add nodes via panel)"
+            );
+            (direct_id, "direct".to_string(), NodeProtocol::Direct)
+        } else if let Some(name) = preferred_node {
+            let n = proxy_nodes
                 .iter()
                 .copied()
                 .find(|n| n.name.eq_ignore_ascii_case(name))
-                .with_context(|| format!("node '{name}' not found in {}", config_path.display()))?
+                .with_context(|| format!("node '{name}' not found in {}", config_path.display()))?;
+            (n.id, n.name.clone(), n.protocol())
         } else {
-            proxy_nodes
+            let n = proxy_nodes
                 .iter()
                 .copied()
                 .find(|n| n.name == "bwg_vless")
                 .or_else(|| proxy_nodes.iter().copied().find(|n| n.name == "dmit"))
-                .unwrap_or(proxy_nodes[0])
+                .unwrap_or(proxy_nodes[0]);
+            (n.id, n.name.clone(), n.protocol())
         };
 
         let registry = Arc::new(ProxyRegistry::default_resolver()?);
@@ -231,12 +252,18 @@ impl Core7Outbound {
             }
         }
 
+        let initial_healthy = if proxy_nodes.is_empty() {
+            Vec::new()
+        } else {
+            vec![selected_id]
+        };
+
         Ok(Self {
             registry,
             generation: RwLock::new(generation),
-            active: Arc::new(RwLock::new((selected.id, selected.name.clone(), selected.protocol()))),
+            active: Arc::new(RwLock::new((selected_id, selected_name, selected_proto))),
             selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
-            healthy_order: RwLock::new(vec![selected.id]),
+            healthy_order: RwLock::new(initial_healthy),
             mux_warm_carriers: mux_warm,
             proxy_server_ips: RwLock::new(proxy_server_ips),
             candidate_nodes: RwLock::new(candidate_nodes),
@@ -629,9 +656,14 @@ impl Core7Outbound {
     }
 
     pub async fn auto_select_alive(&mut self) {
+        let snapshots = self.candidate_nodes_snapshot();
+        if snapshots.is_empty() {
+            self.set_healthy_order(Vec::new());
+            return;
+        }
         let (pref_id, _, _) = self.active_node();
         let mut futs = Vec::new();
-        for (id, name, proto, host, port) in self.candidate_nodes_snapshot() {
+        for (id, name, proto, host, port) in snapshots {
             futs.push(tokio::spawn(async move {
                 let t0 = Instant::now();
                 let addr_str = format!("{host}:{port}");
@@ -705,7 +737,10 @@ impl Core7Outbound {
     async fn warm_carriers_once(&self) -> usize {
         let _guard = self.selector_warm_lock.lock().await;
         let floor = self.mux_warm_carriers.min(12);
-        let (active_id, active_name, _) = self.active_node();
+        let (active_id, active_name, active_proto) = self.active_node();
+        if matches!(active_proto, NodeProtocol::Direct | NodeProtocol::Block) {
+            return 1;
+        }
         let gen_reg = self.current_generation();
         let res = self
             .registry
@@ -2733,5 +2768,21 @@ routing {
             outbound.route(&make_flow(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 443, None)),
             ("direct".to_string(), "builtin:proxy_server_ip".to_string(), None)
         );
+    }
+
+    #[test]
+    fn loads_zero_node_config_in_standby_direct_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg_path,
+            "global {\n}\nnode {\n}\ngroup {\n Proxy {\n filter: name(direct)\n }\n}\nrouting {\n dip(geoip:cn) -> direct\n fallback: Proxy\n}\n",
+        )
+        .unwrap();
+        let outbound = Core7Outbound::load_from_dae(&cfg_path, None).unwrap();
+        assert_eq!(outbound.active_node().2, NodeProtocol::Direct);
+        assert_eq!(outbound.active_node().1, "direct");
+        assert!(outbound.candidate_nodes_snapshot().is_empty());
+        assert_eq!(outbound.route_node("Proxy").unwrap().2, NodeProtocol::Direct);
     }
 }

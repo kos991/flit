@@ -32,14 +32,18 @@ if [ -d /run/systemd/system ] && { [ "$1" = remove ] || { [ "$1" = upgrade ] && 
 fi
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     /usr/bin/flit network recover
-    systemctl disable --now flit-adblock-refresh.timer flit-netwatch.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service
+    systemctl disable --now flit-adblock-refresh.timer flit-netwatch.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service flit-single-arm-nat.service
 fi
 "#;
 
-const UNITS: [(&str, &str); 9] = [
+const UNITS: [(&str, &str); 10] = [
     (
         "flit-extra@.service",
         include_str!("../systemd/flit-extra@.service"),
+    ),
+    (
+        "flit-single-arm-nat.service",
+        include_str!("../systemd/flit-single-arm-nat.service"),
     ),
     (
         "flit-cake.service",
@@ -90,7 +94,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
     };
     let mut control = archive()?;
     let metadata = format!(
-        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSuggests: nftables\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, adduser, polkitd, ca-certificates, curl, bind9-dnsutils, iproute2, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g, libzstd1, libstdc++6\nDescription: Flit transparent gateway with Rust management panel\n"
+        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, adduser, polkitd, ca-certificates, curl, bind9-dnsutils, iproute2, nftables, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g, libzstd1, libstdc++6\nDescription: Flit transparent gateway with Rust management panel\n"
     );
     entry(&mut control, "./control", metadata.as_bytes(), 0o644)?;
     entry(&mut control, "./postinst", POSTINST, 0o755)?;
@@ -117,6 +121,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
         ("flit", "./usr/bin/flit"),
         ("flit-core", "./usr/bin/flit-core"),
         ("oxidns", "./usr/lib/flit/oxidns"),
+        ("nexttrace", "./usr/lib/flit/nexttrace"),
     ] {
         let source = assets.join(asset);
         let mut file = File::open(&source).with_context(|| format!("open {}", source.display()))?;
@@ -172,7 +177,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
         entry(
             &mut payload,
             &format!("./usr/lib/systemd/system/{unit}"),
-            text.as_bytes(),
+            text.replace("\r\n", "\n").as_bytes(),
             0o644,
         )?;
     }
@@ -267,7 +272,7 @@ mod tests {
         elf[0..6].copy_from_slice(b"\x7fELF\x02\x01");
         elf[16] = 3;
         elf[18] = 62;
-        for binary in ["flit", "flit-core", "oxidns"] {
+        for binary in ["flit", "flit-core", "oxidns", "nexttrace"] {
             std::fs::write(assets.join(binary), elf).unwrap();
         }
         for database in ["geoip.dat", "geosite.dat"] {
@@ -286,10 +291,20 @@ mod tests {
         version.read_to_string(&mut text).unwrap();
         assert_eq!(text, "2.0\n");
         drop(version);
-        assert_eq!(
-            archive.next_entry().unwrap().unwrap().header().identifier(),
-            b"control.tar.gz"
-        );
+        let mut control_entry = archive.next_entry().unwrap().unwrap();
+        assert_eq!(control_entry.header().identifier(), b"control.tar.gz");
+        let mut control_tar = tar::Archive::new(flate2::read::GzDecoder::new(&mut control_entry));
+        let mut control_text = String::new();
+        for entry in control_tar.entries().unwrap() {
+            let mut e = entry.unwrap();
+            if e.path().unwrap().ends_with("control") {
+                e.read_to_string(&mut control_text).unwrap();
+            }
+        }
+        drop(control_tar);
+        drop(control_entry);
+        assert!(control_text.contains("nftables"));
+        assert!(!control_text.contains("Suggests: nftables"));
         let data = archive.next_entry().unwrap().unwrap();
         assert_eq!(data.header().identifier(), b"data.tar.gz");
         let mut payload = tar::Archive::new(flate2::read::GzDecoder::new(data));
@@ -308,6 +323,12 @@ mod tests {
             .unwrap();
         assert!(directory < oxidns);
         assert!(files.iter().any(|path| path.ends_with("usr/bin/flit-core")));
+        assert!(files.iter().any(|path| path.ends_with("usr/lib/flit/nexttrace")));
+        assert!(
+            files
+                .iter()
+                .any(|path| path.ends_with("usr/lib/systemd/system/flit-single-arm-nat.service"))
+        );
         assert!(
             files
                 .iter()

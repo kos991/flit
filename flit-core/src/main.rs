@@ -546,6 +546,30 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             println!("Flit configuration is valid");
             Ok(())
         }
+        "export-cn-ip" => {
+            let geoip_path = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("/var/lib/flit/geoip.dat");
+            let out_path = args
+                .get(3)
+                .map(String::as_str)
+                .context("export-cn-ip requires <geoip.dat> <out.txt>")?;
+            let cidrs = geodata::load_geoip_v4_cidrs(PathBuf::from(geoip_path).as_path(), "cn")
+                .with_context(|| format!("load geoip:cn from {geoip_path}"))?;
+            let text = format_cn_cidrs(&cidrs);
+            let target = PathBuf::from(out_path);
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = target.with_extension("txt.tmp");
+            std::fs::write(&tmp, text.as_bytes())?;
+            std::fs::rename(&tmp, &target)?;
+            println!("Exported {} CN IPv4 CIDRs to {}", cidrs.len(), target.display());
+            Ok(())
+        }
         "probe" => {
             let caps = kernel7::probe();
             println!("{}", serde_json::to_string_pretty(&caps)?);
@@ -1212,6 +1236,15 @@ fn read_link_profile(config: &std::path::Path) -> Result<honk_outbound::util::Pr
     }
 }
 
+fn format_cn_cidrs(cidrs: &[geodata::Ipv4Cidr]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(cidrs.len() * 18);
+    for c in cidrs {
+        let _ = writeln!(out, "{}/{}", c.ip, c.prefix);
+    }
+    out
+}
+
 fn activate_link_profile(config: &std::path::Path) -> Result<()> {
     let profile = read_link_profile(config)?;
     honk_outbound::util::init_proxy_tcp_profile(profile)?;
@@ -1262,5 +1295,20 @@ mod runtime_tuning_tests {
         assert_eq!(compute_worker_threads(12, Some(16384), Some("3")), 3);
         assert_eq!(compute_worker_threads(12, Some(16384), Some("0")), 6);
         assert_eq!(compute_worker_threads(12, Some(16384), Some("abc")), 6);
+    }
+
+    #[test]
+    fn formats_cn_cidrs_for_oxidns_ip_set() {
+        let cidrs = [
+            super::geodata::Ipv4Cidr {
+                ip: std::net::Ipv4Addr::new(1, 0, 1, 0),
+                prefix: 24,
+            },
+            super::geodata::Ipv4Cidr {
+                ip: std::net::Ipv4Addr::new(223, 5, 5, 0),
+                prefix: 24,
+            },
+        ];
+        assert_eq!(super::format_cn_cidrs(&cidrs), "1.0.1.0/24\n223.5.5.0/24\n");
     }
 }

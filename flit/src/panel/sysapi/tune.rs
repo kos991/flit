@@ -213,7 +213,7 @@ pub(super) fn collect_status() -> TuneStatus {
     }
 }
 
-pub(super) fn render_sysctl_profile(
+pub(crate) fn render_sysctl_profile(
     profile: &str,
     bandwidth_mbps: u64,
     rtt_ms: u64,

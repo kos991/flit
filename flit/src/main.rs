@@ -17,7 +17,7 @@ mod setup;
 mod upgrade;
 
 const CORE_UNIT: &str = "flit-core.service";
-const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart> | service reload [--restart] | panel [listen-address] | qos <config.yaml> | protection <status|disarm> | admin init <username> | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | migrate <offline-root> <snapshot-root admin.db|rollback> | admin import <snapshot.db> | upgrade <status|apply package.deb sha256|rollback> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
+const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart> | service reload [--restart] | panel [listen-address] | qos <config.yaml> | protection <status|disarm> | admin <init|reset> <username> | <setup|install> --auto [--iface <if>] [--ip <ipv4>] | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | migrate <offline-root> <snapshot-root admin.db|rollback> | admin import <snapshot.db> | upgrade <status|apply package.deb sha256|rollback> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
 
 fn run(program: &str, args: &[&str]) -> Result<ExitCode, String> {
     let status = Command::new(program)
@@ -72,7 +72,12 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         [cmd, action, username] if cmd == "admin" && action == "init" => {
-            init_admin(username).map_err(|err| format!("{err:#}"))?;
+            set_admin_credentials(username, false).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, action, username] if cmd == "admin" && action == "reset" => {
+            set_admin_credentials(username, true).map_err(|err| format!("{err:#}"))?;
+            println!("Reset administrator credentials for {username}");
             Ok(ExitCode::SUCCESS)
         }
         [cmd, action, source] if cmd == "admin" && action == "import" => {
@@ -92,13 +97,12 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
                 .map_err(|err| format!("{err:#}"))?;
             Ok(ExitCode::SUCCESS)
         }
-        [cmd, args @ ..] if cmd == "install" && args.len() == 4 => {
+        [cmd, args @ ..] if cmd == "install" && !args.is_empty() => {
             installer::install(args).map_err(|err| format!("{err:#}"))?;
             Ok(ExitCode::SUCCESS)
         }
-        [cmd, interface, address, config, username] if cmd == "setup" => {
-            setup::run(interface, address, config.as_ref(), username)
-                .map_err(|err| format!("{err:#}"))?;
+        [cmd, args @ ..] if cmd == "setup" && !args.is_empty() => {
+            setup::run_cli(args).map_err(|err| format!("{err:#}"))?;
             Ok(ExitCode::SUCCESS)
         }
         [cmd, action, archive] if cmd == "config" => {
@@ -135,10 +139,18 @@ fn start_panel(listen: Option<&str>) -> Result<ExitCode, String> {
 }
 
 fn init_admin(username: &str) -> anyhow::Result<()> {
+    set_admin_credentials(username, false)
+}
+
+fn set_admin_credentials(username: &str, replace: bool) -> anyhow::Result<()> {
     let password = rpassword::prompt_password("Password: ")?;
     let confirmation = rpassword::prompt_password("Confirm password: ")?;
     anyhow::ensure!(password == confirmation, "passwords do not match");
-    flit_auth::initialize(&admin_database()?, username, &password)
+    if replace {
+        flit_auth::reset(&admin_database()?, username, &password)
+    } else {
+        flit_auth::initialize(&admin_database()?, username, &password)
+    }
 }
 
 fn admin_database() -> anyhow::Result<std::path::PathBuf> {
