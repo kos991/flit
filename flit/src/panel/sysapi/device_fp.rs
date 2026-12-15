@@ -755,13 +755,52 @@ async fn probe_http_banner(addr: Ipv4Addr) -> Option<HostServiceHint> {
         .await
         .ok()?
         .ok()?;
-    let mut buf = [0u8; 2048];
-    let n = timeout(Duration::from_millis(240), stream.read(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    let body = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-    if body.contains("routeros") || body.contains("mikrotik") || body.contains("webfig") {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while raw.len() < 4096 {
+        let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        let Ok(Ok(n)) = timeout(rem, stream.read(&mut chunk)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let take = n.min(4096 - raw.len());
+        raw.extend_from_slice(&chunk[..take]);
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+    classify_http_banner(&body)
+}
+
+fn classify_http_banner(body: &str) -> Option<HostServiceHint> {
+    let low = body.to_ascii_lowercase();
+    if low.contains("pfsense") {
+        return Some(HostServiceHint {
+            brand: "freebsd".to_string(),
+            vendor: "Netgate pfSense".to_string(),
+            model: "pfSense".to_string(),
+            os: "pfSense (FreeBSD)".to_string(),
+            device_type: "router".to_string(),
+            evidence: "HTTP: pfSense".to_string(),
+        });
+    }
+    if low.contains("opnsense") {
+        return Some(HostServiceHint {
+            brand: "freebsd".to_string(),
+            vendor: "OPNsense".to_string(),
+            model: "OPNsense".to_string(),
+            os: "OPNsense (FreeBSD)".to_string(),
+            device_type: "router".to_string(),
+            evidence: "HTTP: OPNsense".to_string(),
+        });
+    }
+    if low.contains("routeros") || low.contains("mikrotik") || low.contains("webfig") {
         return Some(HostServiceHint {
             brand: "mikrotik".to_string(),
             vendor: "MikroTik".to_string(),
@@ -771,7 +810,7 @@ async fn probe_http_banner(addr: Ipv4Addr) -> Option<HostServiceHint> {
             evidence: "HTTP: RouterOS".to_string(),
         });
     }
-    if body.contains("ikuai") || body.contains("爱快") {
+    if low.contains("ikuai") || low.contains("爱快") {
         return Some(HostServiceHint {
             brand: "ikuai".to_string(),
             vendor: "爱快 iKuai".to_string(),
@@ -781,7 +820,7 @@ async fn probe_http_banner(addr: Ipv4Addr) -> Option<HostServiceHint> {
             evidence: "HTTP: iKuai".to_string(),
         });
     }
-    if body.contains("openwrt") || body.contains("luci") || body.contains("immortalwrt") {
+    if low.contains("openwrt") || low.contains("luci") || low.contains("immortalwrt") {
         return Some(HostServiceHint {
             brand: "openwrt".to_string(),
             vendor: "OpenWrt".to_string(),
@@ -791,7 +830,7 @@ async fn probe_http_banner(addr: Ipv4Addr) -> Option<HostServiceHint> {
             evidence: "HTTP: OpenWrt".to_string(),
         });
     }
-    if body.contains("synology") || body.contains("diskstation") {
+    if low.contains("synology") || low.contains("diskstation") {
         return Some(HostServiceHint {
             brand: "synology".to_string(),
             vendor: "Synology 群晖".to_string(),
@@ -801,7 +840,7 @@ async fn probe_http_banner(addr: Ipv4Addr) -> Option<HostServiceHint> {
             evidence: "HTTP: Synology".to_string(),
         });
     }
-    if body.contains("proxmox") {
+    if low.contains("proxmox") {
         return Some(HostServiceHint {
             brand: "proxmox".to_string(),
             vendor: "Proxmox VE".to_string(),
@@ -811,7 +850,7 @@ async fn probe_http_banner(addr: Ipv4Addr) -> Option<HostServiceHint> {
             evidence: "HTTP: PVE".to_string(),
         });
     }
-    if body.contains("h3c") || body.contains("comware") {
+    if low.contains("h3c") || low.contains("comware") {
         return Some(HostServiceHint {
             brand: "h3c".to_string(),
             vendor: "H3C 新华三".to_string(),
@@ -1343,7 +1382,7 @@ fn resolve_brand_key(vendor: &str, os_hint: &str, model: &str, hostname: &str, d
         "debian"
     } else if s.contains("ubuntu") {
         "ubuntu"
-    } else if s.contains("freebsd") {
+    } else if s.contains("freebsd") || s.contains("pfsense") || s.contains("opnsense") {
         "freebsd"
     } else if s.contains("comware") || s.contains("交换") {
         "switch"
@@ -1741,5 +1780,32 @@ mod tests {
         assert_eq!(fp.device_type, "router");
         assert_eq!(fp.model, "RouterOS CHR");
         assert_eq!(fp.display_name, "RouterOS CHR");
+    }
+
+    #[test]
+    fn classifies_and_fuses_gateway_pfsense_on_vmware() {
+        let hint = classify_http_banner(
+            "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n<html><head><title>pfSense - Login</title></head></html>",
+        )
+        .expect("should detect pfSense");
+        assert_eq!(hint.brand, "freebsd");
+        assert_eq!(hint.model, "pfSense");
+
+        let fp = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.254",
+            mac: "00:0c:29:e3:8a:f7",
+            alias: "",
+            is_gateway: true,
+            service_hint: Some(&hint),
+            mdns: None,
+            netbios: None,
+            dns: None,
+        });
+        assert_eq!(fp.brand, "freebsd");
+        assert_eq!(fp.model, "pfSense");
+        assert_eq!(fp.os, "pfSense (FreeBSD)");
+        assert_eq!(fp.display_name, "pfSense");
+        assert_eq!(fp.device_type, "router");
+        assert!(fp.evidence.contains("HTTP: pfSense"));
     }
 }
