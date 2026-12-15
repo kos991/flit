@@ -464,8 +464,76 @@ fn run_selftest() -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn read_mem_total_mb() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+fn compute_worker_threads(
+    cpus: usize,
+    mem_total_mb: Option<u64>,
+    env_override: Option<&str>,
+) -> usize {
+    if let Some(n) = env_override
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return n.clamp(1, 32);
+    }
+    let cpus = cpus.max(1);
+    match mem_total_mb {
+        Some(mb) if mb < 1024 => cpus.min(2).max(1),
+        Some(mb) if mb < 4096 => cpus.clamp(1, 4),
+        _ => {
+            if cpus <= 4 {
+                cpus
+            } else {
+                (cpus / 2).clamp(4, 8)
+            }
+        }
+    }
+}
+
+fn resolve_worker_threads() -> (usize, usize, Option<u64>) {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let mem_mb = read_mem_total_mb();
+    let env_override = std::env::var("FLIT_WORKER_THREADS").ok();
+    let workers = compute_worker_threads(cpus, mem_mb, env_override.as_deref());
+    (workers, cpus, mem_mb)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_glibc_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> libc::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_glibc_heap() {}
+
+fn main() -> Result<()> {
+    let (workers, cpus, mem_mb) = resolve_worker_threads();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .context("build flit-core tokio runtime")?
+        .block_on(async_main(workers, cpus, mem_mb))
+}
+
+async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("probe");
 
@@ -798,6 +866,7 @@ async fn main() -> Result<()> {
                     .unwrap_or("/etc/flit/config.dae"),
             );
             let preferred_node = args.get(5).map(String::as_str);
+            eprintln!("Flit runtime workers: {workers} (cpus={cpus}, mem_mb={mem_mb:?})");
             activate_link_profile(&cfg_path)?;
 
             let t_bpf = Instant::now();
@@ -839,6 +908,7 @@ async fn main() -> Result<()> {
             ob_raw.auto_select_alive().await;
             let ob = Arc::new(ob_raw);
             bpf.arena.set_userspace_policy(ob.userspace_policy());
+            trim_glibc_heap();
 
             // 3b. Asynchronously resolve domain-based proxy node hosts (e.g. node-a.example.com, node-b.example.org)
             // and add their IPv4s to core7_bypass_ip4_map + outbound resolved IP table so OxiDNS DoH is
@@ -1174,5 +1244,23 @@ mod link_profile_tests {
 
         std::fs::write(&lp, "unknown-mode\n").unwrap();
         assert!(read_link_profile(&cfg).is_err());
+    }
+}
+
+#[cfg(test)]
+mod runtime_tuning_tests {
+    use super::compute_worker_threads;
+
+    #[test]
+    fn scales_worker_threads_by_hardware_and_honors_override() {
+        assert_eq!(compute_worker_threads(4, Some(512), None), 2);
+        assert_eq!(compute_worker_threads(1, Some(512), None), 1);
+        assert_eq!(compute_worker_threads(8, Some(2048), None), 4);
+        assert_eq!(compute_worker_threads(12, Some(16384), None), 6);
+        assert_eq!(compute_worker_threads(4, Some(16384), None), 4);
+        assert_eq!(compute_worker_threads(32, Some(65536), None), 8);
+        assert_eq!(compute_worker_threads(12, Some(16384), Some("3")), 3);
+        assert_eq!(compute_worker_threads(12, Some(16384), Some("0")), 6);
+        assert_eq!(compute_worker_threads(12, Some(16384), Some("abc")), 6);
     }
 }

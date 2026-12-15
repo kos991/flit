@@ -130,6 +130,35 @@ fn normalize_seq_main_order(seq: &mut Vec<Value>) {
     seq.splice(global_idx..global_idx, ordered);
 }
 
+fn has_subscription_adblock(plugins: &[Value], body: &Value) -> bool {
+    if body["bind_subscription_rules"] == true {
+        return true;
+    }
+    plugins
+        .iter()
+        .find(|p| p["tag"] == "adguard_custom")
+        .and_then(|p| p["args"]["files"].as_array())
+        .is_some_and(|files| {
+            files
+                .iter()
+                .any(|f| f.as_str() == Some(super::dns::ADBLOCK_COMPILED_PATH))
+        })
+}
+
+pub(super) fn prune_redundant_geosite_ads(plugins: &mut Vec<Value>) {
+    plugins.retain(|p| p["tag"] != "geosite_ads");
+    if let Some(seq) = steps(plugins, "seq_main") {
+        seq.retain(|s| {
+            let is_geosite_ads = match s.get("matches") {
+                Some(Value::Array(arr)) => arr.iter().any(|m| m == "qname $geosite_ads"),
+                Some(Value::String(text)) => text.contains("qname $geosite_ads"),
+                _ => false,
+            };
+            !(s["exec"] == "$block_ads" && is_geosite_ads)
+        });
+    }
+}
+
 pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
     let (active, auto) = flags(plugins);
     let guard = body["cn_ip_guard"].as_bool().unwrap_or(active);
@@ -212,12 +241,6 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
         );
         add(
             plugins,
-            "geosite_ads",
-            "geosite",
-            json!({"file":"/var/lib/flit/geosite.dat","selectors":["category-ads-all"]}),
-        );
-        add(
-            plugins,
             "adguard_custom",
             "adguard_rule",
             json!({"files":["/etc/flit/oxidns/adguard_custom.txt"]}),
@@ -228,11 +251,26 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             "black_hole",
             json!({"mode":"nxdomain","short_circuit":true}),
         );
+        let use_subs = has_subscription_adblock(plugins, body);
+        if use_subs {
+            prune_redundant_geosite_ads(plugins);
+        } else {
+            add(
+                plugins,
+                "geosite_ads",
+                "geosite",
+                json!({"file":"/var/lib/flit/geosite.dat","selectors":["category-ads-all"]}),
+            );
+        }
         let seq = steps(plugins, "seq_main")?;
-        for matcher in ["qname $adguard_custom", "qname $geosite_ads"] {
+        prepend(
+            seq,
+            json!({"matches":["!qname $custom_allow","qname $adguard_custom"],"exec":"$block_ads"}),
+        );
+        if !use_subs {
             prepend(
                 seq,
-                json!({"matches":["!qname $custom_allow",matcher],"exec":"$block_ads"}),
+                json!({"matches":["!qname $custom_allow","qname $geosite_ads"],"exec":"$block_ads"}),
             );
         }
     }
@@ -253,7 +291,7 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             plugins,
             "recorder",
             "query_recorder",
-            json!({"path":"/var/lib/flit/oxidns/queries.db","retention_days":7,"cleanup_interval_hours":1}),
+            json!({"path":"/var/lib/flit/oxidns/queries.db","retention_days":3,"cleanup_interval_hours":1}),
         );
         prepend(steps(plugins, "seq_main")?, json!({"exec":"$recorder"}));
     }
@@ -386,5 +424,57 @@ mod tests {
         assert_eq!(seq[pos("qname $geosite_cn") + 1]["exec"], "accept");
         assert_eq!(seq[pos("qname $geosite_global") + 1]["exec"], "accept");
         assert_eq!(seq.last().unwrap()["exec"], "$seq_unknown_zero_leak");
+    }
+
+    #[test]
+    fn adblock_deduplicates_geosite_ads_when_subscription_bound_and_recorder_uses_3_days() {
+        let base_plugins = || {
+            vec![
+                json!({"tag": "forward_cn", "type": "forward", "args": {}}),
+                json!({"tag": "forward_remote", "type": "forward", "args": {}}),
+                json!({
+                    "tag": "seq_main",
+                    "type": "sequence",
+                    "args": [
+                        {"exec": "$metrics"},
+                        {"exec": "$main_cache"},
+                        {"exec": "$forward_remote"}
+                    ]
+                }),
+            ]
+        };
+
+        // Without subscriptions, fallback geosite_ads + adguard_custom are both present.
+        let mut fallback = base_plugins();
+        assert!(ensure(&mut fallback, &json!({"adblock_enabled": true})).is_some());
+        assert!(fallback.iter().any(|p| p["tag"] == "geosite_ads"));
+        assert!(fallback.iter().any(|p| p["tag"] == "adguard_custom"));
+
+        // With subscription bound + query recorder enabled, geosite_ads is pruned and retention_days == 3.
+        let mut with_subs = fallback;
+        assert!(
+            ensure(
+                &mut with_subs,
+                &json!({
+                    "adblock_enabled": true,
+                    "bind_subscription_rules": true,
+                    "query_recorder_enabled": true
+                }),
+            )
+            .is_some()
+        );
+        assert!(!with_subs.iter().any(|p| p["tag"] == "geosite_ads"));
+        assert!(with_subs.iter().any(|p| p["tag"] == "adguard_custom"));
+        assert!(with_subs.iter().any(|p| p["tag"] == "custom_allow"));
+        let seq = with_subs
+            .iter()
+            .find(|p| p["tag"] == "seq_main")
+            .unwrap()["args"]
+            .as_array()
+            .unwrap();
+        assert!(!seq.iter().any(|s| s.to_string().contains("geosite_ads")));
+        assert!(seq.iter().any(|s| s.to_string().contains("adguard_custom")));
+        let rec = with_subs.iter().find(|p| p["tag"] == "recorder").unwrap();
+        assert_eq!(rec["args"]["retention_days"], 3);
     }
 }

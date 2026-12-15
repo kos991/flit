@@ -9,6 +9,8 @@ ConditionPathExists=/etc/flit/config.dae
 Type=simple
 EnvironmentFile=/etc/flit/gateway.env
 Environment=DAE_LOCATION_ASSET=/var/lib/flit
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 WorkingDirectory=/var/lib/flit
 RuntimeDirectory=flit-gateway
 ExecStartPre=/usr/bin/flit-core check-config /etc/flit/config.dae

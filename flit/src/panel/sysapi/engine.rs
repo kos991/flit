@@ -100,6 +100,7 @@ fn patch(text: &str, body: &Value) -> Option<String> {
     {
         return None;
     }
+    let mut bound_subs = false;
     for p in doc["plugins"].as_array_mut()? {
         let tag = p["tag"].as_str()?.to_owned();
         let args = &mut p["args"];
@@ -109,6 +110,7 @@ fn patch(text: &str, body: &Value) -> Option<String> {
             if !files.contains(&file) {
                 files.push(file);
             }
+            bound_subs = true;
             recognized = true;
         }
         for &(t, k, f) in SCALARS {
@@ -182,6 +184,9 @@ fn patch(text: &str, body: &Value) -> Option<String> {
                 }
             }
         }
+    }
+    if bound_subs {
+        super::managed::prune_redundant_geosite_ads(doc["plugins"].as_array_mut()?);
     }
     if !recognized {
         return None;
