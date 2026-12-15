@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -134,6 +134,7 @@ pub struct ConnectionGuard<'a> {
     binding: Binding,
     id: Uuid,
     is_direct: bool,
+    fp_finalized: AtomicBool,
     upload_bytes: Arc<AtomicU64>,
     download_bytes: Arc<AtomicU64>,
 }
@@ -154,16 +155,13 @@ impl ConnectionGuard<'_> {
     }
 
     pub fn inspect_first_tcp_chunk(&self, chunk: &[u8]) {
-        if chunk.is_empty() {
+        if chunk.is_empty() || self.fp_finalized.swap(true, Ordering::AcqRel) {
             return;
         }
         let mut flows = self.owner.flows.lock().unwrap();
         let Some(flow) = flows.get_mut(&self.id) else {
             return;
         };
-        if flow.meta.fingerprint.l7_proto.is_some() && flow.meta.fingerprint.ja4.is_some() {
-            return;
-        }
         if flow.meta.domain.is_none()
             && let Some(hello) = crate::fingerprint::parse_tls_client_hello(chunk)
             && let Some(sni) = hello.sni
@@ -238,6 +236,8 @@ impl Connections {
         let upload_bytes = Arc::new(AtomicU64::new(0));
         let download_bytes = Arc::new(AtomicU64::new(0));
 
+        let fp_finalized = fingerprint.l7_proto.is_some()
+            && (fingerprint.ja4.is_some() || !matches!(fingerprint.l7_proto, Some("tls")));
         let meta = FlowMeta {
             id,
             src_ip: flow.src_ip,
@@ -281,6 +281,7 @@ impl Connections {
                 owner: self,
                 id,
                 is_direct,
+                fp_finalized: AtomicBool::new(fp_finalized),
                 upload_bytes,
                 download_bytes,
             },
@@ -433,6 +434,18 @@ impl Connections {
         });
         out.truncate(limit.clamp(1, 500));
         out
+    }
+
+    pub fn shrink_idle(&self) -> bool {
+        if self.active.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
+        let mut flows = self.flows.lock().unwrap();
+        if flows.is_empty() && flows.capacity() > 512 {
+            flows.shrink_to(128);
+            return true;
+        }
+        false
     }
 
     pub fn get_flow(&self, id_str: &str) -> Option<ConnectionView> {
@@ -603,5 +616,18 @@ mod tests {
         assert_eq!(snap.fingerprint.app_id, Some("youtube"));
         assert_eq!(snap.fingerprint.app_name, Some("YouTube"));
         assert_eq!(snap.fingerprint.app_evidence, Some("sni+ja4"));
+
+        // Second inspect call short-circuits via fp_finalized without altering fingerprint.
+        guard.inspect_first_tcp_chunk(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        assert_eq!(owner.get_flow(&id).unwrap().fingerprint.l7_proto, Some("tls"));
+    }
+
+    #[test]
+    fn shrink_idle_reclaims_bloated_flow_map_only_when_empty() {
+        let owner = Connections::default();
+        assert!(!owner.shrink_idle());
+        owner.flows.lock().unwrap().reserve(2048);
+        assert!(owner.shrink_idle());
+        assert!(owner.flows.lock().unwrap().capacity() <= 512);
     }
 }

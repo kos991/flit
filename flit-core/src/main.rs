@@ -1034,18 +1034,34 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 }
             });
 
-            // 5a. Monotonic protection heartbeat (500ms) + DNS temporary override eviction (5s).
+            // 5a. Monotonic protection heartbeat (500ms) + DNS temporary override eviction (5s) + idle heap trim (30s).
             let hb_arena = Arc::clone(&arena_arc);
             let hb_bridge = Arc::clone(&bridge);
+            let hb_ob = Arc::clone(&ob);
             let hb_task = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(500));
                 let mut n = 0u64;
+                let mut saw_peak = false;
+                let mut last_trimmed_total = 0u64;
                 loop {
                     tick.tick().await;
                     datapath::protection::touch_heartbeat(&hb_arena);
+                    let (_, _, active, total) = hb_ob.traffic_snapshot();
+                    if active >= 64 {
+                        saw_peak = true;
+                    }
                     n += 1;
                     if n % 10 == 0 {
                         hb_bridge.evict_expired_overrides();
+                    }
+                    if n % 60 == 0
+                        && active <= 4
+                        && (saw_peak || total.saturating_sub(last_trimmed_total) >= 500)
+                    {
+                        hb_ob.connections.shrink_idle();
+                        trim_glibc_heap();
+                        saw_peak = false;
+                        last_trimmed_total = total;
                     }
                 }
             });

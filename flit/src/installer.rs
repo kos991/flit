@@ -64,7 +64,16 @@ pub fn install(args: &[String]) -> Result<()> {
         !Path::new("/var/lib/flit/packages/installed.deb").exists(),
         "existing installation detected, use flit upgrade apply"
     );
+    if apt_lists_empty(Path::new("/var/lib/apt/lists")) {
+        let update = Command::new("apt-get")
+            .env("DEBIAN_FRONTEND", "noninteractive")
+            .args(["update", "-qq"])
+            .status()
+            .context("refresh apt package index before installation")?;
+        ensure!(update.success(), "apt-get update failed with {update}");
+    }
     let status = Command::new("apt-get")
+        .env("DEBIAN_FRONTEND", "noninteractive")
         .args(["install", "-y", "--no-install-recommends"])
         .arg(&path)
         .status()
@@ -109,6 +118,22 @@ fn extract(executable: &mut File, output: &mut File) -> Result<()> {
     );
     output.sync_all()?;
     Ok(())
+}
+
+fn apt_lists_empty(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "lock" || name == "partial" {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn copy_payload(reader: &mut impl Read, writer: &mut impl Write) -> Result<(u64, [u8; 32])> {
@@ -159,5 +184,18 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn detects_missing_or_empty_apt_lists_safely() {
+        let stage = tempfile::tempdir().unwrap();
+        assert!(apt_lists_empty(&stage.path().join("missing")));
+        assert!(apt_lists_empty(stage.path()));
+        std::fs::write(stage.path().join("lock"), b"").unwrap();
+        std::fs::create_dir(stage.path().join("partial")).unwrap();
+        assert!(apt_lists_empty(stage.path()));
+        std::fs::write(stage.path().join("deb.debian.org_debian_dists_trixie_InRelease"), b"ok")
+            .unwrap();
+        assert!(!apt_lists_empty(stage.path()));
     }
 }

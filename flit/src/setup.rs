@@ -105,6 +105,7 @@ pub fn run_auto(opts: AutoSetupOptions) -> Result<()> {
     let (interface, address, subnet_cidr) =
         detect_network_defaults(opts.interface.as_deref(), opts.address.as_deref())?;
     let address_str = address.to_string();
+    let _ = maybe_release_systemd_resolved_stub()?;
     preflight_host(&interface, address)?;
 
     let config = Path::new(CONFIG);
@@ -178,6 +179,57 @@ pub fn run(interface: &str, address: &str, source: &Path, username: &str) -> Res
     }
     checked(Command::new("systemctl").arg("daemon-reload"))?;
     start_and_enable_services(false)
+}
+
+fn is_resolved_stub_target(target: &Path) -> bool {
+    target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "stub-resolv.conf")
+}
+
+fn maybe_release_systemd_resolved_stub() -> Result<bool> {
+    match std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 53)) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
+        Err(_) => return Ok(false),
+    }
+    if !active("systemd-resolved.service").unwrap_or(false) {
+        return Ok(false);
+    }
+
+    let dropin_dir = Path::new("/etc/systemd/resolved.conf.d");
+    fs::create_dir_all(dropin_dir).context("create /etc/systemd/resolved.conf.d")?;
+    fs::write(
+        dropin_dir.join("99-flit-no-stub.conf"),
+        "[Resolve]\nDNSStubListener=no\n",
+    )
+    .context("write 99-flit-no-stub.conf")?;
+
+    let resolv = Path::new("/etc/resolv.conf");
+    let upstream_resolv = Path::new("/run/systemd/resolve/resolv.conf");
+    if let Ok(target) = fs::read_link(resolv)
+        && is_resolved_stub_target(&target)
+        && upstream_resolv.exists()
+    {
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(resolv);
+            std::os::unix::fs::symlink(upstream_resolv, resolv)
+                .context("point /etc/resolv.conf to systemd-resolved upstream resolv.conf")?;
+        }
+    }
+
+    checked(Command::new("systemctl").args(["restart", "systemd-resolved.service"]))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 53)).is_ok() {
+            println!("Disabled systemd-resolved DNSStubListener to free port 53 for OxiDNS.");
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(true)
 }
 
 fn validate_interface_name(interface: &str) -> Result<()> {
@@ -891,5 +943,18 @@ mod tests {
         assert_eq!(cache["args"]["size"], 32768);
         let rec = plugins.iter().find(|p| p["tag"] == "recorder").unwrap();
         assert_eq!(rec["args"]["retention_days"], 3);
+    }
+
+    #[test]
+    fn identifies_systemd_resolved_stub_symlink_targets() {
+        assert!(is_resolved_stub_target(Path::new(
+            "../run/systemd/resolve/stub-resolv.conf"
+        )));
+        assert!(is_resolved_stub_target(Path::new(
+            "/run/systemd/resolve/stub-resolv.conf"
+        )));
+        assert!(!is_resolved_stub_target(Path::new(
+            "/run/systemd/resolve/resolv.conf"
+        )));
     }
 }

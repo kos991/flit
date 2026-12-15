@@ -1157,27 +1157,12 @@ async fn handle_gateway_tcp(
     }
     let fp = match pre_fp {
         Some(fp) => fp,
-        None => {
-            let mut sniff_buf = [0u8; 2048];
-            let peek_n = if !need_peek {
-                std::future::poll_fn(|cx| {
-                    let mut rb = tokio::io::ReadBuf::new(&mut sniff_buf);
-                    match client.poll_peek(cx, &mut rb) {
-                        std::task::Poll::Ready(Ok(n)) if n > 0 => std::task::Poll::Ready(Some(n)),
-                        _ => std::task::Poll::Ready(None),
-                    }
-                })
-                .await
-            } else {
-                None
-            };
-            fingerprint::inspect_tcp(
-                peek_n.map(|n| &sniff_buf[..n]),
-                connection.domain.as_deref(),
-                orig_dst.ip(),
-                orig_dst.port(),
-            )
-        }
+        None => fingerprint::inspect_tcp(
+            None,
+            connection.domain.as_deref(),
+            orig_dst.ip(),
+            orig_dst.port(),
+        ),
     };
     let domain = connection.domain.clone();
     if is_fake_ip && domain.is_none() {
@@ -1322,8 +1307,8 @@ async fn handle_gateway_tcp(
         .set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, rtt_us);
     if bpf.arena.header().userspace_policy == 0
         && !is_fake_ip
-        && projection.lookup_domain_by_ip(orig_dst.ip()).is_none()
         && let (Some(dom), IpAddr::V4(v4)) = (domain.as_deref(), orig_dst.ip())
+        && projection.lookup_domain_by_ip(orig_dst.ip()).is_none()
     {
         let expires_ns = monotonic_now_ns().saturating_add(300 * 1_000_000_000);
         bpf.arena

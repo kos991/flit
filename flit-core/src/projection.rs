@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ pub struct ProjectionBridge {
     cn_domains: Option<Arc<CnDomainMatcher>>,
     cn_cidrs: Option<Arc<Vec<Ipv4Cidr>>>,
     on_overseas_projection: Option<Arc<dyn Fn() + Send + Sync>>,
-    records: Mutex<HashMap<IpAddr, DnsAssociations>>,
+    records: RwLock<HashMap<IpAddr, DnsAssociations>>,
     events: Arc<ProjectionEventEngine>,
     overrides: Mutex<TempOverrideRegistry>,
     guard: Mutex<NoSilentDowngradeGuard>,
@@ -202,7 +202,7 @@ impl ProjectionBridge {
             cn_domains: None,
             cn_cidrs: None,
             on_overseas_projection: None,
-            records: Mutex::new(HashMap::new()),
+            records: RwLock::new(HashMap::new()),
             events,
             overrides: Mutex::new(TempOverrideRegistry::new()),
             guard: Mutex::new(NoSilentDowngradeGuard::new(LocalDomainPolicy::default())),
@@ -268,7 +268,7 @@ impl ProjectionBridge {
                 self.project_applied(applied);
             }
             EventOutcome::Invalidated(invalidation) => {
-                let mut guard = self.records.lock().unwrap();
+                let mut guard = self.records.write().unwrap();
                 if invalidation.flush_all {
                     guard.clear();
                 } else if let Some(qname) = &invalidation.qname {
@@ -421,7 +421,7 @@ impl ProjectionBridge {
     /// exists, so `flit/src/panel/sysapi.rs` never renders a fabricated `0.0`.
     pub fn stats_json(&self) -> serde_json::Value {
         let hdr = self.arena.header();
-        let rec_cnt = self.records.lock().unwrap().len() as u64;
+        let rec_cnt = self.records.read().unwrap().len() as u64;
         let reqs = self.requests.load(Ordering::Relaxed);
         let inj = self.injected_ips.load(Ordering::Relaxed).max(rec_cnt);
         let sdom = self.seeded_domains.load(Ordering::Relaxed);
@@ -498,7 +498,7 @@ impl ProjectionBridge {
         // must not silently unpin an operator/Numa override.
         let pinned = self.active_override(&applied.qname).is_some();
         let mut any_overseas = false;
-        let mut guard = self.records.lock().unwrap();
+        let mut guard = self.records.write().unwrap();
         for ip in &applied.rrset {
             let outbound_id = self.outbound_for(&applied.qname, *ip);
             any_overseas |= outbound_id == CORE7_OUT_PROXY_BASE;
@@ -563,7 +563,7 @@ impl ProjectionBridge {
         if let Ok(raw) = std::fs::read(&self.snapshot_path)
             && let Ok(snap) = serde_json::from_slice::<DomainRegistrySnapshot>(&raw)
         {
-            let mut records = self.records.lock().unwrap();
+            let mut records = self.records.write().unwrap();
             for mut rec in snap.records {
                 if remaining_ttl(&rec, now) > 0 && let Ok(ip) = rec.ip4.parse() {
                     rec.outbound_id = self.outbound_for(&rec.domain, ip);
@@ -584,7 +584,7 @@ impl ProjectionBridge {
     }
 
     pub fn lookup_domain_by_ip(&self, ip: IpAddr) -> Option<String> {
-        let records = self.records.lock().unwrap();
+        let records = self.records.read().unwrap();
         unique_domain(records.get(&ip)?.values(), unix_now()).map(str::to_owned)
     }
 
@@ -616,7 +616,7 @@ impl ProjectionBridge {
 
     pub fn persist(&self) {
         let snapshot: Vec<SnapshotRecord> = {
-            let mut records = self.records.lock().unwrap();
+            let mut records = self.records.write().unwrap();
             let now = unix_now();
             records.retain(|_, associations| {
                 associations.retain(|_, record| remaining_ttl(record, now) > 0);
@@ -687,7 +687,7 @@ impl ProjectionBridge {
         }
 
         let mut any_overseas = false;
-        let mut guard = self.records.lock().unwrap();
+        let mut guard = self.records.write().unwrap();
         for ip in &ips {
             let outbound_id = self.outbound_for(&domain, *ip);
             any_overseas |= outbound_id == CORE7_OUT_PROXY_BASE;
@@ -721,7 +721,7 @@ impl ProjectionBridge {
 
     fn lookup(&self, domain: Option<&str>, ip: Option<IpAddr>) -> LookupResponse {
         let started = Instant::now();
-        let guard = self.records.lock().unwrap();
+        let guard = self.records.read().unwrap();
         let norm_dom = domain.map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
         let now = unix_now();
         let mut ips = std::collections::BTreeSet::new();
