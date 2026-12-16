@@ -6,7 +6,8 @@ ConditionPathExists=/etc/flit/gateway.env
 ConditionPathExists=/etc/flit/config.dae
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=30s
 EnvironmentFile=/etc/flit/gateway.env
 Environment=DAE_LOCATION_ASSET=/var/lib/flit
 Environment=MALLOC_ARENA_MAX=2

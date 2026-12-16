@@ -58,6 +58,7 @@ pub struct Core7Outbound {
     resolved_node_ips: RwLock<HashMap<Uuid, Vec<Ipv4Addr>>>,
     active_dial_fail_streak: AtomicU32,
     manual_pinned: AtomicBool,
+    on_dataplane_failover: RwLock<Option<Arc<dyn Fn(Uuid, Uuid) + Send + Sync>>>,
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub direct_tx_bytes: AtomicU64,
@@ -270,6 +271,7 @@ impl Core7Outbound {
             resolved_node_ips: RwLock::new(resolved_node_ips),
             active_dial_fail_streak: AtomicU32::new(0),
             manual_pinned: AtomicBool::new(false),
+            on_dataplane_failover: RwLock::new(None),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             direct_tx_bytes: AtomicU64::new(0),
@@ -552,6 +554,20 @@ impl Core7Outbound {
 
     pub fn is_manual_pinned(&self) -> bool {
         self.manual_pinned.load(Ordering::Relaxed)
+    }
+
+    pub fn set_on_dataplane_failover<F>(&self, cb: F)
+    where
+        F: Fn(Uuid, Uuid) + Send + Sync + 'static,
+    {
+        *self.on_dataplane_failover.write().unwrap() = Some(Arc::new(cb));
+    }
+
+    fn notify_dataplane_failover(&self, old_id: Uuid, new_id: Uuid) {
+        let cb = self.on_dataplane_failover.read().unwrap().clone();
+        if let Some(cb) = cb {
+            cb(old_id, new_id);
+        }
     }
 
     pub fn record_resolved_ip(&self, node_id: Uuid, ip: Ipv4Addr) {
@@ -1277,10 +1293,10 @@ async fn handle_gateway_tcp(
                 )).await?;
                 let streak = outbound.record_active_dial_failure();
                 if streak >= 3
-                    && !outbound.is_manual_pinned()
                     && outbound.active_node().0 == node_id
                     && outbound.switch_active_node(&fb_id.to_string())
                 {
+                    outbound.notify_dataplane_failover(node_id, fb_id);
                     eprintln!(
                         "flit-core data-plane fast-failover: {node_name} failed {streak} dials -> switched to {fb_name}"
                     );
@@ -2693,6 +2709,7 @@ routing {
             resolved_node_ips: RwLock::new(HashMap::new()),
             active_dial_fail_streak: AtomicU32::new(0),
             manual_pinned: AtomicBool::new(false),
+            on_dataplane_failover: RwLock::new(None),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             direct_tx_bytes: AtomicU64::new(0),

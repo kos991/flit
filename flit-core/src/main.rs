@@ -655,6 +655,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 .unwrap_or(64);
             let bpf = Core7Bpf::load(false)?;
             bpf.arena.set_datapath_ready(true);
+            sd_notify("READY=1");
 
             println!("============================================================");
             println!(" core7 M3 — 3-Way {} MiB TCP Proxy Relay Head-to-Head", total_mb);
@@ -742,6 +743,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             bpf.arena.arm_exit_guard(std::process::id());
             bpf.arena.set_gw_ip4(gw_ip);
             bpf.arena.set_datapath_ready(true);
+            sd_notify("READY=1");
 
             // Pre-populate L1 in-kernel UDP:53 DNS cache in bpf_arena (100% zero-copy!)
             let yt_ip = Ipv4Addr::new(142, 250, 72, 206);
@@ -1052,6 +1054,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                     }
                     n += 1;
                     if n % 10 == 0 {
+                        sd_notify("WATCHDOG=1");
                         hb_bridge.evict_expired_overrides();
                     }
                     if n % 60 == 0
@@ -1198,6 +1201,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             let cg_file = std::fs::File::open("/sys/fs/cgroup")?;
             bpf.attach_cgroup(cg_file.as_raw_fd())?;
             bpf.arena.set_datapath_ready(true);
+            sd_notify("READY=1");
 
             let (_, aname, aproto) = ob.active_node();
             println!(
@@ -1221,6 +1225,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 result = &mut host_task => result.context("local listener task").and_then(|result| result),
             };
             bpf.arena.set_datapath_ready(false);
+            sd_notify("STOPPING=1");
             hb_task.abort();
             lan_task.abort();
             host_task.abort();
@@ -1267,6 +1272,37 @@ fn activate_link_profile(config: &std::path::Path) -> Result<()> {
     honk_outbound::bootstrap::enable_endpoint_dns_cache();
     println!("Flit proxy TCP profile: {profile:?}");
     Ok(())
+}
+
+fn sd_notify(state: &str) -> bool {
+    let Some(socket_path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return false;
+    };
+    sd_notify_to(&socket_path, state)
+}
+
+fn sd_notify_to(socket_path: &std::ffi::OsStr, state: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixDatagram;
+
+    let bytes = socket_path.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return false;
+    };
+    let _ = sock.set_nonblocking(true);
+    #[cfg(target_os = "linux")]
+    if bytes[0] == b'@' {
+        use std::os::linux::net::SocketAddrExt;
+        let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(&bytes[1..]) else {
+            return false;
+        };
+        return sock.send_to_addr(state.as_bytes(), &addr).is_ok();
+    }
+    sock.send_to(state.as_bytes(), std::path::Path::new(socket_path))
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -1326,5 +1362,33 @@ mod runtime_tuning_tests {
             },
         ];
         assert_eq!(super::format_cn_cidrs(&cidrs), "1.0.1.0/24\n223.5.5.0/24\n");
+    }
+}
+
+#[cfg(test)]
+mod sd_notify_tests {
+    use super::sd_notify_to;
+    use std::ffi::OsStr;
+    use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn delivers_ready_watchdog_stopping_and_handles_missing_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("notify.sock");
+        let rx = UnixDatagram::bind(&sock_path).unwrap();
+        rx.set_nonblocking(false).unwrap();
+
+        for msg in ["READY=1", "WATCHDOG=1", "STOPPING=1"] {
+            assert!(sd_notify_to(sock_path.as_os_str(), msg));
+            let mut buf = [0u8; 64];
+            let len = rx.recv(&mut buf).unwrap();
+            assert_eq!(std::str::from_utf8(&buf[..len]).unwrap(), msg);
+        }
+
+        assert!(!sd_notify_to(OsStr::new(""), "READY=1"));
+        assert!(!sd_notify_to(
+            dir.path().join("missing.sock").as_os_str(),
+            "READY=1"
+        ));
     }
 }

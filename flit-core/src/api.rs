@@ -311,6 +311,36 @@ impl AutoSelector {
     }
 }
 
+const PINNED_RECOVER_STREAK_REQUIRED: u32 = 2;
+
+fn ordered_failover_candidates(
+    healthy_ids: Vec<Uuid>,
+    active_id: Uuid,
+    preferred_if_manual: Option<Uuid>,
+) -> Vec<Uuid> {
+    let mut ordered = Vec::with_capacity(healthy_ids.len());
+    if let Some(pref) = preferred_if_manual
+        && pref != active_id
+        && healthy_ids.contains(&pref)
+    {
+        ordered.push(pref);
+    }
+    for id in healthy_ids {
+        if id != active_id && Some(id) != preferred_if_manual {
+            ordered.push(id);
+        }
+    }
+    ordered
+}
+
+fn next_pinned_recover_streak(current: u32, pref_alive: bool) -> (u32, bool) {
+    if !pref_alive {
+        return (0, false);
+    }
+    let next = current.saturating_add(1);
+    (next, next >= PINNED_RECOVER_STREAK_REQUIRED)
+}
+
 pub struct ControlPlane {
     pub outbound: Arc<Core7Outbound>,
     pub bpf: Option<Arc<Core7Bpf>>,
@@ -402,7 +432,7 @@ impl ControlPlane {
             health.insert(id, NodeHealth::pending(id == active_id));
         }
 
-        Arc::new(Self {
+        let cp = Arc::new(Self {
             outbound,
             bpf,
             arena,
@@ -427,7 +457,26 @@ impl ControlPlane {
             config_files,
             config_updates: tokio::sync::Mutex::new(()),
             provider_fetches: tokio::sync::Semaphore::new(4),
-        })
+        });
+        let weak = Arc::downgrade(&cp);
+        cp.outbound.set_on_dataplane_failover(move |_old_id, new_id| {
+            if let Some(cp) = weak.upgrade() {
+                cp.on_dataplane_failover(new_id);
+            }
+        });
+        cp
+    }
+
+    pub(crate) fn on_dataplane_failover(&self, new_id: Uuid) {
+        *self.active_fail_streak.write().unwrap() = 0;
+        *self.preferred_recover_streak.write().unwrap() = 0;
+        if !*self.manual_selected.read().unwrap() {
+            *self.preferred_node_id.write().unwrap() = Some(new_id);
+        }
+        self.auto_selector
+            .lock()
+            .unwrap()
+            .record_switch(Instant::now());
     }
 
     pub fn start_health_prober(self: &Arc<Self>) {
@@ -555,14 +604,56 @@ impl ControlPlane {
             .is_some_and(|(_, nh)| nh.alive);
         if active_alive {
             *self.active_fail_streak.write().unwrap() = 0;
-            *self.preferred_recover_streak.write().unwrap() = 0;
             if !manual {
+                *self.preferred_recover_streak.write().unwrap() = 0;
                 let active_l7_ms = results
                     .iter()
                     .find(|(id, _)| *id == active_id)
                     .and_then(|(_, nh)| nh.latency_ms);
                 self.try_quality_switch(active_id, &active_name, active_l7_ms, false)
                     .await;
+            } else {
+                let pref_id = *self.preferred_node_id.read().unwrap();
+                if let Some(pref_id) = pref_id
+                    && pref_id != active_id
+                    && candidates.iter().any(|(id, ..)| *id == pref_id)
+                {
+                    let pref_alive = results
+                        .iter()
+                        .find(|(id, _)| *id == pref_id)
+                        .is_some_and(|(_, nh)| nh.alive);
+                    let ready = {
+                        let mut streak = self.preferred_recover_streak.write().unwrap();
+                        let (next, ready) = next_pinned_recover_streak(*streak, pref_alive);
+                        *streak = next;
+                        ready
+                    };
+                    if ready {
+                        let l7 = probe_http_target(
+                            Arc::clone(&self.outbound.registry),
+                            self.outbound.current_generation(),
+                            pref_id,
+                        )
+                        .await;
+                        let l7_alive = l7.alive;
+                        let l7_ms = l7.latency_ms.unwrap_or(0);
+                        self.node_health.write().unwrap().insert(pref_id, l7);
+                        if l7_alive {
+                            let reason = format!("pinned_recovery l7={l7_ms}ms");
+                            self.apply_auto_switch(
+                                active_id,
+                                &active_name,
+                                pref_id,
+                                &reason,
+                                false,
+                            );
+                        } else {
+                            *self.preferred_recover_streak.write().unwrap() = 0;
+                        }
+                    }
+                } else {
+                    *self.preferred_recover_streak.write().unwrap() = 0;
+                }
             }
         } else {
             let streak = {
@@ -576,8 +667,14 @@ impl ControlPlane {
             } else {
                 false
             };
-            if !switched_early && streak >= 2 && !manual {
-                for cand_id in healthy_ids.into_iter().filter(|&id| id != active_id) {
+            if !switched_early && streak >= 2 {
+                let pref_if_manual = if manual {
+                    *self.preferred_node_id.read().unwrap()
+                } else {
+                    None
+                };
+                for cand_id in ordered_failover_candidates(healthy_ids, active_id, pref_if_manual)
+                {
                     if !candidates.iter().any(|(id, ..)| *id == cand_id) {
                         continue;
                     }
@@ -593,8 +690,18 @@ impl ControlPlane {
                     }
                     let l7_ms = l7.latency_ms.unwrap_or(0);
                     self.node_health.write().unwrap().insert(cand_id, l7);
-                    let reason = format!("failover streak={streak} l7={l7_ms}ms");
-                    if self.apply_auto_switch(active_id, &active_name, cand_id, &reason) {
+                    let reason = if manual {
+                        format!("pinned_failover streak={streak} l7={l7_ms}ms")
+                    } else {
+                        format!("failover streak={streak} l7={l7_ms}ms")
+                    };
+                    if self.apply_auto_switch(
+                        active_id,
+                        &active_name,
+                        cand_id,
+                        &reason,
+                        !manual,
+                    ) {
                         break;
                     }
                 }
@@ -602,14 +709,23 @@ impl ControlPlane {
         }
     }
 
-    fn apply_auto_switch(&self, old_id: Uuid, old_name: &str, cand_id: Uuid, reason: &str) -> bool {
+    fn apply_auto_switch(
+        &self,
+        old_id: Uuid,
+        old_name: &str,
+        cand_id: Uuid,
+        reason: &str,
+        update_preferred: bool,
+    ) -> bool {
         if !self.outbound.switch_active_node(&cand_id.to_string()) {
             return false;
         }
         let (_, new_name, _) = self.outbound.active_node();
         eprintln!("core7 auto-select: {old_name} -> {new_name} ({reason})");
         *self.active_fail_streak.write().unwrap() = 0;
-        *self.preferred_node_id.write().unwrap() = Some(cand_id);
+        if update_preferred {
+            *self.preferred_node_id.write().unwrap() = Some(cand_id);
+        }
         *self.preferred_recover_streak.write().unwrap() = 0;
         self.auto_selector
             .lock()
@@ -658,7 +774,7 @@ impl ControlPlane {
                 Some(act) => format!("min_moving_avg l7={cand_ms}ms vs {act}ms"),
                 None => format!("min_moving_avg l7={cand_ms}ms after active failure"),
             };
-            return self.apply_auto_switch(active_id, active_name, cand_id, &reason);
+            return self.apply_auto_switch(active_id, active_name, cand_id, &reason, true);
         }
         self.auto_selector
             .lock()
@@ -2991,5 +3107,94 @@ mod auto_selector_tests {
         assert_eq!(err_dup.0, 409);
         assert_eq!(err_dup.1, "already_initialized");
         assert!(flit_auth::verify(&db, "admin", "goodpass123").unwrap());
+    }
+
+    #[test]
+    fn pinned_failover_prioritizes_preferred_and_requires_two_recover_samples() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+
+        assert_eq!(
+            ordered_failover_candidates(vec![b, c, a], b, Some(a)),
+            vec![a, c]
+        );
+        assert_eq!(
+            ordered_failover_candidates(vec![b, c], b, Some(a)),
+            vec![c]
+        );
+        assert_eq!(
+            ordered_failover_candidates(vec![b, c, a], b, None),
+            vec![c, a]
+        );
+
+        assert_eq!(next_pinned_recover_streak(0, true), (1, false));
+        assert_eq!(next_pinned_recover_streak(1, false), (0, false));
+        assert_eq!(next_pinned_recover_streak(1, true), (2, true));
+    }
+
+    #[test]
+    fn dataplane_failover_sync_updates_auto_preferred_preserves_manual_and_arms_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        std::fs::write(&cfg, "global {\n}\nrouting {\n fallback: direct\n}\n").unwrap();
+        let outbound = Arc::new(Core7Outbound::load_from_dae(&cfg, None).unwrap());
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (_layout, arena) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = 4;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let projection = Arc::new(crate::projection::ProjectionBridge::new(
+            Arc::clone(&arena),
+            dir.path().join("proj.snap"),
+        ));
+        let cp = Arc::new(ControlPlane {
+            outbound,
+            bpf: None,
+            arena,
+            started_at: Instant::now(),
+            guardian_tokens: HashSet::new(),
+            sessions: RwLock::new(HashMap::new()),
+            idempotency: Default::default(),
+            node_health: RwLock::new(HashMap::new()),
+            quadrant_health: crate::health::SharedQuadrantHealthRegistry::default(),
+            projection,
+            diagnostics: Arc::new(crate::diagnostics::SharedDiagnosticsEngine::new()),
+            protection_policy: RwLock::new(crate::contracts::ProtectionPolicy::default()),
+            operations: RwLock::new(HashMap::new()),
+            history: RwLock::new(VecDeque::with_capacity(16)),
+            runtime_mode: RwLock::new("rule".to_string()),
+            manual_selected: RwLock::new(false),
+            suspended: RwLock::new(false),
+            active_fail_streak: RwLock::new(2),
+            preferred_node_id: RwLock::new(Some(Uuid::from_u128(10))),
+            preferred_recover_streak: RwLock::new(1),
+            auto_selector: std::sync::Mutex::new(AutoSelector::default()),
+            config_files: Arc::new(ConfigFiles::open(&cfg).unwrap()),
+            config_updates: tokio::sync::Mutex::new(()),
+            provider_fetches: tokio::sync::Semaphore::new(4),
+        });
+
+        let fb1 = Uuid::from_u128(20);
+        cp.on_dataplane_failover(fb1);
+        assert_eq!(*cp.active_fail_streak.read().unwrap(), 0);
+        assert_eq!(*cp.preferred_recover_streak.read().unwrap(), 0);
+        assert_eq!(*cp.preferred_node_id.read().unwrap(), Some(fb1));
+        assert!(cp.auto_selector.lock().unwrap().last_switch.is_some());
+
+        *cp.manual_selected.write().unwrap() = true;
+        *cp.active_fail_streak.write().unwrap() = 3;
+        *cp.preferred_recover_streak.write().unwrap() = 1;
+        cp.auto_selector.lock().unwrap().reset_transient();
+        let fb2 = Uuid::from_u128(30);
+        cp.on_dataplane_failover(fb2);
+        assert_eq!(*cp.active_fail_streak.read().unwrap(), 0);
+        assert_eq!(*cp.preferred_recover_streak.read().unwrap(), 0);
+        assert_eq!(*cp.preferred_node_id.read().unwrap(), Some(fb1));
+        assert!(cp.auto_selector.lock().unwrap().last_switch.is_some());
     }
 }
