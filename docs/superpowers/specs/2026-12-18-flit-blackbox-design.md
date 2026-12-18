@@ -1,7 +1,7 @@
 # Flit L1 黑盒网关设计规范
 
 - **日期**：2026-12-18
-- **状态**：待用户审批
+- **状态**：已批准（1A + 2A + `192.168.0.111` / Alma Relay 托管）
 - **交付形态**：A（Debian / Ubuntu / Armbian 软件一键安装，支持 `amd64` / `arm64`）
 - **黑盒等级**：L1 软件级黑盒（保留宿主机 SSH；磁盘零明文配置、核心规则与模板编译保护、零运维闭环）
 
@@ -201,17 +201,19 @@ Socket 位于私有运行目录外层的 `/run/flit/supervisor.sock`（权限 `r
 
 ### 3.6 零运维交付、加密备份、在线升级与极简 CLI
 
-1. **一键安装脚本 `install.sh`（POSIX `sh`）**：
+1. **一键安装脚本 `install.sh`（POSIX `sh`，已定 1A + `192.168.0.111`/Alma Relay）**：
    - 检查 `root` 权限、系统（Debian / Ubuntu / Armbian）及架构（`amd64` / `arm64`）；
-   - 通过 **HTTPS** 拉取版本清单与 SHA-256 摘要，校验自解压安装包（`FLIT-DEB-BUNDLE1`）摘要一致后再执行 `install --auto`；
+   - 安装与升级包托管于家庭服务器 **`192.168.0.111`**（外网经用户提供的 **Alma Relay HTTPS** 入口转发，局域网可直切 `192.168.0.111`）。支持从可配置 `manifest_url` 拉取 `release.json`（格式：`{"version": "<ver>", "published_at": "<iso8601>", "arch": {"amd64": {"deb_url": "...", "deb_sha256": "...", "bundle_url": "...", "bundle_sha256": "..."}, "arm64": {...}}}`），在**强制校验 SHA-256 摘要**后执行 `install --auto`（另支持 `--bundle <path>` 本地离线安装）；
+   - 配套发布脚本 `scripts/publish-release.sh` 将打包产出的 `.deb`、自解压 bundle 与自动生成的 `release.json` 同步到 `192.168.0.111` 静态服务目录；
    - 自动检测是否已存在 `/var/lib/flit/packages/installed.deb` 或 `/etc/flit/config.dae`：存在老安装时自动走无缝升级/原地迁移，而非报错退出；
    - 自动探测局域网接口与网关地址，拉起 `flitd.service`，终端仅输出浏览器引导地址 `http://<LAN_IP>`。
-2. **Web 首次引导向导（`honk-panel` 编译同步至 `flit/webui/dist`）**：
-   - 当 `flit.db` 尚未初始化管理员账号时，Web 访问自动落入首次向导：设置管理员账号密码 → 确认网络工作参数（**待用户拍板范围，见第 5 节**）→ 导入订阅或首条节点 → 进入正常总览。
+2. **Web 首次引导向导（`honk-panel` 编译同步至 `flit/webui/dist`，已定 2A）**：
+   - 当 `flit.db` 尚未初始化管理员账号时，Web 访问自动落入首次向导：设置管理员账号密码 → 配置**本机 IP / 网关 / 网口映射（`lan_interface` 与 `wan_interface`）**及**单臂 NAT 伪装开关（`flit_nat`）**（明确不做 WAN PPPoE 拨号、WAN DHCP 客户端或 LAN DHCP 服务端）→ 导入订阅或首条节点 → 进入正常总览。
 3. **口令加密备份（`.flitbak`）**：
    - 使用用户输入的备份口令，经 `PBKDF2-HMAC-SHA256`（`600,000` 次迭代）+ `AES-256-GCM` 加密 Vault 全量配置、`protection-policy.json`、面板偏好（`ui-meta.json`、`device-aliases.json`、`adblock-subs.json`、`dns-prefs.json`），并支持可选包含 `flit.db` 管理员凭据；
    - 跨机器恢复行为：若 `.flitbak` 含管理员凭据则覆盖恢复 `flit.db`；若不含且新机未初始化则保留首次向导状态，若新机已初始化则保留现有凭据。
-4. **面板在线升级与 30 秒自动回滚门禁（独立暂态 worker）**：
+4. **面板在线升级与 30 秒自动回滚门禁（独立暂态 worker，已定 1A + `192.168.0.111`/Alma Relay）**：
+   - 同时支持**面板上传本地 `.deb`（multipart 上传 + SHA-256 校验）**与**可配置的 HTTPS/LAN 发布清单 URL（默认指向用户提供的 Alma Relay 地址，支持切换 `192.168.0.111` 内网地址，格式同 `release.json`）**；
    - 解决 `flitd` 自我重启被中断问题：`flit upgrade apply` 通过 `systemd-run --unit=flit-upgrade-worker` 拉起**脱离 `flitd.service` cgroup 的独立后台升级工作单元**；
    - 升级前写入持久化状态 `/var/lib/flit/packages/pending-upgrade.json`（含旧版本、`installed.deb`/`previous.deb` 校验与时间戳），执行 `apt-get install`（`postinst` 协调启动/重启 `flitd.service`）；
    - 重启 `flitd.service` 后由独立 worker 执行 **30 秒健康门禁**（校验 `datapath_ready`、DNS 解析、面板 HTTP 200）：全通过则清理 `pending-upgrade.json` 并刷新 `vault.bin.last_good`；任一项失败自动降级回滚 `previous.deb` 与 `vault.bin.last_good`。
@@ -246,10 +248,6 @@ Socket 位于私有运行目录外层的 `/run/flit/supervisor.sock`（权限 `r
 5. **脱离 cgroup 的独立升级 Worker**：使用 `systemd-run --unit=flit-upgrade-worker` 执行升级重启与 30 秒健康门禁回滚，避免 `flitd` 自我重启中断检测流程。
 6. **`.flitbak` 加密与状态范围**：`PBKDF2-HMAC-SHA256` `600,000` 次迭代 + `AES-256-GCM`，一并纳入 `/var/lib/flit-panel/*.json`、`protection-policy.json` 与可选 `flit.db`。
 
-### 需要您拍板的 2 个业务决策（直接回复选择即可）
-1. **在线升级与一键安装的托管来源（`install.sh` & 面板更新器）**：
-   - **选项 A（推荐）**：同时支持 **面板/CLI 上传本地 `.deb`** + **可配置的 HTTPS 发布清单 URL（如 GitHub Releases 或你自己的 Nginx/对象存储 JSON 清单）**；目前没有现成发布域名的话，先预留清单协议与本地上传入口，把固定域名作为配置项留给你填；
-   - **选项 B**：只做本地上传 `.deb` + 手动命令行/网页安装，暂时不做在线版本检查拉取。
-2. **Web 首次引导向导里「旁路由/主路由网络参数」的范围**：
-   - **选项 A（推荐）**：聚焦当前真实架构——配置**本机 IP/网关/网口映射**，并选择 **「单臂旁路由（自动开关 `single-arm-nat` NAT 伪装）」或「双网口透明网桥/路由接入（设置 `config.dae` 的 `lan_interface` / `wan_interface`）」**；
-   - **选项 B**：要做**完整拨号主路由模式**，额外内置 WAN PPPoE 拨号、DHCP 客户端及局域网 DHCP 服务端。
+### 已拍板的业务决策（1A + 2A + `192.168.0.111` / Alma Relay）
+1. **在线升级与一键安装的托管来源（选定 1A + `192.168.0.111` / Alma Relay）**：制品托管在家庭服务器 `192.168.0.111`，公网经用户提供的 **Alma Relay** 转发；同时支持可配置 `manifest_url` 在线拉取（强制 SHA-256 校验）与面板/CLI 本地上传 `.deb`（具体 Alma Relay URL 与 `192.168.0.111` 发布目录待用户给出后填入配置文件）。
+2. **Web 首次引导向导「旁路由/主路由网络参数」（选定 2A）**：仅配置**本机 IP / 网关 / 网口映射（`lan_interface`/`wan_interface`）**及**单臂 NAT 伪装开关（`flit_nat`）**，不做 WAN PPPoE 拨号或 LAN DHCP 服务端。
