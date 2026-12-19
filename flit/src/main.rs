@@ -19,7 +19,7 @@ mod reload;
 mod setup;
 mod upgrade;
 
-const CORE_UNIT: &str = "flit-core.service";
+const CORE_UNIT: &str = "flitd.service";
 const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart> | service reload [--restart] | panel [listen-address] | qos <config.yaml> | protection <status|disarm> | admin <init|reset> <username> | <setup|install> --auto [--iface <if>] [--ip <ipv4>] | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | migrate <offline-root> <snapshot-root admin.db|rollback> | admin import <snapshot.db> | upgrade <status|apply package.deb sha256|rollback> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
 
 fn run(program: &str, args: &[&str]) -> Result<ExitCode, String> {
@@ -66,7 +66,14 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
             panel::sysapi::admin::run().map_err(|e|format!("{e:#}"))?;
             Ok(ExitCode::SUCCESS)
         }
-        [arg] if arg == "doctor" => run("flit-core", &["probe"]),
+        [arg] if arg == "doctor" => {
+            let core = if std::path::Path::new("/usr/lib/flit/flit-core").is_file() {
+                "/usr/lib/flit/flit-core"
+            } else {
+                "flit-core"
+            };
+            run(core, &["probe"])
+        }
         [cmd, action] if cmd == "service" && action == "reload" => reload::run(false),
         [cmd, action, flag] if cmd == "service" && action == "reload" && flag == "--restart" => {
             reload::run(true)

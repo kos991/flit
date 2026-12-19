@@ -340,6 +340,35 @@ async fn apply_extras_startup(runtime_dir: &Path) -> route_tune::RouteTuneState 
             let _ = nft::apply_stdin(nft::NftTable::Quic, &rules).await;
         }
     }
+    if extras["single_arm_nat"] != false {
+        let custom_nat = fs::read_to_string(runtime_dir.join("single-arm-nat.nft")).ok();
+        if let Some(rules) = custom_nat {
+            let _ = nft::apply_stdin(nft::NftTable::Nat, &rules).await;
+        } else {
+            let env_raw = fs::read_to_string(runtime_dir.join("gateway.env")).unwrap_or_default();
+            let (lan_if, gw_ip) = parse_gateway_env(&env_raw);
+            let subnet_cidr = fs::read_to_string(runtime_dir.join("single-arm-nat.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v["subnet_cidr"].as_str().map(str::to_owned))
+                .or_else(|| {
+                    let ip: std::net::Ipv4Addr = gw_ip.parse().ok()?;
+                    let [a, b, c, _] = ip.octets();
+                    Some(format!("{a}.{b}.{c}.0/24"))
+                });
+            if let Some(cidr) = subnet_cidr
+                && let Ok(rules) = nft::render_ruleset(
+                    nft::NftTable::Nat,
+                    &[],
+                    Some(&cidr),
+                    Some(&lan_if),
+                    Some(&gw_ip),
+                )
+            {
+                let _ = nft::apply_stdin(nft::NftTable::Nat, &rules).await;
+            }
+        }
+    }
     if extras["route_tune"] == true {
         let _ = route_tune::apply(&mut rt_state).await;
     }

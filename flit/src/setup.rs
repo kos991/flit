@@ -108,21 +108,41 @@ pub fn run_auto(opts: AutoSetupOptions) -> Result<()> {
     let _ = maybe_release_systemd_resolved_stub()?;
     preflight_host(&interface, address)?;
 
+    let vault_path = Path::new("/var/lib/flit/vault.bin");
+    ensure!(
+        !vault_path.exists(),
+        "{} already exists; use `flit service reload` or `flit upgrade apply`",
+        vault_path.display()
+    );
     let config = Path::new(CONFIG);
     ensure!(
         !config.try_exists()? || fs::read_dir(config)?.next().is_none(),
-        "{CONFIG} is already populated; use `flit service reload` or migrate existing configuration"
+        "{CONFIG} is already populated; start `flitd.service` to trigger automatic migration"
     );
 
     let stage = tempfile::Builder::new()
-        .prefix(".flit-setup-")
-        .tempdir_in("/etc")?;
+        .prefix("flit-setup-")
+        .tempdir()?;
     render_default_config_tree(stage.path(), &interface, address, &subnet_cidr)?;
+
+    // Rewrite oxidns list paths for private MountNS runtime before validating/sealing.
+    let dns_yaml_path = stage.path().join("oxidns.yaml");
+    if let Ok(raw) = fs::read_to_string(&dns_yaml_path) {
+        fs::write(
+            &dns_yaml_path,
+            raw.replace("/etc/flit/oxidns/", "/run/flit/runtime/oxidns/"),
+        )?;
+    }
 
     let geoip_dat = Path::new("/var/lib/flit/geoip.dat");
     if geoip_dat.is_file() {
+        let core_bin = if Path::new("/usr/lib/flit/flit-core").is_file() {
+            "/usr/lib/flit/flit-core"
+        } else {
+            "/usr/bin/flit-core"
+        };
         checked(
-            Command::new("/usr/bin/flit-core")
+            Command::new(core_bin)
                 .arg("export-cn-ip")
                 .arg(geoip_dat)
                 .arg(stage.path().join("oxidns/cn_ip.txt")),
@@ -130,14 +150,62 @@ pub fn run_auto(opts: AutoSetupOptions) -> Result<()> {
     }
 
     validate_staged_gateway(stage.path())?;
-    fs::rename(stage.path(), config).context("install default Flit configuration")?;
+    let mut files = std::collections::BTreeMap::new();
+    collect_setup_files(stage.path(), stage.path(), &mut files)?;
+    files.insert(
+        "extras.json".to_owned(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "cake": false,
+            "route_tune": true,
+            "pkt_qos": true,
+            "quic_reject": true,
+            "single_arm_nat": true,
+        }))?,
+    );
+    files.insert(
+        "single-arm-nat.json".to_owned(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "subnet_cidr": subnet_cidr }))?,
+    );
+    let root_key = crate::obf::decode_zeroizing(crate::obf::assets::OBF_ROOT_MATERIAL);
+    let mid = flit_config::vault::host_machine_id().context("resolve host machine-id")?;
+    let vault = flit_config::vault::Vault::open_at(
+        vault_path,
+        Path::new("/var/lib/flit/vault.lock"),
+        root_key.as_bytes(),
+    )?;
+    vault.seal_with_machine_id(&mid, files, true)?;
+
     install_sysctl_defaults()?;
     checked(Command::new("systemctl").arg("daemon-reload"))?;
-    start_and_enable_services(true)?;
+    checked(Command::new("systemctl").args(["enable", "--now", "flitd.service"]))?;
+
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    wait_for_http(&http, "http://127.0.0.1/login", |_| true)?;
 
     println!(
-        "Flit gateway is ready on {interface} ({address_str}, NAT {subnet_cidr}). Open http://{address_str}/ in a browser to create the administrator account and add nodes."
+        "Flit blackbox gateway is ready on {interface} ({address_str}, NAT {subnet_cidr}). Open http://{address_str}/ in a browser to complete setup."
     );
+    Ok(())
+}
+
+fn collect_setup_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_setup_files(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            out.insert(rel, fs::read(&path)?);
+        }
+    }
     Ok(())
 }
 
@@ -262,8 +330,13 @@ fn preflight_host(interface: &str, address: Ipv4Addr) -> Result<()> {
 }
 
 fn validate_staged_gateway(stage: &Path) -> Result<()> {
+    let core_bin = if Path::new("/usr/lib/flit/flit-core").is_file() {
+        "/usr/lib/flit/flit-core"
+    } else {
+        "/usr/bin/flit-core"
+    };
     checked(
-        Command::new("/usr/bin/flit-core")
+        Command::new(core_bin)
             .arg("check-config")
             .arg(stage.join("config.dae")),
     )?;
@@ -275,7 +348,7 @@ fn validate_staged_gateway(stage: &Path) -> Result<()> {
             .args(["-d", "/var/lib/flit/oxidns"]),
     )?;
     checked(Command::new("systemctl").args(["start", "sys-kernel-tracing.mount"]))?;
-    checked(Command::new("/usr/bin/flit-core").arg("check-gateway-load"))?;
+    checked(Command::new(core_bin).arg("check-gateway-load"))?;
     Ok(())
 }
 

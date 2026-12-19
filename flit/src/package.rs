@@ -13,13 +13,17 @@ const POSTINST: &[u8] = br#"#!/bin/sh
 set -eu
 if [ "$1" = configure ]; then
     getent passwd flit-panel >/dev/null || adduser --system --group --no-create-home --home /nonexistent flit-panel
-    install -d -m 0700 /etc/flit /var/lib/flit /var/lib/flit/state /var/lib/flit/oxidns
+    install -d -m 0700 /var/lib/flit /var/lib/flit/state /var/lib/flit/oxidns /var/lib/flit-panel
     for file in geoip.dat geosite.dat; do
         if [ ! -e "/var/lib/flit/$file" ]; then
             install -m 0644 "/usr/share/flit/$file" "/var/lib/flit/$file"
         fi
     done
+    rm -f /usr/share/polkit-1/rules.d/49-flit-panel.rules /etc/polkit-1/rules.d/49-flit-panel.rules
     if [ -d /run/systemd/system ]; then
+        for legacy in flit-adblock-refresh.timer flit-adblock-refresh.service flit-netwatch.service flit-cake.service flit-extra@route.service flit-extra@packets.service flit-extra@quic.service flit-single-arm-nat.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service; do
+            systemctl disable --now "$legacy" >/dev/null 2>&1 || true
+        done
         systemctl daemon-reload
     fi
 fi
@@ -27,57 +31,17 @@ fi
 
 const PRERM: &[u8] = br#"#!/bin/sh
 set -eu
-if [ -d /run/systemd/system ] && { [ "$1" = remove ] || { [ "$1" = upgrade ] && dpkg --compare-versions "$2" lt '0.1.0~alpha.2-10'; }; }; then
-    systemctl disable --now flit-cake.service flit-extra@route.service flit-extra@packets.service flit-extra@quic.service
-fi
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-    /usr/bin/flit network recover
-    systemctl disable --now flit-adblock-refresh.timer flit-netwatch.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service flit-single-arm-nat.service
+    /usr/bin/flit network recover || true
+    systemctl disable --now flitd.service || true
+    /usr/bin/flit daemon cleanup || true
 fi
 "#;
 
-const UNITS: [(&str, &str); 10] = [
-    (
-        "flit-extra@.service",
-        include_str!("../systemd/flit-extra@.service"),
-    ),
-    (
-        "flit-single-arm-nat.service",
-        include_str!("../systemd/flit-single-arm-nat.service"),
-    ),
-    (
-        "flit-cake.service",
-        include_str!("../systemd/flit-cake.service"),
-    ),
-    (
-        "flit-netwatch.service",
-        include_str!("../contrib/netwatch/flit-netwatch.service"),
-    ),
-    (
-        "flit-core.service",
-        include_str!("../systemd/flit-core.service"),
-    ),
-    (
-        "flit-oxidns.service",
-        include_str!("../systemd/flit-oxidns.service"),
-    ),
-    (
-        "flit-panel.service",
-        include_str!("../systemd/flit-panel.service"),
-    ),
-    (
-        "flit-network-recover.service",
-        include_str!("../systemd/flit-network-recover.service"),
-    ),
-    (
-        "flit-adblock-refresh.service",
-        include_str!("../systemd/flit-adblock-refresh.service"),
-    ),
-    (
-        "flit-adblock-refresh.timer",
-        include_str!("../systemd/flit-adblock-refresh.timer"),
-    ),
-];
+const UNITS: [(&str, &str); 1] = [(
+    "flitd.service",
+    include_str!("../systemd/flitd.service"),
+)];
 
 pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<()> {
     ensure!(
@@ -94,7 +58,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
     };
     let mut control = archive()?;
     let metadata = format!(
-        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, adduser, polkitd, ca-certificates, curl, bind9-dnsutils, iproute2, nftables, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g, libzstd1, libstdc++6\nDescription: Flit transparent gateway with Rust management panel\n"
+        "Package: flit-gateway\nVersion: {version}\nArchitecture: {arch}\nSection: net\nPriority: optional\nMaintainer: Flit Gateway\nDepends: systemd, adduser, ca-certificates, curl, iproute2, nftables, libbpf1, liburing2, libelf1t64 | libelf1, zlib1g, libzstd1, libstdc++6\nDescription: Flit L1 blackbox transparent gateway with Rust management panel\n"
     );
     entry(&mut control, "./control", metadata.as_bytes(), 0o644)?;
     entry(&mut control, "./postinst", POSTINST, 0o755)?;
@@ -110,8 +74,6 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
         "./usr/lib/systemd/system",
         "./usr/share",
         "./usr/share/flit",
-        "./usr/share/polkit-1",
-        "./usr/share/polkit-1/rules.d",
     ] {
         let mut directory = header(0, 0o755);
         directory.set_entry_type(tar::EntryType::Directory);
@@ -119,7 +81,7 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
     }
     for (asset, path) in [
         ("flit", "./usr/bin/flit"),
-        ("flit-core", "./usr/bin/flit-core"),
+        ("flit-core", "./usr/lib/flit/flit-core"),
         ("oxidns", "./usr/lib/flit/oxidns"),
         ("nexttrace", "./usr/lib/flit/nexttrace"),
     ] {
@@ -137,40 +99,6 @@ pub fn build(version: &str, arch: &str, assets: &Path, output: &Path) -> Result<
             &format!("./usr/share/flit/{asset}"),
             &mut file,
             0o644,
-        )?;
-    }
-    entry(
-        &mut payload,
-        "./usr/bin/flit-netwatch",
-        include_str!("../contrib/netwatch/flit-netwatch.sh")
-            .replace("\r\n", "\n")
-            .as_bytes(),
-        0o755,
-    )?;
-    entry(
-        &mut payload,
-        "./usr/lib/flit/prepare-panel",
-        include_str!("../systemd/prepare-panel")
-            .replace("\r\n", "\n")
-            .as_bytes(),
-        0o755,
-    )?;
-    entry(
-        &mut payload,
-        "./usr/share/polkit-1/rules.d/49-flit-panel.rules",
-        include_bytes!("../systemd/49-flit-panel.rules"),
-        0o644,
-    )?;
-    for (file, text, mode) in [
-        ("extra", include_str!("../systemd/extra"), 0o755),
-        ("packets.nft", include_str!("../systemd/packets.nft"), 0o644),
-        ("quic.nft", include_str!("../systemd/quic.nft"), 0o644),
-    ] {
-        entry(
-            &mut payload,
-            &format!("./usr/lib/flit/{file}"),
-            text.replace("\r\n", "\n").as_bytes(),
-            mode,
         )?;
     }
     for (unit, text) in UNITS {
@@ -322,17 +250,28 @@ mod tests {
             .position(|path| path.ends_with("usr/lib/flit/oxidns"))
             .unwrap();
         assert!(directory < oxidns);
-        assert!(files.iter().any(|path| path.ends_with("usr/bin/flit-core")));
+        assert!(files.iter().any(|path| path.ends_with("usr/lib/flit/flit-core")));
         assert!(files.iter().any(|path| path.ends_with("usr/lib/flit/nexttrace")));
         assert!(
             files
                 .iter()
-                .any(|path| path.ends_with("usr/lib/systemd/system/flit-single-arm-nat.service"))
+                .any(|path| path.ends_with("usr/lib/systemd/system/flitd.service"))
         );
-        assert!(
-            files
-                .iter()
-                .any(|path| path.ends_with("usr/lib/systemd/system/flit-panel.service"))
-        );
+        for forbidden in [
+            "flit-panel.service",
+            "flit-core.service",
+            "flit-oxidns.service",
+            "flit-single-arm-nat.service",
+            "packets.nft",
+            "quic.nft",
+            "49-flit-panel.rules",
+            "prepare-panel",
+            "flit-netwatch",
+        ] {
+            assert!(
+                !files.iter().any(|path| path.to_string_lossy().contains(forbidden)),
+                "legacy asset leaked into blackbox deb: {forbidden}"
+            );
+        }
     }
 }

@@ -1,0 +1,18 @@
+[Unit]
+Description=Flit L1 blackbox gateway supervisor
+Wants=network-online.target sys-kernel-tracing.mount
+After=network-online.target sys-kernel-tracing.mount
+
+[Service]
+Type=notify
+WatchdogSec=30s
+ExecStartPre=/usr/bin/flit network recover
+ExecStart=/usr/bin/flit daemon
+ExecStopPost=-/usr/bin/flit daemon cleanup
+LimitMEMLOCK=infinity
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
