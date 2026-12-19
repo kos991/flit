@@ -3,7 +3,16 @@ import { inject, computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import * as api from '../api/honk'
 import * as sysApi from '../api/sys'
-import { saveUiMeta } from '../api/updater'
+import {
+  saveUiMeta,
+  checkCoreUpdate,
+  saveManifestUrl,
+  uploadDebPackage,
+  upgradeCore,
+  exportFlitBackup,
+  importFlitBackup,
+  factoryReset,
+} from '../api/updater'
 import {
   buildAutonomousFeatureRows,
   confirmOperation,
@@ -493,6 +502,135 @@ async function doUpdateAllRules() {
 /* ===================== 折叠运维区（默认收起，不干扰日常） ===================== */
 const opsOpen = ref(false)
 const diagView = ref('') // '' | 'rules' | 'audit' | 'logs'
+
+// Firmware update & .flitbak encrypted backup state
+const manifestUrlDraft = ref('')
+const updateInfo = ref(null)
+const bakPassphrase = ref('')
+const bakIncludeAdmin = ref(false)
+const bakImportPass = ref('')
+const bakImportFile = ref(null)
+const resetConfirmText = ref('')
+
+async function loadUpdateStatus() {
+  try {
+    const info = await checkCoreUpdate()
+    updateInfo.value = info
+    if (typeof info?.manifest_url === 'string') {
+      manifestUrlDraft.value = info.manifest_url
+    }
+    notify(info?.has_update ? `发现新版本 ${info.latest}` : `当前版本 ${info?.current || ''}`)
+  } catch (e) {
+    notify('检查更新失败：' + (e.message || '未知错误'), 'bad', 0)
+  }
+}
+
+async function onSaveManifestUrl() {
+  if (busyKey.value) return
+  busyKey.value = 'manifest_save'
+  try {
+    const res = await saveManifestUrl(manifestUrlDraft.value)
+    manifestUrlDraft.value = res?.manifest_url || ''
+    notify('更新源地址已保存')
+  } catch (e) {
+    notify('保存更新源失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function onUpgradeFromManifest() {
+  if (busyKey.value) return
+  busyKey.value = 'core_upgrade'
+  try {
+    await upgradeCore()
+    notify('已提交后台升级任务（30 秒健康门控，失败将自动回滚）')
+  } catch (e) {
+    notify('在线升级失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function onUploadDeb(ev) {
+  const file = ev.target?.files?.[0]
+  if (ev.target) ev.target.value = ''
+  if (!file || busyKey.value) return
+  busyKey.value = 'deb_upload'
+  try {
+    const res = await uploadDebPackage(file)
+    notify(`离线包已校验 (${(res?.sha256 || '').slice(0, 12)}…)，后台升级已启动`)
+  } catch (e) {
+    notify('离线升级失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function onExportFlitbak() {
+  if (busyKey.value) return
+  if (bakPassphrase.value.length < 6) {
+    notify('备份口令至少 6 位', 'bad', 0)
+    return
+  }
+  busyKey.value = 'bak_export'
+  try {
+    const res = await exportFlitBackup({
+      passphrase: bakPassphrase.value,
+      includeAdminDb: bakIncludeAdmin.value,
+    })
+    notify(`已导出加密备份：${res.filename}`)
+  } catch (e) {
+    notify('导出加密备份失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+function onPickBakFile(ev) {
+  bakImportFile.value = ev.target?.files?.[0] || null
+}
+
+async function onImportFlitbak() {
+  if (busyKey.value) return
+  if (!bakImportFile.value || !bakImportPass.value) {
+    notify('请选择 .flitbak 文件并输入解密口令', 'bad', 0)
+    return
+  }
+  busyKey.value = 'bak_import'
+  try {
+    const res = await importFlitBackup({
+      file: bakImportFile.value,
+      passphrase: bakImportPass.value,
+    })
+    const o = res?.outcome || {}
+    notify(`恢复完成：配置 ${o.vault_files_restored || 0} 项，面板状态 ${o.panel_files_restored || 0} 项`)
+    bakImportPass.value = ''
+  } catch (e) {
+    notify('恢复加密备份失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function onFactoryReset() {
+  if (busyKey.value) return
+  if (resetConfirmText.value.trim() !== 'RESET') {
+    notify('请先输入 RESET 确认恢复出厂设置', 'bad', 0)
+    return
+  }
+  busyKey.value = 'factory_reset'
+  try {
+    await factoryReset('RESET')
+    notify('已恢复出厂设置，请重新初始化网关')
+    resetConfirmText.value = ''
+    signOut?.()
+  } catch (e) {
+    notify('恢复出厂失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
 
 const titleDraft = ref(consoleTitle.value)
 async function saveTitle() {
@@ -1115,6 +1253,55 @@ onBeforeUnmount(() => {
             <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('restart_honk')">重启代理核心</button>
             <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('flush_dns')">清理 DNS 缓存</button>
             <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('backup')">导出配置备份</button>
+          </div>
+        </div>
+
+        <!-- 固件升级（Alma Relay / 192.168.0.111 / 离线 .deb） -->
+        <div class="st-ops-row">
+          <div class="st-ops-lbl">固件与更新源</div>
+          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px;">
+            <input
+              v-model="manifestUrlDraft"
+              class="mono"
+              style="min-width: 240px; flex: 1;"
+              placeholder="https://... 或 http://192.168.0.111/flit/release.json"
+            />
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onSaveManifestUrl">保存源</button>
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadUpdateStatus">检查更新</button>
+            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || !manifestUrlDraft.trim()" @click="onUpgradeFromManifest">在线升级</button>
+            <label class="st-btn-sm" style="cursor: pointer;">
+              <span>上传 .deb</span>
+              <input type="file" accept=".deb" style="display: none;" :disabled="!!busyKey" @change="onUploadDeb" />
+            </label>
+          </div>
+          <div v-if="updateInfo" class="st-ops-hint mono" style="margin-top: 4px;">
+            当前 {{ updateInfo.current }} · 最新 {{ updateInfo.latest || '—' }} · {{ updateInfo.arch || '' }}{{ updateInfo.can_rollback ? ' · 可回滚' : '' }}
+          </div>
+        </div>
+
+        <!-- 加密备份与恢复（.flitbak） -->
+        <div class="st-ops-row">
+          <div class="st-ops-lbl">加密备份 (.flitbak)</div>
+          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px;">
+            <input v-model="bakPassphrase" type="password" placeholder="导出加密口令（至少 6 位）" />
+            <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 12px;">
+              <input type="checkbox" v-model="bakIncludeAdmin" /> 含管理员凭据
+            </label>
+            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onExportFlitbak">导出 .flitbak</button>
+          </div>
+          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px; margin-top: 6px;">
+            <input type="file" accept=".flitbak" @change="onPickBakFile" />
+            <input v-model="bakImportPass" type="password" placeholder="解密口令" />
+            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onImportFlitbak">导入恢复</button>
+          </div>
+        </div>
+
+        <!-- 恢复出厂设置 -->
+        <div class="st-ops-row">
+          <div class="st-ops-lbl">恢复出厂</div>
+          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px;">
+            <input v-model="resetConfirmText" class="mono" placeholder="输入 RESET 确认清空全部配置" />
+            <button type="button" class="st-btn-sm danger" :disabled="!!busyKey || resetConfirmText.trim() !== 'RESET'" @click="onFactoryReset">恢复出厂设置</button>
           </div>
         </div>
 

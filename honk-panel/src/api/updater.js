@@ -1,6 +1,5 @@
 import { getOrigin, getToken, ApiError } from './honk.js'
 
-const RELEASES_API = 'https://api.github.com/repos/daeuniverse/honk/releases?per_page=10'
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
 
 export function parseSemver(tag) {
@@ -56,35 +55,19 @@ export function buildUpdaterUrl(pathname) {
   return url
 }
 
+function buildSysUrl(pathname) {
+  const url = new URL(getOrigin())
+  const raw = String(pathname || '').trim()
+  url.pathname = raw.startsWith('/') ? raw : `/${raw}`
+  url.search = ''
+  return url
+}
+
 function extractUpdaterError(payload, fallbackCode, fallbackMessage) {
   const errObj = payload && typeof payload.error === 'object' ? payload.error : null
   const code = errObj?.code || (typeof payload?.error === 'string' ? payload.error : '') || fallbackCode
   const message = errObj?.message || payload?.message || fallbackMessage
   return { code, message }
-}
-
-async function fallbackGithubCheck(currentVersion) {
-  const res = await fetch(RELEASES_API, {
-    headers: { Accept: 'application/vnd.github+json' },
-  })
-  if (!res.ok) throw new ApiError(res.status, 'github_error', '无法连接上游版本源')
-  const list = await res.json()
-  const valid = (Array.isArray(list) ? list : []).filter(
-    (r) => !r.draft && parseSemver(r.tag_name || '')
-  )
-  if (!valid.length) throw new ApiError(502, 'no_release', '未读取到有效发行版本')
-  valid.sort((a, b) => compareSemver(b.tag_name, a.tag_name))
-  const best = valid[0]
-  const cur = currentVersion || 'v0.0.0'
-  return {
-    core_checked: true,
-    current: cur,
-    latest: best.tag_name,
-    has_update: compareSemver(best.tag_name, cur) > 0,
-    published_at: best.published_at || null,
-    html_url: best.html_url || 'https://github.com/daeuniverse/honk/releases',
-    via_fallback: true,
-  }
 }
 
 export async function checkCoreUpdate(currentVersion) {
@@ -104,22 +87,76 @@ export async function checkCoreUpdate(currentVersion) {
       const { code, message } = extractUpdaterError(payload, 'check_failed', '版本检查失败')
       throw new ApiError(res.status, code, message)
     }
-    if (payload.managed_by_bundle) {
-      return payload
+    const cur = payload.current || currentVersion || ''
+    const latest = payload.latest || null
+    const hasUpdate =
+      typeof payload.has_update === 'boolean'
+        ? payload.has_update
+        : Boolean(latest && cur && compareSemver(latest, cur) > 0)
+    return {
+      ...payload,
+      current: cur,
+      latest,
+      has_update: hasUpdate,
+      geodata: payload.geodata || { checked: false, has_update: false },
     }
-    if (payload.core_checked === false || !payload.latest) {
-      try {
-        const fb = await fallbackGithubCheck(currentVersion || payload.current)
-        return { ...fb, geodata: payload.geodata || { checked: false, has_update: false } }
-      } catch {
-        return payload
-      }
+  } catch (err) {
+    if (err instanceof ApiError) throw err
+    throw new ApiError(0, 'updater_unreachable', '无法连接网关更新服务')
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function saveManifestUrl(manifestUrl) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 10_000)
+  try {
+    const res = await fetch(buildUpdaterUrl('/manifest'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${getToken()}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ manifest_url: String(manifestUrl || '').trim() }),
+      signal: controller.signal,
+    })
+    const payload = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const { code, message } = extractUpdaterError(payload, 'manifest_failed', '保存更新源地址失败')
+      throw new ApiError(res.status, code, message)
+    }
+    return payload
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function uploadDebPackage(file) {
+  const form = new FormData()
+  form.append('package', file)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 300_000)
+  try {
+    const res = await fetch(buildUpdaterUrl('/upload'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${getToken()}`,
+        Accept: 'application/json',
+      },
+      body: form,
+      signal: controller.signal,
+    })
+    const payload = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const { code, message } = extractUpdaterError(payload, 'upload_failed', '离线安装包上传失败')
+      throw new ApiError(res.status, code, message)
     }
     return payload
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) throw err
-    const fb = await fallbackGithubCheck(currentVersion)
-    return { ...fb, geodata: { checked: false, has_update: false } }
+    if (err instanceof ApiError) throw err
+    throw new ApiError(0, 'upload_unreachable', '上传安装包时连接中断')
   } finally {
     clearTimeout(timer)
   }
@@ -192,4 +229,71 @@ export async function upgradeCore() {
   } finally {
     clearTimeout(timer)
   }
+}
+
+export async function exportFlitBackup({ passphrase, includeAdminDb = false }) {
+  const res = await fetch(buildSysUrl('/sys/backup/export'), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ passphrase, include_admin_db: Boolean(includeAdminDb) }),
+  })
+  if (!res.ok) {
+    const payload = await res.json().catch(() => ({}))
+    const { code, message } = extractUpdaterError(payload, 'backup_export_failed', '导出加密备份失败')
+    throw new ApiError(res.status, code, message)
+  }
+  const blob = await res.blob()
+  const filename = `flit-backup-${new Date().toISOString().slice(0, 10)}.flitbak`
+  if (typeof document !== 'undefined') {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  return { filename, size: blob.size }
+}
+
+export async function importFlitBackup({ file, passphrase }) {
+  const form = new FormData()
+  form.append('backup', file)
+  form.append('passphrase', passphrase)
+  const res = await fetch(buildSysUrl('/sys/backup/import'), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+      Accept: 'application/json',
+    },
+    body: form,
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const { code, message } = extractUpdaterError(payload, 'backup_import_failed', '恢复加密备份失败')
+    throw new ApiError(res.status, code, message)
+  }
+  return payload
+}
+
+export async function factoryReset(confirmText) {
+  const res = await fetch(buildSysUrl('/sys/factory-reset'), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${getToken()}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ confirm: confirmText }),
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const { code, message } = extractUpdaterError(payload, 'factory_reset_failed', '恢复出厂设置失败')
+    throw new ApiError(res.status, code, message)
+  }
+  return payload
 }

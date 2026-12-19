@@ -83,12 +83,18 @@ const props = defineProps({
     type: Boolean,
     default: true,
   },
+  manifestUrl: {
+    type: String,
+    default: '',
+  },
 })
 
 const emit = defineEmits([
   'check-all',
   'check-core',
   'upgrade-core',
+  'save-manifest',
+  'upload-deb',
   'update-geo',
   'update-cnip',
   'toggle-cnip-guard',
@@ -217,6 +223,26 @@ const cnIpMetaText = computed(() => {
           >
             {{ upgradingCore ? '升级中…' : '升级' }}
           </button>
+          <label class="uc-btn ghost" style="cursor: pointer;">
+            <span>上传 .deb</span>
+            <input
+              type="file"
+              accept=".deb"
+              style="display: none"
+              :disabled="upgradingCore"
+              @change="(e) => { const f = e.target.files?.[0]; if (f) emit('upload-deb', f); e.target.value = '' }"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div v-if="isFull" class="uc-row">
+        <div class="uc-row-left">
+          <div class="uc-row-title">发布源地址（release.json）</div>
+          <div class="uc-row-meta mono">{{ manifestUrl || '未配置（可使用 Alma Relay HTTPS 或 http://192.168.0.111/flit/release.json）' }}</div>
+        </div>
+        <div class="uc-row-right">
+          <button type="button" class="uc-btn" @click="emit('save-manifest')">配置</button>
         </div>
       </div>
 

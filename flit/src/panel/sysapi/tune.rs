@@ -309,6 +309,7 @@ pub(in crate::panel) struct TuneExtrasReq {
     route_tune: Option<bool>,
     pkt_qos: Option<bool>,
     quic_reject: Option<bool>,
+    single_arm_nat: Option<bool>,
 }
 
 pub(in crate::panel) async fn get_status(
@@ -470,9 +471,33 @@ pub(in crate::panel) async fn post_extras(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let body = json!({"action":"extras","cake":req.cake,"route_tune":req.route_tune,"pkt_qos":req.pkt_qos,"quic_reject":req.quic_reject});
-    if let Err(e) = super::admin::request(&panel, &token, body).await {
-        return err_resp(StatusCode::CONFLICT, "tune_extras_failed", &e);
+    let has_admin_extra =
+        req.cake.is_some() || req.route_tune.is_some() || req.pkt_qos.is_some() || req.quic_reject.is_some();
+    if has_admin_extra {
+        let body = json!({"action":"extras","cake":req.cake,"route_tune":req.route_tune,"pkt_qos":req.pkt_qos,"quic_reject":req.quic_reject});
+        if let Err(e) = super::admin::request(&panel, &token, body).await {
+            return err_resp(StatusCode::CONFLICT, "tune_extras_failed", &e);
+        }
+    }
+    if let Some(nat_enabled) = req.single_arm_nat
+        && flit_config::supervisor::is_available()
+    {
+        let sock = flit_config::supervisor::socket_path();
+        let res = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock,
+                "host.extras",
+                json!({ "single_arm_nat": nat_enabled }),
+            )
+        })
+        .await;
+        if !matches!(res, Ok(Ok(_))) {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                "single_arm_nat_failed",
+                "保存单臂 NAT 开关失败",
+            );
+        }
     }
     let status = collect_stack_extras(read_sysctl("net.ipv4.ip_forward").as_deref() == Some("1"));
     json_resp(StatusCode::OK, json!({"ok":true,"status":status}))

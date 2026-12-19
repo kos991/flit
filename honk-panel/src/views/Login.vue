@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 import { useAuthStore } from '../store'
 import { theme, toggleTheme, consoleTitle, consoleShortName, setConsoleTitle } from '../theme'
 import { fetchUiMeta } from '../api/updater'
+import { getSysNetwork, applySysNetwork, applySysTuneExtras } from '../api/sys'
+import { addNode, addProvider } from '../api/honk'
 import { WORLD_ATLAS } from '../data/worldAtlasData'
 import { indexFlatAtlas, clusterNodesIntoHubs, resolveGatewayMeta } from '../map/globeMath'
 import { renderBaseLayer, renderDynamicLayer } from '../map/globeRenderer'
@@ -19,6 +21,20 @@ const showSecret = ref(false)
 const busy = ref(false)
 const localError = ref('')
 const loginLogoRef = ref(null)
+
+// Three-step first-boot wizard state (activated only when auth.setupRequired === true)
+const wizardStep = ref(0) // 0 = login/step1, 2 = network & single-arm NAT (2A), 3 = first node/subscription
+const wizIface = ref('')
+const wizAddr = ref('')
+const wizOrigAddr = ref('')
+const wizGw = ref('')
+const wizOrigGw = ref('')
+const wizSingleArmNat = ref(true)
+const wizNetSupported = ref(false)
+const wizEntryType = ref('subscription') // 'subscription' | 'node'
+const wizEntryName = ref('default')
+const wizEntryValue = ref('')
+const wizNote = ref('')
 
 const isLight = computed(() => theme.value === 'light')
 const themeLabel = computed(() => (isLight.value ? '深色' : '浅色'))
@@ -144,6 +160,20 @@ onUnmounted(() => {
   }
 })
 
+async function loadWizardNetwork() {
+  try {
+    const net = await getSysNetwork()
+    wizNetSupported.value = Boolean(net?.supported)
+    wizIface.value = String(net?.interface || '')
+    wizAddr.value = String(net?.address || '')
+    wizOrigAddr.value = wizAddr.value
+    wizGw.value = String(net?.gateway || '')
+    wizOrigGw.value = wizGw.value
+  } catch {
+    wizNetSupported.value = false
+  }
+}
+
 async function submit() {
   if (busy.value) return
   localError.value = ''
@@ -160,6 +190,9 @@ async function submit() {
   try {
     if (auth.setupRequired) {
       await auth.createAdmin(user, password.value)
+      wizardStep.value = 2
+      await loadWizardNetwork()
+      return
     } else {
       await auth.signIn(user, password.value)
     }
@@ -169,6 +202,61 @@ async function submit() {
   } finally {
     busy.value = false
   }
+}
+
+async function applyWizardNetwork() {
+  if (busy.value) return
+  localError.value = ''
+  wizNote.value = ''
+  busy.value = true
+  try {
+    await applySysTuneExtras({ single_arm_nat: Boolean(wizSingleArmNat.value) }).catch(() => null)
+    const addr = wizAddr.value.trim()
+    const gw = wizGw.value.trim()
+    const changed = addr && gw && (addr !== wizOrigAddr.value || gw !== wizOrigGw.value)
+    if (changed && wizNetSupported.value && wizIface.value) {
+      await applySysNetwork({ interface: wizIface.value, address: addr, gateway: gw })
+      wizNote.value = '网络变更已下发，如 IP 已变动请用新地址确认。'
+    }
+    wizardStep.value = 3
+  } catch (e) {
+    localError.value = e.message || '应用网络配置失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+function skipWizardNetwork() {
+  localError.value = ''
+  wizardStep.value = 3
+}
+
+async function submitWizardSource() {
+  if (busy.value) return
+  const raw = wizEntryValue.value.trim()
+  if (!raw) {
+    router.push('/overview')
+    return
+  }
+  localError.value = ''
+  busy.value = true
+  try {
+    const tag = wizEntryName.value.trim() || 'default'
+    if (wizEntryType.value === 'subscription') {
+      await addProvider(tag, raw)
+    } else {
+      await addNode(tag, raw)
+    }
+    router.push('/overview')
+  } catch (e) {
+    localError.value = e.message || '导入失败，请检查链接格式或稍后在节点页添加'
+  } finally {
+    busy.value = false
+  }
+}
+
+function finishWizard() {
+  router.push('/overview')
 }
 </script>
 
@@ -294,7 +382,11 @@ async function submit() {
           <span class="asus-plane-ico">
             <BrandPlaneLogo ref="loginLogoRef" :size="32" animated />
           </span>
-          <h1 class="asus-heading">{{ auth.setupRequired ? '初始化' : '登录' }}</h1>
+          <h1 class="asus-heading">
+            <template v-if="wizardStep === 2">网络配置</template>
+            <template v-else-if="wizardStep === 3">导入节点</template>
+            <template v-else>{{ auth.setupRequired ? '初始化' : '登录' }}</template>
+          </h1>
         </div>
 
         <div class="asus-title-row">
@@ -302,13 +394,72 @@ async function submit() {
           <span class="asus-host mono">{{ hostName }}</span>
         </div>
 
+        <div v-if="auth.setupRequired || wizardStep >= 2" class="wiz-steps mono" aria-label="初始化步骤">
+          <span :class="{ active: wizardStep === 0, done: wizardStep >= 2 }">1 管理员</span>
+          <span :class="{ active: wizardStep === 2, done: wizardStep >= 3 }">2 网络与 NAT</span>
+          <span :class="{ active: wizardStep === 3 }">3 订阅/节点</span>
+        </div>
+
         <p class="asus-sub">
-          <template v-if="auth.setupRequired">首次使用请创建管理员账号（密码至少 8 位）</template>
+          <template v-if="wizardStep === 2">配置本机管理 IP / 网关及单臂 NAT 伪装开关（不含 PPPoE/DHCP）</template>
+          <template v-else-if="wizardStep === 3">可选：导入首个订阅或节点链接，也可跳过稍后配置</template>
+          <template v-else-if="auth.setupRequired">首次使用请创建管理员账号（密码至少 8 位）</template>
           <template v-else>用网关管理员账号登录</template>
         </p>
       </div>
 
-      <form class="asus-form" @submit.prevent="submit">
+      <!-- Step 2: 网关网络与单臂 NAT (Decision 2A) -->
+      <form v-if="wizardStep === 2" class="asus-form" @submit.prevent="applyWizardNetwork">
+        <div v-if="wizIface" class="wiz-meta mono">管理网卡：{{ wizIface }}</div>
+        <input
+          v-model="wizAddr"
+          class="asus-input mono"
+          placeholder="本机 IP/CIDR，如 192.168.0.2/24"
+          :disabled="busy || !wizNetSupported"
+        />
+        <input
+          v-model="wizGw"
+          class="asus-input mono"
+          placeholder="上级网关 IPv4，如 192.168.0.1"
+          :disabled="busy || !wizNetSupported"
+        />
+        <label class="wiz-check">
+          <input type="checkbox" v-model="wizSingleArmNat" :disabled="busy" />
+          <span>启用单臂旁路由 NAT 伪装（flit_nat）</span>
+        </label>
+        <div v-if="localError" class="asus-alert" role="alert">{{ localError }}</div>
+        <div class="asus-actions wiz-actions">
+          <button class="asus-btn-ghost" type="button" :disabled="busy" @click="skipWizardNetwork">跳过</button>
+          <button class="asus-submit" type="submit" :disabled="busy">
+            {{ busy ? '应用中…' : '应用并继续' }}
+          </button>
+        </div>
+      </form>
+
+      <!-- Step 3: 首个订阅 / 节点 -->
+      <form v-else-if="wizardStep === 3" class="asus-form" @submit.prevent="submitWizardSource">
+        <div v-if="wizNote" class="wiz-note">{{ wizNote }}</div>
+        <div class="wiz-tabs">
+          <button type="button" :class="{ active: wizEntryType === 'subscription' }" @click="wizEntryType = 'subscription'">订阅链接</button>
+          <button type="button" :class="{ active: wizEntryType === 'node' }" @click="wizEntryType = 'node'">单节点链接</button>
+        </div>
+        <input v-model="wizEntryName" class="asus-input" placeholder="名称（如 main）" :disabled="busy" />
+        <input
+          v-model="wizEntryValue"
+          class="asus-input mono"
+          :placeholder="wizEntryType === 'subscription' ? 'https://... 订阅地址' : 'vless:// / ss:// / trojan:// 链接'"
+          :disabled="busy"
+        />
+        <div v-if="localError" class="asus-alert" role="alert">{{ localError }}</div>
+        <div class="asus-actions wiz-actions">
+          <button class="asus-btn-ghost" type="button" :disabled="busy" @click="finishWizard">跳过并进入</button>
+          <button class="asus-submit" type="submit" :disabled="busy">
+            {{ busy ? '保存中…' : '保存并进入' }}
+          </button>
+        </div>
+      </form>
+
+      <form v-else class="asus-form" @submit.prevent="submit">
         <label class="sr-only" for="login-username">管理员用户名</label>
         <input
           id="login-username"
@@ -976,6 +1127,85 @@ async function submit() {
 .gw-login-stage.is-light .asus-submit:hover:not(:disabled) {
   background: #1d4ed8;
   box-shadow: 0 6px 20px rgba(29, 78, 216, 0.34);
+}
+
+.wiz-steps {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: rgba(212, 224, 238, 0.52);
+}
+.wiz-steps span.active {
+  color: #60c4f8;
+  font-weight: 600;
+}
+.wiz-steps span.done {
+  color: #4ade80;
+}
+.wiz-meta, .wiz-note {
+  font-size: 12px;
+  color: rgba(212, 224, 238, 0.8);
+}
+.wiz-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: rgba(226, 234, 244, 0.9);
+  cursor: pointer;
+}
+.gw-login-stage.is-light .wiz-check,
+.gw-login-stage.is-light .wiz-meta,
+.gw-login-stage.is-light .wiz-note {
+  color: #334155;
+}
+.wiz-tabs {
+  display: flex;
+  gap: 6px;
+}
+.wiz-tabs button {
+  flex: 1;
+  height: 32px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(226, 234, 244, 0.8);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.wiz-tabs button.active {
+  border-color: #60c4f8;
+  background: rgba(27, 149, 216, 0.25);
+  color: #fff;
+}
+.gw-login-stage.is-light .wiz-tabs button {
+  border-color: rgba(15, 23, 42, 0.14);
+  background: rgba(255, 255, 255, 0.72);
+  color: #334155;
+}
+.gw-login-stage.is-light .wiz-tabs button.active {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+.wiz-actions {
+  justify-content: space-between;
+  gap: 10px;
+}
+.asus-btn-ghost {
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: transparent;
+  color: rgba(226, 234, 244, 0.85);
+  font-size: 13px;
+  cursor: pointer;
+}
+.gw-login-stage.is-light .asus-btn-ghost {
+  border-color: rgba(15, 23, 42, 0.2);
+  color: #334155;
 }
 
 @media (max-width: 768px) {

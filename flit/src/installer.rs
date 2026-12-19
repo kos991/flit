@@ -50,6 +50,23 @@ pub fn wrap(executable: &Path, package: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallAction {
+    FreshInstall,
+    Upgrade,
+    MigrateLegacy,
+}
+
+pub fn plan_install_action(installed_deb_exists: bool, legacy_etc_exists: bool) -> InstallAction {
+    if legacy_etc_exists {
+        InstallAction::MigrateLegacy
+    } else if installed_deb_exists {
+        InstallAction::Upgrade
+    } else {
+        InstallAction::FreshInstall
+    }
+}
+
 pub fn install(args: &[String]) -> Result<()> {
     ensure!(
         cfg!(target_os = "linux"),
@@ -60,10 +77,48 @@ pub fn install(args: &[String]) -> Result<()> {
     let staging = tempfile::Builder::new().prefix("flit-install-").tempdir()?;
     let path = staging.path().join("flit-gateway.deb");
     extract(&mut executable, &mut File::create(&path)?)?;
-    ensure!(
-        !Path::new("/var/lib/flit/packages/installed.deb").exists(),
-        "existing installation detected, use flit upgrade apply"
+
+    let action = plan_install_action(
+        Path::new(crate::upgrade::INSTALLED).exists(),
+        Path::new("/etc/flit/config.dae").exists(),
     );
+    match action {
+        InstallAction::Upgrade => {
+            let sha = crate::upgrade::package_digest(&path)?;
+            let status = Command::new("/usr/bin/flit")
+                .args(["upgrade", "apply"])
+                .arg(&path)
+                .arg(&sha)
+                .status()
+                .context("invoke flit upgrade apply for existing installation")?;
+            ensure!(status.success(), "Flit upgrade failed with {status}");
+            return Ok(());
+        }
+        InstallAction::MigrateLegacy => {
+            install_deb_via_apt(&path)?;
+            crate::upgrade::remember_installed(&path)?;
+            let status = Command::new("systemctl")
+                .args(["restart", crate::CORE_UNIT])
+                .status()
+                .context("start flitd.service for legacy /etc/flit migration")?;
+            ensure!(status.success(), "flitd.service restart failed with {status}");
+            return Ok(());
+        }
+        InstallAction::FreshInstall => {
+            install_deb_via_apt(&path)?;
+            crate::upgrade::remember_installed(&path)?;
+            let status = Command::new("/usr/bin/flit")
+                .arg("setup")
+                .args(args)
+                .status()
+                .context("configure the installed Flit gateway")?;
+            ensure!(status.success(), "Flit setup failed with {status}");
+        }
+    }
+    Ok(())
+}
+
+fn install_deb_via_apt(path: &Path) -> Result<()> {
     if apt_lists_empty(Path::new("/var/lib/apt/lists")) {
         let update = Command::new("apt-get")
             .env("DEBIAN_FRONTEND", "noninteractive")
@@ -75,20 +130,13 @@ pub fn install(args: &[String]) -> Result<()> {
     let status = Command::new("apt-get")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .args(["install", "-y", "--no-install-recommends"])
-        .arg(&path)
+        .arg(path)
         .status()
         .context("install the bundled Debian package")?;
     ensure!(
         status.success(),
         "Debian package installation failed with {status}"
     );
-    crate::upgrade::remember_installed(&path)?;
-    let status = Command::new("/usr/bin/flit")
-        .arg("setup")
-        .args(args)
-        .status()
-        .context("configure the installed Flit gateway")?;
-    ensure!(status.success(), "Flit setup failed with {status}");
     Ok(())
 }
 
@@ -197,5 +245,13 @@ mod tests {
         std::fs::write(stage.path().join("deb.debian.org_debian_dists_trixie_InRelease"), b"ok")
             .unwrap();
         assert!(!apt_lists_empty(stage.path()));
+    }
+
+    #[test]
+    fn plans_fresh_upgrade_and_legacy_migration_actions() {
+        assert_eq!(plan_install_action(false, false), InstallAction::FreshInstall);
+        assert_eq!(plan_install_action(true, false), InstallAction::Upgrade);
+        assert_eq!(plan_install_action(false, true), InstallAction::MigrateLegacy);
+        assert_eq!(plan_install_action(true, true), InstallAction::MigrateLegacy);
     }
 }
