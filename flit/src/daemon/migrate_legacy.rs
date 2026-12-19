@@ -212,15 +212,7 @@ where
     // Validation gate: abort completely intact if check-config / oxidns check fails.
     validate_staged(stage.path())?;
 
-    seal_vault(
-        &paths.vault_path,
-        &paths.vault_lock,
-        root_material,
-        machine_id,
-        files,
-        true,
-    )?;
-
+    // Seal original un-rewritten legacy backup BEFORE committing primary vault.
     let backup_files = collect_legacy_files(&paths.legacy_etc, false)?;
     let backup_lock = paths.legacy_backup_vault.with_extension("lock");
     seal_vault(
@@ -232,7 +224,18 @@ where
         false,
     )?;
 
-    remove_legacy_entries(&paths.legacy_etc)?;
+    seal_vault(
+        &paths.vault_path,
+        &paths.vault_lock,
+        root_material,
+        machine_id,
+        files,
+        true,
+    )?;
+
+    if let Err(err) = remove_legacy_entries(&paths.legacy_etc) {
+        eprintln!("flitd: warning: failed to remove some legacy /etc/flit files: {err:#}");
+    }
     Ok(true)
 }
 

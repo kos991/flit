@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail, ensure};
 use flit_config::supervisor::{RpcRequest, RpcResponse};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::{ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, collect_runtime_files};
 use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
@@ -47,6 +47,23 @@ pub fn is_allowed_vault_path(rel: &str) -> bool {
         return !rest.contains('/') && rest.ends_with(".txt");
     }
     false
+}
+
+fn ensure_no_symlink_under(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let PathComponent::Normal(seg) = comp else {
+            bail!("forbidden vault path component in {rel}");
+        };
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "symlink forbidden in vault path: {rel}"
+            );
+        }
+    }
+    Ok(cur)
 }
 
 #[derive(Clone)]
@@ -116,6 +133,7 @@ pub async fn serve(
     ctx: RpcContext,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let limit = Arc::new(Semaphore::new(32));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -127,8 +145,13 @@ pub async fn serve(
                 let Ok((stream, _)) = accepted else {
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_client(stream, ctx).await;
                 });
             }
@@ -138,9 +161,14 @@ pub async fn serve(
 
 async fn handle_client(stream: UnixStream, ctx: RpcContext) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(read_half.take((MAX_RPC_BYTES + 1) as u64));
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        reader.read_line(&mut line),
+    )
+    .await
+    .context("rpc read timeout")??;
     if n == 0 {
         return Ok(());
     }
@@ -205,7 +233,7 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
         "vault.read_file" => {
             let rel = req.params["path"].as_str().context("missing path")?;
             ensure!(is_allowed_vault_path(rel), "forbidden vault path: {rel}");
-            let target = ctx.runtime_dir.join(rel);
+            let target = ensure_no_symlink_under(&ctx.runtime_dir, rel)?;
             match fs::read_to_string(&target) {
                 Ok(content) => Ok(json!({ "path": rel, "content": content, "exists": true })),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -219,9 +247,15 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             ensure!(is_allowed_vault_path(rel), "forbidden vault path: {rel}");
             let content = req.params["content"].as_str().context("missing content")?;
             ensure!(content.len() <= 5 * 1024 * 1024, "file too large");
-            let target = ctx.runtime_dir.join(rel);
+            let target = ensure_no_symlink_under(&ctx.runtime_dir, rel)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                let canon_root = ctx.runtime_dir.canonicalize()?;
+                let canon_parent = parent.canonicalize()?;
+                ensure!(
+                    canon_parent.starts_with(&canon_root),
+                    "resolved vault parent escapes runtime_dir"
+                );
             }
             if target.exists() {
                 let meta = fs::symlink_metadata(&target)?;
@@ -414,6 +448,24 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(read["content"], "ok.example\n");
+
+        // Symlinked intermediate directory must be rejected.
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sym_cfg = runtime.join("config.d");
+        std::os::unix::fs::symlink(&outside, &sym_cfg).unwrap();
+        let sock_s = sock.clone();
+        let sym_err = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_s,
+                "vault.write_file",
+                json!({"path": "config.d/evil.dae", "content": "x"}),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(sym_err.is_err());
+        assert!(!outside.join("evil.dae").exists());
 
         let _ = shutdown_tx.send(true);
         let _ = srv.await;

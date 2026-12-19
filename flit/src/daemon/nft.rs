@@ -148,11 +148,16 @@ pub fn render_ruleset(
     Ok(rendered)
 }
 
+pub fn wrap_atomic_replace(table: NftTable, rules: &str) -> String {
+    let tname = table.name();
+    format!("add table inet {tname}\ndelete table inet {tname}\n{rules}")
+}
+
 pub async fn apply_stdin(table: NftTable, rules: &str) -> Result<()> {
     if rules.contains("flush ruleset") {
         bail!("refusing to apply ruleset containing 'flush ruleset'");
     }
-    let _ = delete_table(table).await;
+    let tx = wrap_atomic_replace(table, rules);
 
     let mut child = Command::new("nft")
         .args(["-f", "-"])
@@ -164,7 +169,7 @@ pub async fn apply_stdin(table: NftTable, rules: &str) -> Result<()> {
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(rules.as_bytes())
+            .write_all(tx.as_bytes())
             .await
             .context("write nft stdin")?;
         let _ = stdin.shutdown().await;
@@ -210,6 +215,10 @@ mod tests {
         assert!(out.contains("elements = { 1.2.3.0/24, 5.6.7.8/32 }"));
         assert!(out.contains("ip daddr != @cn_v4"));
         assert!(!out.contains("flush ruleset"));
+
+        let tx = wrap_atomic_replace(NftTable::Quic, &out);
+        assert!(tx.starts_with("add table inet flit_quic\ndelete table inet flit_quic\n"));
+        assert!(!tx.contains("flush ruleset"));
     }
 
     #[test]
