@@ -18,8 +18,13 @@ struct Config {
 }
 
 pub fn run(path: &Path) -> Result<()> {
-    let config: Config = serde_yaml::from_reader(std::fs::File::open(path)?)
-        .with_context(|| format!("parse {}", path.display()))?;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read {}", path.display()))?;
+    run_yaml_str(&text)
+}
+
+pub fn run_yaml_str(text: &str) -> Result<()> {
+    let config: Config = serde_yaml::from_str(text).context("parse CAKE yaml")?;
     ensure!(
         config.upload_kbit > 0 && config.download_kbit > 0,
         "CAKE rates must be positive"

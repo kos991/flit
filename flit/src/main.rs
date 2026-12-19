@@ -3,6 +3,8 @@ use std::io::{self, Write};
 use std::process::{Command, ExitCode};
 
 mod config_cli;
+#[cfg(target_os = "linux")]
+mod daemon;
 mod installer;
 #[cfg(unix)]
 mod migrate;
@@ -53,6 +55,11 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         }
         [arg] if matches!(arg.as_str(), "version" | "--version" | "-v") => {
             println!("flit {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "daemon" => {
+            daemon::run(rest).map_err(|err| format!("{err:#}"))?;
             Ok(ExitCode::SUCCESS)
         }
         [cmd] if cmd == "admin-operation" => {

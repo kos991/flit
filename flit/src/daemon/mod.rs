@@ -1,0 +1,478 @@
+#![cfg(target_os = "linux")]
+
+pub mod migrate_legacy;
+pub mod mountns;
+pub mod netwatch;
+pub mod nft;
+pub mod proc_guard;
+pub mod route_tune;
+pub mod rpc;
+pub mod scheduler;
+pub mod sync_watch;
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use flit_config::vault::{Vault, host_machine_id};
+use tokio::sync::{mpsc, watch};
+
+use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
+use proc_guard::ProcIdentity;
+
+pub const RUNTIME_DIR: &str = "/run/flit/runtime";
+pub const VAULT_PATH: &str = "/var/lib/flit/vault.bin";
+pub const VAULT_LOCK_PATH: &str = "/var/lib/flit/vault.lock";
+pub const LEGACY_BACKUP_VAULT: &str = "/var/lib/flit/legacy-migration.vault";
+pub const UPGRADE_LOCK_PATH: &str = "/var/lib/flit/packages/upgrade.lock";
+pub const CORE_BIN: &str = "/usr/lib/flit/flit-core";
+pub const OXIDNS_BIN: &str = "/usr/lib/flit/oxidns";
+pub const PANEL_USER: &str = "flit-panel";
+const TMPFS_SIZE_MB: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Component {
+    Core,
+    Oxidns,
+    Panel,
+}
+
+impl Component {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "flit-core",
+            Self::Oxidns => "oxidns",
+            Self::Panel => "flit-panel",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "flit-core" | "core" => Some(Self::Core),
+            "oxidns" | "flit-oxidns" | "dns" => Some(Self::Oxidns),
+            "flit-panel" | "panel" => Some(Self::Panel),
+            _ => None,
+        }
+    }
+}
+
+pub struct ManagedChild {
+    pub child: Child,
+    pub identity: ProcIdentity,
+}
+
+pub type ChildMap = Arc<Mutex<BTreeMap<Component, ManagedChild>>>;
+
+pub fn sd_notify(state: &str) {
+    let Some(sock_path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let s = sock_path.to_string_lossy();
+    if s.is_empty() {
+        return;
+    }
+    if let Ok(sock) = UnixDatagram::unbound() {
+        let _ = sock.send_to(state.as_bytes(), Path::new(&*s));
+    }
+}
+
+fn parse_gateway_env(raw: &str) -> (String, String) {
+    let mut iface = "eth0".to_owned();
+    let mut ip = "192.168.0.1".to_owned();
+    for line in raw.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("FLIT_LAN_INTERFACE=") {
+            iface = v.trim_matches('"').to_owned();
+        } else if let Some(v) = line.strip_prefix("FLIT_GATEWAY_IPV4=") {
+            ip = v.trim_matches('"').to_owned();
+        }
+    }
+    (iface, ip)
+}
+
+pub fn materialize_vault_files(runtime_dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    for (rel, bytes) in files {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("unsafe vault path: {rel}");
+        }
+        let dest = runtime_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, bytes)?;
+    }
+    Ok(())
+}
+
+pub fn collect_runtime_files(runtime_dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    collect_dir_rec(runtime_dir, runtime_dir, &mut files)?;
+    Ok(files)
+}
+
+fn collect_dir_rec(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".restore-stage-") || name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = path.symlink_metadata()?;
+        if meta.is_dir() {
+            collect_dir_rec(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            out.insert(rel, fs::read(&path)?);
+        }
+    }
+    Ok(())
+}
+
+fn spawn_component(component: Component, runtime_dir: &Path) -> Result<ManagedChild> {
+    let mut cmd = match component {
+        Component::Core => {
+            let env_raw = fs::read_to_string(runtime_dir.join("gateway.env")).unwrap_or_default();
+            let (iface, gw_ip) = parse_gateway_env(&env_raw);
+            let mut c = Command::new(CORE_BIN);
+            c.args([
+                "gateway",
+                &iface,
+                &gw_ip,
+                &runtime_dir.join("config.dae").to_string_lossy(),
+            ])
+            .env("DAE_LOCATION_ASSET", "/var/lib/flit")
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_MMAP_THRESHOLD_", "131072")
+            .env(
+                "FLIT_SUPERVISOR_SOCK",
+                flit_config::supervisor::SUPERVISOR_SOCK_PATH,
+            )
+            .current_dir("/var/lib/flit");
+            c
+        }
+        Component::Oxidns => {
+            let mut c = Command::new(OXIDNS_BIN);
+            c.args([
+                "start",
+                "-c",
+                &runtime_dir.join("oxidns.yaml").to_string_lossy(),
+                "-d",
+                "/var/lib/flit/oxidns",
+            ]);
+            c
+        }
+        Component::Panel => {
+            let (uid, gid) = mountns::lookup_user_ids(PANEL_USER)
+                .context("resolve flit-panel user before spawn")?;
+            let mp_c = CString::new(RUNTIME_DIR).expect("valid runtime path");
+            let exe = std::env::current_exe()?;
+            let mut c = Command::new(exe);
+            c.arg("panel")
+                .env("MALLOC_ARENA_MAX", "2")
+                .env("MALLOC_MMAP_THRESHOLD_", "131072")
+                .env(
+                    "FLIT_SUPERVISOR_SOCK",
+                    flit_config::supervisor::SUPERVISOR_SOCK_PATH,
+                );
+            // SAFETY: only async-signal-safe syscalls inside detach_and_drop_privileges_for_panel.
+            unsafe {
+                c.pre_exec(move || mountns::detach_and_drop_privileges_for_panel(&mp_c, uid, gid));
+            }
+            c
+        }
+    };
+
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("spawn {}", component.as_str()))?;
+    let identity = proc_guard::capture_identity(child.id(), Path::new("/proc"))
+        .unwrap_or_else(|_| ProcIdentity {
+            pid: child.id(),
+            starttime_ticks: 0,
+            exe_path: PathBuf::new(),
+        });
+    Ok(ManagedChild { child, identity })
+}
+
+fn validate_staged_migration(stage: &Path) -> Result<()> {
+    let core_status = Command::new(CORE_BIN)
+        .args(["check-config", &stage.join("config.dae").to_string_lossy()])
+        .status()
+        .context("run flit-core check-config on staged migration")?;
+    if !core_status.success() {
+        bail!("staged config.dae failed flit-core check-config");
+    }
+    let dns_yaml = stage.join("oxidns.yaml");
+    if dns_yaml.is_file() {
+        let dns_status = Command::new(OXIDNS_BIN)
+            .args([
+                "check",
+                "-c",
+                &dns_yaml.to_string_lossy(),
+                "-d",
+                "/var/lib/flit/oxidns",
+            ])
+            .status()
+            .context("run oxidns check on staged migration")?;
+        if !dns_status.success() {
+            bail!("staged oxidns.yaml failed oxidns check");
+        }
+    }
+    Ok(())
+}
+
+fn detect_legacy_extras() -> Vec<u8> {
+    let is_enabled = |unit: &str| {
+        Command::new("systemctl")
+            .args(["is-enabled", "--quiet", unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let extras = serde_json::json!({
+        "cake": is_enabled("flit-cake.service"),
+        "route_tune": is_enabled("flit-extra@route.service"),
+        "pkt_qos": is_enabled("flit-extra@packets.service"),
+        "quic_reject": is_enabled("flit-extra@quic.service"),
+        "single_arm_nat": is_enabled("flit-single-arm-nat.service"),
+    });
+    serde_json::to_vec_pretty(&extras).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    match args {
+        [sub] if sub == "cleanup" => {
+            cleanup_sync();
+            return Ok(());
+        }
+        [] => {}
+        _ => bail!("usage: flit daemon [cleanup]"),
+    }
+
+    let root_key = decode_zeroizing(OBF_ROOT_MATERIAL);
+    let machine_id = host_machine_id().context("resolve host machine-id")?;
+
+    let mig_paths = migrate_legacy::MigrationPaths {
+        vault_path: PathBuf::from(VAULT_PATH),
+        vault_lock: PathBuf::from(VAULT_LOCK_PATH),
+        legacy_backup_vault: PathBuf::from(LEGACY_BACKUP_VAULT),
+        legacy_etc: PathBuf::from("/etc/flit"),
+        upgrade_lock: PathBuf::from(UPGRADE_LOCK_PATH),
+    };
+    let extras = detect_legacy_extras();
+    let _ = migrate_legacy::run_if_needed(
+        &mig_paths,
+        root_key.as_bytes(),
+        &machine_id,
+        &extras,
+        validate_staged_migration,
+    )?;
+
+    let vault = Vault::open_at(
+        Path::new(VAULT_PATH),
+        Path::new(VAULT_LOCK_PATH),
+        root_key.as_bytes(),
+    )?;
+
+    // MUST run single-threaded before constructing the Tokio runtime.
+    let runtime_dir = Path::new(RUNTIME_DIR);
+    mountns::enter_private_tmpfs(runtime_dir, TMPFS_SIZE_MB)?;
+
+    let payload = match vault.read_with_machine_id(&machine_id) {
+        Ok(p) => p,
+        Err(_) => vault
+            .restore_last_good(&machine_id)
+            .context("vault unreadable and last_good unavailable")?,
+    };
+    materialize_vault_files(runtime_dir, &payload.files)?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(supervise_main(runtime_dir.to_path_buf()))
+}
+
+fn cleanup_sync() {
+    let _ = Command::new(CORE_BIN)
+        .arg("cleanup-gateway-route")
+        .status();
+    for table in ["flit_packets", "flit_quic", "flit_nat"] {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", table])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+async fn apply_extras_startup(runtime_dir: &Path) -> route_tune::RouteTuneState {
+    let mut rt_state = route_tune::RouteTuneState::default();
+    let extras: serde_json::Value = fs::read_to_string(runtime_dir.join("extras.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    if extras["pkt_qos"] != false
+        && let Ok(rules) = nft::render_ruleset(nft::NftTable::Packets, &[], None, None, None)
+    {
+        let _ = nft::apply_stdin(nft::NftTable::Packets, &rules).await;
+    }
+    if extras["quic_reject"] != false {
+        let cn_raw = fs::read_to_string(runtime_dir.join("oxidns/cn_ip.txt")).unwrap_or_default();
+        let cn_cidrs = nft::parse_cn_cidrs(&cn_raw);
+        if let Ok(rules) = nft::render_ruleset(nft::NftTable::Quic, &cn_cidrs, None, None, None) {
+            let _ = nft::apply_stdin(nft::NftTable::Quic, &rules).await;
+        }
+    }
+    if extras["route_tune"] == true {
+        let _ = route_tune::apply(&mut rt_state).await;
+    }
+    if extras["cake"] == true
+        && let Ok(qos_yaml) = fs::read_to_string(runtime_dir.join("qos.yaml"))
+    {
+        std::thread::spawn(move || {
+            let _ = crate::qos::run_yaml_str(&qos_yaml);
+        });
+    }
+    rt_state
+}
+
+async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
+    let rt_state = apply_extras_startup(&runtime_dir).await;
+
+    let children: ChildMap = Arc::new(Mutex::new(BTreeMap::new()));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (seal_tx, mut seal_rx) = mpsc::channel::<()>(16);
+    let (restart_tx, mut restart_rx) = mpsc::channel::<Component>(16);
+
+    let sock_path = PathBuf::from(flit_config::supervisor::SUPERVISOR_SOCK_PATH);
+    let rpc_listener = rpc::bind_socket(&sock_path)?;
+    let rpc_ctx = rpc::RpcContext {
+        runtime_dir: runtime_dir.clone(),
+        children: Arc::clone(&children),
+        seal_tx: seal_tx.clone(),
+        restart_tx,
+        extras_lock: Arc::new(Mutex::new(())),
+    };
+    tokio::spawn(rpc::serve(rpc_listener, rpc_ctx, shutdown_rx.clone()));
+
+    for comp in [Component::Core, Component::Oxidns, Component::Panel] {
+        match spawn_component(comp, &runtime_dir) {
+            Ok(mc) => {
+                children.lock().unwrap().insert(comp, mc);
+            }
+            Err(err) => eprintln!("flitd: failed to spawn {}: {err:#}", comp.as_str()),
+        }
+    }
+
+    tokio::spawn(sync_watch::run_watch_loop(
+        runtime_dir.clone(),
+        vec![
+            "oxidns.yaml".to_owned(),
+            "oxidns/learned_cn.txt".to_owned(),
+            "oxidns/cn_ip.txt".to_owned(),
+        ],
+        Duration::from_millis(500),
+        seal_tx,
+        shutdown_rx.clone(),
+    ));
+
+    let children_nw = Arc::clone(&children);
+    let children_ok: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        let mut guard = children_nw.lock().unwrap();
+        [Component::Core, Component::Oxidns, Component::Panel]
+            .iter()
+            .all(|c| {
+                guard
+                    .get_mut(c)
+                    .is_some_and(|mc| mc.child.try_wait().ok().flatten().is_none())
+            })
+    });
+    tokio::spawn(netwatch::run_loop(
+        "http://127.0.0.1:19529/stats".to_owned(),
+        PathBuf::from("/var/log/flit-netwatch"),
+        children_ok,
+        shutdown_rx.clone(),
+    ));
+    tokio::spawn(scheduler::run_adblock_loop(shutdown_rx.clone()));
+
+    sd_notify("READY=1");
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut watchdog = tokio::time::interval(Duration::from_secs(10));
+
+    loop {
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+            _ = shutdown_rx.changed() => if *shutdown_rx.borrow() { break; },
+            Some(()) = seal_rx.recv() => {
+                if let Err(err) = rpc::seal_runtime_to_vault(&runtime_dir) {
+                    eprintln!("flitd: vault seal failed: {err:#}");
+                }
+            }
+            Some(comp) = restart_rx.recv() => {
+                let old = children.lock().unwrap().remove(&comp);
+                if let Some(mc) = old {
+                    let _ = proc_guard::safe_terminate(&mc.identity, Path::new("/proc"), Duration::from_secs(5));
+                }
+                if let Ok(mc) = spawn_component(comp, &runtime_dir) {
+                    children.lock().unwrap().insert(comp, mc);
+                }
+            }
+            _ = watchdog.tick() => {
+                sd_notify("WATCHDOG=1");
+                let mut dead = Vec::new();
+                {
+                    let mut guard = children.lock().unwrap();
+                    for (&comp, mc) in guard.iter_mut() {
+                        if let Ok(Some(status)) = mc.child.try_wait() {
+                            eprintln!("flitd: {} exited ({status}), restarting", comp.as_str());
+                            dead.push(comp);
+                        }
+                    }
+                    for comp in &dead {
+                        guard.remove(comp);
+                    }
+                }
+                for comp in dead {
+                    if let Ok(mc) = spawn_component(comp, &runtime_dir) {
+                        children.lock().unwrap().insert(comp, mc);
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    sd_notify("STOPPING=1");
+    let to_stop: Vec<_> = {
+        let mut guard = children.lock().unwrap();
+        std::mem::take(&mut *guard).into_values().collect()
+    };
+    for mc in to_stop {
+        let _ = proc_guard::safe_terminate(&mc.identity, Path::new("/proc"), Duration::from_secs(5));
+    }
+    let _ = route_tune::restore(&rt_state).await;
+    let _ = nft::delete_flit_tables().await;
+    let _ = fs::remove_file(&sock_path);
+    cleanup_sync();
+    Ok(())
+}

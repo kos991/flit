@@ -405,6 +405,7 @@ dependencies = [
  "flit-auth",
  "flit-config",
  "futures-core",
+ "libc",
  "reqwest",
  "rpassword",
  "serde",

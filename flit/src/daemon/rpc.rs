@@ -1,0 +1,421 @@
+use std::fs;
+use std::path::{Component as PathComponent, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, bail, ensure};
+use flit_config::supervisor::{RpcRequest, RpcResponse};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch};
+
+use super::{ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, collect_runtime_files};
+use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
+use flit_config::vault::{Vault, host_machine_id};
+
+const MAX_RPC_BYTES: usize = 4 * 1024 * 1024;
+const ALLOWED_TOP_FILES: &[&str] = &[
+    "config.dae",
+    "oxidns.yaml",
+    "gateway.env",
+    "qos.yaml",
+    "link-profile",
+    "extras.json",
+    "single-arm-nat.json",
+    "single-arm-nat.nft",
+];
+
+pub fn is_allowed_vault_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute()
+        || !path
+            .components()
+            .all(|c| matches!(c, PathComponent::Normal(_)))
+    {
+        return false;
+    }
+    if ALLOWED_TOP_FILES.contains(&rel) {
+        return true;
+    }
+    if let Some(rest) = rel.strip_prefix("config.d/") {
+        return !rest.contains('/') && rest.ends_with(".dae");
+    }
+    if let Some(rest) = rel.strip_prefix("oxidns/") {
+        return !rest.contains('/') && rest.ends_with(".txt");
+    }
+    false
+}
+
+#[derive(Clone)]
+pub struct RpcContext {
+    pub runtime_dir: PathBuf,
+    pub children: ChildMap,
+    pub seal_tx: mpsc::Sender<()>,
+    pub restart_tx: mpsc::Sender<Component>,
+    pub extras_lock: Arc<Mutex<()>>,
+}
+
+pub fn seal_runtime_to_vault(runtime_dir: &Path) -> Result<u64> {
+    let root_key = decode_zeroizing(OBF_ROOT_MATERIAL);
+    let mid = host_machine_id().context("resolve host machine-id")?;
+    let vault = Vault::open_at(
+        Path::new(VAULT_PATH),
+        Path::new(VAULT_LOCK_PATH),
+        root_key.as_bytes(),
+    )?;
+    let files = collect_runtime_files(runtime_dir)?;
+    let rev = vault.seal_with_machine_id(&mid, files, false)?;
+    Ok(rev)
+}
+
+pub fn bind_socket(sock_path: &Path) -> Result<UnixListener> {
+    if let Some(parent) = sock_path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o711));
+        }
+    }
+    let _ = fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path)
+        .with_context(|| format!("bind {}", sock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o660))?;
+        chown_group_if_exists(sock_path, "flit-panel");
+    }
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn chown_group_if_exists(path: &Path, group_name: &str) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(gname) = CString::new(group_name) else {
+        return;
+    };
+    let gr = unsafe { libc::getgrnam(gname.as_ptr()) };
+    if gr.is_null() {
+        return;
+    }
+    let gid = unsafe { (*gr).gr_gid };
+    if let Ok(p) = CString::new(path.as_os_str().as_bytes()) {
+        unsafe {
+            libc::chown(p.as_ptr(), u32::MAX, gid);
+        }
+    }
+}
+
+pub async fn serve(
+    listener: UnixListener,
+    ctx: RpcContext,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    continue;
+                };
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_client(stream, ctx).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_client(stream: UnixStream, ctx: RpcContext) -> Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let resp = if line.len() > MAX_RPC_BYTES {
+        RpcResponse::err("request too large")
+    } else {
+        match serde_json::from_str::<RpcRequest>(&line) {
+            Ok(req) => match dispatch(&req, &ctx).await {
+                Ok(val) => RpcResponse::ok(val),
+                Err(err) => RpcResponse::err(format!("{err:#}")),
+            },
+            Err(err) => RpcResponse::err(format!("invalid rpc json: {err}")),
+        }
+    };
+    let mut out = serde_json::to_vec(&resp)?;
+    out.push(b'\n');
+    write_half.write_all(&out).await?;
+    write_half.flush().await?;
+    Ok(())
+}
+
+async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
+    match req.method.as_str() {
+        "service.status" => {
+            let mut map = serde_json::Map::new();
+            let mut guard = ctx.children.lock().unwrap();
+            for comp in [Component::Core, Component::Oxidns, Component::Panel] {
+                let active = guard
+                    .get_mut(&comp)
+                    .is_some_and(|mc| mc.child.try_wait().ok().flatten().is_none());
+                let pid = guard.get(&comp).map(|mc| mc.identity.pid);
+                map.insert(
+                    comp.as_str().to_owned(),
+                    json!({ "active": active, "pid": pid }),
+                );
+            }
+            Ok(Value::Object(map))
+        }
+        "service.restart" => {
+            let name = req.params["component"]
+                .as_str()
+                .context("missing component")?;
+            let comp = Component::from_name(name).context("unknown component")?;
+            ctx.restart_tx
+                .send(comp)
+                .await
+                .context("restart channel closed")?;
+            Ok(json!({ "queued": true, "component": comp.as_str() }))
+        }
+        "service.logs" => {
+            let unit = req.params["unit"].as_str().unwrap_or("flitd.service");
+            let lines = req.params["lines"].as_u64().unwrap_or(120).min(500);
+            let out = tokio::process::Command::new("journalctl")
+                .args(["-u", unit, "-n", &lines.to_string(), "--no-pager"])
+                .output()
+                .await?;
+            Ok(json!({
+                "unit": unit,
+                "lines": String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(),
+            }))
+        }
+        "vault.read_file" => {
+            let rel = req.params["path"].as_str().context("missing path")?;
+            ensure!(is_allowed_vault_path(rel), "forbidden vault path: {rel}");
+            let target = ctx.runtime_dir.join(rel);
+            match fs::read_to_string(&target) {
+                Ok(content) => Ok(json!({ "path": rel, "content": content, "exists": true })),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(json!({ "path": rel, "content": "", "exists": false }))
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        "vault.write_file" => {
+            let rel = req.params["path"].as_str().context("missing path")?;
+            ensure!(is_allowed_vault_path(rel), "forbidden vault path: {rel}");
+            let content = req.params["content"].as_str().context("missing content")?;
+            ensure!(content.len() <= 5 * 1024 * 1024, "file too large");
+            let target = ctx.runtime_dir.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if target.exists() {
+                let meta = fs::symlink_metadata(&target)?;
+                ensure!(meta.is_file(), "target must be a regular file");
+            }
+            let tmp = tempfile::NamedTempFile::new_in(
+                target.parent().unwrap_or(&ctx.runtime_dir),
+            )?;
+            fs::write(tmp.path(), content)?;
+            tmp.persist(&target).map_err(|e| e.error)?;
+            let _ = ctx.seal_tx.send(()).await;
+            Ok(json!({ "path": rel, "written": true }))
+        }
+        "vault.seal" => {
+            let rev = if ctx.runtime_dir == Path::new(RUNTIME_DIR) && Path::new(VAULT_PATH).exists() {
+                seal_runtime_to_vault(&ctx.runtime_dir)?
+            } else {
+                let _ = ctx.seal_tx.send(()).await;
+                0
+            };
+            Ok(json!({ "sealed": true, "revision": rev }))
+        }
+        "host.network" => {
+            let args: Vec<String> = req.params["args"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["status".to_owned()]);
+            let exe = std::env::current_exe()?;
+            let out = tokio::process::Command::new(exe)
+                .arg("network")
+                .args(&args)
+                .output()
+                .await?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let val: Value = serde_json::from_slice(&out.stdout)
+                .context("invalid network command output")?;
+            Ok(val)
+        }
+        "host.admin_op" => {
+            let body = serde_json::to_vec(&req.params)?;
+            let exe = std::env::current_exe()?;
+            let mut child = tokio::process::Command::new(exe)
+                .arg("admin-operation")
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&body).await?;
+                drop(stdin);
+            }
+            let out = child.wait_with_output().await?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            let val: Value = serde_json::from_slice(&out.stdout)?;
+            Ok(val)
+        }
+        "host.extras" => {
+            let (state, changed) = {
+                let _g = ctx.extras_lock.lock().unwrap();
+                let extras_path = ctx.runtime_dir.join("extras.json");
+                let mut state: Value = fs::read_to_string(&extras_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let mut changed = false;
+                if let Some(obj) = req.params.as_object() {
+                    if let Some(state_obj) = state.as_object_mut() {
+                        for (k, v) in obj {
+                            if matches!(
+                                k.as_str(),
+                                "cake" | "route_tune" | "pkt_qos" | "quic_reject" | "single_arm_nat" | "manifest_url"
+                            ) {
+                                state_obj.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    if !obj.is_empty() {
+                        fs::write(&extras_path, serde_json::to_vec_pretty(&state)?)?;
+                        changed = true;
+                    }
+                }
+                (state, changed)
+            };
+            if changed {
+                let _ = ctx.seal_tx.send(()).await;
+            }
+            Ok(state)
+        }
+        "host.adblock_refresh" => {
+            tokio::spawn(super::scheduler::trigger_adblock_refresh());
+            Ok(json!({ "queued": true }))
+        }
+        "system.backup_export"
+        | "system.backup_import"
+        | "system.upgrade_apply"
+        | "system.upgrade_rollback"
+        | "system.factory_reset" => {
+            bail!("method {} wired in milestone M3", req.method)
+        }
+        other => bail!("unknown supervisor method: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_accepts_expected_paths_and_blocks_traversal() {
+        assert!(is_allowed_vault_path("config.dae"));
+        assert!(is_allowed_vault_path("config.d/10-nodes.dae"));
+        assert!(is_allowed_vault_path("oxidns.yaml"));
+        assert!(is_allowed_vault_path("oxidns/learned_cn.txt"));
+        assert!(is_allowed_vault_path("oxidns/adguard_subs.txt"));
+        assert!(is_allowed_vault_path("extras.json"));
+
+        assert!(!is_allowed_vault_path("../etc/passwd"));
+        assert!(!is_allowed_vault_path("/etc/passwd"));
+        assert!(!is_allowed_vault_path("config.d/sub/evil.dae"));
+        assert!(!is_allowed_vault_path("oxidns/evil.sh"));
+        assert!(!is_allowed_vault_path("random.bin"));
+    }
+
+    #[tokio::test]
+    async fn uds_rpc_read_write_and_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(runtime.join("oxidns")).unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = bind_socket(&sock).unwrap();
+
+        let (seal_tx, mut seal_rx) = mpsc::channel(4);
+        let (restart_tx, _restart_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctx = RpcContext {
+            runtime_dir: runtime.clone(),
+            children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            seal_tx,
+            restart_tx,
+            extras_lock: Arc::new(Mutex::new(())),
+        };
+        let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
+
+        let sock_c = sock.clone();
+        let bad = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(&sock_c, "vault.read_file", json!({"path": "../secret"}))
+        })
+        .await
+        .unwrap();
+        assert!(bad.is_err());
+
+        let sock_w = sock.clone();
+        let wrote = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_w,
+                "vault.write_file",
+                json!({"path": "oxidns/custom_allow.txt", "content": "ok.example\n"}),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(wrote["written"], true);
+        assert!(seal_rx.try_recv().is_ok());
+
+        let sock_r = sock.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_r,
+                "vault.read_file",
+                json!({"path": "oxidns/custom_allow.txt"}),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(read["content"], "ok.example\n");
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv.await;
+    }
+}

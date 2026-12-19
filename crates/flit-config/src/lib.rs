@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
 mod restore;
+#[cfg(unix)]
+pub mod supervisor;
 pub mod vault;
 
 #[derive(Clone, Serialize, Deserialize)]
