@@ -1,8 +1,7 @@
 use std::{
     collections::HashSet,
-    ffi::CString,
     fs,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Component, Path},
 };
 
@@ -27,7 +26,12 @@ impl ConfigFiles {
     }
 
     pub fn restore_managed(&self, backup: &Backup, expected: &str) -> Result<(), EditError> {
-        self.restore_under(Path::new("/etc/flit"), backup, expected)
+        let root = self.entry.parent().ok_or(EditError::Storage)?.to_path_buf();
+        self.restore_at(&root, backup, expected)
+    }
+
+    pub fn restore_at(&self, root: &Path, backup: &Backup, expected: &str) -> Result<(), EditError> {
+        self.restore_under(root, backup, expected)
     }
 
     fn restore_under(&self, root: &Path, backup: &Backup, expected: &str) -> Result<(), EditError> {
@@ -41,12 +45,12 @@ impl ConfigFiles {
             return Err(EditError::Conflict);
         }
         validate_backup(backup)?;
-        let parent = root.parent().ok_or(EditError::Storage)?;
+        // Stage inside `root` so active tmpfs mountpoints never need renameat2(RENAME_EXCHANGE).
         let stage = tempfile::Builder::new()
-            .prefix(".flit-restore-")
-            .tempdir_in(parent)
+            .prefix(".restore-stage-")
+            .tempdir_in(root)
             .map_err(|_| EditError::Storage)?;
-        copy_directory(root, stage.path(), &mut 32_000_000, 0).map_err(|_| EditError::Storage)?;
+        copy_dae_tree(root, stage.path(), &mut 32_000_000, 0).map_err(|_| EditError::Storage)?;
         for source in &backup.sources {
             replace_source(stage.path(), &source.path, &source.content)
                 .map_err(|_| EditError::Storage)?;
@@ -65,10 +69,23 @@ impl ConfigFiles {
         if revision(&current) != expected {
             return Err(EditError::Conflict);
         }
-        exchange(root, stage.path()).map_err(|_| EditError::Storage)?;
-        if let Err(err) = fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+        let next_paths: HashSet<&str> = backup.sources.iter().map(|s| s.path.as_str()).collect();
+        for source in &backup.sources {
+            replace_source(root, &source.path, &source.content).map_err(|_| EditError::Storage)?;
+        }
+        for old in &current {
+            if !next_paths.contains(old.path.as_str()) {
+                let stale = root.join(&old.path);
+                if stale.is_file() {
+                    let _ = fs::remove_file(stale);
+                }
+            }
+        }
+        if let Err(err) = fs::File::open(root).and_then(|directory| directory.sync_all()) {
             eprintln!("Flit restore directory sync: {err}");
         }
+        drop(stage);
+        self.notify_seal()?;
         Ok(())
     }
 }
@@ -117,58 +134,44 @@ fn replace_source(stage: &Path, path: &str, content: &str) -> Result<()> {
     persist(&file, content)
 }
 
-fn copy_directory(source: &Path, target: &Path, budget: &mut u64, depth: usize) -> Result<()> {
+fn copy_dae_tree(source: &Path, target: &Path, budget: &mut u64, depth: usize) -> Result<()> {
     ensure!(
         depth <= 10,
         "Flit configuration directory is too deeply nested"
     );
     for entry in fs::read_dir(source)? {
         let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".restore-stage-") || name_str == ".flit-config.lock" {
+            continue;
+        }
         let metadata = entry.path().symlink_metadata()?;
-        let target = target.join(entry.file_name());
+        let target = target.join(&name);
         if metadata.is_dir() {
             fs::create_dir(&target)?;
-            copy_directory(&entry.path(), &target, budget, depth + 1)?;
+            copy_dae_tree(&entry.path(), &target, budget, depth + 1)?;
             fs::set_permissions(&target, metadata.permissions())?;
-        } else {
-            ensure!(
-                metadata.is_file(),
-                "Flit restore expects regular configuration files"
-            );
+        } else if metadata.is_file()
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "dae")
+        {
             *budget = budget
                 .checked_sub(metadata.len().max(1024))
                 .context("configuration tree is too large")?;
             fs::copy(entry.path(), &target)?;
-            fs::File::open(&target)?.sync_all()?;
         }
     }
     fs::set_permissions(target, source.metadata()?.permissions())?;
-    fs::File::open(target)?.sync_all()?;
-    Ok(())
-}
-
-fn exchange(first: &Path, second: &Path) -> Result<()> {
-    let first = CString::new(first.as_os_str().as_bytes())?;
-    let second = CString::new(second.as_os_str().as_bytes())?;
-    // Both directories share a parent, so a single exchange publishes a complete tree.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            first.as_ptr(),
-            libc::AT_FDCWD,
-            second.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("atomically restore /etc/flit");
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Source;
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn atomically_restores_bundle_and_preserves_dns_config() {
@@ -195,8 +198,81 @@ mod tests {
         files.restore_under(&root, &backup, &edited).unwrap();
         assert_eq!(fs::read_to_string(rules).unwrap(), trusted);
         assert_eq!(
+            files.read().unwrap().len(),
+            2
+        );
+        assert_eq!(
             fs::read_to_string(root.join("oxidns.yaml")).unwrap(),
             "preserved"
         );
+    }
+
+    #[test]
+    fn restore_at_succeeds_when_parent_is_read_only_and_rejects_invalid_backup_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("mnt");
+        let root = parent.join("runtime");
+        fs::create_dir_all(&root).unwrap();
+        let entry = root.join("config.dae");
+        let rules = root.join("routing.dae");
+        fs::write(&entry, "include {\n routing.dae\n}\n").unwrap();
+        let trusted = "routing {\n fallback: direct\n}\n";
+        fs::write(&rules, trusted).unwrap();
+        fs::write(root.join("oxidns.yaml"), "preserved").unwrap();
+
+        let files = ConfigFiles::open(&entry).unwrap();
+        let backup = Backup {
+            format: "flit-config-v1".into(),
+            sources: files.read().unwrap(),
+        };
+        let mut invalid_sources = backup.sources.clone();
+        invalid_sources
+            .iter_mut()
+            .find(|s| s.path == "routing.dae")
+            .unwrap()
+            .content = Arc::from("routing {");
+        let invalid_sources_fixed: Vec<Source> = invalid_sources
+            .into_iter()
+            .map(|mut s| {
+                s.revision = digest(&s.content);
+                s
+            })
+            .collect();
+        let invalid_backup = Backup {
+            format: "flit-config-v1".into(),
+            sources: invalid_sources_fixed,
+        };
+
+        let edited_text = format!("{trusted}\n# later draft\n");
+        fs::write(&rules, &edited_text).unwrap();
+        let edited_rev = revision(&files.read().unwrap());
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        struct RestorePerm(std::path::PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _guard = RestorePerm(parent.clone());
+
+        assert!(matches!(
+            files.restore_at(&root, &invalid_backup, &edited_rev),
+            Err(EditError::Invalid(_))
+        ));
+        assert_eq!(fs::read_to_string(&rules).unwrap(), edited_text);
+
+        files.restore_at(&root, &backup, &edited_rev).unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap(), trusted);
+        assert_eq!(
+            fs::read_to_string(root.join("oxidns.yaml")).unwrap(),
+            "preserved"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".restore-stage-"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

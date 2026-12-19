@@ -51,9 +51,12 @@ pub fn revision(sources: &[Source]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+pub type SealCallback = Arc<dyn Fn() -> Result<(), EditError> + Send + Sync>;
+
 pub struct ConfigFiles {
     entry: PathBuf,
     writes: Mutex<()>,
+    seal_hook: Option<SealCallback>,
 }
 
 impl ConfigFiles {
@@ -61,7 +64,20 @@ impl ConfigFiles {
         Ok(Self {
             entry: entry.canonicalize()?,
             writes: Mutex::new(()),
+            seal_hook: None,
         })
+    }
+
+    pub fn with_seal_hook(mut self, hook: SealCallback) -> Self {
+        self.seal_hook = Some(hook);
+        self
+    }
+
+    pub(crate) fn notify_seal(&self) -> Result<(), EditError> {
+        if let Some(hook) = &self.seal_hook {
+            hook()?;
+        }
+        Ok(())
     }
 
     pub fn subscriptions(&self) -> Result<(Vec<Subscription>, bool)> {
@@ -234,6 +250,7 @@ impl ConfigFiles {
             return Err(EditError::Conflict);
         }
         persist(&target, text).map_err(|_| EditError::Storage)?;
+        self.notify_seal()?;
         Ok(Source {
             path: path.into(),
             revision: digest(text),
@@ -290,6 +307,8 @@ impl ConfigFiles {
         let config = self.entry.parent().ok_or(EditError::Storage)?;
         let lock_path = if config == Path::new("/etc/flit") {
             PathBuf::from("/etc/.flit-config.lock")
+        } else if config == Path::new("/run/flit/runtime") {
+            PathBuf::from("/run/flit/.flit-config.lock")
         } else {
             config.join(".flit-config.lock")
         };
@@ -366,5 +385,47 @@ mod tests {
             Err(EditError::Conflict)
         ));
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), changed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_checked_and_restore_invoke_seal_hook_only_on_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let entry = root.path().join("config.dae");
+        let rules = root.path().join("routing.dae");
+        std::fs::write(&entry, "include {\n routing.dae\n}\n").unwrap();
+        let original = "routing {\n fallback: direct\n}\n";
+        std::fs::write(&rules, original).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let files = ConfigFiles::open(&entry)
+            .unwrap()
+            .with_seal_hook(Arc::new(move || {
+                calls_hook.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }));
+        let rev = digest(original);
+        let backup = Backup {
+            format: "flit-config-v1".into(),
+            sources: files.read().unwrap(),
+        };
+        assert!(matches!(
+            files.write("routing.dae", &rev, "routing {"),
+            Err(EditError::Invalid(_))
+        ));
+        assert!(matches!(
+            files.write("routing.dae", "bad-rev", original),
+            Err(EditError::Conflict)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let updated = format!("{original}\n# updated\n");
+        files.write("routing.dae", &rev, &updated).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let cur_rev = revision(&files.read().unwrap());
+        files.restore_at(root.path(), &backup, &cur_rev).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
