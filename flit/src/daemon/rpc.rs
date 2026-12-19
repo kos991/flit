@@ -363,12 +363,52 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             tokio::spawn(super::scheduler::trigger_adblock_refresh());
             Ok(json!({ "queued": true }))
         }
-        "system.backup_export"
-        | "system.backup_import"
-        | "system.upgrade_apply"
-        | "system.upgrade_rollback"
-        | "system.factory_reset" => {
-            bail!("method {} wired in milestone M3", req.method)
+        "system.backup_export" => {
+            let passphrase = req.params["passphrase"]
+                .as_str()
+                .context("missing passphrase")?;
+            let include_admin_db = req.params["include_admin_db"].as_bool().unwrap_or(false);
+            let mut paths = crate::backup::BackupPaths::system_default();
+            paths.runtime_dir = ctx.runtime_dir.clone();
+            let pass = passphrase.to_owned();
+            let raw = tokio::task::spawn_blocking(move || {
+                crate::backup::export_encrypted_bytes(&pass, include_admin_db, &paths)
+            })
+            .await??;
+            let size = raw.len();
+            let backup_b64 = flit_config::backup::encode_b64(&raw);
+            Ok(json!({ "backup_b64": backup_b64, "size": size }))
+        }
+        "system.backup_import" => {
+            let passphrase = req.params["passphrase"]
+                .as_str()
+                .context("missing passphrase")?
+                .to_owned();
+            let b64 = req.params["backup_b64"]
+                .as_str()
+                .context("missing backup_b64")?;
+            let raw = flit_config::backup::decode_b64(b64).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut paths = crate::backup::BackupPaths::system_default();
+            paths.runtime_dir = ctx.runtime_dir.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::backup::import_encrypted_bytes(&passphrase, &paths, &raw)
+            })
+            .await??;
+            let _ = ctx.seal_tx.send(()).await;
+            let _ = ctx.restart_tx.send(Component::Oxidns).await;
+            let _ = ctx.restart_tx.send(Component::Core).await;
+            Ok(serde_json::to_value(outcome)?)
+        }
+        "system.factory_reset" => {
+            let confirm = req.params["confirm"].as_bool().unwrap_or(false);
+            ensure!(confirm, "factory reset requires confirm=true");
+            let mut paths = crate::backup::BackupPaths::system_default();
+            paths.runtime_dir = ctx.runtime_dir.clone();
+            crate::backup::factory_reset(true, &paths)?;
+            Ok(json!({ "reset": true }))
+        }
+        "system.upgrade_apply" | "system.upgrade_rollback" => {
+            bail!("method {} wired in Task 11", req.method)
         }
         other => bail!("unknown supervisor method: {other}"),
     }

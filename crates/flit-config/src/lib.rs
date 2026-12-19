@@ -19,6 +19,7 @@ use honk_config::types::NodeProtocol;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod backup;
 #[cfg(target_os = "linux")]
 mod restore;
 #[cfg(unix)]

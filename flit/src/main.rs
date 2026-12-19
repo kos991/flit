@@ -2,6 +2,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
 
+mod backup;
 mod config_cli;
 #[cfg(target_os = "linux")]
 mod daemon;
@@ -20,7 +21,7 @@ mod setup;
 mod upgrade;
 
 const CORE_UNIT: &str = "flitd.service";
-const HELP: &str = "Usage: flit version | doctor | service <status|start|stop|restart> | service reload [--restart] | panel [listen-address] | qos <config.yaml> | protection <status|disarm> | admin <init|reset> <username> | <setup|install> --auto [--iface <if>] [--ip <ipv4>] | <setup|install> <lan-if> <gateway-ipv4> <config-directory> <username> | config <backup|restore> <archive.json> | migrate <offline-root> <snapshot-root admin.db|rollback> | admin import <snapshot.db> | upgrade <status|apply package.deb sha256|rollback> | package <version> <amd64|arm64> <asset-directory> <output.deb> | wrap <linux-flit> <package.deb> <output>";
+const HELP: &str = "Usage: flit status | doctor | reset-password <username> | upgrade <status|apply package.deb sha256|worker package.deb sha256|rollback> | backup <export file.flitbak [--with-admin] | import file.flitbak> | factory-reset [--yes] | uninstall [--yes] | version";
 
 fn run(program: &str, args: &[&str]) -> Result<ExitCode, String> {
     let status = Command::new(program)
@@ -73,6 +74,37 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
                 "flit-core"
             };
             run(core, &["probe"])
+        }
+        [cmd] if cmd == "status" => run("systemctl", &service_args("status")?),
+        [cmd, username] if cmd == "reset-password" => {
+            set_admin_credentials(username, true).map_err(|err| format!("{err:#}"))?;
+            println!("Reset administrator credentials for {username}");
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, args @ ..] if cmd == "backup" => {
+            backup::run_cli(args).map_err(|err| format!("{err:#}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, rest @ ..] if cmd == "factory-reset" => {
+            let confirmed = match rest {
+                [flag] if flag == "--yes" => true,
+                [] => confirm_prompt("Erase all Flit configuration and admin credentials? [yes/no]: ")?,
+                _ => return Err("usage: flit factory-reset [--yes]".to_owned()),
+            };
+            backup::factory_reset(confirmed, &backup::BackupPaths::system_default())
+                .map_err(|err| format!("{err:#}"))?;
+            println!("Flit factory reset complete");
+            Ok(ExitCode::SUCCESS)
+        }
+        [cmd, rest @ ..] if cmd == "uninstall" => {
+            let confirmed = match rest {
+                [flag] if flag == "--yes" => true,
+                [] => confirm_prompt("Uninstall Flit services, nft tables, and state? [yes/no]: ")?,
+                _ => return Err("usage: flit uninstall [--yes]".to_owned()),
+            };
+            backup::uninstall_all(confirmed).map_err(|err| format!("{err:#}"))?;
+            println!("Flit uninstalled cleanly");
+            Ok(ExitCode::SUCCESS)
         }
         [cmd, action] if cmd == "service" && action == "reload" => reload::run(false),
         [cmd, action, flag] if cmd == "service" && action == "reload" && flag == "--restart" => {
@@ -151,6 +183,14 @@ fn start_panel(listen: Option<&str>) -> Result<ExitCode, String> {
         .block_on(panel::serve(listen))
         .map_err(|err| format!("{err:#}"))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn confirm_prompt(prompt: &str) -> Result<bool, String> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y"))
 }
 
 fn init_admin(username: &str) -> anyhow::Result<()> {
