@@ -407,8 +407,33 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             crate::backup::factory_reset(true, &paths)?;
             Ok(json!({ "reset": true }))
         }
-        "system.upgrade_apply" | "system.upgrade_rollback" => {
-            bail!("method {} wired in Task 11", req.method)
+        "system.upgrade_apply" => {
+            let deb_raw = req.params["deb_path"]
+                .as_str()
+                .context("missing deb_path")?;
+            let sha256 = req.params["sha256"]
+                .as_str()
+                .context("missing sha256")?;
+            let deb_path = Path::new(deb_raw);
+            let meta = fs::symlink_metadata(deb_path)
+                .with_context(|| format!("inspect deb {deb_raw}"))?;
+            ensure!(meta.is_file() && !meta.file_type().is_symlink(), "deb must be a regular non-symlink file");
+            let canon = deb_path.canonicalize()?;
+            let allowed_uploads = Path::new(crate::upgrade::UPLOAD_DIR);
+            let allowed_packages = Path::new(crate::upgrade::DIRECTORY);
+            let in_allowed = [allowed_uploads, allowed_packages].iter().any(|base| {
+                base.canonicalize()
+                    .is_ok_and(|cbase| canon.starts_with(cbase))
+            });
+            ensure!(in_allowed, "deb_path must live under allowed Flit upload or package directories");
+            let sha = sha256.to_owned();
+            tokio::task::spawn_blocking(move || crate::upgrade::apply_detached(&canon, &sha))
+                .await??;
+            Ok(json!({ "queued": true, "unit": "flit-upgrade-worker" }))
+        }
+        "system.upgrade_rollback" => {
+            tokio::task::spawn_blocking(crate::upgrade::rollback_detached).await??;
+            Ok(json!({ "queued": true, "unit": "flit-upgrade-rollback" }))
         }
         other => bail!("unknown supervisor method: {other}"),
     }

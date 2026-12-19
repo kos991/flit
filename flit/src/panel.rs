@@ -1168,7 +1168,18 @@ fn router(panel: Panel) -> Router {
         .route("/sys/tune/rollback", post(sysapi::tune::post_rollback))
         .route("/sys/tune/extras", post(sysapi::tune::post_extras))
         .route("/sys/updater/check", get(sysapi::updater_check))
+        .route("/sys/updater/manifest", post(sysapi::updater_save_manifest))
+        .route(
+            "/sys/updater/upload",
+            post(sysapi::updater_upload).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/sys/updater/upgrade", post(sysapi::updater_upgrade))
+        .route("/sys/backup/export", post(sysapi::backup_export))
+        .route(
+            "/sys/backup/import",
+            post(sysapi::backup_import).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/sys/factory-reset", post(sysapi::factory_reset))
         .route("/sys/components", get(sysapi::get_components))
         .route("/sys/components/toggle", post(sysapi::toggle_component))
         .route("/sys/components/repair", post(sysapi::repair_component))
@@ -1384,7 +1395,12 @@ mod router_tests {
             "/sys/tune/probe",
             "/sys/tune/apply",
             "/sys/updater/ui-meta",
+            "/sys/updater/manifest",
+            "/sys/updater/upload",
             "/sys/updater/upgrade",
+            "/sys/backup/export",
+            "/sys/backup/import",
+            "/sys/factory-reset",
             "/sys/service/status",
             "/sys/service/start",
             "/sys/service/stop",
