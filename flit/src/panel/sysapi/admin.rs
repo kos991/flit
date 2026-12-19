@@ -256,6 +256,20 @@ fn set_unit(unit: &str, enabled: bool, active: bool) -> Result<()> {
 
 fn extras(settings: [Option<bool>; 4]) -> Result<()> {
     ensure!(settings.iter().any(Option::is_some), "no settings");
+    if flit_config::supervisor::is_available() {
+        let mut patch = serde_json::Map::new();
+        for (key, val) in ["cake", "route_tune", "pkt_qos", "quic_reject"]
+            .into_iter()
+            .zip(settings)
+        {
+            if let Some(on) = val {
+                patch.insert(key.to_owned(), json!(on));
+            }
+        }
+        let sock = flit_config::supervisor::socket_path();
+        flit_config::supervisor::call(&sock, "host.extras", Value::Object(patch))?;
+        return Ok(());
+    }
     let mut changes = vec![];
     for (unit, setting) in EXTRA_UNITS.into_iter().zip(settings) {
         if let Some(on) = setting {

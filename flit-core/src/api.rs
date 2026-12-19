@@ -1262,13 +1262,28 @@ impl ControlPlane {
     }
 
     async fn queue_restart(&self) -> (u16, Value) {
-        if std::env::var_os("INVOCATION_ID").is_none() {
-            return api_error(501, "reload_unavailable", "start the gateway with flit-core.service to apply configuration".into());
-        }
         let files = Arc::clone(&self.config_files);
         match tokio::task::spawn_blocking(move || files.read()).await {
             Ok(Ok(_)) => {}
             _ => return api_error(422, "invalid_config", "fix the configuration before restarting the gateway".into()),
+        }
+        if flit_config::supervisor::is_available() {
+            let sock = flit_config::supervisor::socket_path();
+            let res = tokio::task::spawn_blocking(move || {
+                flit_config::supervisor::call(
+                    &sock,
+                    "service.restart",
+                    json!({"component": "flit-core"}),
+                )
+            })
+            .await;
+            return match res {
+                Ok(Ok(_)) => (202, json!({"state":"restart_queued", "engine":"flit-core"})),
+                _ => api_error(503, "restart_unavailable", "could not queue the Flit service restart".into()),
+            };
+        }
+        if std::env::var_os("INVOCATION_ID").is_none() {
+            return api_error(501, "reload_unavailable", "start the gateway with flit-core.service to apply configuration".into());
         }
         let restart = tokio::process::Command::new("systemd-run")
             .args(["--quiet", "--unit=flit-config-apply", "--on-active=1s", "--timer-property=AccuracySec=100ms",
@@ -1287,6 +1302,21 @@ impl ControlPlane {
         use std::process::Stdio;
         if body.len() > 8192 {
             return api_error(413, "oversize", "operation too large".into());
+        }
+        if flit_config::supervisor::is_available() {
+            let Ok(params) = serde_json::from_str::<Value>(body) else {
+                return api_error(400, "invalid_admin", "invalid admin operation".into());
+            };
+            let sock = flit_config::supervisor::socket_path();
+            return match tokio::task::spawn_blocking(move || {
+                flit_config::supervisor::call(&sock, "host.admin_op", params)
+            })
+            .await
+            {
+                Ok(Ok(data)) => (200, data),
+                Ok(Err(err)) => api_error(422, "admin_rejected", err.to_string().chars().take(256).collect()),
+                Err(_) => api_error(503, "admin_unavailable", "operation unavailable".into()),
+            };
         }
         let run = async {
             let mut child = tokio::process::Command::new("/usr/bin/flit")
@@ -1323,6 +1353,19 @@ impl ControlPlane {
             }
         } else {
             args.push("status".into());
+        }
+        if flit_config::supervisor::is_available() {
+            let sock = flit_config::supervisor::socket_path();
+            let sub_args = args[1..].to_vec();
+            return match tokio::task::spawn_blocking(move || {
+                flit_config::supervisor::call(&sock, "host.network", json!({"args": sub_args}))
+            })
+            .await
+            {
+                Ok(Ok(result)) => (200, result),
+                Ok(Err(err)) => api_error(422, "network_rejected", err.to_string().chars().take(512).collect()),
+                Err(_) => api_error(503, "network_unavailable", "Flit network management is unavailable".into()),
+            };
         }
         let output = tokio::time::timeout(Duration::from_secs(20),
             tokio::process::Command::new("/usr/bin/flit").args(args).kill_on_drop(true).output()).await;

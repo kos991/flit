@@ -1019,11 +1019,20 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             let diagnostics = Arc::new(diagnostics::SharedDiagnosticsEngine::new());
 
             // 5. Start honkd / flit-panel wire-compatible Control Plane API on 127.0.0.1:9527
+            let mut cfg_files = flit_config::ConfigFiles::open(&cfg_path)?;
+            if flit_config::supervisor::is_available() {
+                let sock = flit_config::supervisor::socket_path();
+                cfg_files = cfg_files.with_seal_hook(Arc::new(move || {
+                    flit_config::supervisor::call(&sock, "vault.seal", serde_json::json!({}))
+                        .map(|_| ())
+                        .map_err(|_| flit_config::EditError::Storage)
+                }));
+            }
             let cp = api::ControlPlane::new(
                 Arc::clone(&ob),
                 Some(Arc::clone(&bpf)),
                 Arc::clone(&arena_arc),
-                Arc::new(flit_config::ConfigFiles::open(&cfg_path)?),
+                Arc::new(cfg_files),
                 Arc::clone(&bridge),
                 Arc::clone(&diagnostics),
                 initial_policy,

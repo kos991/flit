@@ -293,10 +293,19 @@ fn finish(id: Uuid, rollback: bool, startup: bool) -> Result<Value> {
     finish_locked(change, rollback, startup)
 }
 
+fn gateway_env_path() -> &'static Path {
+    let runtime = Path::new("/run/flit/runtime/gateway.env");
+    if runtime.exists() {
+        runtime
+    } else {
+        Path::new(GATEWAY_ENV)
+    }
+}
+
 fn finish_locked(change: Change, rollback: bool, startup: bool) -> Result<Value> {
     if rollback {
         persist(Path::new(INTERFACES), change.previous.as_bytes())?;
-        persist(Path::new(GATEWAY_ENV), change.previous_flit_env.as_bytes())?;
+        persist(gateway_env_path(), change.previous_flit_env.as_bytes())?;
         if !startup {
             ip(&[
                 "-4",
@@ -339,16 +348,26 @@ fn finish_locked(change: Change, rollback: bool, startup: bool) -> Result<Value>
             "FLIT_LAN_INTERFACE={}\nFLIT_GATEWAY_IPV4={new_ip}\n",
             change.interface
         );
-        persist(Path::new(GATEWAY_ENV), environment.as_bytes())?;
-        checked(Command::new("systemd-run").args([
-            "--quiet",
-            "--unit=flit-net-apply",
-            "--on-active=2s",
-            "--timer-property=AccuracySec=100ms",
-            "/usr/bin/systemctl",
-            "try-restart",
-            "flit-core.service",
-        ]))?;
+        persist(gateway_env_path(), environment.as_bytes())?;
+        if flit_config::supervisor::is_available() {
+            let sock = flit_config::supervisor::socket_path();
+            let _ = flit_config::supervisor::call(&sock, "vault.seal", json!({}));
+            flit_config::supervisor::call(
+                &sock,
+                "service.restart",
+                json!({"component": "flit-core"}),
+            )?;
+        } else {
+            checked(Command::new("systemd-run").args([
+                "--quiet",
+                "--unit=flit-net-apply",
+                "--on-active=2s",
+                "--timer-property=AccuracySec=100ms",
+                "/usr/bin/systemctl",
+                "try-restart",
+                "flit-core.service",
+            ]))?;
+        }
     }
     fs::remove_file(PENDING)?;
     Ok(json!({"state": if rollback { "rolled_back" } else { "confirmed" }}))

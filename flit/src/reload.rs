@@ -7,7 +7,30 @@ use serde_json::Value;
 const RELOAD_URL: &str = "http://127.0.0.1:9527/api/v1/operations/reload";
 const SERVICE_TOKEN_PATH: &str = "/var/lib/flit/state/guardian.token";
 
+fn restart_via_supervisor(sock: &std::path::Path) -> Result<ExitCode, String> {
+    flit_config::supervisor::call(
+        sock,
+        "service.restart",
+        serde_json::json!({"component": "flit-core"}),
+    )
+    .map_err(|err| format!("could not restart Flit core via supervisor: {err}"))?;
+    println!("Flit core restart queued");
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) fn run(restart: bool) -> Result<ExitCode, String> {
+    if flit_config::supervisor::is_available() {
+        if restart {
+            return restart_via_supervisor(&flit_config::supervisor::socket_path());
+        }
+        let token = std::fs::read_to_string(SERVICE_TOKEN_PATH).map_err(|error| {
+            format!("could not read Flit service token at {SERVICE_TOKEN_PATH}: {error}")
+        })?;
+        request_reload(RELOAD_URL, token.trim())?;
+        println!("Flit configuration reloaded");
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let validation = super::run("flit-core", &["check-config", "/etc/flit/config.dae"])
         .map_err(|error| format!("could not validate Flit configuration: {error}"))?;
     apply_after_validation(validation, || {
@@ -146,5 +169,30 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("422"));
         assert!(error.contains("invalid route"));
+    }
+
+    #[test]
+    fn restart_via_supervisor_sends_service_restart_rpc() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: flit_config::supervisor::RpcRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(req.method, "service.restart");
+            assert_eq!(req.params["component"], "flit-core");
+            let mut out = serde_json::to_vec(&flit_config::supervisor::RpcResponse::ok(
+                serde_json::json!({"queued": true}),
+            ))
+            .unwrap();
+            out.push(b'\n');
+            stream.write_all(&out).unwrap();
+        });
+        assert_eq!(restart_via_supervisor(&sock).unwrap(), ExitCode::SUCCESS);
+        srv.join().unwrap();
     }
 }

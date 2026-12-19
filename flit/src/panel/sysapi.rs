@@ -899,15 +899,11 @@ fn build_components_snapshot(
 
 
 fn count_non_empty_lines(path: &str) -> usize {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| {
-            s.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
-                .count()
-        })
-        .unwrap_or(0)
+    read_dns_text(path)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .count()
 }
 
 pub(super) async fn get_components(State(panel): State<Panel>, headers: HeaderMap) -> Response {
@@ -1895,10 +1891,34 @@ pub(super) struct AuditQuery {
     include_local: Option<bool>,
 }
 
+fn oxidns_vault_rel(path: &Path) -> Option<String> {
+    let rest = path.strip_prefix("/etc/flit/oxidns").ok()?;
+    let name = rest.to_str()?;
+    if name.is_empty() || name.contains('/') || !name.ends_with(".txt") {
+        return None;
+    }
+    Some(format!("oxidns/{name}"))
+}
+
+fn read_dns_text(path: &str) -> String {
+    if flit_config::supervisor::is_available()
+        && let Some(rel) = oxidns_vault_rel(Path::new(path))
+    {
+        let sock = flit_config::supervisor::socket_path();
+        if let Ok(val) = flit_config::supervisor::call(&sock, "vault.read_file", json!({ "path": rel }))
+            && let Some(text) = val["content"].as_str()
+        {
+            return text.to_owned();
+        }
+    }
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
 fn load_cn_cidrs(path: &str) -> Vec<(u32, u32)> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let raw = read_dns_text(path);
+    if raw.is_empty() {
         return Vec::new();
-    };
+    }
     let mut out = Vec::new();
     for line in raw.lines() {
         let s = line.trim();
@@ -1939,16 +1959,12 @@ fn is_cn_or_private_ip(ans: &str, cn_cidrs: &[(u32, u32)]) -> bool {
 }
 
 fn read_non_empty_lines(path: &str) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| {
-            s.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    read_dns_text(path)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .map(str::to_string)
+        .collect()
 }
 
 fn summarize_recorder_rows(
@@ -2232,8 +2248,8 @@ pub(super) async fn dns_engine_audit(
 }
 
 fn dns_rules_payload() -> Value {
-    let adguard = std::fs::read_to_string(ADGUARD_CUSTOM_PATH).unwrap_or_default();
-    let allow = std::fs::read_to_string(CUSTOM_ALLOW_PATH).unwrap_or_default();
+    let adguard = read_dns_text(ADGUARD_CUSTOM_PATH);
+    let allow = read_dns_text(CUSTOM_ALLOW_PATH);
     let learned_cn = read_non_empty_lines(LEARNED_CN_PATH);
     json!({
         "adguard_custom": adguard,
@@ -2307,6 +2323,27 @@ pub(super) async fn dns_engine_rules_post(
 }
 
 fn stage_dns_rule(path: &Path, content: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    if flit_config::supervisor::is_available()
+        && let Some(rel) = oxidns_vault_rel(path)
+    {
+        let sock = flit_config::supervisor::socket_path();
+        let prev = flit_config::supervisor::call(&sock, "vault.read_file", json!({ "path": rel }))
+            .ok()
+            .and_then(|v| {
+                (v["exists"] == true)
+                    .then(|| v["content"].as_str().map(|s| s.as_bytes().to_vec()))
+                    .flatten()
+            });
+        let text = std::str::from_utf8(content)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        flit_config::supervisor::call(
+            &sock,
+            "vault.write_file",
+            json!({ "path": rel, "content": text }),
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        return Ok(prev);
+    }
     let previous = match std::fs::read(path) {
         Ok(content) => Some(content),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,

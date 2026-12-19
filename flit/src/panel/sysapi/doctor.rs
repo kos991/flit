@@ -195,6 +195,25 @@ pub(super) fn collect_interfaces() -> Result<Vec<InterfaceInfo>, StatusCode> {
 }
 
 pub(super) fn service_summary(unit: &str) -> ServiceSummary {
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        if let Ok(status) = flit_config::supervisor::call(&sock, "service.status", json!({})) {
+            let key = match unit {
+                "flit-core.service" | "flit-core" => "flit-core",
+                "flit-oxidns.service" | "oxidns" => "oxidns",
+                "flit-panel.service" | "flit-panel" => "flit-panel",
+                _ => "flit-core",
+            };
+            let active = status[key]["active"] == true;
+            return ServiceSummary {
+                unit: unit.to_owned(),
+                available: true,
+                active,
+                active_state: if active { "active" } else { "inactive" }.to_owned(),
+                sub_state: if active { "running" } else { "dead" }.to_owned(),
+            };
+        }
+    }
     let out = Command::new("systemctl")
         .args([
             "show",

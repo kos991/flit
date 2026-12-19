@@ -223,6 +223,13 @@ pub(super) async fn update_locked(panel: &Panel, body: &Value) -> Result<(), Sta
         host::dns_action(&panel.client, true).await?;
         return Err(st);
     }
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        let _ = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(&sock, "vault.seal", serde_json::json!({}))
+        })
+        .await;
+    }
     Ok(())
 }
 

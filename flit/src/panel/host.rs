@@ -106,7 +106,70 @@ pub(super) async fn lan_devices() -> Value {
     )
 }
 
+async fn logs_via_supervisor(sock: std::path::PathBuf) -> Result<Value, StatusCode> {
+    let res = tokio::task::spawn_blocking(move || {
+        flit_config::supervisor::call(
+            &sock,
+            "service.logs",
+            json!({"unit": "flitd.service", "lines": 120}),
+        )
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let text = res["lines"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Ok(json!({ "journal": text }))
+}
+
+async fn diagnostics_via_supervisor(
+    sock: std::path::PathBuf,
+    kernel_str: String,
+) -> Result<Value, StatusCode> {
+    let status = tokio::task::spawn_blocking(move || {
+        flit_config::supervisor::call(&sock, "service.status", json!({}))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut units = Vec::new();
+    for (key, unit_id) in [
+        ("flit-core", "flit-core.service"),
+        ("flit-panel", "flit-panel.service"),
+        ("oxidns", "flit-oxidns.service"),
+    ] {
+        let active = status[key]["active"] == true;
+        units.push(serde_json::Map::from_iter([
+            ("Id".to_owned(), json!(unit_id)),
+            ("LoadState".to_owned(), json!("loaded")),
+            (
+                "ActiveState".to_owned(),
+                json!(if active { "active" } else { "inactive" }),
+            ),
+            (
+                "SubState".to_owned(),
+                json!(if active { "running" } else { "dead" }),
+            ),
+        ]));
+    }
+    Ok(json!({
+        "kernel": kernel_str,
+        "panel_version": env!("CARGO_PKG_VERSION"),
+        "units": units,
+    }))
+}
+
 pub(super) async fn logs() -> Result<Value, StatusCode> {
+    if flit_config::supervisor::is_available() {
+        return logs_via_supervisor(flit_config::supervisor::socket_path()).await;
+    }
     let result = command(
         "journalctl",
         &[
@@ -127,6 +190,10 @@ pub(super) async fn logs() -> Result<Value, StatusCode> {
 
 pub(super) async fn diagnostics() -> Result<Value, StatusCode> {
     let kernel = command("uname", &["-r"]).await?;
+    if flit_config::supervisor::is_available() {
+        let kstr = String::from_utf8_lossy(&kernel.stdout).trim().to_owned();
+        return diagnostics_via_supervisor(flit_config::supervisor::socket_path(), kstr).await;
+    }
     let services = command(
         "systemctl",
         &[
@@ -230,6 +297,57 @@ pub(super) async fn dns_json(
         request = request.json(&body);
     }
     Panel::response_json(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[tokio::test]
+    async fn logs_and_diagnostics_via_supervisor_return_expected_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: flit_config::supervisor::RpcRequest =
+                    serde_json::from_str(&line).unwrap();
+                let resp = match req.method.as_str() {
+                    "service.logs" => flit_config::supervisor::RpcResponse::ok(
+                        json!({"lines": ["line1", "line2"]}),
+                    ),
+                    "service.status" => flit_config::supervisor::RpcResponse::ok(json!({
+                        "flit-core": {"active": true, "pid": 10},
+                        "flit-panel": {"active": true, "pid": 11},
+                        "oxidns": {"active": false, "pid": null}
+                    })),
+                    _ => flit_config::supervisor::RpcResponse::err("unexpected"),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                stream.write_all(&out).unwrap();
+            }
+        });
+
+        let logs = logs_via_supervisor(sock.clone()).await.unwrap();
+        assert_eq!(logs["journal"], "line1\nline2");
+
+        let diag = diagnostics_via_supervisor(sock, "6.12-test".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(diag["kernel"], "6.12-test");
+        let units = diag["units"].as_array().unwrap();
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0]["ActiveState"], "active");
+        assert_eq!(units[2]["ActiveState"], "inactive");
+        srv.join().unwrap();
+    }
 }
 
 pub(super) async fn save_dns_config(
