@@ -27,5 +27,7 @@ export default defineConfig({
     // honk serves the built UI from disk; keep assets relative.
     assetsDir: 'assets',
     chunkSizeWarningLimit: 900,
+    sourcemap: false,
+    minify: 'esbuild',
   },
 })

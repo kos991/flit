@@ -7,6 +7,7 @@ mod installer;
 #[cfg(unix)]
 mod migrate;
 mod network;
+mod obf;
 mod package;
 mod panel;
 mod protection;
