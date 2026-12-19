@@ -178,7 +178,7 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             plugins,
             "seq_cn_verified",
             "sequence",
-            json!([{"exec":"$forward_cn"},{"matches":"resp_ip $cn_ip","exec":"accept"},{"exec":"drop_resp"}]),
+            json!([{"exec":"$forward_cn"},{"matches":"rcode 3","exec":"accept"},{"matches":"resp_ip $cn_ip","exec":"accept"},{"exec":"drop_resp"}]),
         );
         add(
             plugins,
@@ -476,5 +476,38 @@ mod tests {
         assert!(seq.iter().any(|s| s.to_string().contains("adguard_custom")));
         let rec = with_subs.iter().find(|p| p["tag"] == "recorder").unwrap();
         assert_eq!(rec["args"]["retention_days"], 3);
+    }
+
+    #[test]
+    fn ensure_cn_ip_guard_includes_nxdomain_fast_accept() {
+        let mut plugins = vec![
+            json!({"tag": "forward_cn", "type": "forward", "args": {}}),
+            json!({"tag": "forward_remote", "type": "forward", "args": {}}),
+            json!({
+                "tag": "seq_main",
+                "type": "sequence",
+                "args": [
+                    {"exec": "$metrics"},
+                    {"exec": "$main_cache"},
+                    {"exec": "$forward_remote"}
+                ]
+            }),
+        ];
+        assert!(ensure(&mut plugins, &json!({"cn_ip_guard": true})).is_some());
+        let seq_cn = plugins
+            .iter()
+            .find(|p| p["tag"] == "seq_cn_verified")
+            .unwrap()["args"]
+            .as_array()
+            .unwrap();
+        let pos_fwd = seq_cn
+            .iter()
+            .position(|s| s["exec"] == "$forward_cn")
+            .unwrap();
+        let pos_nxd = seq_cn
+            .iter()
+            .position(|s| s["exec"] == "accept" && s["matches"] == "rcode 3")
+            .expect("seq_cn_verified must fast-accept rcode 3");
+        assert_eq!(pos_nxd, pos_fwd + 1);
     }
 }

@@ -449,7 +449,7 @@ global {{
     preconnect_node_count: 16
     udp_warm_node_count: 2
     max_concurrent_dials: 256
-    mux_warm_carriers: 8
+    mux_warm_carriers: 16
     external_dns_projection_seed_db: '/var/lib/flit/oxidns/queries.db'
 }}
 
@@ -476,6 +476,7 @@ subscription {{
         r#"# managed: routing
 routing {{
     pname(oxidns) && dport(53) -> direct(must)
+    pname(oxidns) && dip(223.5.5.5, 223.6.6.6, 101.198.198.198, 101.226.4.6) -> direct(must)
     pname(nexttrace) -> direct(must)
     dip({gw_ip}) -> direct(must)
     sip({subnet_cidr}) && !sip({gw_ip}) && dport(53) -> direct(must)
@@ -561,12 +562,13 @@ plugins:
   tag: push_honk_projection
   type: http_request
 - args:
-    concurrent: 3
+    concurrent: 2
     response_selection: balanced
     upstreams:
-    - addr: 223.5.5.5:53
-    - addr: 119.29.29.29:53
-    - addr: 180.76.76.76:53
+    - addr: https://223.5.5.5/dns-query
+    - addr: https://223.6.6.6/dns-query
+    - addr: https://101.198.198.198/dns-query
+    - addr: https://101.226.4.6/dns-query
   tag: forward_cn
   type: forward
 - args:
@@ -629,6 +631,8 @@ plugins:
   type: tcp_server
 - args:
   - exec: $forward_cn
+  - exec: accept
+    matches: rcode 3
   - exec: $cn_ip_selector
     matches: resp_ip $cn_ip
   - exec: accept
@@ -918,11 +922,11 @@ mod tests {
             .load()
             .unwrap();
         assert_eq!(loaded.config.global.lan_interface, vec!["eth0"]);
-        assert!(
-            std::fs::read_to_string(dir.path().join("config.d/30-routing.dae"))
-                .unwrap()
-                .contains("dip(geoip:cn) -> direct")
-        );
+        let routing = std::fs::read_to_string(dir.path().join("config.d/30-routing.dae")).unwrap();
+        assert!(routing.contains("dip(geoip:cn) -> direct"));
+        assert!(routing.contains(
+            "pname(oxidns) && dip(223.5.5.5, 223.6.6.6, 101.198.198.198, 101.226.4.6) -> direct(must)"
+        ));
         let nat = std::fs::read_to_string(dir.path().join("single-arm-nat.nft")).unwrap();
         assert!(nat.contains("192.168.1.0/24") && nat.contains("192.168.1.2"));
 
@@ -943,6 +947,50 @@ mod tests {
         assert_eq!(cache["args"]["size"], 32768);
         let rec = plugins.iter().find(|p| p["tag"] == "recorder").unwrap();
         assert_eq!(rec["args"]["retention_days"], 3);
+        let forward_cn = plugins.iter().find(|p| p["tag"] == "forward_cn").unwrap();
+        assert_eq!(forward_cn["args"]["concurrent"], 2);
+        let upstreams = forward_cn["args"]["upstreams"].as_sequence().unwrap();
+        assert_eq!(upstreams.len(), 4);
+        assert!(upstreams.iter().all(|u| {
+            let addr = u["addr"].as_str().unwrap();
+            addr.starts_with("https://") && !addr.ends_with(":53")
+        }));
+    }
+
+    #[test]
+    fn default_templates_include_verified_138_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = Ipv4Addr::new(192, 168, 0, 138);
+        render_default_config_tree(dir.path(), "ens192", gw, "192.168.0.0/24").unwrap();
+
+        let config_dae = std::fs::read_to_string(dir.path().join("config.dae")).unwrap();
+        assert!(config_dae.contains("mux_warm_carriers: 16"));
+
+        let oxidns: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(dir.path().join("oxidns.yaml")).unwrap())
+                .unwrap();
+        let seq_cn = oxidns["plugins"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|p| p["tag"] == "seq_cn_verified")
+            .unwrap()["args"]
+            .as_sequence()
+            .unwrap();
+        let pos_fwd = seq_cn
+            .iter()
+            .position(|s| s["exec"] == "$forward_cn")
+            .unwrap();
+        let pos_nxd = seq_cn
+            .iter()
+            .position(|s| s["exec"] == "accept" && s["matches"] == "rcode 3")
+            .expect("seq_cn_verified must fast-accept rcode 3");
+        let pos_sel = seq_cn
+            .iter()
+            .position(|s| s["exec"] == "$cn_ip_selector")
+            .unwrap();
+        assert_eq!(pos_nxd, pos_fwd + 1);
+        assert!(pos_nxd < pos_sel);
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub(crate) mod tune;
 pub(super) use explain::explain_route;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1148,6 +1148,7 @@ pub(super) async fn trace_devices(
     );
 
     let mut by_key: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut neigh_mac_by_ip: HashMap<String, String> = HashMap::new();
     for entry in lan_val.as_array().into_iter().flatten() {
         let ip = entry["ip"].as_str().unwrap_or("").trim().to_string();
         let mac = entry["mac"]
@@ -1155,6 +1156,7 @@ pub(super) async fn trace_devices(
             .and_then(routing::normalize_mac)
             .unwrap_or_default();
         if app_fp::is_lan_client_ip(&ip) && !mac.is_empty() {
+            neigh_mac_by_ip.insert(ip.to_ascii_lowercase(), mac.clone());
             by_key.insert(mac.clone(), (ip, mac));
         }
     }
@@ -1243,30 +1245,94 @@ pub(super) async fn trace_devices(
         }
     };
 
+    let mut macs_by_ip: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (_, (ip, mac)) in &by_key {
+        if !mac.is_empty() && !ip.is_empty() {
+            macs_by_ip
+                .entry(ip.to_ascii_lowercase())
+                .or_default()
+                .insert(mac.clone());
+        }
+    }
+    let conflicting_ips: HashSet<String> = macs_by_ip
+        .iter()
+        .filter(|(_, macs)| macs.len() > 1)
+        .map(|(ip, _)| ip.clone())
+        .collect();
+    let ip_to_unique_mac: HashMap<String, String> = macs_by_ip
+        .into_iter()
+        .filter_map(|(ip, macs)| {
+            if macs.len() == 1 {
+                macs.into_iter().next().map(|m| (ip, m))
+            } else {
+                None
+            }
+        })
+        .collect();
+
     let (dns_records, probe_snap) = tokio::join!(dns_fut, probe_fut);
-    let app_reports = app_fp::aggregate_device_apps(&all_conns, &dns_records);
+    let app_reports = app_fp::aggregate_device_apps(
+        &all_conns,
+        &dns_records,
+        &ip_to_unique_mac,
+        &conflicting_ips,
+    );
     let dns_behavior = device_fp::analyze_dns_behavior(&dns_records);
+    let mac_conn_behavior = device_fp::analyze_conn_domains_by_mac(&all_conns);
 
     let aliases = panel.sys.aliases.lock().unwrap().clone();
     let mut devices = Vec::with_capacity(by_key.len());
     for (_, (ip, mac)) in by_key {
+        let ip_low = ip.to_ascii_lowercase();
+        let ip_conflict = conflicting_ips.contains(&ip_low);
+        let owns_ip_probe =
+            !ip_conflict || neigh_mac_by_ip.get(&ip_low).is_some_and(|m| m == &mac);
         let alias = aliases
             .get(&mac)
             .or_else(|| aliases.get(&ip))
             .cloned()
             .unwrap_or_default();
         let is_gateway = !probe_snap.default_gw.is_empty() && ip == probe_snap.default_gw;
-        let fp = device_fp::fuse_device_fingerprint(device_fp::FingerprintInputs {
+        let dns_profile = if ip_conflict {
+            mac_conn_behavior.get(&mac)
+        } else {
+            dns_behavior
+                .get(&ip)
+                .filter(|d| d.score > 0)
+                .or_else(|| mac_conn_behavior.get(&mac))
+        };
+        let mut fp = device_fp::fuse_device_fingerprint(device_fp::FingerprintInputs {
             ip: &ip,
             mac: &mac,
             alias: &alias,
-            is_gateway,
-            service_hint: probe_snap.service_by_ip.get(&ip),
-            mdns: probe_snap.mdns_by_ip.get(&ip),
-            netbios: probe_snap.netbios_by_ip.get(&ip).map(String::as_str),
-            dns: dns_behavior.get(&ip),
+            is_gateway: is_gateway && owns_ip_probe,
+            service_hint: owns_ip_probe
+                .then(|| probe_snap.service_by_ip.get(&ip))
+                .flatten(),
+            mdns: owns_ip_probe
+                .then(|| probe_snap.mdns_by_ip.get(&ip))
+                .flatten(),
+            netbios: owns_ip_probe
+                .then(|| probe_snap.netbios_by_ip.get(&ip).map(String::as_str))
+                .flatten(),
+            dns: dns_profile,
         });
-        let report = app_reports.get(&ip);
+        if ip_conflict {
+            fp.evidence = if fp.evidence.is_empty() {
+                "IP 冲突（同 IP 存在多个 MAC）".to_string()
+            } else {
+                format!("IP 冲突（同 IP 存在多个 MAC） · {}", fp.evidence)
+            };
+        }
+        let report = if !mac.is_empty() {
+            app_reports
+                .get(&mac)
+                .or_else(|| (!ip_conflict).then(|| app_reports.get(&ip_low)).flatten())
+        } else if !ip_conflict {
+            app_reports.get(&ip_low)
+        } else {
+            None
+        };
         let apps = report.map(|r| r.apps.as_slice()).unwrap_or(&[]);
         let l7_protos = report.map(|r| r.l7_protos.as_slice()).unwrap_or(&[]);
         let ja4_count = report.map(|r| r.ja4_count).unwrap_or(0);
@@ -1282,6 +1348,7 @@ pub(super) async fn trace_devices(
             "hostname": fp.hostname,
             "display_name": fp.display_name,
             "random_mac": fp.random_mac,
+            "ip_conflict": ip_conflict,
             "confidence": fp.confidence,
             "evidence": fp.evidence,
             "sources": fp.sources,

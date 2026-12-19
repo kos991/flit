@@ -5,8 +5,8 @@ import { useDataStore, groupTagForNode } from '../store'
 import * as api from '../api/honk'
 import * as sysApi from '../api/sys'
 import { getLanDevices, saveLanDeviceAlias } from '../api/trace'
-import { nodePresentation, formatNodeDisplayName } from '../nodePresentation'
-import { buildClientTopology } from '../topologyModel'
+import { formatNodeDisplayName, nodePresentation } from '../nodePresentation'
+import { classifyConnectionEgress, extractClientIp, toNum } from '../topologyModel'
 import { buildAppSpotlight, buildSparklinePaths, computeAppOccupancy, formatRate, shouldShowIpMeta } from '../appTelemetry'
 import ServiceIcon from '../components/ServiceIcon.vue'
 import DeviceBrandIcon from '../components/DeviceBrandIcon.vue'
@@ -400,6 +400,7 @@ function buildDevicePresentation({ found, storedAlias, liveIp, liveMac, kind }) 
   const os = String(found?.os || '').trim()
   const vendor = String(found?.vendor || '').trim()
   const randomMac = Boolean(found?.random_mac)
+  const ipConflict = Boolean(found?.ip_conflict)
   const evidence = String(found?.evidence || '').trim()
 
   const fallback = resolveDeviceDisplayName({
@@ -443,6 +444,7 @@ function buildDevicePresentation({ found, storedAlias, liveIp, liveMac, kind }) 
     os,
     fpTag,
     randomMac,
+    ipConflict,
     evidence,
     iconKind,
   }
@@ -463,15 +465,48 @@ function isLoopbackIp(ip) {
   return !s || s === '::1' || s === '0.0.0.0' || s === '::' || s.startsWith('127.')
 }
 
-const liveAppsByIp = computed(() => {
+function normalizeMacKey(mac) {
+  return String(mac || '').trim().toLowerCase()
+}
+
+function deviceKeyFor(mac, ip) {
+  const m = normalizeMacKey(mac)
+  if (m) return m
+  return String(ip || '').trim().toLowerCase()
+}
+
+const conflictingIpSet = computed(() => {
+  const macsByIp = new Map()
+  const conflicts = new Set()
+  for (const d of lanDevices.value || []) {
+    const ip = String(d?.ip || '').trim().toLowerCase()
+    if (!ip) continue
+    if (d?.ip_conflict) conflicts.add(ip)
+    const m = normalizeMacKey(d?.mac)
+    if (!m) continue
+    let set = macsByIp.get(ip)
+    if (!set) {
+      set = new Set()
+      macsByIp.set(ip, set)
+    }
+    set.add(m)
+    if (set.size > 1) conflicts.add(ip)
+  }
+  return conflicts
+})
+
+const liveAppsByKey = computed(() => {
   const out = new Map()
   for (const c of data.connections || []) {
     const ip = String(c?.src_ip || '').trim().toLowerCase()
     if (!ip || isLoopbackIp(ip)) continue
-    let devEntry = out.get(ip)
+    const mac = normalizeMacKey(c?.mac)
+    if (!mac && conflictingIpSet.value.has(ip)) continue
+    const key = mac || ip
+    let devEntry = out.get(key)
     if (!devEntry) {
       devEntry = { apps: new Map(), l7Protos: new Set(), ja4Set: new Set() }
-      out.set(ip, devEntry)
+      out.set(key, devEntry)
     }
     const l7 = String(c?.l7_proto || '').trim().toUpperCase()
     if (l7) devEntry.l7Protos.add(l7)
@@ -516,7 +551,7 @@ const liveAppsByIp = computed(() => {
   return out
 })
 
-function mergeDeviceApps(found, liveIp) {
+function mergeDeviceApps(found, liveIp, liveMac = '') {
   const byId = new Map()
   for (const a of found?.apps || []) {
     if (!a?.app_id) continue
@@ -527,7 +562,12 @@ function mergeDeviceApps(found, liveIp) {
       sample_domains: [...(a.sample_domains || [])],
     })
   }
-  const live = liveIp ? liveAppsByIp.value.get(String(liveIp).trim().toLowerCase()) : null
+  const ipLow = String(liveIp || '').trim().toLowerCase()
+  const macLow = normalizeMacKey(liveMac || found?.mac)
+  const isConflict = Boolean(found?.ip_conflict) || (ipLow && conflictingIpSet.value.has(ipLow))
+  const live =
+    (macLow && liveAppsByKey.value.get(macLow)) ||
+    (!isConflict && ipLow ? liveAppsByKey.value.get(ipLow) : null)
   if (live) {
     for (const [id, la] of live.apps.entries()) {
       const prev = byId.get(id)
@@ -613,8 +653,8 @@ function recordWaveSamples(byIp) {
   if (changed) waveHistory.value = next
 }
 
-function deviceWave(ip, stats = null) {
-  const key = String(ip || '').trim().toLowerCase()
+function deviceWave(ip, mac = '', stats = null) {
+  const key = deviceKeyFor(mac, ip)
   const samples = key && Array.isArray(waveHistory.value[key]) ? waveHistory.value[key] : Array(WAVE_WINDOW).fill(0)
   const card = buildSparklinePaths(samples, 112, 28, 3)
   const drawer = buildSparklinePaths(samples, 320, 42, 4)
@@ -638,13 +678,41 @@ function deviceOccupancy(apps) {
 }
 
 const clientTrafficByIp = computed(() => {
-  const topo = buildClientTopology(data.connections || [], 200)
+  const map = new Map()
+  for (const c of data.connections || []) {
+    const ip = extractClientIp(c).toLowerCase()
+    if (!ip || isLoopbackIp(ip)) continue
+    const mac = normalizeMacKey(c?.mac)
+    if (!mac && conflictingIpSet.value.has(ip)) continue
+    const key = mac || ip
+    let entry = map.get(key)
+    if (!entry) {
+      entry = {
+        conns: 0,
+        proxyConns: 0,
+        directConns: 0,
+        upBytes: 0,
+        downBytes: 0,
+        totalBytes: 0,
+      }
+      map.set(key, entry)
+    }
+    entry.conns += 1
+    const up = toNum(c?.upload_bytes)
+    const down = toNum(c?.download_bytes)
+    entry.upBytes += up
+    entry.downBytes += down
+    entry.totalBytes += up + down
+    const egress = classifyConnectionEgress(c)
+    if (egress === 'proxy') entry.proxyConns += 1
+    else if (egress === 'direct') entry.directConns += 1
+  }
   const out = new Map()
-  for (const [ip, c] of topo.byIp.entries()) {
-    out.set(ip.toLowerCase(), {
+  for (const [key, c] of map.entries()) {
+    out.set(key, {
       conns: c.conns,
-      proxyConns: c.outboundCounts?.proxy || 0,
-      directConns: c.outboundCounts?.direct || 0,
+      proxyConns: c.proxyConns,
+      directConns: c.directConns,
       totalBytes: c.totalBytes,
       totalLabel: formatByteSize(c.totalBytes),
       upLabel: formatByteSize(c.upBytes),
@@ -654,16 +722,23 @@ const clientTrafficByIp = computed(() => {
   return out
 })
 
-function statsForIp(ip) {
-  if (ip) {
-    const hit = clientTrafficByIp.value.get(String(ip).trim().toLowerCase())
+function statsForDevice(ip, mac = '', isConflict = false) {
+  const macLow = normalizeMacKey(mac)
+  if (macLow) {
+    const hit = clientTrafficByIp.value.get(macLow)
+    if (hit) return hit
+  }
+  const ipLow = String(ip || '').trim().toLowerCase()
+  const conflict = isConflict || (ipLow && conflictingIpSet.value.has(ipLow))
+  if (ipLow && !conflict) {
+    const hit = clientTrafficByIp.value.get(ipLow)
     if (hit) return hit
   }
   return { conns: 0, proxyConns: 0, directConns: 0, totalBytes: 0, totalLabel: '0 B', upLabel: '0 B', downLabel: '0 B' }
 }
 
-function effectiveStatsForDevice(ip, apps = []) {
-  const base = statsForIp(ip)
+function effectiveStatsForDevice(ip, mac = '', apps = [], isConflict = false) {
+  const base = statsForDevice(ip, mac, isConflict)
   let appBytes = 0
   let appConns = 0
   let appActiveConns = 0
@@ -714,22 +789,27 @@ async function loadLanDevices(forceRefresh = false) {
 
 watch(
   [clientTrafficByIp, lanDevices],
-  ([byIp, devs]) => {
+  ([byKey, devs]) => {
     const merged = new Map()
-    for (const [ip, entry] of byIp.entries()) {
-      merged.set(ip, { totalBytes: Number(entry?.totalBytes || 0) })
+    for (const [key, entry] of byKey.entries()) {
+      merged.set(key, { totalBytes: Number(entry?.totalBytes || 0) })
     }
     for (const d of devs || []) {
       const ip = String(d?.ip || '').trim().toLowerCase()
-      if (!ip) continue
+      const mac = normalizeMacKey(d?.mac)
+      const key = deviceKeyFor(mac, ip)
+      if (!key) continue
+      const isConflict = Boolean(d?.ip_conflict) || (ip && conflictingIpSet.value.has(ip))
       let appBytes = 0
       for (const a of d?.apps || []) appBytes += Number(a?.bytes) || 0
-      const liveApps = liveAppsByIp.value.get(ip)
+      const liveApps =
+        (mac && liveAppsByKey.value.get(mac)) ||
+        (!isConflict && ip ? liveAppsByKey.value.get(ip) : null)
       if (liveApps) {
         for (const a of liveApps.apps.values()) appBytes += Number(a?.bytes) || 0
       }
-      const prev = merged.get(ip)?.totalBytes || 0
-      if (appBytes > prev) merged.set(ip, { totalBytes: appBytes })
+      const prev = merged.get(key)?.totalBytes || 0
+      if (appBytes > prev) merged.set(key, { totalBytes: appBytes })
     }
     recordWaveSamples(merged)
   },
@@ -756,8 +836,8 @@ const configuredDevices = computed(() => {
         liveMac,
         kind: isMac ? 'mac' : 'ip',
       })
-      const fp = mergeDeviceApps(found, liveIp)
-      const stats = effectiveStatsForDevice(liveIp, fp.apps)
+      const fp = mergeDeviceApps(found, liveIp, liveMac)
+      const stats = effectiveStatsForDevice(liveIp, liveMac, fp.apps, pres.ipConflict)
       map[id] = {
         id,
         kind: isMac ? 'mac' : 'ip',
@@ -801,7 +881,7 @@ const configuredDevices = computed(() => {
       serviceCount: entries.length,
       occupancy,
       spotlight: buildAppSpotlight(occupancy, 5),
-      wave: deviceWave(dev.ip, dev.stats),
+      wave: deviceWave(dev.ip, dev.mac, dev.stats),
     }
   })
 })
@@ -816,7 +896,8 @@ const unconfiguredLanDevices = computed(() => {
     const ip = d.ip?.trim() || ''
     const ipLow = ip.toLowerCase()
     if ((!m && !ipLow) || isLoopbackIp(ip)) continue
-    if ((m && macSet.has(m)) || (ipLow && ipSet.has(ipLow))) continue
+    const isConflict = Boolean(d?.ip_conflict) || (ipLow && conflictingIpSet.value.has(ipLow))
+    if ((m && macSet.has(m)) || (!isConflict && ipLow && ipSet.has(ipLow))) continue
     const id = m ? `mac:${m}` : `ip:${ipLow}`
     if (seen.has(id)) continue
     seen.add(id)
@@ -827,8 +908,8 @@ const unconfiguredLanDevices = computed(() => {
       liveMac: m,
       kind: m ? 'mac' : 'ip',
     })
-    const fp = mergeDeviceApps(d, ip)
-    const stats = effectiveStatsForDevice(ip, fp.apps)
+    const fp = mergeDeviceApps(d, ip, m)
+    const stats = effectiveStatsForDevice(ip, m, fp.apps, isConflict)
     const occupancy = deviceOccupancy(fp.apps)
     list.push({
       id,
@@ -844,7 +925,7 @@ const unconfiguredLanDevices = computed(() => {
       base: 'none',
       occupancy,
       spotlight: buildAppSpotlight(occupancy, 5),
-      wave: deviceWave(ip, stats),
+      wave: deviceWave(ip, m, stats),
     })
   }
   return list.sort((a, b) => b.stats.conns - a.stats.conns || b.stats.totalBytes - a.stats.totalBytes || ipSortTuple(a.ip) - ipSortTuple(b.ip))
@@ -863,7 +944,7 @@ const activeDrawerDevice = computed(() => {
     (draftDrawerDevice.value?.id === drawerDeviceId.value
       ? {
           ...draftDrawerDevice.value,
-          stats: statsForIp(draftDrawerDevice.value.ip),
+          stats: statsForDevice(draftDrawerDevice.value.ip, draftDrawerDevice.value.mac, draftDrawerDevice.value.ipConflict),
         }
       : null)
   )
@@ -1107,9 +1188,9 @@ async function submitAddDevice() {
     ip: liveIp || null,
     label: resolved.name,
     isCustomName: resolved.isCustom,
-    ...mergeDeviceApps(matchedLan, liveIp),
+    ...mergeDeviceApps(matchedLan, liveIp, liveMac),
     online: Boolean(matchedLan),
-    stats: statsForIp(liveIp),
+    stats: statsForDevice(liveIp, liveMac, Boolean(matchedLan?.ip_conflict)),
     services: {},
     base: modalBaseOutbound.value || 'none',
   })
@@ -1425,6 +1506,7 @@ onBeforeUnmount(() => {
                     <span v-if="shouldShowIpMeta(dev.label, dev.ip)">{{ dev.ip }} · </span>
                     <span>{{ dev.mac || '按 IP 匹配' }}</span>
                     <span v-if="dev.randomMac" class="rd-rand-tag" :title="dev.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
+                    <span v-if="dev.ipConflict" class="rd-conflict-tag mono" title="检测到同一 IP 存在多个不同 MAC，请检查主路由 DHCP 地址冲突">IP 冲突</span>
                     <span v-if="!dev.online" class="rd-off-tag">离线</span>
                   </div>
                   <div v-if="dev.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(dev)">
@@ -1588,6 +1670,7 @@ onBeforeUnmount(() => {
                     <span v-if="shouldShowIpMeta(d.label, d.ip)" class="rd-meta mono">{{ d.ip }}</span>
                     <span v-if="d.mac" class="rd-meta mono">{{ d.mac }}</span>
                     <span v-if="d.randomMac" class="rd-rand-tag mono" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
+                    <span v-if="d.ipConflict" class="rd-conflict-tag mono" title="检测到同一 IP 存在多个不同 MAC，请检查主路由 DHCP 地址冲突">IP 冲突</span>
                   </div>
                   <div v-if="d.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(d)">
                     <div class="rl-app-stack">
@@ -2287,6 +2370,17 @@ onBeforeUnmount(() => {
   color: var(--ink-3);
   background: var(--subtle-fill);
   border: 1px solid var(--line-soft);
+}
+
+.rd-conflict-tag {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
 }
 
 .rd-ident-text {

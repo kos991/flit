@@ -377,8 +377,10 @@ fn normalize_ip_key(ip: &str) -> Option<String> {
 pub(super) fn aggregate_device_apps(
     conns: &[Value],
     dns_records: &[Value],
+    ip_to_unique_mac: &HashMap<String, String>,
+    conflicting_ips: &HashSet<String>,
 ) -> HashMap<String, DeviceAppReport> {
-    let mut by_ip: HashMap<String, DeviceAcc> = HashMap::new();
+    let mut by_device: HashMap<String, DeviceAcc> = HashMap::new();
     let mut seen_conn_ids: HashSet<String> = HashSet::new();
 
     for c in conns {
@@ -389,7 +391,19 @@ pub(super) fn aggregate_device_apps(
         let Some(ip) = c["src_ip"].as_str().and_then(normalize_ip_key) else {
             continue;
         };
-        let dev = by_ip.entry(ip).or_default();
+        let mac = c["mac"]
+            .as_str()
+            .and_then(crate::panel::routing::normalize_mac);
+        let key = if let Some(m) = mac {
+            m
+        } else if conflicting_ips.contains(&ip) {
+            continue;
+        } else if let Some(unique_mac) = ip_to_unique_mac.get(&ip) {
+            unique_mac.clone()
+        } else {
+            ip
+        };
+        let dev = by_device.entry(key).or_default();
 
         let l7 = c["l7_proto"]
             .as_str()
@@ -486,6 +500,9 @@ pub(super) fn aggregate_device_apps(
         let Some(ip) = rec["client_ip"].as_str().and_then(normalize_ip_key) else {
             continue;
         };
+        if conflicting_ips.contains(&ip) {
+            continue;
+        }
         let first_q_name = rec["questions_json"]
             .as_array()
             .and_then(|a| a.first())
@@ -502,7 +519,8 @@ pub(super) fn aggregate_device_apps(
         let Some(m) = classify_domain(dom) else {
             continue;
         };
-        let dev = by_ip.entry(ip).or_default();
+        let key = ip_to_unique_mac.get(&ip).cloned().unwrap_or(ip);
+        let dev = by_device.entry(key).or_default();
         let acc = dev
             .apps
             .entry(m.app_id.to_string())
@@ -527,8 +545,8 @@ pub(super) fn aggregate_device_apps(
         push_unique_capped(&mut acc.sample_domains, dom, 3);
     }
 
-    let mut out = HashMap::with_capacity(by_ip.len());
-    for (ip, dev) in by_ip {
+    let mut out = HashMap::with_capacity(by_device.len());
+    for (key, dev) in by_device {
         let mut apps: Vec<DeviceAppEntry> = dev
             .apps
             .into_values()
@@ -571,7 +589,7 @@ pub(super) fn aggregate_device_apps(
         apps.truncate(12);
 
         out.insert(
-            ip,
+            key,
             DeviceAppReport {
                 apps,
                 l7_protos: dev.l7_protos.into_iter().collect(),
@@ -659,7 +677,7 @@ mod tests {
             dns.push(json!({ "client_ip": "192.168.0.28", "domain": dom }));
         }
 
-        let map = aggregate_device_apps(&conns, &dns);
+        let map = aggregate_device_apps(&conns, &dns, &HashMap::new(), &HashSet::new());
         assert!(!map.contains_key("127.0.0.1"));
         let dev = &map["192.168.0.28"];
         assert_eq!(dev.apps.len(), 12);
@@ -724,7 +742,7 @@ mod tests {
             "questions_json": [{ "name": "mask.apple-dns.net.", "qtype": "HTTPS", "qclass": "IN" }]
         })];
 
-        let map = aggregate_device_apps(&conns, &dns);
+        let map = aggregate_device_apps(&conns, &dns, &HashMap::new(), &HashSet::new());
         let dev = &map["192.168.0.28"];
         assert_eq!(dev.apps[0].app_id, "youtube");
         assert_eq!(dev.apps[0].conns, 1);
@@ -737,5 +755,47 @@ mod tests {
         assert_eq!(apple.dns_hits, 1);
         assert_eq!(apple.last_seen_ms, 1797231800000_i64);
         assert_eq!(apple.sample_domains, vec!["mask.apple-dns.net"]);
+    }
+
+    #[test]
+    fn isolates_apps_by_mac_when_two_devices_share_one_ip() {
+        let conns = vec![
+            json!({
+                "id": "firetv-1",
+                "state": "active",
+                "src_ip": "192.168.0.222",
+                "mac": "A0:D2:B1:BC:73:42",
+                "app_id": "youtube",
+                "app_name": "YouTube",
+                "outbound": "Proxy",
+                "upload_bytes": 1_000_000,
+                "download_bytes": 99_000_000,
+            }),
+            json!({
+                "id": "ambiguous-no-mac",
+                "state": "active",
+                "src_ip": "192.168.0.222",
+                "app_id": "netflix",
+                "app_name": "Netflix",
+                "outbound": "Proxy",
+                "upload_bytes": 500,
+                "download_bytes": 5000,
+            }),
+        ];
+        let dns = vec![json!({
+            "client_ip": "192.168.0.222",
+            "domain": "www.youtube.com"
+        })];
+        let conflicting = HashSet::from(["192.168.0.222".to_string()]);
+        let map = aggregate_device_apps(&conns, &dns, &HashMap::new(), &conflicting);
+
+        let firetv = map.get("a0:d2:b1:bc:73:42").expect("firetv apps keyed by MAC");
+        assert_eq!(firetv.apps.len(), 1);
+        assert_eq!(firetv.apps[0].app_id, "youtube");
+        assert_eq!(firetv.apps[0].bytes, 100_000_000);
+        assert_eq!(firetv.apps[0].dns_hits, 0);
+
+        assert!(!map.contains_key("6c:92:bf:13:d5:b9"));
+        assert!(!map.contains_key("192.168.0.222"));
     }
 }

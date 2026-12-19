@@ -218,6 +218,10 @@ fn normalize_ieee_vendor(raw_org: &str) -> OuiLookupResult {
         ("NVIDIA", "nvidia", "tv")
     } else if low.contains("roku") {
         ("Roku", "tv", "tv")
+    } else if low.contains("amazon") {
+        ("Amazon", "tv", "tv")
+    } else if low.contains("ieit systems") || low.contains("inspur") {
+        ("浪潮 Inspur", "server", "server")
     } else if low.contains("sonos") {
         ("Sonos", "iot", "iot")
     } else if low.contains("intel") {
@@ -667,12 +671,48 @@ async fn probe_netbios_unicast(ip: &str) -> Option<String> {
 
 async fn probe_host_service(ip: &str, is_gw: bool) -> Option<HostServiceHint> {
     let addr: Ipv4Addr = ip.parse().ok()?;
-    let (ssh_res, http_res, winbox_res) = tokio::join!(
+    let (esxi_res, ssh_res, http_res, winbox_res) = tokio::join!(
+        probe_esxi_authd(addr),
         probe_ssh_banner(addr),
         probe_http_banner(addr),
         probe_winbox(addr, is_gw),
     );
-    ssh_res.or(http_res).or(winbox_res)
+    esxi_res.or(ssh_res).or(http_res).or(winbox_res)
+}
+
+fn classify_esxi_banner(banner: &str) -> Option<HostServiceHint> {
+    let low = banner.to_ascii_lowercase();
+    if low.contains("vmware authentication daemon") {
+        return Some(HostServiceHint {
+            brand: "vmware".to_string(),
+            vendor: "VMware".to_string(),
+            model: "ESXi".to_string(),
+            os: "VMware ESXi".to_string(),
+            device_type: "server".to_string(),
+            evidence: "端口 902: VMware ESXi".to_string(),
+        });
+    }
+    None
+}
+
+async fn probe_esxi_authd(addr: Ipv4Addr) -> Option<HostServiceHint> {
+    let mut stream = timeout(
+        Duration::from_millis(220),
+        TcpStream::connect((addr, 902)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut buf = [0u8; 256];
+    let n = timeout(Duration::from_millis(220), stream.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if n == 0 {
+        return None;
+    }
+    let banner = String::from_utf8_lossy(&buf[..n]);
+    classify_esxi_banner(&banner)
 }
 
 async fn probe_ssh_banner(addr: Ipv4Addr) -> Option<HostServiceHint> {
@@ -916,7 +956,6 @@ const DNS_SIGNATURE_RULES: &[DnsSigRule] = &[
     DnsSigRule { suffix: "guzzoni.apple.com", vendor: "Apple", os: "iOS / macOS", model: "", device_type: "phone", weight: 3 },
     DnsSigRule { suffix: "apple-dns.net", vendor: "Apple", os: "iOS / macOS", model: "", device_type: "phone", weight: 2 },
     DnsSigRule { suffix: "icloud.com", vendor: "Apple", os: "iOS / macOS", model: "", device_type: "phone", weight: 1 },
-    DnsSigRule { suffix: "apple.com", vendor: "Apple", os: "iOS / macOS", model: "", device_type: "phone", weight: 1 },
     // Linux
     DnsSigRule { suffix: "deb.debian.org", vendor: "Debian", os: "Debian Linux", model: "", device_type: "server", weight: 4 },
     DnsSigRule { suffix: "security.debian.org", vendor: "Debian", os: "Debian Linux", model: "", device_type: "server", weight: 4 },
@@ -968,6 +1007,19 @@ const DNS_SIGNATURE_RULES: &[DnsSigRule] = &[
     DnsSigRule { suffix: "fnnas.com", vendor: "飞牛 fnOS", os: "fnOS NAS", model: "", device_type: "server", weight: 5 },
     DnsSigRule { suffix: "dangbei.com", vendor: "智能电视", os: "Android TV", model: "", device_type: "tv", weight: 3 },
     DnsSigRule { suffix: "roku.com", vendor: "Roku", os: "Roku OS", model: "", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "firetvcaptiveportal.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 5 },
+    DnsSigRule { suffix: "dp-discovery-na-ext.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "unagi-na.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "dcape-na.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "device-metrics-us.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "device-metrics-us-2.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "msh.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "mas-sdk.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "arcus-uswest.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "juggler.amazon.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "api.amazonvideo.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "devices.a2z.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 4 },
+    DnsSigRule { suffix: "video.a2z.com", vendor: "Amazon", os: "Fire OS", model: "Fire TV", device_type: "tv", weight: 3 },
     DnsSigRule { suffix: "tuyacn.com", vendor: "涂鸦 IoT", os: "智能家居", model: "", device_type: "iot", weight: 4 },
     DnsSigRule { suffix: "tuyaus.com", vendor: "涂鸦 IoT", os: "智能家居", model: "", device_type: "iot", weight: 4 },
     DnsSigRule { suffix: "aqara.com", vendor: "Aqara 绿米", os: "智能家居", model: "", device_type: "iot", weight: 4 },
@@ -1000,6 +1052,25 @@ fn classify_domains(domains: &BTreeSet<String>) -> DnsBehaviorProfile {
     let mut seen_rule: BTreeSet<(&str, &str)> = BTreeSet::new();
 
     for dom in domains {
+        if dom.starts_with("avs-alexa")
+            && dom.ends_with(".amazon.com")
+            && seen_rule.insert(("Amazon", "avs-alexa.amazon.com"))
+        {
+            let entry = buckets
+                .entry("Amazon".to_string())
+                .or_insert_with(|| Bucket {
+                    vendor: "Amazon".to_string(),
+                    os: "Fire OS".to_string(),
+                    model: "Fire TV".to_string(),
+                    device_type: "tv".to_string(),
+                    score: 0,
+                    matched: Vec::new(),
+                });
+            entry.score += 4;
+            if entry.matched.len() < 4 {
+                entry.matched.push(dom.clone());
+            }
+        }
         for rule in DNS_SIGNATURE_RULES {
             if !domain_matches_suffix(dom, rule.suffix) {
                 continue;
@@ -1092,6 +1163,35 @@ pub(super) fn analyze_dns_behavior(dns_records: &[Value]) -> HashMap<String, Dns
             let prof = classify_domains(&doms);
             if prof.score > 0 {
                 Some((ip, prof))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub(super) fn analyze_conn_domains_by_mac(conns: &[Value]) -> HashMap<String, DnsBehaviorProfile> {
+    let mut doms_by_mac: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for c in conns {
+        let Some(mac) = c["mac"].as_str().and_then(super::super::routing::normalize_mac) else {
+            continue;
+        };
+        let Some(dom) = c["domain"]
+            .as_str()
+            .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        doms_by_mac.entry(mac).or_default().insert(dom);
+    }
+
+    doms_by_mac
+        .into_iter()
+        .filter_map(|(mac, doms)| {
+            let prof = classify_domains(&doms);
+            if prof.score > 0 {
+                Some((mac, prof))
             } else {
                 None
             }
@@ -1202,6 +1302,13 @@ fn prettify_apple_model(raw: &str) -> String {
     .to_string()
 }
 
+fn is_generic_hostname(hostname: &str) -> bool {
+    matches!(
+        hostname.trim().to_ascii_lowercase().as_str(),
+        "android" | "localhost" | "localhost.localdomain" | "unknown"
+    )
+}
+
 fn infer_from_hostname_and_services(
     hostname: &str,
     model: &str,
@@ -1269,6 +1376,8 @@ fn infer_from_hostname_and_services(
     }
     if s.contains("chromecast")
         || svc_joined.contains("_googlecast._tcp")
+        || s.contains("fire tv")
+        || s.contains("firetv")
         || s.contains("shield")
         || s.contains("roku")
     {
@@ -1362,6 +1471,8 @@ fn resolve_brand_key(vendor: &str, os_hint: &str, model: &str, hostname: &str, d
         "samsung"
     } else if s.contains("google") || s.contains("pixel") || s.contains("chromecast") {
         "google"
+    } else if s.contains("amazon") || s.contains("fire tv") || s.contains("fire os") {
+        "tv"
     } else if s.contains("android") {
         "android"
     } else if s.contains("asus") || s.contains("华硕") {
@@ -1396,6 +1507,25 @@ fn resolve_brand_key(vendor: &str, os_hint: &str, model: &str, hostname: &str, d
         ""
     }
     .to_string()
+}
+
+fn dns_conflicts_with_locked_oui(oui_vendor: &str, dns_vendor: &str) -> bool {
+    !dns_vendor.is_empty()
+        && dns_vendor != oui_vendor
+        && matches!(
+            oui_vendor,
+            "Apple"
+                | "Amazon"
+                | "Nintendo"
+                | "Sony PlayStation"
+                | "Roku"
+                | "Synology 群晖"
+                | "QNAP 威联通"
+                | "Sonos"
+                | "海康威视"
+                | "涂鸦 IoT"
+                | "Aqara 绿米"
+        )
 }
 
 pub(super) fn fuse_device_fingerprint(input: FingerprintInputs<'_>) -> DeviceFingerprint {
@@ -1450,7 +1580,10 @@ pub(super) fn fuse_device_fingerprint(input: FingerprintInputs<'_>) -> DeviceFin
         evidence.push(format!("NetBIOS: {nb}"));
     }
 
-    if let Some(dns) = input.dns.filter(|d| d.score > 0) {
+    if let Some(dns) = input
+        .dns
+        .filter(|d| d.score > 0 && !dns_conflicts_with_locked_oui(&oui.vendor, &d.vendor))
+    {
         add_source(&mut sources, "dns");
         if !dns.matched.is_empty() {
             let joined = dns.matched.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
@@ -1476,7 +1609,9 @@ pub(super) fn fuse_device_fingerprint(input: FingerprintInputs<'_>) -> DeviceFin
     }
 
     let svc = input.service_hint;
-    let dns = input.dns;
+    let dns = input
+        .dns
+        .filter(|d| !dns_conflicts_with_locked_oui(&oui.vendor, &d.vendor));
 
     let mut vendor = if input.is_gateway && svc.map(|s| !s.vendor.is_empty()).unwrap_or(false) {
         svc.unwrap().vendor.clone()
@@ -1493,8 +1628,10 @@ pub(super) fn fuse_device_fingerprint(input: FingerprintInputs<'_>) -> DeviceFin
         svc.unwrap().vendor.clone()
     } else if dns
         .map(|d| {
+            let dns_is_generic_android = d.vendor == "Android";
             !d.vendor.is_empty()
-                && (oui.vendor.is_empty() || oui.device_type == "server" || d.score >= 3)
+                && (oui.vendor.is_empty()
+                    || (!dns_is_generic_android && (oui.device_type == "server" || d.score >= 3)))
         })
         .unwrap_or(false)
     {
@@ -1515,8 +1652,13 @@ pub(super) fn fuse_device_fingerprint(input: FingerprintInputs<'_>) -> DeviceFin
         } else {
             s.os.clone()
         }
-    } else if let Some(d) = dns.filter(|d| !d.os.is_empty()) {
+    } else if let Some(d) = dns.filter(|d| {
+        !d.os.is_empty()
+            && !(d.vendor == "Android" && matches!(oui.device_type.as_str(), "server" | "router" | "tv"))
+    }) {
         d.os.clone()
+    } else if oui.vendor == "Amazon" {
+        "Fire OS".to_string()
     } else {
         String::new()
     };
@@ -1543,9 +1685,18 @@ pub(super) fn fuse_device_fingerprint(input: FingerprintInputs<'_>) -> DeviceFin
         "router".to_string()
     } else if let Some(s) = svc.filter(|s| !s.device_type.is_empty() && s.device_type != "device") {
         s.device_type.clone()
-    } else if !host_type.is_empty() && host_type != "device" {
+    } else if !host_type.is_empty()
+        && host_type != "device"
+        && !(is_generic_hostname(&hostname)
+            && host_type == "phone"
+            && matches!(oui.device_type.as_str(), "tv" | "server" | "router"))
+    {
         host_type
-    } else if let Some(d) = dns.filter(|d| !d.device_type.is_empty() && d.device_type != "device") {
+    } else if let Some(d) = dns.filter(|d| {
+        !d.device_type.is_empty()
+            && d.device_type != "device"
+            && !(d.vendor == "Android" && matches!(oui.device_type.as_str(), "server" | "router" | "tv"))
+    }) {
         d.device_type.clone()
     } else if !oui.device_type.is_empty() && oui.device_type != "device" {
         oui.device_type.clone()
@@ -1569,14 +1720,18 @@ pub(super) fn fuse_device_fingerprint(input: FingerprintInputs<'_>) -> DeviceFin
     } else if input.is_gateway {
         if !model.is_empty() {
             model.clone()
-        } else if !hostname.is_empty() {
+        } else if !hostname.is_empty()
+        && !(is_generic_hostname(&hostname) && (!model.is_empty() || !vendor.is_empty()))
+    {
             format!("主路由 · {hostname}")
         } else if !vendor.is_empty() {
             format!("主路由 ({vendor})")
         } else {
             "主路由 / 上级网关".to_string()
         }
-    } else if !hostname.is_empty() {
+    } else if !hostname.is_empty()
+        && !(is_generic_hostname(&hostname) && (!model.is_empty() || !vendor.is_empty()))
+    {
         if !model.is_empty()
             && !hostname.to_ascii_lowercase().contains(&model.to_ascii_lowercase())
         {
@@ -1807,5 +1962,172 @@ mod tests {
         assert_eq!(fp.display_name, "pfSense");
         assert_eq!(fp.device_type, "router");
         assert!(fp.evidence.contains("HTTP: pfSense"));
+    }
+
+    #[test]
+    fn inspur_server_oui_is_not_overridden_by_generic_android_dns() {
+        let dns_records = vec![json!({
+            "client_ip": "192.168.0.222",
+            "domain": "connectivitycheck.gstatic.com"
+        })];
+        let by_ip = analyze_dns_behavior(&dns_records);
+        let fp = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.222",
+            mac: "6c:92:bf:13:d5:b9",
+            alias: "",
+            is_gateway: false,
+            service_hint: None,
+            mdns: None,
+            netbios: None,
+            dns: by_ip.get("192.168.0.222"),
+        });
+        assert_eq!(fp.vendor, "浪潮 Inspur");
+        assert_eq!(fp.device_type, "server");
+        assert_ne!(fp.os, "Android");
+    }
+
+    #[test]
+    fn amazon_fire_tv_classified_from_oui_and_conn_domains() {
+        let conns = vec![
+            json!({
+                "src_ip": "192.168.0.222",
+                "mac": "a0:d2:b1:bc:73:42",
+                "domain": "avs-alexa-18-na.amazon.com"
+            }),
+            json!({
+                "src_ip": "192.168.0.222",
+                "mac": "a0:d2:b1:bc:73:42",
+                "domain": "dp-discovery-na-ext.amazon.com"
+            }),
+        ];
+        let by_mac = analyze_conn_domains_by_mac(&conns);
+        let fp = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.222",
+            mac: "a0:d2:b1:bc:73:42",
+            alias: "",
+            is_gateway: false,
+            service_hint: None,
+            mdns: None,
+            netbios: None,
+            dns: by_mac.get("a0:d2:b1:bc:73:42"),
+        });
+        assert_eq!(fp.vendor, "Amazon");
+        assert_eq!(fp.model, "Fire TV");
+        assert_eq!(fp.os, "Fire OS");
+        assert_eq!(fp.device_type, "tv");
+        assert_eq!(fp.display_name, "Amazon Fire TV");
+    }
+
+    #[test]
+    fn classifies_esxi_authd_port_902_on_inspur_hardware() {
+        let hint = classify_esxi_banner(
+            "220 VMware Authentication Daemon Version 1.10: SSL Required, ServerDaemonProtocol:SOAP\r\n",
+        )
+        .expect("should detect VMware ESXi on port 902");
+        assert_eq!(hint.brand, "vmware");
+        assert_eq!(hint.vendor, "VMware");
+        assert_eq!(hint.model, "ESXi");
+
+        let fp = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.222",
+            mac: "6c:92:bf:13:d5:b9",
+            alias: "",
+            is_gateway: false,
+            service_hint: Some(&hint),
+            mdns: None,
+            netbios: None,
+            dns: None,
+        });
+        assert_eq!(fp.brand, "vmware");
+        assert_eq!(fp.vendor, "VMware");
+        assert_eq!(fp.model, "ESXi");
+        assert_eq!(fp.os, "VMware ESXi");
+        assert_eq!(fp.device_type, "server");
+        assert_eq!(fp.display_name, "VMware ESXi");
+    }
+
+    #[test]
+    fn amazon_fire_tv_not_polluted_by_apple_tv_app_domain() {
+        let apple_only_dns = analyze_dns_behavior(&[json!({
+            "client_ip": "192.168.0.228",
+            "domain": "tv.apple.com"
+        })]);
+        let fp_only = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.228",
+            mac: "a0:d2:b1:bc:73:42",
+            alias: "",
+            is_gateway: false,
+            service_hint: None,
+            mdns: None,
+            netbios: None,
+            dns: apple_only_dns.get("192.168.0.228"),
+        });
+        assert_eq!(fp_only.vendor, "Amazon");
+        assert_eq!(fp_only.os, "Fire OS");
+        assert_eq!(fp_only.device_type, "tv");
+        assert_ne!(fp_only.brand, "apple");
+        assert!(!fp_only.evidence.contains("tv.apple.com"));
+
+        let mixed_dns = analyze_dns_behavior(&[
+            json!({ "client_ip": "192.168.0.228", "domain": "tv.apple.com" }),
+            json!({ "client_ip": "192.168.0.228", "domain": "msh.amazon.com" }),
+            json!({ "client_ip": "192.168.0.228", "domain": "firetvcaptiveportal.com" }),
+        ]);
+        let fp_mixed = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.228",
+            mac: "a0:d2:b1:bc:73:42",
+            alias: "",
+            is_gateway: false,
+            service_hint: None,
+            mdns: None,
+            netbios: None,
+            dns: mixed_dns.get("192.168.0.228"),
+        });
+        assert_eq!(fp_mixed.display_name, "Amazon Fire TV");
+        assert_eq!(fp_mixed.os, "Fire OS");
+        assert_eq!(fp_mixed.device_type, "tv");
+    }
+
+    #[test]
+    fn amazon_fire_tv_with_generic_android_mdns_keeps_tv_type_and_clean_name() {
+        let mdns = MdnsHostInfo {
+            hostname: "Android".into(),
+            model: String::new(),
+            services: vec![],
+        };
+        let dns_map = analyze_dns_behavior(&[
+            json!({ "client_ip": "192.168.0.228", "domain": "msh.amazon.com" }),
+            json!({ "client_ip": "192.168.0.228", "domain": "firetvcaptiveportal.com" }),
+        ]);
+
+        let fp_with_dns = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.228",
+            mac: "a0:d2:b1:bc:73:42",
+            alias: "",
+            is_gateway: false,
+            service_hint: None,
+            mdns: Some(&mdns),
+            netbios: None,
+            dns: dns_map.get("192.168.0.228"),
+        });
+        assert_eq!(fp_with_dns.display_name, "Amazon Fire TV");
+        assert_eq!(fp_with_dns.device_type, "tv");
+        assert_eq!(fp_with_dns.os, "Fire OS");
+        assert_eq!(fp_with_dns.brand, "tv");
+
+        let fp_oui_only = fuse_device_fingerprint(FingerprintInputs {
+            ip: "192.168.0.228",
+            mac: "a0:d2:b1:bc:73:42",
+            alias: "",
+            is_gateway: false,
+            service_hint: None,
+            mdns: Some(&mdns),
+            netbios: None,
+            dns: None,
+        });
+        assert_eq!(fp_oui_only.display_name, "Amazon · Fire OS");
+        assert_eq!(fp_oui_only.device_type, "tv");
+        assert_eq!(fp_oui_only.os, "Fire OS");
+        assert_eq!(fp_oui_only.brand, "tv");
     }
 }
