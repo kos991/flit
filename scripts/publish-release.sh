@@ -11,7 +11,7 @@ fi
 
 VERSION="$1"
 TARGET="$2"
-PUBLIC_BASE_URL="${3:-http://192.168.0.111/flit}"
+PUBLIC_BASE_URL="${3:-https://resh.jinfei.org:9998}"
 ARTIFACTS_DIR="${FLIT_ARTIFACTS_DIR:-dist}"
 
 # Strip trailing slash from base URL.

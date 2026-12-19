@@ -332,6 +332,14 @@ pub fn uninstall_all(confirm: bool) -> Result<()> {
     }
 
     let _ = crate::network::run(&["recover".to_owned()]);
+    let _ = Command::new("/usr/lib/flit/flit-core")
+        .arg("cleanup-gateway-route")
+        .status();
+    for fam in ["-6", "-4"] {
+        let _ = Command::new("ip")
+            .args([fam, "rule", "del", "priority", "177"])
+            .status();
+    }
     remove_if_exists(Path::new("/etc/sysctl.d/99-flit-tcp.conf"))?;
     let _ = Command::new("systemctl")
         .args(["disable", "--now", crate::CORE_UNIT])

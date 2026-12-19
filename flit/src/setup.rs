@@ -125,12 +125,16 @@ pub fn run_auto(opts: AutoSetupOptions) -> Result<()> {
         .tempdir()?;
     render_default_config_tree(stage.path(), &interface, address, &subnet_cidr)?;
 
+    // Ensure runtime state dirs exist even if reinstalling after uninstall.
+    fs::create_dir_all("/var/lib/flit/oxidns")?;
+    fs::create_dir_all("/var/lib/flit/state")?;
+
     // Rewrite oxidns list paths for private MountNS runtime before validating/sealing.
     let dns_yaml_path = stage.path().join("oxidns.yaml");
     if let Ok(raw) = fs::read_to_string(&dns_yaml_path) {
         fs::write(
             &dns_yaml_path,
-            raw.replace("/etc/flit/oxidns/", "/run/flit/runtime/oxidns/"),
+            raw.replace("/etc/flit/oxidns", "/run/flit/runtime/oxidns"),
         )?;
     }
 
@@ -340,13 +344,26 @@ fn validate_staged_gateway(stage: &Path) -> Result<()> {
             .arg("check-config")
             .arg(stage.join("config.dae")),
     )?;
-    checked(
+    let dns_yaml = stage.join("oxidns.yaml");
+    let raw_dns = fs::read_to_string(&dns_yaml)
+        .with_context(|| format!("read staged {}", dns_yaml.display()))?;
+    let check_dns = stage.join(".oxidns-check.yaml");
+    fs::write(
+        &check_dns,
+        raw_dns.replace(
+            "/run/flit/runtime/oxidns",
+            &stage.join("oxidns").to_string_lossy(),
+        ),
+    )?;
+    let dns_res = checked(
         Command::new("/usr/lib/flit/oxidns")
             .arg("check")
             .arg("-c")
-            .arg(stage.join("oxidns.yaml"))
+            .arg(&check_dns)
             .args(["-d", "/var/lib/flit/oxidns"]),
-    )?;
+    );
+    let _ = fs::remove_file(&check_dns);
+    dns_res?;
     checked(Command::new("systemctl").args(["start", "sys-kernel-tracing.mount"]))?;
     checked(Command::new(core_bin).arg("check-gateway-load"))?;
     Ok(())

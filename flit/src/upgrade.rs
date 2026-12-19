@@ -169,6 +169,7 @@ pub fn apply_detached(deb: &Path, sha256: &str) -> Result<()> {
 
     let status = Command::new("systemd-run")
         .args([
+            "--no-block",
             "--unit=flit-upgrade-worker",
             "--property=Type=oneshot",
             "--collect",
@@ -195,6 +196,7 @@ pub fn rollback_detached() -> Result<()> {
     );
     let status = Command::new("systemd-run")
         .args([
+            "--no-block",
             "--unit=flit-upgrade-rollback",
             "--property=Type=oneshot",
             "--collect",

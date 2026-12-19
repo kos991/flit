@@ -3,7 +3,7 @@ set -eu
 
 # Flit L1 Blackbox Gateway one-line installer (POSIX sh)
 # Default release manifest placeholder (set FLIT_MANIFEST_URL or --manifest-url)
-DEFAULT_MANIFEST_URL="https://PLACEHOLDER_ALMA_RELAY/flit/release.json"
+DEFAULT_MANIFEST_URL="https://resh.jinfei.org:9998/release.json"
 MANIFEST_URL="${FLIT_MANIFEST_URL:-$DEFAULT_MANIFEST_URL}"
 LOCAL_BUNDLE=""
 SETUP_IFACE=""
@@ -139,12 +139,6 @@ if [ -n "$LOCAL_BUNDLE" ]; then
     [ -f "$LOCAL_BUNDLE" ] || { echo "error: local bundle not found: $LOCAL_BUNDLE" >&2; exit 1; }
     BUNDLE_PATH="$LOCAL_BUNDLE"
 else
-    case "$MANIFEST_URL" in
-        *PLACEHOLDER_ALMA_RELAY*)
-            echo "error: FLIT_MANIFEST_URL is not configured. Pass --manifest-url <url> or --bundle <path>." >&2
-            exit 1
-            ;;
-    esac
     TMP_DIR="$(mktemp -d)"
     MANIFEST_FILE="$TMP_DIR/release.json"
     echo "[flit] fetching release manifest from $MANIFEST_URL ..."
