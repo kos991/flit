@@ -13,7 +13,9 @@ const POSTINST: &[u8] = br#"#!/bin/sh
 set -eu
 if [ "$1" = configure ]; then
     getent passwd flit-panel >/dev/null || adduser --system --group --no-create-home --home /nonexistent flit-panel
-    install -d -m 0700 /var/lib/flit /var/lib/flit/state /var/lib/flit/oxidns /var/lib/flit-panel
+    install -d -m 0700 /var/lib/flit /var/lib/flit/state /var/lib/flit/oxidns
+    install -d -m 0700 -o flit-panel -g flit-panel /var/lib/flit-panel
+    chown -R flit-panel:flit-panel /var/lib/flit-panel
     for file in geoip.dat geosite.dat; do
         if [ ! -e "/var/lib/flit/$file" ]; then
             install -m 0644 "/usr/share/flit/$file" "/var/lib/flit/$file"
@@ -21,6 +23,17 @@ if [ "$1" = configure ]; then
     done
     rm -f /usr/share/polkit-1/rules.d/49-flit-panel.rules /etc/polkit-1/rules.d/49-flit-panel.rules
     if [ -d /run/systemd/system ]; then
+        if [ -f /etc/flit/config.dae ] && [ ! -f /var/lib/flit/vault.bin ]; then
+            is_en() { systemctl is-enabled --quiet "$1" >/dev/null 2>&1 && printf 'true' || printf 'false'; }
+            printf '{"cake":%s,"route_tune":%s,"pkt_qos":%s,"quic_reject":%s,"single_arm_nat":%s}\n' \
+                "$(is_en flit-cake.service)" \
+                "$(is_en flit-extra@route.service)" \
+                "$(is_en flit-extra@packets.service)" \
+                "$(is_en flit-extra@quic.service)" \
+                "$(is_en flit-single-arm-nat.service)" \
+                > /var/lib/flit/state/legacy-extras-hint.json
+            chmod 0600 /var/lib/flit/state/legacy-extras-hint.json
+        fi
         for legacy in flit-adblock-refresh.timer flit-adblock-refresh.service flit-netwatch.service flit-cake.service flit-extra@route.service flit-extra@packets.service flit-extra@quic.service flit-single-arm-nat.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service; do
             systemctl disable --now "$legacy" >/dev/null 2>&1 || true
         done

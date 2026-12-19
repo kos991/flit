@@ -16,7 +16,7 @@ pub struct MigrationPaths {
 }
 
 pub fn rewrite_oxidns_paths(yaml: &str) -> String {
-    yaml.replace("/etc/flit/oxidns/", "/run/flit/runtime/oxidns/")
+    yaml.replace("/etc/flit/oxidns", "/run/flit/runtime/oxidns")
 }
 
 struct UpgradeLock {
@@ -181,6 +181,7 @@ fn remove_legacy_entries(legacy_etc: &Path) -> Result<()> {
             let _ = fs::remove_dir(&dir);
         }
     }
+    let _ = fs::remove_dir(legacy_etc);
     Ok(())
 }
 
@@ -260,7 +261,7 @@ mod tests {
         fs::write(legacy_etc.join("config.d/extra.dae"), b"routing {}\n").unwrap();
         fs::write(
             legacy_etc.join("oxidns.yaml"),
-            b"files:\n  - /etc/flit/oxidns/custom_allow.txt\n",
+            b"files:\n  - /etc/flit/oxidns/custom_allow.txt\n  - dir: /etc/flit/oxidns\n",
         )
         .unwrap();
         fs::write(legacy_etc.join("oxidns/custom_allow.txt"), b"example.com\n").unwrap();
@@ -302,7 +303,8 @@ mod tests {
             |stage| {
                 let staged_yaml = fs::read_to_string(stage.join("oxidns.yaml")).unwrap();
                 assert!(staged_yaml.contains("/run/flit/runtime/oxidns/custom_allow.txt"));
-                assert!(!staged_yaml.contains("/etc/flit/oxidns/"));
+                assert!(staged_yaml.contains("- dir: /run/flit/runtime/oxidns\n"));
+                assert!(!staged_yaml.contains("/etc/flit/oxidns"));
                 let extras = fs::read_to_string(stage.join("extras.json")).unwrap();
                 assert_eq!(extras, "{\"quic_reject\":true}");
                 Ok(())
@@ -314,6 +316,7 @@ mod tests {
         assert!(paths.legacy_backup_vault.exists());
         assert!(!paths.legacy_etc.join("config.dae").exists());
         assert!(!paths.legacy_etc.join("oxidns.yaml").exists());
+        assert!(!paths.legacy_etc.exists());
 
         let again = run_if_needed(&paths, b"root-material", b"machine-id", b"{}", |_| Ok(()))
             .unwrap();

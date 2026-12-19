@@ -221,17 +221,27 @@ fn validate_staged_migration(stage: &Path) -> Result<()> {
     }
     let dns_yaml = stage.join("oxidns.yaml");
     if dns_yaml.is_file() {
+        let raw = fs::read_to_string(&dns_yaml)
+            .with_context(|| format!("read staged {}", dns_yaml.display()))?;
+        let check_yaml = stage.join(".oxidns-check.yaml");
+        let rewritten = raw.replace(
+            "/run/flit/runtime/oxidns",
+            &stage.join("oxidns").to_string_lossy(),
+        );
+        fs::write(&check_yaml, rewritten)
+            .with_context(|| format!("write {}", check_yaml.display()))?;
         let dns_status = Command::new(OXIDNS_BIN)
             .args([
                 "check",
                 "-c",
-                &dns_yaml.to_string_lossy(),
+                &check_yaml.to_string_lossy(),
                 "-d",
                 "/var/lib/flit/oxidns",
             ])
             .status()
-            .context("run oxidns check on staged migration")?;
-        if !dns_status.success() {
+            .context("run oxidns check on staged migration");
+        let _ = fs::remove_file(&check_yaml);
+        if !dns_status?.success() {
             bail!("staged oxidns.yaml failed oxidns check");
         }
     }
@@ -239,6 +249,13 @@ fn validate_staged_migration(stage: &Path) -> Result<()> {
 }
 
 fn detect_legacy_extras() -> Vec<u8> {
+    let hint_path = Path::new("/var/lib/flit/state/legacy-extras-hint.json");
+    if let Ok(raw) = fs::read(hint_path)
+        && serde_json::from_slice::<serde_json::Value>(&raw).is_ok()
+    {
+        let _ = fs::remove_file(hint_path);
+        return raw;
+    }
     let is_enabled = |unit: &str| {
         Command::new("systemctl")
             .args(["is-enabled", "--quiet", unit])

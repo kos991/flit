@@ -110,6 +110,24 @@ pub unsafe fn detach_and_drop_privileges_for_panel(
     uid: u32,
     gid: u32,
 ) -> io::Result<()> {
+    // Give flit-panel its own private mount namespace before detaching tmpfs so
+    // the parent daemon, flit-core, and oxidns keep seeing /run/flit/runtime.
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe {
+        libc::mount(
+            ptr::null(),
+            c"/".as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
     let rc = unsafe { libc::umount2(mount_point_cstr.as_ptr(), libc::MNT_DETACH) };
     if rc != 0 {
         let err = io::Error::last_os_error();
