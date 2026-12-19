@@ -400,9 +400,15 @@ pub(super) fn validate_manifest_url(raw: &str) -> Result<String, &'static str> {
         return Err("更新源 URL 长度超限或包含非法字符");
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or("");
-        if host.is_empty() || host.contains('@') {
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
             return Err("HTTPS 更新源主机名无效");
+        }
+        let host = authority.split(':').next().unwrap_or("");
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>()
+            && (ip.is_link_local() || ip.is_unspecified())
+        {
+            return Err("禁止使用链路本地或未指定地址作为更新源");
         }
         return Ok(trimmed.to_owned());
     }
@@ -415,6 +421,9 @@ pub(super) fn validate_manifest_url(raw: &str) -> Result<String, &'static str> {
         let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
             return Err("HTTP 仅允许局域网 IPv4 地址，公网请使用 HTTPS");
         };
+        if ip.is_link_local() || ip.is_unspecified() {
+            return Err("禁止使用链路本地或未指定地址作为更新源");
+        }
         if ip.is_private() || ip.is_loopback() {
             return Ok(trimmed.to_owned());
         }
@@ -601,7 +610,14 @@ pub(super) async fn updater_upload(
                 }
             }
         }
-        let _ = file.sync_all();
+        if let Err(e) = file.flush().and_then(|()| file.sync_all()) {
+            let _ = std::fs::remove_file(&dest);
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upload_sync_failed",
+                &e.to_string(),
+            );
+        }
         if head.as_slice() != b"!<arch>\n" {
             let _ = std::fs::remove_file(&dest);
             return err_resp(
@@ -689,34 +705,74 @@ pub(super) async fn updater_upgrade(State(panel): State<Panel>, headers: HeaderM
     if validate_manifest_url(deb_url).is_err() {
         return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb_url", "清单中的 deb_url 不安全");
     }
-    let bytes = match panel
+    let mut resp = match panel
         .client
         .get(deb_url)
         .timeout(Duration::from_secs(120))
         .send()
         .await
     {
-        Ok(r) if r.status().is_success() => match r.bytes().await {
-            Ok(b) => b,
-            Err(_) => return err_resp(StatusCode::BAD_GATEWAY, "deb_download_failed", "下载安装包失败"),
-        },
+        Ok(r) if r.status().is_success() => r,
         _ => return err_resp(StatusCode::BAD_GATEWAY, "deb_download_failed", "下载安装包失败"),
     };
-    if bytes.len() > 128 * 1024 * 1024 || !bytes.starts_with(b"!<arch>\n") {
-        return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb", "下载的安装包格式或大小异常");
-    }
-    use sha2::{Digest, Sha256};
-    let actual_sha = format!("{:x}", Sha256::digest(&bytes));
-    if !actual_sha.eq_ignore_ascii_case(deb_sha) {
-        return err_resp(StatusCode::BAD_GATEWAY, "sha256_mismatch", "安装包 SHA-256 校验失败");
+    if resp
+        .content_length()
+        .is_some_and(|len| len > 128 * 1024 * 1024)
+    {
+        return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb", "安装包超过 128MB 限制");
     }
     let upload_dir = Path::new(crate::upgrade::UPLOAD_DIR);
     if let Err(e) = std::fs::create_dir_all(upload_dir) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_dir_error", &e.to_string());
     }
     let dest = upload_dir.join(format!("{}.deb", Uuid::new_v4()));
-    if let Err(e) = std::fs::write(&dest, &bytes) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_write_failed", &e.to_string());
+    let mut file = match std::fs::File::create(&dest) {
+        Ok(f) => f,
+        Err(e) => {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_write_failed", &e.to_string());
+        }
+    };
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut head = Vec::with_capacity(8);
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                total += chunk.len() as u64;
+                if total > 128 * 1024 * 1024 {
+                    let _ = std::fs::remove_file(&dest);
+                    return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb", "安装包超过 128MB 限制");
+                }
+                if head.len() < 8 {
+                    let need = 8 - head.len();
+                    head.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                }
+                hasher.update(&chunk);
+                if let Err(e) = file.write_all(&chunk) {
+                    let _ = std::fs::remove_file(&dest);
+                    return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_write_failed", &e.to_string());
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let _ = std::fs::remove_file(&dest);
+                return err_resp(StatusCode::BAD_GATEWAY, "deb_download_failed", "下载安装包失败");
+            }
+        }
+    }
+    if let Err(e) = file.flush().and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&dest);
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_sync_failed", &e.to_string());
+    }
+    if head.as_slice() != b"!<arch>\n" {
+        let _ = std::fs::remove_file(&dest);
+        return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb", "下载的安装包格式异常");
+    }
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if !actual_sha.eq_ignore_ascii_case(deb_sha) {
+        let _ = std::fs::remove_file(&dest);
+        return err_resp(StatusCode::BAD_GATEWAY, "sha256_mismatch", "安装包 SHA-256 校验失败");
     }
     let sock = flit_config::supervisor::socket_path();
     let deb_str = dest.to_string_lossy().to_string();
@@ -3969,6 +4025,9 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
         assert!(super::validate_manifest_url("http://192.168.0.111/flit/release.json").is_ok());
         assert!(super::validate_manifest_url("http://10.0.0.5:8080/release.json").is_ok());
         assert!(super::validate_manifest_url("http://evil.example.com/release.json").is_err());
+        assert!(super::validate_manifest_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(super::validate_manifest_url("https://169.254.169.254/release.json").is_err());
+        assert!(super::validate_manifest_url("http://0.0.0.0/release.json").is_err());
         assert!(super::validate_manifest_url("file:///etc/passwd").is_err());
         assert!(super::validate_manifest_url("https://user:pass@relay.example.com/r.json").is_err());
 

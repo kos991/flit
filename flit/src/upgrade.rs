@@ -17,6 +17,7 @@ pub const INSTALLED: &str = "/var/lib/flit/packages/installed.deb";
 pub const PREVIOUS: &str = "/var/lib/flit/packages/previous.deb";
 pub const STAGED: &str = "/var/lib/flit/packages/staged.deb";
 pub const PENDING_UPGRADE: &str = "/var/lib/flit/packages/pending-upgrade.json";
+pub const LAST_RESULT: &str = "/var/lib/flit/packages/last-upgrade-result.json";
 pub const UPLOAD_DIR: &str = "/var/lib/flit-panel/uploads";
 const VAULT_PATH: &str = "/var/lib/flit/vault.bin";
 const VAULT_LAST_GOOD: &str = "/var/lib/flit/vault.bin.last_good";
@@ -32,6 +33,7 @@ pub struct UpgradePaths {
     pub previous_deb: PathBuf,
     pub staged_deb: PathBuf,
     pub pending_upgrade: PathBuf,
+    pub last_result: PathBuf,
     pub upgrade_lock: PathBuf,
     pub vault_path: PathBuf,
     pub vault_last_good: PathBuf,
@@ -45,6 +47,7 @@ impl UpgradePaths {
             previous_deb: PathBuf::from(PREVIOUS),
             staged_deb: PathBuf::from(STAGED),
             pending_upgrade: PathBuf::from(PENDING_UPGRADE),
+            last_result: PathBuf::from(LAST_RESULT),
             upgrade_lock: Path::new(DIRECTORY).join("upgrade.lock"),
             vault_path: PathBuf::from(VAULT_PATH),
             vault_last_good: PathBuf::from(VAULT_LAST_GOOD),
@@ -99,6 +102,9 @@ pub fn run(args: &[String]) -> Result<()> {
         [status] if status == "status" => {
             let version = installed_version().ok();
             let pending = read_pending_upgrade(&paths);
+            let last_result: Option<serde_json::Value> = fs::read_to_string(&paths.last_result)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
             println!(
                 "{}",
                 json!({
@@ -106,6 +112,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     "can_rollback": paths.previous_deb.is_file(),
                     "has_recovery_package": paths.installed_deb.is_file(),
                     "pending_upgrade": pending,
+                    "last_result": last_result,
                 })
             );
         }
@@ -264,6 +271,10 @@ pub fn run_worker_with_gate<I: PackageInstaller, P: HealthProber>(
     match attempt {
         Ok(()) => {
             copy_to(verified.path(), &paths.installed_deb)?;
+            let _ = write_json_atomic(
+                &paths.last_result,
+                &json!({ "status": "applied", "version": next, "previous_version": current }),
+            );
             let _ = fs::remove_file(&paths.pending_upgrade);
             let _ = fs::remove_file(&paths.staged_deb);
             Ok(UpgradeOutcome::Applied { version: next })
@@ -280,6 +291,10 @@ pub fn run_worker_with_gate<I: PackageInstaller, P: HealthProber>(
                     .context("restore vault.bin.last_good during automatic rollback")?;
             }
             let _ = installer.restart_flitd();
+            let _ = write_json_atomic(
+                &paths.last_result,
+                &json!({ "status": "rolled_back", "reason": reason, "previous_version": current }),
+            );
             let _ = fs::remove_file(&paths.pending_upgrade);
             let _ = fs::remove_file(&paths.staged_deb);
             Ok(UpgradeOutcome::RolledBack { reason })
@@ -357,7 +372,16 @@ fn verified_copy(source: &Path, expected: &str) -> Result<tempfile::NamedTempFil
         expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "invalid SHA-256 digest"
     );
-    let mut file = File::open(source)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(source)
+        .with_context(|| format!("open package (symlinks forbidden): {}", source.display()))?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= 512 * 1024 * 1024,
@@ -580,6 +604,7 @@ mod tests {
             previous_deb: pkg.join("previous.deb"),
             staged_deb: pkg.join("staged.deb"),
             pending_upgrade: pkg.join("pending-upgrade.json"),
+            last_result: pkg.join("last-upgrade-result.json"),
             upgrade_lock: pkg.join("upgrade.lock"),
             directory: pkg,
             vault_path: dir.join("vault.bin"),
@@ -618,11 +643,26 @@ mod tests {
 
         assert!(matches!(outcome, UpgradeOutcome::RolledBack { .. }));
         assert!(!paths.pending_upgrade.exists());
+        let last: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.last_result).unwrap()).unwrap();
+        assert_eq!(last["status"], "rolled_back");
         assert_eq!(fs::read(&paths.vault_path).unwrap(), b"good-vault-bytes");
         assert_eq!(fs::read(&paths.installed_deb).unwrap(), b"!<arch>\nold-deb");
         let calls = installer.calls.lock().unwrap().clone();
         assert!(calls.iter().any(|c| c == "install:true:previous.deb"));
         assert_eq!(calls.iter().filter(|c| c.as_str() == "restart").count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_copy_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.deb");
+        let link = dir.path().join("link.deb");
+        fs::write(&real, b"!<arch>\nreal").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let sha = package_digest(&real).unwrap();
+        assert!(verified_copy(&link, &sha).is_err());
     }
 
     #[test]

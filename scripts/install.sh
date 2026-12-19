@@ -129,17 +129,8 @@ PY
     elif command -v jq >/dev/null 2>&1; then
         jq -er --arg a "$arch" --arg f "$field" '.arch[$a][$f]' "$manifest_file"
     else
-        # Minimal POSIX fallback for flat formatted release.json
-        awk -v arch="\"$arch\"" -v key="\"$field\"" '
-            index($0, arch) { in_arch=1 }
-            in_arch && index($0, key) {
-                sub(/.*:[ \t]*"/, "")
-                sub(/".*/, "")
-                print
-                exit 0
-            }
-            in_arch && /\}/ { in_arch=0 }
-        ' "$manifest_file"
+        echo "error: python3 or jq is required to parse release.json" >&2
+        exit 1
     fi
 }
 
@@ -163,6 +154,13 @@ else
         echo "error: release manifest missing arch.$ARCH.bundle_url" >&2
         exit 1
     }
+    case "$BUNDLE_URL" in
+        https://*|http://192.168.*|http://10.*|http://172.1[6-9].*|http://172.2[0-9].*|http://172.3[0-1].*|http://127.0.0.1*) ;;
+        *)
+            echo "error: unsafe bundle_url scheme or host: $BUNDLE_URL (requires https:// or LAN http://)" >&2
+            exit 1
+            ;;
+    esac
     BUNDLE_SHA="$(parse_manifest_field "$MANIFEST_FILE" "$ARCH" "bundle_sha256")" || {
         echo "error: release manifest missing arch.$ARCH.bundle_sha256" >&2
         exit 1
