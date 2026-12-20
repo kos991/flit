@@ -1203,26 +1203,151 @@ int core7_cgroup_connect4(struct bpf_sock_addr *ctx)
 
 /* -------------------------------------------------------------------------
  * Prog 10: SEC("sockops") core7_sockops_track
- * Causally hands off orig_dst from client socket cookie -> client ephemeral sport
- * on ACTIVE_ESTABLISHED (guaranteed before server accept() wakes up!).
+ * 1) Hands off orig_dst from client socket cookie -> client ephemeral sport
+ *    on ACTIVE_ESTABLISHED (guaranteed before server accept() wakes up!).
+ * 2) Arms RETRANS | RTT | STATE callbacks exclusively on outbound proxy carrier
+ *    sockets (dst_ip4 in core7_bypass_ip4_map) and writes zero-syscall TCP
+ *    health/degradation telemetry straight into bpf_arena->carriers[1024].
  * ------------------------------------------------------------------------- */
+static __always_inline struct core7_carrier_entry __arena *
+carrier_slot_lookup(struct core7_arena_layout __arena *a, __u64 cookie, int create)
+{
+    __u32 base = core7_carrier_hash(cookie);
+    struct core7_carrier_entry __arena *victim = NULL;
+    __u64 oldest_ns = ~0ULL;
+
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 8; i++) {
+        __u32 idx = (base + (__u32)i) & CORE7_CARRIER_MASK;
+        struct core7_carrier_entry __arena *ent = &a->carriers[idx];
+        __u64 c = ent->cookie;
+        if (c == cookie)
+            return ent;
+        if (create) {
+            if (c == 0 || ent->tcp_state == 7 /* BPF_TCP_CLOSE */) {
+                victim = ent;
+                oldest_ns = 0;
+            } else if (oldest_ns > 0 && ent->last_active_ns < oldest_ns) {
+                oldest_ns = ent->last_active_ns;
+                victim = ent;
+            }
+        }
+    }
+    return create ? victim : NULL;
+}
+
 SEC("sockops")
 int core7_sockops_track(struct bpf_sock_ops *skops)
 {
-    if (skops->op != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB)
-        return 1;
+    __u32 op = skops->op;
     if (skops->family != 2 /* AF_INET */)
         return 1;
 
-    __u64 cookie = bpf_get_socket_cookie(skops);
-    struct core7_orig_dst *od = bpf_map_lookup_elem(&core7_cookie_dst_map, &cookie);
-    if (!od)
+    if (op == BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB) {
+        __u64 cookie = bpf_get_socket_cookie(skops);
+        struct core7_orig_dst *od = bpf_map_lookup_elem(&core7_cookie_dst_map, &cookie);
+        if (od) {
+            __u32 sport = skops->local_port;
+            struct core7_orig_dst copy = *od;
+            bpf_map_update_elem(&core7_sport_dst_map, &sport, &copy, BPF_ANY);
+            bpf_map_delete_elem(&core7_cookie_dst_map, &cookie);
+        }
+
+        __u32 dst_ip = skops->remote_ip4;
+        if (bpf_map_lookup_elem(&core7_bypass_ip4_map, &dst_ip)) {
+            bpf_sock_ops_cb_flags_set(
+                skops,
+                skops->bpf_sock_ops_cb_flags |
+                    BPF_SOCK_OPS_RETRANS_CB_FLAG |
+                    BPF_SOCK_OPS_RTT_CB_FLAG |
+                    BPF_SOCK_OPS_STATE_CB_FLAG);
+            struct core7_arena_layout __arena *a = get_arena();
+            if (a && a->hdr.datapath_ready) {
+                struct core7_carrier_entry __arena *ent = carrier_slot_lookup(a, cookie, 1);
+                if (ent) {
+                    __u32 srtt = skops->srtt_us >> 3;
+                    ent->dst_ip4_be = dst_ip;
+                    ent->dst_port_host = bpf_ntohs((__u16)skops->remote_port);
+                    ent->tcp_state = 1; /* BPF_TCP_ESTABLISHED */
+                    ent->degraded_flags = 0;
+                    ent->srtt_us = srtt;
+                    ent->min_rtt_us = srtt;
+                    ent->snd_cwnd = skops->snd_cwnd;
+                    ent->mss_cache = skops->mss_cache;
+                    ent->total_retrans = skops->total_retrans;
+                    ent->window_retrans = 0;
+                    ent->acked_lo32 = (__u32)skops->bytes_acked;
+                    ent->reserved_pad = 0;
+                    ent->window_start_ns = 0;
+                    ent->last_active_ns = 0;
+                    /* Publish cookie last so userspace readers see initialized fields. */
+                    ent->cookie = cookie;
+                }
+            }
+        }
+        return 1;
+    }
+
+    struct core7_arena_layout __arena *a = get_arena();
+    if (!a || !a->hdr.datapath_ready)
         return 1;
 
-    __u32 sport = skops->local_port;
-    struct core7_orig_dst copy = *od;
-    bpf_map_update_elem(&core7_sport_dst_map, &sport, &copy, BPF_ANY);
-    bpf_map_delete_elem(&core7_cookie_dst_map, &cookie);
+    __u64 cookie = bpf_get_socket_cookie(skops);
+    struct core7_carrier_entry __arena *ent = carrier_slot_lookup(a, cookie, 0);
+    if (!ent)
+        return 1;
+
+    if (op == BPF_SOCK_OPS_RTT_CB) {
+        __u32 srtt = skops->srtt_us >> 3;
+        __u32 min_rtt = ent->min_rtt_us;
+        if (srtt > 0 && (min_rtt == 0 || srtt < min_rtt))
+            min_rtt = srtt;
+        __u32 cwnd = skops->snd_cwnd;
+        __u32 mss = skops->mss_cache;
+        __u32 acked_lo = (__u32)skops->bytes_acked;
+        ent->srtt_us = srtt;
+        ent->min_rtt_us = min_rtt;
+        ent->snd_cwnd = cwnd;
+        ent->mss_cache = mss;
+        if (acked_lo != ent->acked_lo32) {
+            ent->acked_lo32 = acked_lo;
+            ent->last_active_ns = bpf_ktime_get_ns();
+        }
+        ent->degraded_flags = core7_eval_carrier_rtt_degraded(
+            min_rtt, srtt, cwnd, mss, ent->window_retrans, ent->degraded_flags);
+        return 1;
+    }
+
+    if (op == BPF_SOCK_OPS_RETRANS_CB) {
+        __u64 now_ns = bpf_ktime_get_ns();
+        __sync_fetch_and_add(&a->hdr.carrier_retrans_events, 1);
+        __u32 win_retrans = ent->window_retrans;
+        if (ent->window_start_ns == 0 || now_ns - ent->window_start_ns > 2000000000ULL) {
+            ent->window_start_ns = now_ns;
+            win_retrans = 1;
+        } else {
+            win_retrans += 1;
+        }
+        ent->window_retrans = win_retrans;
+        ent->total_retrans = skops->total_retrans;
+        ent->snd_cwnd = skops->snd_cwnd;
+        ent->last_active_ns = now_ns;
+        ent->degraded_flags = core7_eval_carrier_retrans_degraded(
+            win_retrans, ent->snd_cwnd, ent->srtt_us, ent->degraded_flags);
+        return 1;
+    }
+
+    if (op == BPF_SOCK_OPS_STATE_CB) {
+        __u32 new_state = skops->args[1];
+        ent->tcp_state = (__u8)new_state;
+        if (new_state == 8 /* BPF_TCP_CLOSE_WAIT */) {
+            ent->degraded_flags |= CARRIER_DEG_CLOSE_WAIT;
+        } else if (new_state == 7 /* BPF_TCP_CLOSE */) {
+            ent->cookie = 0;
+        }
+        return 1;
+    }
+
     return 1;
 }
 

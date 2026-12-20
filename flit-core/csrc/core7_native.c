@@ -727,6 +727,10 @@ int core7_bpf_attach_cgroup(struct core7_bpf_handle *h, int cgroup_fd)
             return err;
         }
     }
+    if (h->arena_mmap) {
+        struct core7_arena_layout *a = (struct core7_arena_layout *)h->arena_mmap;
+        __sync_fetch_and_or(&a->hdr.ebpf_datapath_flags, CORE7_ATTACHED_SOCKOPS);
+    }
     return 0;
 }
 
