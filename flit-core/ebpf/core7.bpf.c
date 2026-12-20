@@ -1209,11 +1209,11 @@ int core7_cgroup_connect4(struct bpf_sock_addr *ctx)
  *    sockets (dst_ip4 in core7_bypass_ip4_map) and writes zero-syscall TCP
  *    health/degradation telemetry straight into bpf_arena->carriers[1024].
  * ------------------------------------------------------------------------- */
-static __always_inline struct core7_carrier_entry __arena *
-carrier_slot_lookup(struct core7_arena_layout __arena *a, __u64 cookie, int create)
+static __always_inline int
+carrier_slot_lookup_idx(struct core7_arena_layout __arena *a, __u64 cookie, int create)
 {
     __u32 base = core7_carrier_hash(cookie);
-    struct core7_carrier_entry __arena *victim = NULL;
+    int victim_idx = -1;
     __u64 oldest_ns = ~0ULL;
 
 #pragma clang loop unroll(disable)
@@ -1222,18 +1222,18 @@ carrier_slot_lookup(struct core7_arena_layout __arena *a, __u64 cookie, int crea
         struct core7_carrier_entry __arena *ent = &a->carriers[idx];
         __u64 c = ent->cookie;
         if (c == cookie)
-            return ent;
+            return (int)idx;
         if (create) {
             if (c == 0 || ent->tcp_state == 7 /* BPF_TCP_CLOSE */) {
-                victim = ent;
+                victim_idx = (int)idx;
                 oldest_ns = 0;
             } else if (oldest_ns > 0 && ent->last_active_ns < oldest_ns) {
                 oldest_ns = ent->last_active_ns;
-                victim = ent;
+                victim_idx = (int)idx;
             }
         }
     }
-    return create ? victim : NULL;
+    return create ? victim_idx : -1;
 }
 
 SEC("sockops")
@@ -1263,8 +1263,10 @@ int core7_sockops_track(struct bpf_sock_ops *skops)
                     BPF_SOCK_OPS_STATE_CB_FLAG);
             struct core7_arena_layout __arena *a = get_arena();
             if (a && a->hdr.datapath_ready) {
-                struct core7_carrier_entry __arena *ent = carrier_slot_lookup(a, cookie, 1);
-                if (ent) {
+                int slot = carrier_slot_lookup_idx(a, cookie, 1);
+                if (slot >= 0) {
+                    struct core7_carrier_entry __arena *ent =
+                        &a->carriers[(__u32)slot & CORE7_CARRIER_MASK];
                     __u32 srtt = skops->srtt_us >> 3;
                     ent->dst_ip4_be = dst_ip;
                     ent->dst_port_host = bpf_ntohs((__u16)skops->remote_port);
@@ -1275,13 +1277,15 @@ int core7_sockops_track(struct bpf_sock_ops *skops)
                     ent->snd_cwnd = skops->snd_cwnd;
                     ent->mss_cache = skops->mss_cache;
                     ent->total_retrans = skops->total_retrans;
-                    ent->window_retrans = 0;
-                    ent->acked_lo32 = (__u32)skops->bytes_acked;
-                    ent->reserved_pad = 0;
-                    ent->window_start_ns = 0;
-                    ent->last_active_ns = 0;
+                    /* Use volatile on trailing zero stores so Clang 19 does not lower
+                     * them into a memset on an un-cast arena base register. */
+                    *(volatile __u32 __arena *)&ent->window_retrans = 0;
+                    *(volatile __u32 __arena *)&ent->acked_lo32 = (__u32)skops->bytes_acked;
+                    *(volatile __u32 __arena *)&ent->reserved_pad = 0;
+                    *(volatile __u64 __arena *)&ent->window_start_ns = 0;
+                    *(volatile __u64 __arena *)&ent->last_active_ns = 0;
                     /* Publish cookie last so userspace readers see initialized fields. */
-                    ent->cookie = cookie;
+                    *(volatile __u64 __arena *)&ent->cookie = cookie;
                 }
             }
         }
@@ -1293,9 +1297,11 @@ int core7_sockops_track(struct bpf_sock_ops *skops)
         return 1;
 
     __u64 cookie = bpf_get_socket_cookie(skops);
-    struct core7_carrier_entry __arena *ent = carrier_slot_lookup(a, cookie, 0);
-    if (!ent)
+    int slot = carrier_slot_lookup_idx(a, cookie, 0);
+    if (slot < 0)
         return 1;
+    struct core7_carrier_entry __arena *ent =
+        &a->carriers[(__u32)slot & CORE7_CARRIER_MASK];
 
     if (op == BPF_SOCK_OPS_RTT_CB) {
         __u32 srtt = skops->srtt_us >> 3;
@@ -1445,14 +1451,17 @@ int core7_sockmap_verdict(struct __sk_buff *skb)
     if (!peer)
         return SK_PASS;
 
+    __u64 target = peer->peer_cookie;
+    int ret = bpf_sk_redirect_hash(skb, &core7_splice_sockhash, &target, 0);
+    if (ret != SK_PASS)
+        return SK_PASS;
     __sync_fetch_and_add(&peer->bytes, skb->len);
     struct core7_arena_layout __arena *a = get_arena();
     if (a) {
         __sync_fetch_and_add(&a->hdr.sockmap_redirect_pkts, 1);
         __sync_fetch_and_add(&a->hdr.sockmap_redirect_bytes, skb->len);
     }
-    __u64 target = peer->peer_cookie;
-    return bpf_sk_redirect_hash(skb, &core7_splice_sockhash, &target, 0);
+    return SK_PASS;
 }
 
 /* -------------------------------------------------------------------------

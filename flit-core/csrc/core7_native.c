@@ -8,9 +8,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <linux/sockios.h>
+#include <linux/tcp.h>
+#include <stddef.h>
 #include <arpa/inet.h>
 #include <poll.h>
 #include <pthread.h>
@@ -449,6 +452,10 @@ int core7_bpf_attach_sockmap(struct core7_bpf_handle *h)
                         BPF_SK_SKB_STREAM_VERDICT, 0) != 0)
         return -errno;
     h->sockmap_attached = 1;
+    if (h->arena_mmap) {
+        struct core7_arena_layout *a = (struct core7_arena_layout *)h->arena_mmap;
+        __sync_fetch_and_or(&a->hdr.ebpf_datapath_flags, CORE7_ATTACHED_SOCKMAP);
+    }
     return 0;
 }
 
@@ -542,6 +549,58 @@ void core7_bpf_unsplice_pair(struct core7_bpf_handle *h, int fd_a, int fd_b)
         bpf_map_delete_elem(h->splice_sockhash_fd, &cb);
         bpf_map_delete_elem(h->splice_peer_map_fd, &cb);
     }
+}
+
+struct core7_tcp_tx_state {
+    uint64_t bytes_enqueued_lower;
+    uint64_t bytes_enqueued_upper;
+    uint32_t tcp_state;
+    int32_t so_error;
+};
+
+int core7_tcp_tx_state(int fd, struct core7_tcp_tx_state *out)
+{
+    if (fd < 0 || !out)
+        return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    const socklen_t min_len = (socklen_t)(offsetof(struct tcp_info, tcpi_bytes_acked) +
+                                          sizeof(((struct tcp_info *)0)->tcpi_bytes_acked));
+    struct tcp_info info1, info2;
+    int outq = 0;
+    int ok = 0;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        memset(&info1, 0, sizeof(info1));
+        socklen_t len1 = sizeof(info1);
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info1, &len1) != 0)
+            return -errno;
+        if (len1 < min_len)
+            return -EOPNOTSUPP;
+        outq = 0;
+        if (ioctl(fd, SIOCOUTQ, &outq) != 0)
+            return -errno;
+        if (outq < 0)
+            outq = 0;
+        memset(&info2, 0, sizeof(info2));
+        socklen_t len2 = sizeof(info2);
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info2, &len2) != 0)
+            return -errno;
+        if (len2 < min_len)
+            return -EOPNOTSUPP;
+        ok = 1;
+        if (info1.tcpi_bytes_acked == info2.tcpi_bytes_acked)
+            break;
+    }
+    if (!ok)
+        return -EAGAIN;
+    int so_err = 0;
+    socklen_t err_len = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) != 0)
+        so_err = 0;
+    out->bytes_enqueued_lower = info1.tcpi_bytes_acked + (uint64_t)outq;
+    out->bytes_enqueued_upper = info2.tcpi_bytes_acked + (uint64_t)outq;
+    out->tcp_state = info2.tcpi_state;
+    out->so_error = so_err;
+    return 0;
 }
 
 /* Trigger iter/tcp + bpf_sock_destroy() matching (dport, ip4_be, sport). */

@@ -903,8 +903,9 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             bpf.arena.arm_exit_guard(std::process::id());
             bpf.arena.set_gw_ip4(gw_ip);
             bpf.arena.set_tproxy_port_host(12345);
-            if outbound::experimental_sockmap() {
+            if outbound::sockmap_enabled() {
                 bpf.attach_sockmap()?;
+                bpf.arena.set_feature_bit(arena::CORE7_FEAT_SOCKMAP, true);
             }
 
             // 2. Load geoip:cn into kernel BPF_MAP_TYPE_LPM_TRIE (~20ns direct bypass) & geosite:cn

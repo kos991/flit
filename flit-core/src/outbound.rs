@@ -1557,9 +1557,59 @@ async fn direct_connection(
 // A peer can send data between draining the sockets and installing both
 // sockhash entries. Use the pipe path until handoff and FIN ordering are proven.
 #[cfg(target_os = "linux")]
-pub(crate) fn experimental_sockmap() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("FLIT_EXPERIMENTAL_SOCKMAP").as_deref() == Ok("1"))
+pub(crate) fn sockmap_enabled() -> bool {
+    std::env::var("FLIT_DISABLE_SOCKMAP").as_deref() != Ok("1")
+}
+
+#[cfg(target_os = "linux")]
+fn fionread(fd: std::os::fd::RawFd) -> std::io::Result<usize> {
+    let mut avail: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(avail.max(0) as usize)
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_sockmap_tx_drained(
+    bpf: &Core7Bpf,
+    peer_fd: i32,
+    peer_base: u64,
+    src_cookie: u64,
+    userspace_forwarded: u64,
+    cancel: &mut oneshot::Receiver<()>,
+) {
+    let hard_deadline = Instant::now() + Duration::from_secs(30);
+    let mut stall_deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_enqueued = 0u64;
+    loop {
+        let target = bpf
+            .splice_bytes(src_cookie)
+            .unwrap_or(0)
+            .saturating_add(userspace_forwarded);
+        let Some(st) = crate::bpf_ffi::tcp_tx_state(peer_fd) else {
+            break;
+        };
+        if st.bytes_enqueued_lower.saturating_sub(peer_base) >= target {
+            break;
+        }
+        if st.so_error != 0 || !(st.tcp_state == 1 || st.tcp_state == 8) {
+            break;
+        }
+        if st.bytes_enqueued_lower > last_enqueued {
+            last_enqueued = st.bytes_enqueued_lower;
+            stall_deadline = Instant::now() + Duration::from_secs(5);
+        }
+        let now = Instant::now();
+        if now >= stall_deadline || now >= hard_deadline {
+            break;
+        }
+        tokio::select! {
+            _ = &mut *cancel => break,
+            _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+        }
+    }
 }
 
 async fn relay_direct(
@@ -1572,7 +1622,7 @@ async fn relay_direct(
 ) {
     #[cfg(target_os = "linux")]
     {
-        if experimental_sockmap() && let Some((c_cookie, u_cookie)) = bpf
+        if sockmap_enabled() && let Some((c_cookie, u_cookie)) = bpf
             .socket_cookie(client.as_raw_fd())
             .zip(bpf.socket_cookie(upstream.as_raw_fd()))
         {
@@ -1620,7 +1670,26 @@ async fn relay_direct(
 
             let client_fd = client.as_raw_fd();
             let upstream_fd = upstream.as_raw_fd();
-            if bpf.splice_pair(client_fd, upstream_fd).is_ok() {
+            let quiescent_before = matches!(
+                (fionread(client_fd), fionread(upstream_fd)),
+                (Ok(0), Ok(0))
+            );
+            let upstream_base = crate::bpf_ffi::tcp_tx_state(upstream_fd)
+                .map(|s| s.bytes_enqueued_upper)
+                .unwrap_or(0);
+            let client_base = crate::bpf_ffi::tcp_tx_state(client_fd)
+                .map(|s| s.bytes_enqueued_upper)
+                .unwrap_or(0);
+            let spliced = quiescent_before && bpf.splice_pair(client_fd, upstream_fd).is_ok();
+            let quiescent_after = spliced
+                && matches!(
+                    (fionread(client_fd), fionread(upstream_fd)),
+                    (Ok(0), Ok(0))
+                );
+            if spliced && !quiescent_after {
+                bpf.unsplice_pair(client_fd, upstream_fd);
+            }
+            if quiescent_after {
                 struct SockmapGuard<'a> {
                     bpf: &'a Core7Bpf,
                     client_fd: i32,
@@ -1632,13 +1701,17 @@ async fn relay_direct(
                     }
                 }
 
-                let guard = Some(SockmapGuard {
+                let guard = SockmapGuard {
                     bpf,
                     client_fd,
                     upstream_fd,
-                });
+                };
                 let mut accounted_up = 0u64;
                 let mut accounted_down = 0u64;
+                let mut userspace_up = 0u64;
+                let mut userspace_down = 0u64;
+                let mut client_eof = false;
+                let mut upstream_eof = false;
                 let sync_bytes = |acc_up: &mut u64, acc_down: &mut u64| {
                     if let Some(total_up) = bpf.splice_bytes(c_cookie) {
                         let delta = total_up.saturating_sub(*acc_up);
@@ -1662,90 +1735,90 @@ async fn relay_direct(
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut scratch = [0u8; 8192];
 
-                enum HalfCloseAction {
-                    ClientClosed,
-                    UpstreamClosed,
-                    Done,
-                }
-
-                let action = loop {
+                while !(client_eof && upstream_eof) {
                     tokio::select! {
                         _ = &mut cancel => {
                             sync_bytes(&mut accounted_up, &mut accounted_down);
-                            break HalfCloseAction::Done;
+                            break;
                         }
                         _ = tick.tick() => {
                             sync_bytes(&mut accounted_up, &mut accounted_down);
                         }
-                        res = client.readable() => {
-                            if res.is_err() {
-                                break HalfCloseAction::ClientClosed;
-                            }
-                            match client.try_read(&mut scratch) {
-                                Ok(0) => break HalfCloseAction::ClientClosed,
-                                Ok(n) => {
-                                    if upstream.write_all(&scratch[..n]).await.is_err() {
-                                        break HalfCloseAction::Done;
+                        res = client.readable(), if !client_eof => {
+                            let closed = if res.is_err() {
+                                true
+                            } else {
+                                match client.try_read(&mut scratch) {
+                                    Ok(0) => true,
+                                    Ok(n) => {
+                                        if upstream.write_all(&scratch[..n]).await.is_err() {
+                                            break;
+                                        }
+                                        let bytes = n as u64;
+                                        userspace_up += bytes;
+                                        connection.add_upload(bytes);
+                                        outbound.direct_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                        false
                                     }
-                                    let bytes = n as u64;
-                                    connection.add_upload(bytes);
-                                    outbound.direct_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                                    Err(_) => true,
                                 }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(_) => break HalfCloseAction::ClientClosed,
+                            };
+                            if closed {
+                                wait_sockmap_tx_drained(
+                                    bpf,
+                                    upstream_fd,
+                                    upstream_base,
+                                    c_cookie,
+                                    userspace_up,
+                                    &mut cancel,
+                                )
+                                .await;
+                                sync_bytes(&mut accounted_up, &mut accounted_down);
+                                let _ = upstream.shutdown().await;
+                                client_eof = true;
                             }
                         }
-                        res = upstream.readable() => {
-                            if res.is_err() {
-                                break HalfCloseAction::UpstreamClosed;
-                            }
-                            match upstream.try_read(&mut scratch) {
-                                Ok(0) => break HalfCloseAction::UpstreamClosed,
-                                Ok(n) => {
-                                    if client.write_all(&scratch[..n]).await.is_err() {
-                                        break HalfCloseAction::Done;
+                        res = upstream.readable(), if !upstream_eof => {
+                            let closed = if res.is_err() {
+                                true
+                            } else {
+                                match upstream.try_read(&mut scratch) {
+                                    Ok(0) => true,
+                                    Ok(n) => {
+                                        if client.write_all(&scratch[..n]).await.is_err() {
+                                            break;
+                                        }
+                                        let bytes = n as u64;
+                                        userspace_down += bytes;
+                                        connection.add_download(bytes);
+                                        outbound.direct_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                        false
                                     }
-                                    let bytes = n as u64;
-                                    connection.add_download(bytes);
-                                    outbound.direct_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                                    Err(_) => true,
                                 }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                                Err(_) => break HalfCloseAction::UpstreamClosed,
+                            };
+                            if closed {
+                                wait_sockmap_tx_drained(
+                                    bpf,
+                                    client_fd,
+                                    client_base,
+                                    u_cookie,
+                                    userspace_down,
+                                    &mut cancel,
+                                )
+                                .await;
+                                sync_bytes(&mut accounted_up, &mut accounted_down);
+                                let _ = client.shutdown().await;
+                                upstream_eof = true;
                             }
                         }
                     }
-                };
+                }
 
                 sync_bytes(&mut accounted_up, &mut accounted_down);
                 drop(guard);
-
-                match action {
-                    HalfCloseAction::ClientClosed => {
-                        let _ = upstream.shutdown().await;
-                        drain_half_with_pipe(
-                            &upstream,
-                            &client,
-                            connection,
-                            outbound,
-                            false,
-                            &mut cancel,
-                        )
-                        .await;
-                    }
-                    HalfCloseAction::UpstreamClosed => {
-                        let _ = client.shutdown().await;
-                        drain_half_with_pipe(
-                            &client,
-                            &upstream,
-                            connection,
-                            outbound,
-                            true,
-                            &mut cancel,
-                        )
-                        .await;
-                    }
-                    HalfCloseAction::Done => {}
-                }
                 return;
             }
         }
@@ -2838,5 +2911,327 @@ routing {
         assert_eq!(outbound.active_node().1, "direct");
         assert!(outbound.candidate_nodes_snapshot().is_empty());
         assert_eq!(outbound.route_node("Proxy").unwrap().2, NodeProtocol::Direct);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sockmap_defaults_enabled_and_fionread_tracks_queued_bytes() {
+        if std::env::var("FLIT_DISABLE_SOCKMAP").as_deref() != Ok("1") {
+            assert!(sockmap_enabled());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut cli, (mut srv, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        cli.write_all(&[0x42u8; 4096]).await.unwrap();
+        srv.readable().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fionread(srv.as_raw_fd()).unwrap(), 4096);
+        let mut buf = vec![0u8; 4096];
+        srv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(fionread(srv.as_raw_fd()).unwrap(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sockmap_direct_relay_preserves_sha256_on_pipelined_and_half_close() {
+        if unsafe { libc::geteuid() } != 0 || !crate::kernel7::probe().bpf_arena {
+            eprintln!("skipping sockmap kernel test: requires root + Linux 7.x bpf_arena");
+            return;
+        }
+        let bpf = crate::bpf_ffi::Core7Bpf::load_gateway(false).expect("load gateway bpf");
+        bpf.arena.set_datapath_ready(true);
+        bpf.attach_sockmap().expect("attach sockmap");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg_path,
+            "global {}\nnode {}\ngroup { Proxy { filter: name(direct) } }\nrouting { fallback: Proxy }\n",
+        )
+        .unwrap();
+        let ob = Core7Outbound::load_from_dae(&cfg_path, None).unwrap();
+
+        async fn tcp_pair() -> (TcpStream, TcpStream) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let (c, (s, _)) = tokio::try_join!(TcpStream::connect(a), l.accept()).unwrap();
+            let _ = c.set_nodelay(true);
+            let _ = s.set_nodelay(true);
+            (c, s)
+        }
+        let (mut client_end, relay_in) = tcp_pair().await;
+        let (relay_out, mut upstream_end) = tcp_pair().await;
+
+        let flow = ConnectionInfo {
+            domain: None,
+            dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dst_port: 80,
+            src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            src_port: 50000,
+            protocol: "tcp",
+            process_name: None,
+            mac: None,
+            dscp: None,
+        };
+        let relay_task = tokio::spawn(async move {
+            let (conn_guard, cancel) = ob.connections.track_with_fingerprint(
+                &flow,
+                "direct",
+                vec!["direct".into()],
+                "test",
+                None,
+                Binding::new(&flow, None, Some(relay_out.as_raw_fd())),
+                fingerprint::inspect_tcp(None, None, flow.dst_ip, flow.dst_port),
+            );
+            relay_direct(&bpf, relay_in, relay_out, &conn_guard, &ob, cancel).await;
+            bpf.arena.header().sockmap_redirect_bytes
+        });
+
+        let up_total = 4 * 1024 * 1024usize;
+        let down_total = 4 * 1024 * 1024usize;
+        let up_data: Vec<u8> = (0..up_total).map(|i| (i.wrapping_mul(31) ^ 0x5A) as u8).collect();
+        let down_data: Vec<u8> = (0..down_total).map(|i| (i.wrapping_mul(17) ^ 0xA5) as u8).collect();
+        let up_expected = up_data.clone();
+        let down_expected = down_data.clone();
+
+        let cli_fut = async move {
+            client_end.write_all(&up_data[..1024]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            client_end.write_all(&up_data[1024..]).await.unwrap();
+            client_end.shutdown().await.unwrap();
+            let mut got = Vec::with_capacity(down_total);
+            client_end.read_to_end(&mut got).await.unwrap();
+            got
+        };
+        let up_fut = async move {
+            let mut got = Vec::with_capacity(up_total);
+            upstream_end.read_to_end(&mut got).await.unwrap();
+            upstream_end.write_all(&down_data).await.unwrap();
+            upstream_end.shutdown().await.unwrap();
+            got
+        };
+        let (down_got, up_got) = tokio::time::timeout(
+            Duration::from_secs(15),
+            async { tokio::join!(cli_fut, up_fut) },
+        )
+        .await
+        .expect("sockmap relay timeout");
+        let redirected = relay_task.await.unwrap();
+        assert_eq!(up_got.len(), up_expected.len());
+        assert_eq!(up_got, up_expected);
+        assert_eq!(down_got.len(), down_expected.len());
+        assert_eq!(down_got, down_expected);
+        assert!(
+            redirected >= (up_total + down_total - 1024) as u64,
+            "expected both directions via sockmap (>= {}), got {redirected}",
+            up_total + down_total - 1024
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sockmap_direct_relay_slow_reader_backpressure_is_lossless() {
+        if unsafe { libc::geteuid() } != 0 || !crate::kernel7::probe().bpf_arena {
+            eprintln!("skipping sockmap kernel test: requires root + Linux 7.x bpf_arena");
+            return;
+        }
+        let bpf = crate::bpf_ffi::Core7Bpf::load_gateway(false).expect("load gateway bpf");
+        bpf.arena.set_datapath_ready(true);
+        bpf.attach_sockmap().expect("attach sockmap");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg_path,
+            "global {}\nnode {}\ngroup { Proxy { filter: name(direct) } }\nrouting { fallback: Proxy }\n",
+        )
+        .unwrap();
+        let ob = Core7Outbound::load_from_dae(&cfg_path, None).unwrap();
+
+        async fn tcp_pair() -> (TcpStream, TcpStream) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let (c, (s, _)) = tokio::try_join!(TcpStream::connect(a), l.accept()).unwrap();
+            let _ = c.set_nodelay(true);
+            let _ = s.set_nodelay(true);
+            (c, s)
+        }
+        let (mut client_end, relay_in) = tcp_pair().await;
+        let (relay_out, mut upstream_end) = tcp_pair().await;
+
+        let flow = ConnectionInfo {
+            domain: None,
+            dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dst_port: 80,
+            src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            src_port: 50001,
+            protocol: "tcp",
+            process_name: None,
+            mac: None,
+            dscp: None,
+        };
+        let relay_task = tokio::spawn(async move {
+            let (conn_guard, cancel) = ob.connections.track_with_fingerprint(
+                &flow,
+                "direct",
+                vec!["direct".into()],
+                "test",
+                None,
+                Binding::new(&flow, None, Some(relay_out.as_raw_fd())),
+                fingerprint::inspect_tcp(None, None, flow.dst_ip, flow.dst_port),
+            );
+            relay_direct(&bpf, relay_in, relay_out, &conn_guard, &ob, cancel).await;
+            bpf.arena.header().sockmap_redirect_bytes
+        });
+
+        let up_total = 2 * 1024 * 1024usize;
+        let up_data: Vec<u8> = (0..up_total).map(|i| (i.wrapping_mul(29) ^ 0x3C) as u8).collect();
+        let up_expected = up_data.clone();
+
+        let cli_fut = async move {
+            client_end.write_all(&up_data[..1024]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            client_end.write_all(&up_data[1024..]).await.unwrap();
+            client_end.shutdown().await.unwrap();
+            let mut tail = Vec::new();
+            let _ = client_end.read_to_end(&mut tail).await;
+        };
+        let up_fut = async move {
+            let mut got = Vec::with_capacity(up_total);
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let n = upstream_end.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&chunk[..n]);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            upstream_end.shutdown().await.unwrap();
+            got
+        };
+        let ((), up_got) = tokio::time::timeout(
+            Duration::from_secs(20),
+            async { tokio::join!(cli_fut, up_fut) },
+        )
+        .await
+        .expect("sockmap slow reader timeout");
+        let redirected = relay_task.await.unwrap();
+        assert_eq!(up_got.len(), up_expected.len());
+        assert_eq!(up_got, up_expected);
+        assert!(redirected > 0, "expected sockmap_redirect_bytes > 0, got {redirected}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sockmap_direct_relay_simultaneous_bidirectional_4mib_is_lossless() {
+        if unsafe { libc::geteuid() } != 0 || !crate::kernel7::probe().bpf_arena {
+            eprintln!("skipping sockmap kernel test: requires root + Linux 7.x bpf_arena");
+            return;
+        }
+        let bpf = crate::bpf_ffi::Core7Bpf::load_gateway(false).expect("load gateway bpf");
+        bpf.arena.set_datapath_ready(true);
+        bpf.attach_sockmap().expect("attach sockmap");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg_path,
+            "global {}\nnode {}\ngroup { Proxy { filter: name(direct) } }\nrouting { fallback: Proxy }\n",
+        )
+        .unwrap();
+        let ob = Core7Outbound::load_from_dae(&cfg_path, None).unwrap();
+
+        async fn tcp_pair() -> (TcpStream, TcpStream) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let (c, (s, _)) = tokio::try_join!(TcpStream::connect(a), l.accept()).unwrap();
+            let _ = c.set_nodelay(true);
+            let _ = s.set_nodelay(true);
+            (c, s)
+        }
+        let (client_end, relay_in) = tcp_pair().await;
+        let (relay_out, upstream_end) = tcp_pair().await;
+
+        let flow = ConnectionInfo {
+            domain: None,
+            dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dst_port: 80,
+            src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            src_port: 50002,
+            protocol: "tcp",
+            process_name: None,
+            mac: None,
+            dscp: None,
+        };
+        let relay_task = tokio::spawn(async move {
+            let (conn_guard, cancel) = ob.connections.track_with_fingerprint(
+                &flow,
+                "direct",
+                vec!["direct".into()],
+                "test",
+                None,
+                Binding::new(&flow, None, Some(relay_out.as_raw_fd())),
+                fingerprint::inspect_tcp(None, None, flow.dst_ip, flow.dst_port),
+            );
+            relay_direct(&bpf, relay_in, relay_out, &conn_guard, &ob, cancel).await;
+            bpf.arena.header().sockmap_redirect_bytes
+        });
+
+        let total = 4 * 1024 * 1024usize;
+        let up_data: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(37) ^ 0x11) as u8).collect();
+        let down_data: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(41) ^ 0xEE) as u8).collect();
+        let up_expected = up_data.clone();
+        let down_expected = down_data.clone();
+
+        let (mut cli_r, mut cli_w) = client_end.into_split();
+        let (mut up_r, mut up_w) = upstream_end.into_split();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (((), down_got), ((), up_got)) = tokio::time::timeout(
+            Duration::from_secs(20),
+            async {
+                tokio::join!(
+                    async {
+                        tokio::join!(
+                            async move {
+                                cli_w.write_all(&up_data).await.unwrap();
+                                cli_w.shutdown().await.unwrap();
+                            },
+                            async move {
+                                let mut got = Vec::with_capacity(total);
+                                cli_r.read_to_end(&mut got).await.unwrap();
+                                got
+                            }
+                        )
+                    },
+                    async {
+                        tokio::join!(
+                            async move {
+                                up_w.write_all(&down_data).await.unwrap();
+                                up_w.shutdown().await.unwrap();
+                            },
+                            async move {
+                                let mut got = Vec::with_capacity(total);
+                                up_r.read_to_end(&mut got).await.unwrap();
+                                got
+                            }
+                        )
+                    }
+                )
+            },
+        )
+        .await
+        .expect("sockmap bidirectional timeout");
+        let redirected = relay_task.await.unwrap();
+        assert_eq!(up_got.len(), up_expected.len());
+        assert_eq!(up_got, up_expected);
+        assert_eq!(down_got.len(), down_expected.len());
+        assert_eq!(down_got, down_expected);
+        assert!(
+            redirected >= (total) as u64,
+            "expected sockmap_redirect_bytes >= {total}, got {redirected}"
+        );
     }
 }

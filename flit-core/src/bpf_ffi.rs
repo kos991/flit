@@ -28,6 +28,27 @@ struct Core7QdiscHandle {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Core7TcpTxState {
+    pub bytes_enqueued_lower: u64,
+    pub bytes_enqueued_upper: u64,
+    pub tcp_state: u32,
+    pub so_error: i32,
+}
+
+#[cfg(target_os = "linux")]
+pub fn tcp_tx_state(fd: i32) -> Option<Core7TcpTxState> {
+    let mut state = Core7TcpTxState::default();
+    let err = unsafe { core7_tcp_tx_state(fd, &mut state) };
+    (err == 0).then_some(state)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn tcp_tx_state(_fd: i32) -> Option<Core7TcpTxState> {
+    None
+}
+
+#[repr(C)]
 #[derive(Default)]
 struct LanMetadata {
     mac: [u8; 6],
@@ -83,6 +104,7 @@ unsafe extern "C" {
     fn core7_bpf_socket_cookie(fd: i32, cookie_out: *mut u64) -> i32;
     fn core7_bpf_splice_bytes(h: *mut Core7BpfHandle, cookie: u64, bytes_out: *mut u64) -> i32;
     fn core7_bpf_unsplice_pair(h: *mut Core7BpfHandle, fd_a: i32, fd_b: i32);
+    fn core7_tcp_tx_state(fd: i32, out: *mut Core7TcpTxState) -> i32;
     fn core7_bpf_destroy_tcp_sockets(
         h: *mut Core7BpfHandle,
         dport_host: u32,
