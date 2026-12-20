@@ -591,6 +591,58 @@ impl Core7Outbound {
             .saturating_add(1)
     }
 
+    pub fn active_node_server_ips(&self) -> (Uuid, Vec<Ipv4Addr>) {
+        let (active_id, _, _) = self.active_node();
+        let mut ips: Vec<Ipv4Addr> = self
+            .resolved_node_ips
+            .read()
+            .unwrap()
+            .get(&active_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some((_, _, _, host, _)) = self
+            .candidate_nodes
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(cid, _, _, _, _)| *cid == active_id)
+            && let Ok(lit) = host.parse::<Ipv4Addr>()
+            && !ips.contains(&lit)
+        {
+            ips.push(lit);
+        }
+        (active_id, ips)
+    }
+
+    /// Graceful active-node failover triggered by sustained kernel `sockops` carrier degradation.
+    /// Does NOT force-reset still-flowing sockets with `bpf_sock_destroy` (preserves video buffers).
+    pub fn failover_from_degraded(&self, degraded_id: Uuid) -> Option<(Uuid, String)> {
+        if self.is_manual_pinned() || self.active_node().0 != degraded_id {
+            return None;
+        }
+        let (fb_id, fb_name) = self.fallback_node_after(degraded_id)?;
+        if !self.switch_active_node(&fb_id.to_string()) {
+            return None;
+        }
+        self.notify_dataplane_failover(degraded_id, fb_id);
+        eprintln!(
+            "flit-core kernel sockops failover: node {degraded_id} carriers degraded -> switched to {fb_name} (300s backoff)"
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let warm_reg = self.current_generation();
+            let reg = Arc::clone(&self.registry);
+            let active = Arc::clone(&self.active);
+            let lock = Arc::clone(&self.selector_warm_lock);
+            handle.spawn(async move {
+                let _g = lock.lock().await;
+                if active.read().unwrap().0 == fb_id {
+                    let _ = reg.warm_session(warm_reg, fb_id, Duration::from_secs(10)).await;
+                }
+            });
+        }
+        Some((fb_id, fb_name))
+    }
+
     pub fn destroy_node_sockets(&self, bpf: &Core7Bpf, node_id: Uuid) -> usize {
         let cand = self
             .candidate_nodes

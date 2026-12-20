@@ -65,6 +65,7 @@ pub(crate) fn physical_target() -> (std::net::SocketAddr, &'static str) {
 #[derive(Debug)]
 pub struct VlessMuxSession {
     state: AtomicU8,
+    carrier_cookie: u64,
     created_at: Instant,
     /// Idle bookkeeping for the pool janitor, stamped at stream open and close.
     idle: IdleClock,
@@ -79,6 +80,7 @@ impl VlessMuxSession {
     fn new(sender: SendRequest<Bytes>) -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(SessionState::Active as u8),
+            carrier_cookie: crate::runtime::current_captured_carrier_cookie(),
             created_at: Instant::now(),
             idle: IdleClock::new(),
             capacity: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_SESSION)),
@@ -152,10 +154,20 @@ impl ManagedSession for VlessMuxSession {
     }
 
     fn state(&self) -> SessionState {
-        match self.state.load(Ordering::Acquire) {
-            value if value == SessionState::Active as u8 => SessionState::Active,
-            value if value == SessionState::Draining as u8 => SessionState::Draining,
-            _ => SessionState::Closed,
+        let raw = self.state.load(Ordering::Acquire);
+        if raw == SessionState::Active as u8 {
+            if self.carrier_cookie != 0 && crate::runtime::is_carrier_degraded(self.carrier_cookie) {
+                self.begin_drain();
+                return match self.state.load(Ordering::Acquire) {
+                    value if value == SessionState::Draining as u8 => SessionState::Draining,
+                    _ => SessionState::Closed,
+                };
+            }
+            SessionState::Active
+        } else if raw == SessionState::Draining as u8 {
+            SessionState::Draining
+        } else {
+            SessionState::Closed
         }
     }
 

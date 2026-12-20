@@ -53,7 +53,7 @@ impl VmessHandler {
         timeout: Duration,
     ) -> anyhow::Result<(Arc<VlessCoolSession>, transport::TransportPreparation)> {
         runtime
-            .scope_tasks(Box::pin(async {
+            .scope_tasks(Box::pin(crate::runtime::capture_carrier_cookie(async {
                 let header = Self::mux_header(&runtime.node)?;
                 let (carrier, preparation) =
                     transport::prepare_transport(&runtime.node, Some(&runtime), None, timeout)
@@ -63,7 +63,7 @@ impl VmessHandler {
                 let session = cool::connect(Box::new(stream), active_limit);
                 session.drain_on(drain_rx);
                 Ok((session, preparation))
-            }))
+            })))
             .await
     }
 

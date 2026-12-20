@@ -64,6 +64,75 @@ pub fn mux_warm_carriers() -> usize {
 }
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+type CarrierDegradedChecker = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+static HAS_CARRIER_CHECKER: AtomicBool = AtomicBool::new(false);
+static CARRIER_CHECKER: std::sync::RwLock<Option<CarrierDegradedChecker>> =
+    std::sync::RwLock::new(None);
+
+tokio::task_local! {
+    static CAPTURED_CARRIER_COOKIE: AtomicU64;
+}
+
+/// Install a zero-syscall carrier health checker (backed by core7 `bpf_arena` in production).
+pub fn set_carrier_degraded_checker(checker: CarrierDegradedChecker) {
+    *CARRIER_CHECKER.write().unwrap() = Some(checker);
+    HAS_CARRIER_CHECKER.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_carrier_degraded_checker() {
+    HAS_CARRIER_CHECKER.store(false, Ordering::Release);
+    *CARRIER_CHECKER.write().unwrap() = None;
+}
+
+pub(crate) fn is_carrier_degraded(cookie: u64) -> bool {
+    if cookie == 0 || !HAS_CARRIER_CHECKER.load(Ordering::Acquire) {
+        return false;
+    }
+    let guard = CARRIER_CHECKER.read().unwrap();
+    guard.as_ref().is_some_and(|check| check(cookie))
+}
+
+/// Scope a physical carrier dial so `ObservedTcp::new` records its Linux `SO_COOKIE`.
+pub(crate) async fn capture_carrier_cookie<F: Future>(fut: F) -> F::Output {
+    CAPTURED_CARRIER_COOKIE.scope(AtomicU64::new(0), fut).await
+}
+
+pub(crate) fn current_captured_carrier_cookie() -> u64 {
+    CAPTURED_CARRIER_COOKIE
+        .try_with(|slot| slot.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn set_captured_carrier_cookie_for_test(cookie: u64) {
+    CAPTURED_CARRIER_COOKIE
+        .try_with(|slot| slot.store(cookie, Ordering::Release))
+        .expect("inside capture_carrier_cookie scope");
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_carrier_socket_cookie(fd: i32) {
+    let _ = CAPTURED_CARRIER_COOKIE.try_with(|slot| {
+        const SO_COOKIE_OPT: libc::c_int = 57;
+        let mut cookie: u64 = 0;
+        let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_COOKIE_OPT,
+                (&raw mut cookie).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && cookie != 0 {
+            slot.store(cookie, Ordering::Release);
+        }
+    });
+}
 #[cfg(any(feature = "rprx", test))]
 static STANDALONE_VLESS_CARRIERS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(128)));

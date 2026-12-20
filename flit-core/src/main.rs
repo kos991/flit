@@ -984,6 +984,11 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
 
             // 4. Hydrate 168h DomainRegistry snapshot into bpf_arena + start live OxiDNS :9526 bridge
             let arena_arc = Arc::new(unsafe { ArenaView::from_raw(bpf.arena.raw_ptr())? });
+            bpf.arena.set_routing_mode(crate::arena::CORE7_ROUTE_MODE_RULE);
+            let checker_arena = Arc::clone(&arena_arc);
+            honk_outbound::runtime::set_carrier_degraded_checker(Arc::new(move |cookie| {
+                checker_arena.is_carrier_degraded(cookie)
+            }));
             let snap_path = PathBuf::from("/var/lib/flit/state/core7_domain_registry.snapshot");
             let hint_ob = Arc::clone(&ob);
             let bridge = Arc::new(
@@ -1054,9 +1059,34 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 let mut n = 0u64;
                 let mut saw_peak = false;
                 let mut last_trimmed_total = 0u64;
+                let mut degraded_ticks = 0u8;
                 loop {
                     tick.tick().await;
                     datapath::protection::touch_heartbeat(&hb_arena);
+                    if !hb_ob.is_manual_pinned() {
+                        let (active_id, server_ips) = hb_ob.active_node_server_ips();
+                        let summary = hb_arena.active_node_carrier_summary(
+                            &server_ips,
+                            projection::monotonic_now_ns(),
+                            3_000_000_000,
+                        );
+                        if summary.active >= 2
+                            && summary.degraded >= 2
+                            && summary.degraded * 4 >= summary.active * 3
+                        {
+                            degraded_ticks = degraded_ticks.saturating_add(1);
+                            if degraded_ticks >= 3 {
+                                if hb_ob.failover_from_degraded(active_id).is_some() {
+                                    hb_arena.inc_carrier_degraded_evictions();
+                                }
+                                degraded_ticks = 0;
+                            }
+                        } else {
+                            degraded_ticks = 0;
+                        }
+                    } else {
+                        degraded_ticks = 0;
+                    }
                     let (_, _, active, total) = hb_ob.traffic_snapshot();
                     if active >= 64 {
                         saw_peak = true;

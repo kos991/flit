@@ -76,6 +76,8 @@ impl std::os::fd::AsRawFd for ObservedTcp {
 
 impl ObservedTcp {
     pub(crate) fn new(inner: TcpStream) -> Self {
+        #[cfg(target_os = "linux")]
+        crate::runtime::record_carrier_socket_cookie(std::os::fd::AsRawFd::as_raw_fd(&inner));
         let pressure = TcpPressure::new(&inner);
         Self {
             inner,

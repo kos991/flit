@@ -459,24 +459,24 @@ impl ControlPlane {
             provider_fetches: tokio::sync::Semaphore::new(4),
         });
         let weak = Arc::downgrade(&cp);
-        cp.outbound.set_on_dataplane_failover(move |_old_id, new_id| {
+        cp.outbound.set_on_dataplane_failover(move |old_id, new_id| {
             if let Some(cp) = weak.upgrade() {
-                cp.on_dataplane_failover(new_id);
+                cp.on_dataplane_failover(old_id, new_id);
             }
         });
         cp
     }
 
-    pub(crate) fn on_dataplane_failover(&self, new_id: Uuid) {
+    pub(crate) fn on_dataplane_failover(&self, old_id: Uuid, new_id: Uuid) {
         *self.active_fail_streak.write().unwrap() = 0;
         *self.preferred_recover_streak.write().unwrap() = 0;
         if !*self.manual_selected.read().unwrap() {
             *self.preferred_node_id.write().unwrap() = Some(new_id);
         }
-        self.auto_selector
-            .lock()
-            .unwrap()
-            .record_switch(Instant::now());
+        let now = Instant::now();
+        let mut sel = self.auto_selector.lock().unwrap();
+        sel.record_switch(now);
+        sel.record_l7_reject(old_id, now);
     }
 
     pub fn start_health_prober(self: &Arc<Self>) {
@@ -1799,6 +1799,11 @@ impl ControlPlane {
                     if matches!(norm.as_str(), "rule" | "global" | "direct") {
                         *self.runtime_mode.write().unwrap() = norm.clone();
                         self.outbound.set_routing_mode(&norm);
+                        self.arena.set_routing_mode(match norm.as_str() {
+                            "direct" => crate::arena::CORE7_ROUTE_MODE_DIRECT,
+                            "global" => crate::arena::CORE7_ROUTE_MODE_GLOBAL,
+                            _ => crate::arena::CORE7_ROUTE_MODE_RULE,
+                        });
                         self.arena.set_userspace_policy(self.outbound.userspace_policy());
                         let is_suspended = *self.suspended.read().unwrap();
                         let active = !is_suspended && norm != "direct";
@@ -3222,8 +3227,9 @@ mod auto_selector_tests {
             provider_fetches: tokio::sync::Semaphore::new(4),
         });
 
+        let old1 = Uuid::from_u128(10);
         let fb1 = Uuid::from_u128(20);
-        cp.on_dataplane_failover(fb1);
+        cp.on_dataplane_failover(old1, fb1);
         assert_eq!(*cp.active_fail_streak.read().unwrap(), 0);
         assert_eq!(*cp.preferred_recover_streak.read().unwrap(), 0);
         assert_eq!(*cp.preferred_node_id.read().unwrap(), Some(fb1));
@@ -3234,10 +3240,31 @@ mod auto_selector_tests {
         *cp.preferred_recover_streak.write().unwrap() = 1;
         cp.auto_selector.lock().unwrap().reset_transient();
         let fb2 = Uuid::from_u128(30);
-        cp.on_dataplane_failover(fb2);
+        cp.on_dataplane_failover(fb1, fb2);
         assert_eq!(*cp.active_fail_streak.read().unwrap(), 0);
         assert_eq!(*cp.preferred_recover_streak.read().unwrap(), 0);
         assert_eq!(*cp.preferred_node_id.read().unwrap(), Some(fb1));
         assert!(cp.auto_selector.lock().unwrap().last_switch.is_some());
+    }
+
+    #[test]
+    fn dataplane_failover_applies_300s_backoff_to_old_node() {
+        let mut sel = AutoSelector::default();
+        let old = Uuid::from_u128(100);
+        let new = Uuid::from_u128(200);
+        let t0 = Instant::now();
+        sel.record_switch(t0);
+        sel.record_l7_reject(old, t0);
+        sel.observe_samples(&[(old, Some(20)), (new, Some(150))]);
+        // At t0 + 120s, old is faster in unloaded probe but still inside 300s backoff.
+        for _ in 0..4 {
+            assert_eq!(sel.decide(t0 + Duration::from_secs(120), new, None, false), None);
+        }
+        // After t0 + 301s, old becomes eligible again.
+        let mut decided = None;
+        for _ in 0..3 {
+            decided = sel.decide(t0 + Duration::from_secs(301), new, None, false);
+        }
+        assert_eq!(decided, Some(old));
     }
 }

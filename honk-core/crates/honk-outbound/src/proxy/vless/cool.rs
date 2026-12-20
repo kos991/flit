@@ -277,6 +277,7 @@ impl ChildSink {
 
 pub struct VlessCoolSession {
     state: AtomicU8,
+    carrier_cookie: u64,
     created_at: Instant,
     /// Idle bookkeeping for the pool janitor, stamped at stream open and close.
     idle: IdleClock,
@@ -739,10 +740,20 @@ impl ManagedSession for VlessCoolSession {
     }
 
     fn state(&self) -> SessionState {
-        match self.state.load(Ordering::Acquire) {
-            value if value == SessionState::Active as u8 => SessionState::Active,
-            value if value == SessionState::Draining as u8 => SessionState::Draining,
-            _ => SessionState::Closed,
+        let raw = self.state.load(Ordering::Acquire);
+        if raw == SessionState::Active as u8 {
+            if self.carrier_cookie != 0 && crate::runtime::is_carrier_degraded(self.carrier_cookie) {
+                self.begin_drain();
+                return match self.state.load(Ordering::Acquire) {
+                    value if value == SessionState::Draining as u8 => SessionState::Draining,
+                    _ => SessionState::Closed,
+                };
+            }
+            SessionState::Active
+        } else if raw == SessionState::Draining as u8 {
+            SessionState::Draining
+        } else {
+            SessionState::Closed
         }
     }
 
@@ -885,6 +896,7 @@ pub(crate) fn connect(
     let (tx, rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
     let session = Arc::new(VlessCoolSession {
         state: AtomicU8::new(SessionState::Active as u8),
+        carrier_cookie: crate::runtime::current_captured_carrier_cookie(),
         created_at: Instant::now(),
         idle: IdleClock::new(),
         capacity: Arc::new(tokio::sync::Semaphore::new(active_limit)),
@@ -934,3 +946,25 @@ impl MuxSession for VlessCoolSession {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn carrier_cookie_degradation_transitions_cool_session_to_draining() {
+    crate::runtime::clear_carrier_degraded_checker();
+    let (client, _server) = tokio::io::duplex(4096);
+    let session = crate::runtime::capture_carrier_cookie(async move {
+        crate::runtime::set_captured_carrier_cookie_for_test(0xCAFE);
+        connect(Box::new(client), 4)
+    })
+    .await;
+    assert_eq!(session.carrier_cookie, 0xCAFE);
+    // Hold one active stream so degradation moves Active -> Draining (not immediate Close).
+    let _permit = session.try_reserve().expect("healthy session reserves");
+    assert_eq!(session.state(), SessionState::Active);
+    crate::runtime::set_carrier_degraded_checker(Arc::new(|c| c == 0xCAFE));
+    assert_eq!(session.state(), SessionState::Draining);
+    assert!(session.try_reserve().is_none());
+    drop(_permit);
+    assert_eq!(session.state(), SessionState::Closed);
+    crate::runtime::clear_carrier_degraded_checker();
+}

@@ -213,7 +213,7 @@ impl XhttpRuntime {
             let scope = crate::runtime::capture_dial_scope().physical_setup();
             let feedback = scope.clone();
             let deadline = Instant::now() + timeout * 3;
-            let setup = scope.scope(quality.scope(async move {
+            let setup = scope.scope(quality.scope(crate::runtime::capture_carrier_cookie(async move {
                 let permit = runtime.acquire_carrier_permit()?;
                 let tcp = tcp.lock().take();
                 let stream = maybe_tls_wrap(&node, tcp, timeout).await?;
@@ -225,7 +225,7 @@ impl XhttpRuntime {
                     None => stream,
                 };
                 connect(stream).await
-            }));
+            })));
             tokio::pin!(setup);
             tokio::select! {
                 biased;

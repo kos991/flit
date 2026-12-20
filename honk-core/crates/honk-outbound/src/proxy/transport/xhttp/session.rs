@@ -89,6 +89,7 @@ impl DataProgress for QueueProgress {
 
 pub(crate) struct XhttpSession {
     state: AtomicU8,
+    carrier_cookie: u64,
     created: Instant,
     idle: IdleClock,
     capacity: Arc<Semaphore>,
@@ -206,7 +207,15 @@ impl ManagedSession for XhttpSession {
         self.state() == SessionState::Closed
     }
     fn state(&self) -> SessionState {
-        self.terminal_state().session_state()
+        let cur = self.terminal_state().session_state();
+        if cur == SessionState::Active
+            && self.carrier_cookie != 0
+            && crate::runtime::is_carrier_degraded(self.carrier_cookie)
+        {
+            self.begin_drain();
+            return self.terminal_state().session_state();
+        }
+        cur
     }
     fn created_at(&self) -> Instant {
         self.created
@@ -288,6 +297,7 @@ pub(super) async fn connect(inner: Box<dyn AsyncReadWrite>) -> anyhow::Result<Ar
         .await?;
     let session = Arc::new(XhttpSession {
         state: AtomicU8::new(TerminalState::Active as u8),
+        carrier_cookie: crate::runtime::current_captured_carrier_cookie(),
         created: Instant::now(),
         idle: IdleClock::new(),
         capacity: Arc::new(Semaphore::new(MAX_REQUESTS)),

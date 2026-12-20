@@ -304,9 +304,10 @@ impl VLessHandler {
                 else {
                     anyhow::bail!("VLESS H2 path has no H2 multiplex settings");
                 };
-                let (stream, preparation) = Self::new()
-                    .prepare_retained_base(&runtime, target, Some(domain), connect_timeout)
-                    .await?;
+                let (stream, preparation) = crate::runtime::capture_carrier_cookie(
+                    Self::new().prepare_retained_base(&runtime, target, Some(domain), connect_timeout),
+                )
+                .await?;
                 Ok((
                     super::mux::connect(stream.stream, *padding).await?,
                     preparation,
@@ -381,12 +382,12 @@ impl VLessHandler {
         crate::proxy::transport::TransportPreparation,
     )> {
         runtime
-            .scope_tasks(Box::pin(async {
+            .scope_tasks(Box::pin(crate::runtime::capture_carrier_cookie(async {
                 let (stream, preparation) = Self::new()
                     .prepare_retained_mux_carrier(&runtime, timeout)
                     .await?;
                 Ok((super::cool::connect(stream, active_limit), preparation))
-            }))
+            })))
             .await
     }
 
