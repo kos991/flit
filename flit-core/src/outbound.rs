@@ -72,6 +72,7 @@ pub struct Core7Outbound {
     mode: AtomicU32,
     config_gen: AtomicU64,
     arp_cache: Mutex<(Instant, HashMap<Ipv4Addr, String>)>,
+    uring_pool: RwLock<Option<Arc<crate::datapath::uring_relay::Core7UringPool>>>,
 }
 
 impl Core7Outbound {
@@ -285,7 +286,16 @@ impl Core7Outbound {
             mode: AtomicU32::new(0),
             config_gen: AtomicU64::new(1),
             arp_cache: Mutex::new((Instant::now() - Duration::from_secs(60), HashMap::new())),
+            uring_pool: RwLock::new(None),
         })
+    }
+
+    pub fn set_uring_pool(&self, pool: Arc<crate::datapath::uring_relay::Core7UringPool>) {
+        *self.uring_pool.write().unwrap() = Some(pool);
+    }
+
+    pub fn uring_pool(&self) -> Option<Arc<crate::datapath::uring_relay::Core7UringPool>> {
+        self.uring_pool.read().unwrap().clone()
     }
 
     pub fn current_generation(&self) -> Arc<OutboundRuntimeRegistry> {
@@ -1078,6 +1088,11 @@ async fn relay_proxy_listener(
     let (guard, cancel) = outbound.connections.track_with_fingerprint(
         &flow, "Proxy", vec!["Proxy".into()], "listener", None, binding, fp,
     );
+    #[cfg(target_os = "linux")]
+    if let Some(pool) = outbound.uring_pool() {
+        copy_bidirectional_uring(client, &mut ps.stream, &guard, outbound, &pool, cancel).await?;
+        return Ok(());
+    }
     copy_bidirectional_counted(client, &mut ps.stream, &guard, outbound, false, cancel).await?;
     Ok(())
 }
@@ -1404,8 +1419,19 @@ async fn handle_gateway_tcp(
         &connection, &target, chain, &matched_rule, Some(dial), binding, fp,
     );
 
-    if let Err(err) =
-        copy_bidirectional_counted(client, &mut ps.stream, &conn_guard, &outbound, false, cancel).await
+    #[cfg(target_os = "linux")]
+    let relay_res = if let Some(pool) = outbound.uring_pool() {
+        copy_bidirectional_uring(client, &mut ps.stream, &conn_guard, &outbound, &pool, cancel)
+            .await
+    } else {
+        copy_bidirectional_counted(client, &mut ps.stream, &conn_guard, &outbound, false, cancel)
+            .await
+    };
+    #[cfg(not(target_os = "linux"))]
+    let relay_res =
+        copy_bidirectional_counted(client, &mut ps.stream, &conn_guard, &outbound, false, cancel)
+            .await;
+    if let Err(err) = relay_res
     {
         let is_routine_client_close = err.get_ref().is_none()
             && matches!(
@@ -1422,6 +1448,106 @@ async fn handle_gateway_tcp(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn copy_bidirectional_uring<B>(
+    client: TcpStream,
+    remote: B,
+    guard: &ConnectionGuard<'_>,
+    outbound: &Core7Outbound,
+    pool: &crate::datapath::uring_relay::Core7UringPool,
+    mut cancel: oneshot::Receiver<()>,
+) -> std::io::Result<()>
+where
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let client_raw = client.as_raw_fd();
+    let zc_ok = crate::datapath::uring_relay::Core7UringPool::enable_zerocopy(client_raw);
+    let client_fd = crate::datapath::uring_relay::Core7UringPool::dup_fd(client_raw)?;
+    let (mut br, mut bw) = tokio::io::split(remote);
+
+    let c_fd = Arc::clone(&client_fd);
+    let c_to_r = async {
+        let mut inspected = false;
+        loop {
+            let buf = pool
+                .recv_some(
+                    Arc::clone(&c_fd),
+                    crate::datapath::uring_relay::URING_SLAB_BUF_SIZE,
+                )
+                .await?;
+            if buf.is_empty() {
+                let _ = bw.shutdown().await;
+                return Ok::<(), std::io::Error>(());
+            }
+            if !inspected {
+                inspected = true;
+                guard.inspect_first_tcp_chunk(&buf[..buf.len().min(4096)]);
+            }
+            bw.write_all(&buf).await?;
+            let n = buf.len() as u64;
+            guard.add_upload(n);
+            outbound.tx_bytes.fetch_add(n, Ordering::Relaxed);
+        }
+    };
+
+    let r_fd = Arc::clone(&client_fd);
+    let r_to_c = async {
+        let mut buf = vec![0u8; crate::datapath::uring_relay::URING_SLAB_BUF_SIZE];
+        loop {
+            let n = br.read(&mut buf).await?;
+            if n == 0 {
+                unsafe {
+                    libc::shutdown(r_fd.as_raw_fd(), libc::SHUT_WR);
+                }
+                return Ok::<(), std::io::Error>(());
+            }
+            pool.send_all(Arc::clone(&r_fd), &buf[..n], zc_ok).await?;
+            let bytes = n as u64;
+            guard.add_download(bytes);
+            outbound.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    };
+
+    tokio::pin!(c_to_r);
+    tokio::pin!(r_to_c);
+
+    let mut c_done = false;
+    let mut r_done = false;
+    let mut first_err: Option<std::io::Error> = None;
+
+    while !(c_done && r_done) {
+        let half_closed = c_done || r_done;
+        tokio::select! {
+            _ = &mut cancel => {
+                return Ok(());
+            }
+            res = &mut c_to_r, if !c_done => {
+                c_done = true;
+                if let Err(e) = res {
+                    first_err.get_or_insert(e);
+                    break;
+                }
+            }
+            res = &mut r_to_c, if !r_done => {
+                r_done = true;
+                if let Err(e) = res {
+                    first_err.get_or_insert(e);
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)), if half_closed => {
+                break;
+            }
+        }
+    }
+
+    drop(client);
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 async fn copy_bidirectional_counted<A, B>(
@@ -2848,6 +2974,7 @@ routing {
             mode: AtomicU32::new(2), // global proxy mode
             config_gen: AtomicU64::new(1),
             arp_cache: Mutex::new((Instant::now(), HashMap::new())),
+            uring_pool: RwLock::new(None),
         };
 
         let make_flow = |dst_ip: IpAddr, dst_port: u16, process: Option<&str>| ConnectionInfo {
@@ -3233,5 +3360,102 @@ routing {
             redirected >= (total) as u64,
             "expected sockmap_redirect_bytes >= {total}, got {redirected}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn copy_bidirectional_uring_matches_sha256_and_propagates_half_close() {
+        use crate::datapath::uring_relay::Core7UringPool;
+        let pool = Core7UringPool::new(2, Some(4096), None).expect("init Core7UringPool");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg_path,
+            "global {}\nnode {}\ngroup { Proxy { filter: name(direct) } }\nrouting { fallback: Proxy }\n",
+        )
+        .unwrap();
+        let ob = Core7Outbound::load_from_dae(&cfg_path, None).unwrap();
+
+        async fn tcp_pair() -> (TcpStream, TcpStream) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let (c, (s, _)) = tokio::try_join!(TcpStream::connect(a), l.accept()).unwrap();
+            let _ = c.set_nodelay(true);
+            let _ = s.set_nodelay(true);
+            (c, s)
+        }
+        let (mut cli_end, relay_cli) = tcp_pair().await;
+        let (relay_rem, mut rem_end) = tcp_pair().await;
+
+        let flow = ConnectionInfo {
+            domain: None,
+            dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dst_port: 443,
+            src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            src_port: 50005,
+            protocol: "tcp",
+            process_name: None,
+            mac: None,
+            dscp: None,
+        };
+        let pool_relay = Arc::clone(&pool);
+        let relay_task = tokio::spawn(async move {
+            let (conn_guard, cancel) = ob.connections.track_with_fingerprint(
+                &flow,
+                "Proxy",
+                vec!["Proxy".into()],
+                "test",
+                None,
+                Binding::new(&flow, None, Some(relay_rem.as_raw_fd())),
+                fingerprint::inspect_tcp(None, None, flow.dst_ip, flow.dst_port),
+            );
+            copy_bidirectional_uring(relay_cli, relay_rem, &conn_guard, &ob, &pool_relay, cancel)
+                .await
+                .expect("copy_bidirectional_uring failed");
+        });
+
+        let total = 4 * 1024 * 1024usize;
+        let up_data: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(23) ^ 0x33) as u8).collect();
+        let down_data: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(47) ^ 0xCC) as u8).collect();
+        let up_expected = up_data.clone();
+        let down_expected = down_data.clone();
+
+        let cli_fut = async move {
+            cli_end.write_all(&up_data).await.unwrap();
+            cli_end.shutdown().await.unwrap();
+            let mut got = Vec::with_capacity(total);
+            cli_end.read_to_end(&mut got).await.unwrap();
+            got
+        };
+        let rem_fut = async move {
+            let mut got = Vec::with_capacity(total);
+            rem_end.read_to_end(&mut got).await.unwrap();
+            rem_end.write_all(&down_data).await.unwrap();
+            rem_end.shutdown().await.unwrap();
+            got
+        };
+        let (down_got, up_got) = tokio::time::timeout(
+            Duration::from_secs(20),
+            async { tokio::join!(cli_fut, rem_fut) },
+        )
+        .await
+        .expect("copy_bidirectional_uring timeout");
+        relay_task.await.unwrap();
+        assert_eq!(up_got.len(), up_expected.len());
+        assert_eq!(up_got, up_expected);
+        assert_eq!(down_got.len(), down_expected.len());
+        assert_eq!(down_got, down_expected);
+
+        for _ in 0..50 {
+            if pool.metrics_snapshot().active_pinned_slots == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let m = pool.metrics_snapshot();
+        assert_eq!(m.rx_bytes, total as u64);
+        assert!(m.zc_tx_bytes > 0 || m.regular_sends > 0, "expected tx activity: {m:?}");
+        assert_eq!(m.active_pinned_slots, 0, "slab leak: {m:?}");
+        pool.shutdown();
     }
 }

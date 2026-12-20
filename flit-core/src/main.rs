@@ -1007,6 +1007,30 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             honk_outbound::runtime::set_carrier_degraded_checker(Arc::new(move |cookie| {
                 checker_arena.is_carrier_degraded(cookie)
             }));
+            if datapath::uring_relay::Core7UringPool::enabled() {
+                match datapath::uring_relay::Core7UringPool::new(
+                    workers,
+                    mem_mb,
+                    Some(Arc::clone(&arena_arc)),
+                ) {
+                    Ok(pool) => {
+                        eprintln!(
+                            "flit-core io_uring pool ACTIVE: shards={} flags={:#x} registered={}",
+                            pool.shard_count(),
+                            pool.flags_used(),
+                            pool.bufs_registered()
+                        );
+                        ob.set_uring_pool(pool);
+                        bpf.arena.set_feature_bit(arena::CORE7_FEAT_URING_RELAY, true);
+                        bpf.arena.mark_datapath_attached(arena::CORE7_ACTIVE_URING);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "flit-core: warn: Core7UringPool init failed, falling back to Tokio copy: {err:#}"
+                        );
+                    }
+                }
+            }
             let snap_path = PathBuf::from("/var/lib/flit/state/core7_domain_registry.snapshot");
             let hint_ob = Arc::clone(&ob);
             let bridge = Arc::new(
