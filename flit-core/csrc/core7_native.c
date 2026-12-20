@@ -1612,3 +1612,239 @@ int core7_bench_proxy_relay(struct core7_bpf_handle *h,
     if (proxy_cpu_us_out) *proxy_cpu_us_out = ts_diff_us(c0, c1);
     return (err == 0 && sender_arg.status == 0 && sink_arg.status == 0) ? 0 : -EIO;
 }
+
+/* =========================================================================
+ * Phase 2: Dedicated Single-Issuer io_uring Shard (DEFER_TASKRUN + SEND_ZC)
+ * Owned strictly by a single OS reactor thread; registered page-aligned slab.
+ * ========================================================================= */
+struct core7_uring_cqe {
+    uint64_t user_data;
+    int32_t res;
+    uint32_t flags;
+};
+
+struct core7_uring_shard {
+    struct io_uring ring;
+    uint8_t *slab;
+    struct iovec *iovs;
+    uint32_t buf_count;
+    uint32_t buf_size;
+    uint32_t flags_used;
+    int bufs_registered;
+};
+
+struct core7_uring_shard *core7_uring_shard_create(uint32_t entries,
+                                                   uint32_t buf_count,
+                                                   uint32_t buf_size,
+                                                   uint32_t *flags_out)
+{
+    if (entries < 16 || buf_count == 0 || buf_size == 0)
+        return NULL;
+
+    struct core7_uring_shard *s = calloc(1, sizeof(*s));
+    if (!s)
+        return NULL;
+    s->buf_count = buf_count;
+    s->buf_size = buf_size;
+
+    size_t slab_bytes = (size_t)buf_count * (size_t)buf_size;
+    void *mem = NULL;
+    if (posix_memalign(&mem, 4096, slab_bytes) != 0 || !mem) {
+        free(s);
+        return NULL;
+    }
+    memset(mem, 0, slab_bytes);
+    s->slab = (uint8_t *)mem;
+
+    s->iovs = calloc(buf_count, sizeof(struct iovec));
+    if (!s->iovs) {
+        free(s->slab);
+        free(s);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < buf_count; i++) {
+        s->iovs[i].iov_base = s->slab + (size_t)i * (size_t)buf_size;
+        s->iovs[i].iov_len = buf_size;
+    }
+
+    struct io_uring_params params;
+    memset(&params, 0, sizeof(params));
+    params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+    int ret = io_uring_queue_init_params(entries, &s->ring, &params);
+    if (ret < 0) {
+        memset(&params, 0, sizeof(params));
+        ret = io_uring_queue_init_params(entries, &s->ring, &params);
+        if (ret < 0) {
+            free(s->iovs);
+            free(s->slab);
+            free(s);
+            return NULL;
+        }
+    }
+    s->flags_used = params.flags;
+    if (flags_out)
+        *flags_out = params.flags;
+
+    if (io_uring_register_buffers(&s->ring, s->iovs, buf_count) == 0) {
+        s->bufs_registered = 1;
+    }
+    return s;
+}
+
+void core7_uring_shard_destroy(struct core7_uring_shard *s)
+{
+    if (!s)
+        return;
+    if (s->bufs_registered)
+        io_uring_unregister_buffers(&s->ring);
+    io_uring_queue_exit(&s->ring);
+    free(s->iovs);
+    free(s->slab);
+    free(s);
+}
+
+uint8_t *core7_uring_shard_buf_ptr(struct core7_uring_shard *s, uint32_t slot)
+{
+    if (!s || slot >= s->buf_count)
+        return NULL;
+    return s->slab + (size_t)slot * (size_t)s->buf_size;
+}
+
+uint32_t core7_uring_shard_flags(struct core7_uring_shard *s)
+{
+    return s ? s->flags_used : 0;
+}
+
+int core7_uring_shard_bufs_registered(struct core7_uring_shard *s)
+{
+    return s ? s->bufs_registered : 0;
+}
+
+int core7_uring_set_zerocopy(int fd)
+{
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) != 0)
+        return -errno;
+    return 0;
+}
+
+int core7_uring_prep_send_zc_fixed(struct core7_uring_shard *s,
+                                   int fd,
+                                   uint32_t slot,
+                                   uint32_t offset,
+                                   uint32_t len,
+                                   uint64_t user_data)
+{
+    if (!s || slot >= s->buf_count || (uint64_t)offset + (uint64_t)len > s->buf_size)
+        return -EINVAL;
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&s->ring);
+    if (!sqe)
+        return -EAGAIN;
+    uint8_t *ptr = s->slab + (size_t)slot * (size_t)s->buf_size + offset;
+    if (s->bufs_registered) {
+        io_uring_prep_send_zc_fixed(sqe, fd, ptr, len, MSG_NOSIGNAL, 0, slot);
+    } else {
+        io_uring_prep_send_zc(sqe, fd, ptr, len, MSG_NOSIGNAL, 0);
+    }
+    io_uring_sqe_set_data64(sqe, user_data);
+    return 0;
+}
+
+int core7_uring_prep_send(struct core7_uring_shard *s,
+                          int fd,
+                          uint32_t slot,
+                          uint32_t offset,
+                          uint32_t len,
+                          uint64_t user_data)
+{
+    if (!s || slot >= s->buf_count || (uint64_t)offset + (uint64_t)len > s->buf_size)
+        return -EINVAL;
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&s->ring);
+    if (!sqe)
+        return -EAGAIN;
+    uint8_t *ptr = s->slab + (size_t)slot * (size_t)s->buf_size + offset;
+    io_uring_prep_send(sqe, fd, ptr, len, MSG_NOSIGNAL);
+    io_uring_sqe_set_data64(sqe, user_data);
+    return 0;
+}
+
+int core7_uring_prep_recv(struct core7_uring_shard *s,
+                          int fd,
+                          uint32_t slot,
+                          uint32_t len,
+                          uint64_t user_data)
+{
+    if (!s || slot >= s->buf_count || len > s->buf_size)
+        return -EINVAL;
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&s->ring);
+    if (!sqe)
+        return -EAGAIN;
+    uint8_t *ptr = s->slab + (size_t)slot * (size_t)s->buf_size;
+    io_uring_prep_recv(sqe, fd, ptr, len, 0);
+    io_uring_sqe_set_data64(sqe, user_data);
+    return 0;
+}
+
+int core7_uring_prep_poll_in(struct core7_uring_shard *s, int fd, uint64_t user_data)
+{
+    if (!s || fd < 0)
+        return -EINVAL;
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&s->ring);
+    if (!sqe)
+        return -EAGAIN;
+    io_uring_prep_poll_add(sqe, fd, POLLIN);
+    io_uring_sqe_set_data64(sqe, user_data);
+    return 0;
+}
+
+int core7_uring_prep_cancel(struct core7_uring_shard *s,
+                            uint64_t target_user_data,
+                            uint64_t cancel_user_data)
+{
+    if (!s)
+        return -EINVAL;
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&s->ring);
+    if (!sqe)
+        return -EAGAIN;
+    io_uring_prep_cancel64(sqe, target_user_data, 0);
+    io_uring_sqe_set_data64(sqe, cancel_user_data);
+    return 0;
+}
+
+int core7_uring_submit(struct core7_uring_shard *s)
+{
+    if (!s)
+        return -EINVAL;
+    return io_uring_submit(&s->ring);
+}
+
+int core7_uring_wait_and_drain(struct core7_uring_shard *s,
+                               uint32_t timeout_ms,
+                               struct core7_uring_cqe *out,
+                               uint32_t max_out)
+{
+    if (!s || !out || max_out == 0)
+        return -EINVAL;
+    struct __kernel_timespec ts;
+    ts.tv_sec = timeout_ms / 1000U;
+    ts.tv_nsec = (long long)(timeout_ms % 1000U) * 1000000LL;
+    struct io_uring_cqe *first = NULL;
+    int ret = io_uring_submit_and_wait_timeout(&s->ring, &first, 1, &ts, NULL);
+    if (ret < 0 && ret != -ETIME && ret != -EINTR)
+        return ret;
+
+    struct io_uring_cqe *cqe;
+    unsigned head;
+    uint32_t n = 0;
+    io_uring_for_each_cqe(&s->ring, head, cqe) {
+        if (n >= max_out)
+            break;
+        out[n].user_data = io_uring_cqe_get_data64(cqe);
+        out[n].res = cqe->res;
+        out[n].flags = cqe->flags;
+        n++;
+    }
+    if (n > 0)
+        io_uring_cq_advance(&s->ring, n);
+    return (int)n;
+}
