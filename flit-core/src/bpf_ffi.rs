@@ -88,6 +88,25 @@ unsafe extern "C" {
     fn core7_bpf_unpin_netkit_peer(h: *mut Core7BpfHandle);
     fn core7_bpf_is_netkit_peer_pinned(h: *mut Core7BpfHandle) -> i32;
     fn core7_bpf_detach_netkit_peer(h: *mut Core7BpfHandle);
+    fn core7_bpf_attach_egress_qos(h: *mut Core7BpfHandle, ifindex: i32) -> i32;
+    fn core7_bpf_attach_nf_quic_guard(h: *mut Core7BpfHandle) -> i32;
+    fn core7_bpf_test_netkit_peer(
+        h: *mut Core7BpfHandle,
+        ifindex: u32,
+        in_pkt: *const u8,
+        in_len: u32,
+        out_pkt: *mut u8,
+        out_len_inout: *mut u32,
+        retval_out: *mut u32,
+        duration_ns_out: *mut u32,
+    ) -> i32;
+    fn core7_bpf_test_egress_qos(
+        h: *mut Core7BpfHandle,
+        in_pkt: *const u8,
+        in_len: u32,
+        priority_out: *mut u32,
+        retval_out: *mut u32,
+    ) -> i32;
     fn core7_bpf_attach_sockmap(h: *mut Core7BpfHandle) -> i32;
     fn core7_bpf_take_lan_sni(
         h: *mut Core7BpfHandle,
@@ -273,6 +292,82 @@ impl Core7Bpf {
             duration_ns,
             out_pkt,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_egress_qos(&self, ifindex: i32) -> Result<()> {
+        let err = unsafe { core7_bpf_attach_egress_qos(self.raw, ifindex) };
+        if err != 0 {
+            bail!("core7_bpf_attach_egress_qos(ifindex={ifindex}) failed: {err}");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn attach_egress_qos(&self, _ifindex: i32) -> Result<()> {
+        bail!("core7 eBPF requires Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_nf_quic_guard(&self) -> Result<()> {
+        let err = unsafe { core7_bpf_attach_nf_quic_guard(self.raw) };
+        if err != 0 {
+            bail!("core7_bpf_attach_nf_quic_guard failed: {err}");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn attach_nf_quic_guard(&self) -> Result<()> {
+        bail!("core7 eBPF requires Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn test_netkit_peer(&self, ifindex: u32, in_pkt: &[u8]) -> Result<IngressRunOutcome> {
+        let mut out_pkt = vec![0u8; in_pkt.len() + 128];
+        let mut out_len = out_pkt.len() as u32;
+        let mut retval = 0u32;
+        let mut duration_ns = 0u32;
+        let err = unsafe {
+            core7_bpf_test_netkit_peer(
+                self.raw,
+                ifindex,
+                in_pkt.as_ptr(),
+                in_pkt.len() as u32,
+                out_pkt.as_mut_ptr(),
+                &mut out_len,
+                &mut retval,
+                &mut duration_ns,
+            )
+        };
+        if err != 0 {
+            bail!("bpf_prog_test_run(core7_netkit_peer) failed: {err}");
+        }
+        out_pkt.truncate(out_len as usize);
+        Ok(IngressRunOutcome {
+            retval,
+            duration_ns,
+            out_pkt,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn test_egress_qos(&self, in_pkt: &[u8]) -> Result<(u32, u32)> {
+        let mut priority = 0u32;
+        let mut retval = 0u32;
+        let err = unsafe {
+            core7_bpf_test_egress_qos(
+                self.raw,
+                in_pkt.as_ptr(),
+                in_pkt.len() as u32,
+                &mut priority,
+                &mut retval,
+            )
+        };
+        if err != 0 {
+            bail!("bpf_prog_test_run(core7_egress_qos) failed: {err}");
+        }
+        Ok((priority, retval))
     }
 
     #[cfg(target_os = "linux")]
@@ -730,5 +825,222 @@ impl Drop for Core7Qdisc {
             unsafe { core7_qdisc_close(self.raw) };
             self.raw = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn ipv4_csum(hdr: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for (i, chunk) in hdr.chunks_exact(2).enumerate() {
+            if i == 5 {
+                continue;
+            }
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn ones_complement_csum(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        let mut chunks = bytes.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let [last] = chunks.remainder() {
+            sum += (*last as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn build_eth_ipv4(proto: u8, src: Ipv4Addr, dst: Ipv4Addr, l4: &[u8]) -> Vec<u8> {
+        let tot_len = (20 + l4.len()) as u16;
+        let mut pkt = Vec::with_capacity(14 + tot_len as usize);
+        pkt.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]); // dst mac
+        pkt.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]); // src mac
+        pkt.extend_from_slice(&0x0800u16.to_be_bytes());
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&tot_len.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = proto;
+        ip[12..16].copy_from_slice(&src.octets());
+        ip[16..20].copy_from_slice(&dst.octets());
+        let c = ipv4_csum(&ip);
+        ip[10..12].copy_from_slice(&c.to_be_bytes());
+        pkt.extend_from_slice(&ip);
+        pkt.extend_from_slice(l4);
+        pkt
+    }
+
+    fn build_udp_pkt(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let mut l4 = Vec::with_capacity(8 + payload.len());
+        l4.extend_from_slice(&sport.to_be_bytes());
+        l4.extend_from_slice(&dport.to_be_bytes());
+        l4.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        l4.extend_from_slice(&0u16.to_be_bytes());
+        l4.extend_from_slice(payload);
+        build_eth_ipv4(17, src, dst, &l4)
+    }
+
+    fn build_tcp_pkt(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        sport: u16,
+        dport: u16,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut l4 = Vec::with_capacity(20 + payload.len());
+        l4.extend_from_slice(&sport.to_be_bytes());
+        l4.extend_from_slice(&dport.to_be_bytes());
+        l4.extend_from_slice(&[0; 8]); // seq + ack
+        l4.push(0x50); // doff = 5 (20 bytes)
+        l4.push(flags);
+        l4.extend_from_slice(&65535u16.to_be_bytes());
+        l4.extend_from_slice(&[0; 4]); // csum + urg
+        l4.extend_from_slice(payload);
+        build_eth_ipv4(6, src, dst, &l4)
+    }
+
+    fn default_route_ifindex() -> u32 {
+        let text = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+        for line in text.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let Some(iface) = cols.next() else { continue };
+            let Some(dest) = cols.next() else { continue };
+            if dest == "00000000" {
+                if let Ok(c) = std::ffi::CString::new(iface) {
+                    let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
+                    if idx > 0 {
+                        return idx;
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    #[test]
+    fn tcx_egress_qos_priority_7_classification() {
+        if unsafe { libc::geteuid() } != 0 || !crate::kernel7::probe().bpf_arena {
+            eprintln!("skipping tcx_egress_qos test: requires root + Linux 7.x bpf_arena");
+            return;
+        }
+        let bpf = Core7Bpf::load_gateway(false).expect("load gateway bpf");
+        bpf.arena.set_datapath_ready(true);
+        bpf.arena
+            .set_feature_flags(crate::arena::CORE7_FEAT_PKT_QOS);
+        let src = Ipv4Addr::new(192, 168, 0, 50);
+        let dst = Ipv4Addr::new(1, 1, 1, 1);
+
+        // ICMP -> priority 7
+        let icmp_pkt = build_eth_ipv4(1, src, dst, &[8, 0, 0, 0, 0, 1, 0, 1]);
+        assert_eq!(bpf.test_egress_qos(&icmp_pkt).unwrap().0, 7);
+
+        // DNS UDP:53 -> priority 7
+        let dns_pkt = build_udp_pkt(src, dst, 54321, 53, &[0u8; 32]);
+        assert_eq!(bpf.test_egress_qos(&dns_pkt).unwrap().0, 7);
+
+        // TCP SYN -> priority 7
+        let syn_pkt = build_tcp_pkt(src, dst, 54321, 80, 0x02, &[]);
+        assert_eq!(bpf.test_egress_qos(&syn_pkt).unwrap().0, 7);
+
+        // TCP pure ACK (L3 len 40 <= 128) -> priority 7
+        let ack_pkt = build_tcp_pkt(src, dst, 54321, 80, 0x10, &[]);
+        assert_eq!(bpf.test_egress_qos(&ack_pkt).unwrap().0, 7);
+
+        // TCP TLS ClientHello (<= 512, first byte 0x16) -> priority 7
+        let mut tls = vec![0u8; 200];
+        tls[0] = 0x16;
+        let tls_pkt = build_tcp_pkt(src, dst, 54321, 8443, 0x18, &tls);
+        assert_eq!(bpf.test_egress_qos(&tls_pkt).unwrap().0, 7);
+
+        // Bulk TCP 1400B ACK -> priority 0
+        let bulk_pkt = build_tcp_pkt(src, dst, 54321, 8080, 0x10, &[0x41u8; 1360]);
+        assert_eq!(bpf.test_egress_qos(&bulk_pkt).unwrap().0, 0);
+
+        // Feature flag disabled -> priority 0 even for DNS
+        bpf.arena.set_feature_flags(0);
+        assert_eq!(bpf.test_egress_qos(&dns_pkt).unwrap().0, 0);
+        assert!(bpf.arena.header().egress_qos_hi_pkts >= 5);
+    }
+
+    #[test]
+    fn tcx_quic_icmp_reply_and_routing_mode_matrix() {
+        if unsafe { libc::geteuid() } != 0 || !crate::kernel7::probe().bpf_arena {
+            eprintln!("skipping tcx_quic test: requires root + Linux 7.x bpf_arena");
+            return;
+        }
+        if std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false)
+        {
+            eprintln!("skipping tcx_quic test: requires net.ipv4.ip_forward=1 (run in forwarding netns or gateway)");
+            return;
+        }
+        let bpf = Core7Bpf::load_gateway(false).expect("load gateway bpf");
+        bpf.arena.set_gw_ip4(Ipv4Addr::new(192, 168, 0, 128));
+        bpf.arena.set_tproxy_port_host(12345);
+        bpf.arena.set_datapath_ready(true);
+        bpf.arena
+            .set_feature_flags(crate::arena::CORE7_FEAT_QUIC_REJECT);
+        bpf.arena.set_routing_mode(crate::arena::CORE7_ROUTE_MODE_RULE);
+        let ifidx = default_route_ifindex();
+        let src = Ipv4Addr::new(192, 168, 0, 50);
+        let overseas = Ipv4Addr::new(8, 8, 8, 8);
+        let cn_ip = Ipv4Addr::new(114, 114, 114, 114);
+        let mut quic_init = vec![0u8; 1200];
+        quic_init[0] = 0xC0;
+        quic_init[1..5].copy_from_slice(&1u32.to_be_bytes());
+        quic_init[5] = 8;
+
+        // 1. Rule mode + userspace_policy=1: overseas UDP:443 -> ICMP Type 3 Code 3
+        bpf.arena.set_userspace_policy(true);
+        let pkt = build_udp_pkt(src, overseas, 55000, 443, &quic_init);
+        let out = bpf.test_netkit_peer(ifidx, &pkt).expect("test netkit peer");
+        assert!(
+            out.retval == 0 || out.retval == 7,
+            "expected TCX_OK/TC_ACT_REDIRECT, got {}",
+            out.retval
+        );
+        assert_eq!(out.out_pkt.len(), 14 + 20 + 8 + 20 + 8);
+        assert_eq!(&out.out_pkt[0..6], &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(&out.out_pkt[6..12], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        assert_eq!(out.out_pkt[14 + 9], 1); // IPPROTO_ICMP
+        assert_eq!(ipv4_csum(&out.out_pkt[14..34]), u16::from_be_bytes([out.out_pkt[24], out.out_pkt[25]]));
+        assert_eq!(out.out_pkt[34], 3); // ICMP_DEST_UNREACH
+        assert_eq!(out.out_pkt[35], 3); // ICMP_PORT_UNREACH
+        assert_eq!(ones_complement_csum(&out.out_pkt[34..]), 0);
+        assert_eq!(bpf.arena.header().quic_icmp_rejects, 1);
+
+        // 2. Rule mode + userspace_policy=1: CN LPM IP is EXEMPT (TCX_NEXT = -1 as u32)
+        bpf.add_cn_cidr(cn_ip, 32).unwrap();
+        let cn_pkt = build_udp_pkt(src, cn_ip, 55001, 443, &quic_init);
+        let cn_out = bpf.test_netkit_peer(ifidx, &cn_pkt).expect("cn rule mode");
+        assert_eq!(cn_out.retval, (-1i32) as u32, "CN IP must bypass QUIC reject in Rule mode even with userspace_policy=1");
+
+        // 3. Global proxy mode: CN IP IS REJECTED!
+        bpf.arena.set_routing_mode(crate::arena::CORE7_ROUTE_MODE_GLOBAL);
+        let cn_glob = bpf.test_netkit_peer(ifidx, &cn_pkt).expect("cn global mode");
+        assert!(cn_glob.retval == 0 || cn_glob.retval == 7);
+        assert_eq!(cn_glob.out_pkt[34], 3);
+        assert_eq!(cn_glob.out_pkt[35], 3);
+        assert_eq!(bpf.arena.header().quic_icmp_rejects, 2);
+
+        // 4. Direct mode: overseas UDP:443 is ALLOWED
+        bpf.arena.set_routing_mode(crate::arena::CORE7_ROUTE_MODE_DIRECT);
+        let dir_out = bpf.test_netkit_peer(ifidx, &pkt).expect("direct mode");
+        assert_eq!(dir_out.retval, (-1i32) as u32);
+        assert_eq!(bpf.arena.header().quic_icmp_rejects, 2);
     }
 }

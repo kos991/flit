@@ -37,6 +37,9 @@ struct core7_bpf_handle {
     struct bpf_link *exit_guard_link;
     struct bpf_link *netkit_link;
     struct bpf_link *netkit_peer_link;
+    struct bpf_link *egress_qos_link;
+    struct bpf_link *nf_quic_v4_link;
+    struct bpf_link *nf_quic_v6_link;
     struct bpf_link *sock_iter_link;
     struct bpf_link *sk_lookup_link;
     struct bpf_link *cgroup_connect_link;
@@ -49,6 +52,8 @@ struct core7_bpf_handle {
     int ingress_prog_fd;
     int netkit_prog_fd;
     int netkit_peer_prog_fd;
+    int egress_qos_prog_fd;
+    int nf_quic_prog_fd;
     int iter_prog_fd;
     int crypto_enc_fd;
     int crypto_dec_fd;
@@ -86,6 +91,8 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     h->ingress_prog_fd = -1;
     h->netkit_prog_fd = -1;
     h->netkit_peer_prog_fd = -1;
+    h->egress_qos_prog_fd = -1;
+    h->nf_quic_prog_fd = -1;
     h->iter_prog_fd = -1;
     h->crypto_enc_fd = -1;
     h->crypto_dec_fd = -1;
@@ -148,6 +155,31 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
         }
     }
 
+    /* Disable core7_nf_quic_guard autoload ONLY on older kernels lacking bpf_nf_link_attach
+     * or bpf_dynptr_from_skb. */
+    {
+        struct bpf_program *nf = bpf_object__find_program_by_name(h->obj, "core7_nf_quic_guard");
+        if (nf) {
+            int has_nf_link = 0;
+            int has_dynptr_skb = 0;
+            FILE *kf = fopen("/proc/kallsyms", "r");
+            if (kf) {
+                char line[256];
+                while (fgets(line, sizeof(line), kf)) {
+                    if (!has_nf_link && (strstr(line, " bpf_nf_link_attach\n") || strstr(line, " bpf_nf_link_attach ")))
+                        has_nf_link = 1;
+                    if (!has_dynptr_skb && (strstr(line, " bpf_dynptr_from_skb\n") || strstr(line, " bpf_dynptr_from_skb ")))
+                        has_dynptr_skb = 1;
+                    if (has_nf_link && has_dynptr_skb)
+                        break;
+                }
+                fclose(kf);
+            }
+            if (!has_nf_link || !has_dynptr_skb)
+                bpf_program__set_autoload(nf, false);
+        }
+    }
+
     int err = bpf_object__load(h->obj);
     if (err) {
         fprintf(stderr, "core7: bpf_object__load failed: %d (%s)\n", err, strerror(-err));
@@ -187,6 +219,8 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     struct bpf_program *ing = bpf_object__find_program_by_name(h->obj, "core7_ingress_classify");
     struct bpf_program *nk  = bpf_object__find_program_by_name(h->obj, "core7_netkit_primary");
     struct bpf_program *nkp = bpf_object__find_program_by_name(h->obj, "core7_netkit_peer");
+    struct bpf_program *eq  = bpf_object__find_program_by_name(h->obj, "core7_egress_qos");
+    struct bpf_program *nfq = bpf_object__find_program_by_name(h->obj, "core7_nf_quic_guard");
     struct bpf_program *it  = bpf_object__find_program_by_name(h->obj, "core7_sock_destroy_iter");
     struct bpf_program *ce  = bpf_object__find_program_by_name(h->obj, "core7_crypto_encrypt_tc");
     struct bpf_program *cd  = bpf_object__find_program_by_name(h->obj, "core7_crypto_decrypt_tc");
@@ -194,6 +228,8 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     if (ing && bpf_program__autoload(ing)) h->ingress_prog_fd = bpf_program__fd(ing);
     if (nk  && bpf_program__autoload(nk))  h->netkit_prog_fd  = bpf_program__fd(nk);
     if (nkp && bpf_program__autoload(nkp)) h->netkit_peer_prog_fd = bpf_program__fd(nkp);
+    if (eq  && bpf_program__autoload(eq))  h->egress_qos_prog_fd = bpf_program__fd(eq);
+    if (nfq && bpf_program__autoload(nfq)) h->nf_quic_prog_fd = bpf_program__fd(nfq);
     if (it  && bpf_program__autoload(it))  h->iter_prog_fd    = bpf_program__fd(it);
     if (ce  && bpf_program__autoload(ce))  h->crypto_enc_fd   = bpf_program__fd(ce);
     if (cd  && bpf_program__autoload(cd))  h->crypto_dec_fd   = bpf_program__fd(cd);
@@ -409,6 +445,132 @@ int core7_bpf_attach_netkit_peer_pinned(struct core7_bpf_handle *h, int ifindex,
     }
     h->netkit_peer_link = new_link;
     snprintf(h->netkit_peer_pin_path, sizeof(h->netkit_peer_pin_path), "%s", new_pin_path);
+    if (h->arena_mmap) {
+        struct core7_arena_layout *a = (struct core7_arena_layout *)h->arena_mmap;
+        __sync_fetch_and_or(&a->hdr.ebpf_datapath_flags, CORE7_ATTACHED_TCX_INGRESS);
+    }
+    return 0;
+}
+
+int core7_bpf_attach_egress_qos(struct core7_bpf_handle *h, int ifindex)
+{
+    if (!h || h->egress_qos_prog_fd < 0 || ifindex <= 0)
+        return -EINVAL;
+    struct bpf_program *eq = bpf_object__find_program_by_name(h->obj, "core7_egress_qos");
+    if (!eq)
+        return -ENOENT;
+    LIBBPF_OPTS(bpf_tcx_opts, tcx_opts);
+    struct bpf_link *new_link = bpf_program__attach_tcx(eq, ifindex, &tcx_opts);
+    if (libbpf_get_error(new_link))
+        return (int)libbpf_get_error(new_link);
+    if (h->egress_qos_link)
+        bpf_link__destroy(h->egress_qos_link);
+    h->egress_qos_link = new_link;
+    if (h->arena_mmap) {
+        struct core7_arena_layout *a = (struct core7_arena_layout *)h->arena_mmap;
+        __sync_fetch_and_or(&a->hdr.ebpf_datapath_flags, CORE7_ATTACHED_TCX_EGRESS);
+    }
+    return 0;
+}
+
+int core7_bpf_attach_nf_quic_guard(struct core7_bpf_handle *h)
+{
+    if (!h || h->nf_quic_prog_fd < 0)
+        return -EOPNOTSUPP;
+    struct bpf_program *nfq = bpf_object__find_program_by_name(h->obj, "core7_nf_quic_guard");
+    if (!nfq)
+        return -ENOENT;
+
+    LIBBPF_OPTS(bpf_netfilter_opts, v4_opts,
+        .pf = 2 /* NFPROTO_IPV4 */,
+        .hooknum = 2 /* NF_INET_FORWARD */,
+        .priority = 0,
+    );
+    struct bpf_link *l4 = bpf_program__attach_netfilter(nfq, &v4_opts);
+    if (libbpf_get_error(l4))
+        return (int)libbpf_get_error(l4);
+
+    LIBBPF_OPTS(bpf_netfilter_opts, v6_opts,
+        .pf = 10 /* NFPROTO_IPV6 */,
+        .hooknum = 2 /* NF_INET_FORWARD */,
+        .priority = 0,
+    );
+    struct bpf_link *l6 = bpf_program__attach_netfilter(nfq, &v6_opts);
+    if (libbpf_get_error(l6)) {
+        int err = (int)libbpf_get_error(l6);
+        bpf_link__destroy(l4);
+        return err;
+    }
+
+    if (h->nf_quic_v4_link)
+        bpf_link__destroy(h->nf_quic_v4_link);
+    if (h->nf_quic_v6_link)
+        bpf_link__destroy(h->nf_quic_v6_link);
+    h->nf_quic_v4_link = l4;
+    h->nf_quic_v6_link = l6;
+    if (h->arena_mmap) {
+        struct core7_arena_layout *a = (struct core7_arena_layout *)h->arena_mmap;
+        __sync_fetch_and_or(&a->hdr.ebpf_datapath_flags, CORE7_ATTACHED_NF_QUIC);
+    }
+    return 0;
+}
+
+int core7_bpf_test_netkit_peer(struct core7_bpf_handle *h,
+                               uint32_t ifindex,
+                               const uint8_t *in_pkt, uint32_t in_len,
+                               uint8_t *out_pkt, uint32_t *out_len_inout,
+                               uint32_t *retval_out,
+                               uint32_t *duration_ns_out)
+{
+    if (!h || h->netkit_peer_prog_fd < 0)
+        return -EINVAL;
+    struct __sk_buff skb_in = { .ifindex = ifindex };
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+        .data_in = in_pkt,
+        .data_size_in = in_len,
+        .data_out = out_pkt,
+        .data_size_out = out_len_inout ? *out_len_inout : 0,
+        .ctx_in = &skb_in,
+        .ctx_size_in = sizeof(skb_in),
+        .repeat = 1,
+    );
+    int err = bpf_prog_test_run_opts(h->netkit_peer_prog_fd, &opts);
+    if (err)
+        return err;
+    if (out_len_inout)
+        *out_len_inout = opts.data_size_out;
+    if (retval_out)
+        *retval_out = opts.retval;
+    if (duration_ns_out)
+        *duration_ns_out = opts.duration;
+    return 0;
+}
+
+int core7_bpf_test_egress_qos(struct core7_bpf_handle *h,
+                              const uint8_t *in_pkt, uint32_t in_len,
+                              uint32_t *priority_out,
+                              uint32_t *retval_out)
+{
+    if (!h || h->egress_qos_prog_fd < 0)
+        return -EINVAL;
+    struct __sk_buff skb_in = {};
+    struct __sk_buff skb_out = {};
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+        .data_in = in_pkt,
+        .data_size_in = in_len,
+        .ctx_in = &skb_in,
+        .ctx_size_in = sizeof(skb_in),
+        .ctx_out = &skb_out,
+        .ctx_size_out = sizeof(skb_out),
+        .repeat = 1,
+    );
+    int err = bpf_prog_test_run_opts(h->egress_qos_prog_fd, &opts);
+    if (err)
+        return err;
+    if (priority_out)
+        *priority_out = skb_out.priority;
+    if (retval_out)
+        *retval_out = opts.retval;
     return 0;
 }
 
@@ -881,6 +1043,12 @@ void core7_bpf_close(struct core7_bpf_handle *h)
         unlink(h->netkit_peer_pin_path);
         h->netkit_peer_pin_path[0] = '\0';
     }
+    if (h->nf_quic_v4_link)
+        bpf_link__destroy(h->nf_quic_v4_link);
+    if (h->nf_quic_v6_link)
+        bpf_link__destroy(h->nf_quic_v6_link);
+    if (h->egress_qos_link)
+        bpf_link__destroy(h->egress_qos_link);
     if (h->netkit_peer_link)
         bpf_link__destroy(h->netkit_peer_link);
     if (h->netkit_link)

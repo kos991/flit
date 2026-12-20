@@ -903,10 +903,27 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             bpf.arena.arm_exit_guard(std::process::id());
             bpf.arena.set_gw_ip4(gw_ip);
             bpf.arena.set_tproxy_port_host(12345);
+            let mut initial_features = arena::CORE7_FEAT_QUIC_REJECT | arena::CORE7_FEAT_PKT_QOS;
+            let extras_path = cfg_path
+                .parent()
+                .map(|p| p.join("extras.json"))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from("/run/flit/runtime/extras.json"));
+            if let Ok(text) = std::fs::read_to_string(&extras_path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            {
+                if val.get("quic_reject").and_then(|v| v.as_bool()) == Some(false) {
+                    initial_features &= !arena::CORE7_FEAT_QUIC_REJECT;
+                }
+                if val.get("pkt_qos").and_then(|v| v.as_bool()) == Some(false) {
+                    initial_features &= !arena::CORE7_FEAT_PKT_QOS;
+                }
+            }
             if outbound::sockmap_enabled() {
                 bpf.attach_sockmap()?;
-                bpf.arena.set_feature_bit(arena::CORE7_FEAT_SOCKMAP, true);
+                initial_features |= arena::CORE7_FEAT_SOCKMAP;
             }
+            bpf.arena.set_feature_flags(initial_features);
 
             // 2. Load geoip:cn into kernel BPF_MAP_TYPE_LPM_TRIE (~20ns direct bypass) & geosite:cn
             let t_geo = Instant::now();
@@ -1134,7 +1151,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                         let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode) =
                             stats_ob.warm_pool_snapshot();
                         let body = format!(
-                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"warm_pool\":{{\"floor\":{},\"live\":{},\"idle\":{},\"busy\":{},\"rotations\":{},\"mode\":\"{}\"}},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{}}}\n",
+                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"warm_pool\":{{\"floor\":{},\"live\":{},\"idle\":{},\"busy\":{},\"rotations\":{},\"mode\":\"{}\"}},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{},\"feature_flags\":{},\"ebpf_datapath_flags\":{},\"routing_mode\":{},\"quic_icmp_rejects\":{},\"nf_quic_drops\":{},\"egress_qos_hi_pkts\":{},\"carrier_retrans_events\":{},\"carrier_degraded_evictions\":{},\"uring_zc_tx_bytes\":{},\"uring_zc_sends\":{},\"uring_regular_sends\":{},\"uring_rx_bytes\":{}}}\n",
                             aname,
                             h.datapath_ready,
                             tx,
@@ -1157,7 +1174,19 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                             h.sk_lookup_assigns,
                             h.sockmap_redirect_pkts,
                             h.sockmap_redirect_bytes,
-                            h.sock_destroyed_count
+                            h.sock_destroyed_count,
+                            h.feature_flags,
+                            h.ebpf_datapath_flags,
+                            h.routing_mode,
+                            h.quic_icmp_rejects,
+                            h.nf_quic_drops,
+                            h.egress_qos_hi_pkts,
+                            h.carrier_retrans_events,
+                            h.carrier_degraded_evictions,
+                            h.uring_zc_tx_bytes,
+                            h.uring_zc_sends,
+                            h.uring_regular_sends,
+                            h.uring_rx_bytes
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1238,6 +1267,10 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(contracts::BPF_TCX_PIN_DEFAULT_PATH));
             let tcx_pinned = bpf.attach_netkit_peer_pinned(ifidx, &tcx_pin_path)?;
+            bpf.attach_egress_qos(ifidx)?;
+            if let Err(err) = bpf.attach_nf_quic_guard() {
+                eprintln!("flit-core: warn: attach_nf_quic_guard skipped/failed: {err:#}");
+            }
             let cg_file = std::fs::File::open("/sys/fs/cgroup")?;
             bpf.attach_cgroup(cg_file.as_raw_fd())?;
             bpf.arena.set_datapath_ready(true);

@@ -28,6 +28,8 @@ extern int bpf_dynptr_from_skb(struct __sk_buff *skb, __u64 flags,
 extern void *bpf_dynptr_slice(const struct bpf_dynptr *ptr, __u64 offset,
                              void *buffer, __u64 length) __ksym __weak;
 extern int bpf_dynptr_adjust(struct bpf_dynptr *ptr, __u64 start, __u64 end) __ksym __weak;
+extern int bpf_dynptr_from_skb_rdonly(struct sk_buff *skb, __u64 flags,
+                                      struct bpf_dynptr *ptr) __ksym __weak;
 extern int bpf_sock_destroy(struct sock_common *sock) __ksym __weak;
 extern struct bpf_crypto_ctx *bpf_crypto_ctx_create(const struct bpf_crypto_params *params,
                                                     __u32 size, int *error) __ksym __weak;
@@ -37,11 +39,15 @@ extern int bpf_crypto_encrypt(struct bpf_crypto_ctx *ctx, const struct bpf_dynpt
 extern int bpf_crypto_decrypt(struct bpf_crypto_ctx *ctx, const struct bpf_dynptr *src,
                               const struct bpf_dynptr *dst, const struct bpf_dynptr *siv) __ksym __weak;
 
-#define ETH_P_IP        0x0800
-#define ETH_P_IPV6      0x86dd
-#define IPPROTO_TCP_VAL 6
-#define IPPROTO_UDP_VAL 17
-#define TC_ACT_UNSPEC   (-1)
+#define ETH_P_IP           0x0800
+#define ETH_P_IPV6         0x86dd
+#define IPPROTO_ICMP_VAL   1
+#define IPPROTO_TCP_VAL    6
+#define IPPROTO_UDP_VAL    17
+#define IPPROTO_ICMPV6_VAL 58
+#define NF_DROP_VAL        0
+#define NF_ACCEPT_VAL      1
+#define TC_ACT_UNSPEC      (-1)
 #define TC_ACT_OK       0
 #define TC_ACT_SHOT     2
 
@@ -208,6 +214,17 @@ struct {
     __type(key, __u32);
     __type(value, struct core7_lan_sni_hint);
 } core7_sni_scratch SEC(".maps");
+
+struct core7_quic_scratch_val {
+    __u8 orig_hdr[68]; /* max 60B IPv4 hdr + 8B UDP hdr */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct core7_quic_scratch_val);
+} core7_quic_scratch SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -959,6 +976,269 @@ static __noinline int degraded_lan(struct __sk_buff *skb, struct core7_arena_lay
     return core7_account_fail_closed(a, drop) ? TCX_DROP : TCX_NEXT;
 }
 
+static __always_inline int is_cn_ip4_strict(__u32 ip_be, struct core7_arena_layout __arena *a)
+{
+    struct core7_lpm_v4_key lkey = { .prefixlen = 32, .ip4_be = ip_be };
+    if (bpf_map_lookup_elem(&core7_cn_ip4_lpm, &lkey)) {
+        if (a)
+            __sync_fetch_and_add(&a->hdr.cn_lpm_hits, 1);
+        return 1;
+    }
+    return 0;
+}
+
+static __always_inline int should_reject_quic_v4(struct core7_arena_layout __arena *a,
+                                                 __u32 src_ip, const unsigned char *mac,
+                                                 __u32 dst_ip)
+{
+    if (!a || !a->hdr.datapath_ready)
+        return 0;
+    if (!(a->hdr.feature_flags & CORE7_FEAT_QUIC_REJECT))
+        return 0;
+    __u32 mode = a->hdr.routing_mode;
+    if (mode == CORE7_ROUTE_MODE_DIRECT)
+        return 0;
+    if (is_private_or_special_ip4(dst_ip) || bpf_map_lookup_elem(&core7_bypass_ip4_map, &dst_ip))
+        return 0;
+    int dev = core7_device_action_raw(a, src_ip, mac);
+    if (dev == DEVICE_DIRECT)
+        return 0;
+    if (mode == CORE7_ROUTE_MODE_GLOBAL)
+        return 1;
+    if (dev == DEVICE_PROXY)
+        return 1;
+    if (is_cn_ip4_strict(dst_ip, a))
+        return 0;
+    if (projection_action(a, dst_ip) == CORE7_OUT_DIRECT)
+        return 0;
+    return 1;
+}
+
+static __noinline int try_quic_icmp_unreach_reply(struct __sk_buff *skb,
+                                                  struct core7_arena_layout __arena *a,
+                                                  __u32 l3_off, __u32 ihl)
+{
+    if (ihl < sizeof(struct iphdr) || ihl > 60)
+        return 0;
+    __u32 copy_len = (ihl + 8U) & 0x7fU;
+    if (copy_len < 28U || copy_len > 68U)
+        return 0;
+
+    __u32 k0 = 0;
+    struct core7_quic_scratch_val *scratch = bpf_map_lookup_elem(&core7_quic_scratch, &k0);
+    if (!scratch)
+        return 0;
+
+    struct ethhdr orig_eth;
+    if (bpf_skb_load_bytes(skb, 0, &orig_eth, sizeof(orig_eth)) < 0)
+        return 0;
+    if (bpf_skb_load_bytes(skb, l3_off, scratch->orig_hdr, copy_len) < 0)
+        return 0;
+
+    struct iphdr orig_ip;
+    __builtin_memcpy(&orig_ip, scratch->orig_hdr, sizeof(orig_ip));
+
+    __u32 icmp_len = 8U + copy_len;
+    __u32 tot_len = sizeof(struct iphdr) + icmp_len;
+    __u32 new_len = l3_off + tot_len;
+    if (bpf_skb_change_tail(skb, new_len, 0) < 0)
+        return 0;
+
+    struct ethhdr reply_eth;
+    __builtin_memcpy(reply_eth.h_dest, orig_eth.h_source, sizeof(reply_eth.h_dest));
+    __builtin_memcpy(reply_eth.h_source, orig_eth.h_dest, sizeof(reply_eth.h_source));
+    reply_eth.h_proto = bpf_htons(ETH_P_IP);
+    if (bpf_skb_store_bytes(skb, 0, &reply_eth, sizeof(reply_eth), 0) < 0)
+        return 0;
+
+    struct iphdr reply_ip = {};
+    reply_ip.version = 4;
+    reply_ip.ihl = 5;
+    reply_ip.tot_len = bpf_htons((__u16)tot_len);
+    reply_ip.ttl = 64;
+    reply_ip.protocol = IPPROTO_ICMP_VAL;
+    reply_ip.saddr = orig_ip.daddr;
+    reply_ip.daddr = orig_ip.saddr;
+    reply_ip.check = calc_ipv4_csum(&reply_ip);
+    if (bpf_skb_store_bytes(skb, l3_off, &reply_ip, sizeof(reply_ip), 0) < 0)
+        return 0;
+
+    struct icmphdr reply_icmp = {};
+    reply_icmp.type = 3; /* ICMP_DEST_UNREACH */
+    reply_icmp.code = 3; /* ICMP_PORT_UNREACH */
+
+    /* ICMP Dest Unreachable (type=3), Port Unreachable (code=3); avoid u16 aliasing on local struct. */
+    __u32 sum = (__u32)bpf_htons(0x0303U);
+
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 34; i++) {
+        __u32 off = (__u32)i * 2U;
+        if (off + 2U > copy_len || off > 66U)
+            break;
+        __u16 w = 0;
+        __builtin_memcpy(&w, &scratch->orig_hdr[off], 2);
+        sum += w;
+    }
+    reply_icmp.checksum = fold_csum(sum);
+
+    if (bpf_skb_store_bytes(skb, l3_off + sizeof(struct iphdr), &reply_icmp, sizeof(reply_icmp), 0) < 0)
+        return 0;
+    if (bpf_skb_store_bytes(skb, l3_off + sizeof(struct iphdr) + sizeof(reply_icmp),
+                            scratch->orig_hdr, copy_len, 0) < 0)
+        return 0;
+
+    __sync_fetch_and_add(&a->hdr.quic_icmp_rejects, 1);
+    return 1;
+}
+
+SEC("tcx/egress")
+int core7_egress_qos(struct __sk_buff *skb)
+{
+    struct core7_arena_layout __arena *a = get_arena();
+    if (!a || !a->hdr.datapath_ready || !(a->hdr.feature_flags & CORE7_FEAT_PKT_QOS))
+        return TCX_NEXT;
+
+    struct bpf_dynptr dptr;
+    if (bpf_dynptr_from_skb(skb, 0, &dptr) < 0)
+        return TCX_NEXT;
+
+    struct ethhdr eth_buf;
+    struct ethhdr *eth = bpf_dynptr_slice(&dptr, 0, &eth_buf, sizeof(eth_buf));
+    if (!eth)
+        return TCX_NEXT;
+
+    __u32 off = sizeof(struct ethhdr);
+    __u16 h_proto = bpf_ntohs(eth->h_proto);
+    if (h_proto == 0x8100 || h_proto == 0x88a8) {
+        __be16 tag[2];
+        if (bpf_dynptr_read(tag, sizeof(tag), &dptr, off, 0) < 0)
+            return TCX_NEXT;
+        h_proto = bpf_ntohs(tag[1]);
+        off += 4;
+    }
+
+    __u8 proto = 0;
+    __u32 l3_len = 0;
+    __u32 l4_off = 0;
+    if (h_proto == ETH_P_IP) {
+        struct iphdr ip_buf;
+        struct iphdr *iph = bpf_dynptr_slice(&dptr, off, &ip_buf, sizeof(ip_buf));
+        if (!iph || iph->version != 4 || iph->ihl < 5)
+            return TCX_NEXT;
+        proto = iph->protocol;
+        l3_len = bpf_ntohs(iph->tot_len);
+        l4_off = off + (__u32)iph->ihl * 4U;
+    } else if (h_proto == ETH_P_IPV6) {
+        struct ipv6hdr ip6_buf;
+        struct ipv6hdr *ip6 = bpf_dynptr_slice(&dptr, off, &ip6_buf, sizeof(ip6_buf));
+        if (!ip6)
+            return TCX_NEXT;
+        proto = ip6->nexthdr;
+        l3_len = 40U + bpf_ntohs(ip6->payload_len);
+        l4_off = off + sizeof(struct ipv6hdr);
+    } else {
+        return TCX_NEXT;
+    }
+
+    int high = 0;
+    if (proto == IPPROTO_ICMP_VAL || proto == IPPROTO_ICMPV6_VAL) {
+        high = 1;
+    } else if (proto == IPPROTO_UDP_VAL) {
+        __be16 ports[2];
+        if (bpf_dynptr_read(ports, sizeof(ports), &dptr, l4_off, 0) == 0) {
+            __u16 sport = bpf_ntohs(ports[0]);
+            __u16 dport = bpf_ntohs(ports[1]);
+            if (sport == 53 || dport == 53)
+                high = 1;
+        }
+    } else if (proto == IPPROTO_TCP_VAL) {
+        struct tcphdr tcp_buf;
+        struct tcphdr *tcph = bpf_dynptr_slice(&dptr, l4_off, &tcp_buf, sizeof(tcp_buf));
+        if (tcph && tcph->doff >= 5) {
+            __u16 sport = bpf_ntohs(tcph->source);
+            __u16 dport = bpf_ntohs(tcph->dest);
+            if (sport == 53 || dport == 53 || tcph->syn || tcph->fin || tcph->rst || l3_len <= 128U) {
+                high = 1;
+            } else if (l3_len <= 512U) {
+                if (sport == 443 || dport == 443) {
+                    high = 1;
+                } else {
+                    __u8 first_byte = 0;
+                    __u32 pay_off = l4_off + (__u32)tcph->doff * 4U;
+                    if (bpf_dynptr_read(&first_byte, 1, &dptr, pay_off, 0) == 0 && first_byte == 0x16)
+                        high = 1;
+                }
+            }
+        }
+    }
+
+    if (high) {
+        skb->priority = 7U;
+        __sync_fetch_and_add(&a->hdr.egress_qos_hi_pkts, 1);
+    }
+    return TCX_NEXT;
+}
+
+SEC("netfilter")
+int core7_nf_quic_guard(struct bpf_nf_ctx *ctx)
+{
+    struct core7_arena_layout __arena *a = get_arena();
+    if (!a || !a->hdr.datapath_ready || !(a->hdr.feature_flags & CORE7_FEAT_QUIC_REJECT))
+        return NF_ACCEPT_VAL;
+    if (a->hdr.routing_mode == CORE7_ROUTE_MODE_DIRECT)
+        return NF_ACCEPT_VAL;
+    if (!ctx->state || !ctx->skb)
+        return NF_ACCEPT_VAL;
+
+    struct bpf_dynptr dptr;
+    if (bpf_dynptr_from_skb((struct __sk_buff *)ctx->skb, 0, &dptr) < 0)
+        return NF_ACCEPT_VAL;
+
+    __u8 pf = ctx->state->pf;
+    if (pf == 2 /* NFPROTO_IPV4 */) {
+        struct iphdr ip_buf;
+        struct iphdr *iph = bpf_dynptr_slice(&dptr, 0, &ip_buf, sizeof(ip_buf));
+        if (!iph || iph->version != 4 || iph->ihl < 5 || iph->protocol != IPPROTO_UDP_VAL)
+            return NF_ACCEPT_VAL;
+        if (bpf_ntohs(iph->frag_off) & 0x3fff)
+            return NF_ACCEPT_VAL;
+        __be16 ports[2];
+        if (bpf_dynptr_read(ports, sizeof(ports), &dptr, (__u32)iph->ihl * 4U, 0) < 0)
+            return NF_ACCEPT_VAL;
+        if (bpf_ntohs(ports[1]) != 443)
+            return NF_ACCEPT_VAL;
+        __u32 src_ip = iph->saddr;
+        struct flit_lan_metadata *meta = bpf_map_lookup_elem(&flit_src_l2, &src_ip);
+        if (should_reject_quic_v4(a, src_ip, meta ? meta->mac : NULL, iph->daddr)) {
+            __sync_fetch_and_add(&a->hdr.nf_quic_drops, 1);
+            return NF_DROP_VAL;
+        }
+    } else if (pf == 10 /* NFPROTO_IPV6 */) {
+        struct ipv6hdr ip6_buf;
+        struct ipv6hdr *ip6 = bpf_dynptr_slice(&dptr, 0, &ip6_buf, sizeof(ip6_buf));
+        if (!ip6 || ip6->nexthdr != IPPROTO_UDP_VAL)
+            return NF_ACCEPT_VAL;
+        __be16 ports[2];
+        if (bpf_dynptr_read(ports, sizeof(ports), &dptr, sizeof(struct ipv6hdr), 0) < 0)
+            return NF_ACCEPT_VAL;
+        if (bpf_ntohs(ports[1]) != 443)
+            return NF_ACCEPT_VAL;
+        __u32 d0 = bpf_ntohl(ip6->daddr.in6_u.u6_addr32[0]);
+        __u32 d1 = bpf_ntohl(ip6->daddr.in6_u.u6_addr32[1]);
+        __u32 d2 = bpf_ntohl(ip6->daddr.in6_u.u6_addr32[2]);
+        __u32 d3 = bpf_ntohl(ip6->daddr.in6_u.u6_addr32[3]);
+        int is_local = (d0 == 0 && d1 == 0 && d2 == 0 && d3 == 1) ||
+                       ((d0 & 0xfe000000U) == 0xfc000000U) ||
+                       ((d0 & 0xffc00000U) == 0xfe800000U) ||
+                       ((d0 & 0xff000000U) == 0xff000000U);
+        if (!is_local) {
+            __sync_fetch_and_add(&a->hdr.nf_quic_drops, 1);
+            return NF_DROP_VAL;
+        }
+    }
+    return NF_ACCEPT_VAL;
+}
+
 SEC("tcx/ingress")
 int core7_netkit_peer(struct __sk_buff *skb)
 {
@@ -1029,7 +1309,8 @@ int core7_netkit_peer(struct __sk_buff *skb)
         return TCX_NEXT;
 
     int device = device_action(a, iph->saddr, eth->h_source);
-    if (device == DEVICE_DIRECT || (!device && is_cn_ip4(dst_ip, a)))
+    if (device == DEVICE_DIRECT ||
+        (a->hdr.routing_mode != CORE7_ROUTE_MODE_GLOBAL && !device && is_cn_ip4(dst_ip, a)))
         return TCX_NEXT;
 
     struct bpf_fib_lookup fib = {};
@@ -1093,8 +1374,11 @@ int core7_netkit_peer(struct __sk_buff *skb)
     } else if (port == 443) {
         if (quic_initial_header(&dptr, l4_off + sizeof(struct udphdr), skb->len))
             __sync_fetch_and_add(&a->hdr.dynptr_quic_hits, 1);
-        /* Leave UDP/443 unmarked so nft flit_quic forward chain sends real ICMP
-         * Port Unreachable instead of silent-dropping in TPROXY input. */
+        if (should_reject_quic_v4(a, iph->saddr, eth->h_source, dst_ip)) {
+            if (try_quic_icmp_unreach_reply(skb, a, l3_off, ihl))
+                return (skb->ifindex > 1) ? bpf_redirect(skb->ifindex, 0) : TCX_PASS;
+            return TCX_DROP;
+        }
         return TCX_NEXT;
     }
 
