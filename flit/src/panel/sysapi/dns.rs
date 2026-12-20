@@ -138,6 +138,13 @@ fn count_valid_cidrs(path: &Path) -> usize {
 }
 
 fn active_dns_service_state() -> (&'static str, bool) {
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        let active = flit_config::supervisor::call(&sock, "service.status", json!({}))
+            .ok()
+            .is_some_and(|st| st["oxidns"]["active"] == true);
+        return ("flitd.service", active);
+    }
     for unit in ["flit-oxidns.service"] {
         if let Ok(out) = Command::new("systemctl").args(["is-active", unit]).output()
             && String::from_utf8_lossy(&out.stdout).trim() == "active"
@@ -239,31 +246,63 @@ pub(in crate::panel) async fn enable(
         }
     };
     let guard = panel.sys.dns_rules_lock.lock().await;
+    let supervisor_managed = flit_config::supervisor::is_available();
     let was_active = active_dns_service_state().1;
-    let out = tokio::process::Command::new("systemctl")
-        .args(["start", "flit-oxidns.service"])
-        .output()
-        .await;
-    let Ok(res) = out else {
-        return err_resp(
-            StatusCode::BAD_GATEWAY,
-            "systemctl_failed",
-            "无法执行 systemctl",
-        );
-    };
-    if !res.status.success() {
-        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
-        return err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "dns_engine_enable_failed",
-            if err.is_empty() {
-                "无法启动 flit-oxidns.service"
-            } else {
-                &err
-            },
-        );
+    if supervisor_managed {
+        if !was_active {
+            let sock = flit_config::supervisor::socket_path();
+            let rpc_res = tokio::task::spawn_blocking(move || {
+                flit_config::supervisor::call(
+                    &sock,
+                    "service.restart",
+                    json!({ "component": "oxidns" }),
+                )
+            })
+            .await;
+            match rpc_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    return err_resp(
+                        StatusCode::BAD_GATEWAY,
+                        "dns_engine_enable_failed",
+                        &format!("无法通知 flitd 启动 OxiDNS: {e:#}"),
+                    );
+                }
+                Err(e) => {
+                    return err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "dns_engine_enable_failed",
+                        &e.to_string(),
+                    );
+                }
+            }
+        }
+    } else {
+        let out = tokio::process::Command::new("systemctl")
+            .args(["start", "flit-oxidns.service"])
+            .output()
+            .await;
+        let Ok(res) = out else {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                "systemctl_failed",
+                "无法执行 systemctl",
+            );
+        };
+        if !res.status.success() {
+            let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dns_engine_enable_failed",
+                if err.is_empty() {
+                    "无法启动 flit-oxidns.service"
+                } else {
+                    &err
+                },
+            );
+        }
     }
-    // systemd Type=simple returns before the HTTP control socket is ready.
+    // systemd Type=simple / flitd spawn returns before the HTTP control socket is ready.
     let ready = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if host::dns_json(&panel.client, Method::GET, "/api/config", None)
@@ -282,7 +321,7 @@ pub(in crate::panel) async fn enable(
         (Ok(()), None) => Ok(()),
     };
     if let Err(st) = result {
-        if !was_active {
+        if !was_active && !supervisor_managed {
             let _ = tokio::process::Command::new("systemctl")
                 .args(["stop", "flit-oxidns.service"])
                 .output()
@@ -297,6 +336,13 @@ pub(in crate::panel) async fn enable(
 pub(in crate::panel) async fn disable(State(panel): State<Panel>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
+    }
+    if flit_config::supervisor::is_available() {
+        return err_resp(
+            StatusCode::CONFLICT,
+            "managed_by_flitd",
+            "L1 黑盒模式下 OxiDNS 由 flitd 统一托管，不支持单独停用",
+        );
     }
     let _guard = panel.sys.dns_rules_lock.lock().await;
     let out = tokio::process::Command::new("systemctl")

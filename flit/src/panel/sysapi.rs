@@ -60,6 +60,8 @@ pub(super) struct SysState {
     wan_cache: Arc<Mutex<Option<(Instant, Value)>>>,
     geo_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
     device_probe_cache: Arc<Mutex<Option<(Instant, device_fp::LanProbeSnapshot)>>>,
+    device_probe_refreshing: Arc<std::sync::atomic::AtomicBool>,
+    trace_dns_cache: Arc<Mutex<Option<(Instant, Vec<Value>)>>>,
     dns_rules_lock: Arc<tokio::sync::Mutex<()>>,
     adblock_enabled: Arc<Mutex<bool>>,
     ip_selector_enabled: Arc<Mutex<bool>>,
@@ -102,6 +104,8 @@ impl SysState {
             wan_cache: Arc::default(),
             geo_cache: Arc::default(),
             device_probe_cache: Arc::default(),
+            device_probe_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            trace_dns_cache: Arc::default(),
             dns_rules_lock: Arc::default(),
             adblock_enabled: Arc::new(Mutex::new(prefs.adblock_enabled)),
             ip_selector_enabled: Arc::new(Mutex::new(prefs.ip_selector_enabled)),
@@ -1194,7 +1198,22 @@ async fn fetch_oxidns_prom_metrics(client: &reqwest::Client) -> PromMetrics {
 }
 
 async fn collect_components(panel: &Panel, token: &str) -> Value {
-    let (runtime_res, nodes_res, proj_res, diag_res, dns_audit_res, dns_config, prom) = tokio::join!(
+    let core7_stats_fut = async {
+        let Ok(resp) = panel
+            .client
+            .get("http://127.0.0.1:19529/stats")
+            .timeout(Duration::from_millis(300))
+            .send()
+            .await
+        else {
+            return None;
+        };
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    };
+    let (runtime_res, nodes_res, proj_res, diag_res, dns_audit_res, dns_config, prom, core7_stats, extras_res) = tokio::join!(
         panel.request(Method::GET, "/api/v1/runtime", Some(token), None),
         panel.request(Method::GET, "/api/v1/nodes", Some(token), None),
         Panel::response_json(panel.client.get(PROJECTION_STATS)),
@@ -1207,6 +1226,8 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         ),
         host::dns_json(&panel.client, Method::GET, "/api/config", None),
         fetch_oxidns_prom_metrics(&panel.client),
+        core7_stats_fut,
+        tokio::task::spawn_blocking(|| tune::collect_stack_extras(false)),
     );
 
     let rt = runtime_res.unwrap_or_else(|_| json!({}));
@@ -1217,7 +1238,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         .ok()
         .and_then(|v| v["records"].as_array().cloned())
         .unwrap_or_default();
-    let extras = tune::collect_stack_extras(false);
+    let extras = extras_res.unwrap_or_else(|_| tune::collect_stack_extras(false));
     let adblock_subs = dns::load_adblock_subs();
     let sub_enabled = adblock_subs.iter().filter(|s| s.enabled).count();
     let sub_rules: usize = adblock_subs.iter().filter(|s| s.enabled).map(|s| s.rule_count).sum();
@@ -1238,6 +1259,7 @@ async fn collect_components(panel: &Panel, token: &str) -> Value {
         adguard_custom_count,
         &prom,
         learned_cn_count,
+        core7_stats.as_ref(),
     )
 }
 
@@ -1256,6 +1278,7 @@ fn build_components_snapshot(
     adguard_custom_count: usize,
     prom: &PromMetrics,
     learned_cn_count: usize,
+    core7_stats: Option<&Value>,
 ) -> Value {
     let running = rt["running"].as_bool().unwrap_or(false)
         && rt["state"].as_str() != Some("suspended");
@@ -1426,7 +1449,58 @@ fn build_components_snapshot(
         "warn"
     };
 
+    let c7s = core7_stats.unwrap_or(&Value::Null);
+    let quic_icmp_rejects = c7s["quic_icmp_rejects"].as_u64().unwrap_or(0);
+    let nf_quic_drops = c7s["nf_quic_drops"].as_u64().unwrap_or(0);
+    let quic_reject_total = quic_icmp_rejects.saturating_add(nf_quic_drops);
+    let egress_qos_hi_pkts = c7s["egress_qos_hi_pkts"].as_u64().unwrap_or(0);
+    let sockmap_redirect_pkts = c7s["sockmap_redirect_pkts"]
+        .as_u64()
+        .or_else(|| arena["sockmap_redirect_pkts"].as_u64())
+        .unwrap_or(0);
+    let sockmap_redirect_bytes = c7s["sockmap_redirect_bytes"]
+        .as_u64()
+        .or_else(|| arena["sockmap_redirect_bytes"].as_u64())
+        .unwrap_or(0);
+    let uring_regular_sends = c7s["uring_regular_sends"].as_u64().unwrap_or(0);
+    let uring_zc_sends = c7s["uring_zc_sends"].as_u64().unwrap_or(0);
+    let uring_zc_tx_bytes = c7s["uring_zc_tx_bytes"].as_u64().unwrap_or(0);
+    let carrier_degraded_evictions = c7s["carrier_degraded_evictions"].as_u64().unwrap_or(0);
+    let feature_flags = c7s["feature_flags"].as_u64().unwrap_or(0);
+    let ebpf_datapath_flags = c7s["ebpf_datapath_flags"].as_u64().unwrap_or(0);
+
     let warm_pool = rt.get("warm_pool").cloned().unwrap_or(Value::Null);
+    let core7 = json!({
+        "active": running,
+        "active_node": active_node,
+        "datapath_ready": running,
+        "tx_bytes": tx_bytes,
+        "rx_bytes": rx_bytes,
+        "active_conns": active_conns,
+        "total_conns": total_conns,
+        "warm_pool": warm_pool,
+        "cgroup_direct_bypasses": direct_cnt,
+        "cgroup_proxy_redirects": proxy_cnt,
+        "cn_lpm_hits": cn_lpm_hits,
+        "proj_hits": proj_hits,
+        "dns_l1_hits": dns_l1_hits,
+        "netkit_dns_l1_replies": netkit_l1,
+        "lan_tproxy_marks": lan_marks,
+        "sk_lookup_assigns": sk_lookup,
+        "quic_icmp_rejects": quic_icmp_rejects,
+        "nf_quic_drops": nf_quic_drops,
+        "egress_qos_hi_pkts": egress_qos_hi_pkts,
+        "sockmap_redirect_pkts": sockmap_redirect_pkts,
+        "sockmap_redirect_bytes": sockmap_redirect_bytes,
+        "uring_regular_sends": uring_regular_sends,
+        "uring_zc_sends": uring_zc_sends,
+        "uring_zc_tx_bytes": uring_zc_tx_bytes,
+        "carrier_degraded_evictions": carrier_degraded_evictions,
+        "feature_flags": feature_flags,
+        "ebpf_datapath_flags": ebpf_datapath_flags,
+        "udp_datapath": rt.get("udp_datapath").cloned().unwrap_or(Value::Null),
+        "qos_datapath": rt.get("qos_datapath").cloned().unwrap_or(Value::Null),
+    });
 
     json!({
         "overall": overall,
@@ -1498,29 +1572,10 @@ fn build_components_snapshot(
             "quadrant_health_lease": quadrant_health_lease,
             "recommend_xanmod_7x": false,
         },
-        "core7": {
-            "active": running,
-            "active_node": active_node,
-            "datapath_ready": running,
-            "tx_bytes": tx_bytes,
-            "rx_bytes": rx_bytes,
-            "active_conns": active_conns,
-            "total_conns": total_conns,
-            "warm_pool": warm_pool,
-            "cgroup_direct_bypasses": direct_cnt,
-            "cgroup_proxy_redirects": proxy_cnt,
-            "cn_lpm_hits": cn_lpm_hits,
-            "proj_hits": proj_hits,
-            "dns_l1_hits": dns_l1_hits,
-            "netkit_dns_l1_replies": netkit_l1,
-            "lan_tproxy_marks": lan_marks,
-            "sk_lookup_assigns": sk_lookup,
-            "udp_datapath": rt.get("udp_datapath").cloned().unwrap_or(Value::Null),
-            "qos_datapath": rt.get("qos_datapath").cloned().unwrap_or(Value::Null),
-        },
+        "core7": core7,
         "quadrant_health": rt.get("quadrant_health").cloned().unwrap_or(Value::Null),
         "nft_counters": {
-            "quic_reject_packets": 0,
+            "quic_reject_packets": quic_reject_total,
             "quic_reject_bytes": 0,
             "dns_redirect_packets": 0,
             "dns_redirect_bytes": 0,
@@ -1751,6 +1806,30 @@ fn find_nexttrace() -> Option<&'static str> {
     None
 }
 
+fn filter_dns_records_for_ips(records: &[Value], lan_ips: &HashSet<String>) -> Vec<Value> {
+    if lan_ips.is_empty() {
+        return Vec::new();
+    }
+    records
+        .iter()
+        .filter(|r| {
+            r["client_ip"]
+                .as_str()
+                .map(|ip| ip.trim().to_ascii_lowercase())
+                .is_some_and(|ip| lan_ips.contains(&ip))
+        })
+        .cloned()
+        .collect()
+}
+
+struct ProbeRefreshGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ProbeRefreshGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(super) async fn trace_devices(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -1817,58 +1896,119 @@ pub(super) async fn trace_devices(
         }
     }
     let lan_ip_vec: Vec<String> = lan_ips.into_iter().take(24).collect();
+    let lan_ip_set: HashSet<String> = lan_ip_vec
+        .iter()
+        .map(|ip| ip.trim().to_ascii_lowercase())
+        .collect();
 
-    let cached_probe = if !force_refresh {
+    const PROBE_TTL: Duration = Duration::from_secs(120);
+    const DNS_CACHE_TTL: Duration = Duration::from_secs(3);
+
+    let (cached_probe_snap, probe_is_fresh) = panel
+        .sys
+        .device_probe_cache
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|(ts, snap)| (snap.clone(), ts.elapsed() < PROBE_TTL))
+        })
+        .map_or((None, false), |(snap, fresh)| (Some(snap), fresh));
+
+    let cached_dns_rows = if !force_refresh {
         panel
             .sys
-            .device_probe_cache
+            .trace_dns_cache
             .lock()
             .ok()
             .and_then(|guard| {
                 guard
                     .as_ref()
-                    .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(15))
-                    .map(|(_, snap)| snap.clone())
+                    .filter(|(ts, _)| ts.elapsed() < DNS_CACHE_TTL)
+                    .map(|(_, rows)| rows.clone())
             })
     } else {
         None
     };
 
     let dns_fut = async {
-        let mut dns_tasks = tokio::task::JoinSet::new();
-        for ip in lan_ip_vec.iter().cloned() {
-            let client = panel.client.clone();
-            dns_tasks.spawn(async move {
-                host::dns_json(
-                    &client,
-                    Method::GET,
-                    &format!("/api/plugins/recorder/records?client_ip={ip}&limit=300"),
-                    None,
-                )
-                .await
-                .ok()
-            });
-        }
-        let mut dns_records: Vec<Value> = Vec::new();
-        while let Some(res) = dns_tasks.join_next().await {
-            if let Ok(Some(val)) = res {
-                for r in val["records"].as_array().into_iter().flatten() {
-                    dns_records.push(r.clone());
-                }
+        let all_rows = if let Some(rows) = cached_dns_rows {
+            rows
+        } else {
+            let fetched = host::dns_json(
+                &panel.client,
+                Method::GET,
+                "/api/plugins/recorder/records?limit=1000",
+                None,
+            )
+            .await
+            .ok()
+            .and_then(|val| val["records"].as_array().cloned())
+            .unwrap_or_default();
+            if let Ok(mut guard) = panel.sys.trace_dns_cache.lock() {
+                *guard = Some((Instant::now(), fetched.clone()));
             }
-        }
-        dns_records
+            fetched
+        };
+        filter_dns_records_for_ips(&all_rows, &lan_ip_set)
     };
 
     let probe_fut = async {
-        if let Some(snap) = cached_probe {
-            snap
-        } else {
-            let snap = device_fp::probe_lan_snapshot(&lan_ip_vec).await;
-            if let Ok(mut guard) = panel.sys.device_probe_cache.lock() {
-                *guard = Some((Instant::now(), snap.clone()));
+        let need_bg_refresh = cached_probe_snap.is_some() && (force_refresh || !probe_is_fresh);
+        if let Some(snap) = cached_probe_snap {
+            if need_bg_refresh
+                && panel
+                    .sys
+                    .device_probe_refreshing
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                let ips = lan_ip_vec.clone();
+                let cache = Arc::clone(&panel.sys.device_probe_cache);
+                let flag = Arc::clone(&panel.sys.device_probe_refreshing);
+                tokio::spawn(async move {
+                    let _guard = ProbeRefreshGuard(flag);
+                    let fresh = device_fp::probe_lan_snapshot(&ips).await;
+                    if let Ok(mut guard) = cache.lock() {
+                        *guard = Some((Instant::now(), fresh));
+                    }
+                });
             }
             snap
+        } else if panel
+            .sys
+            .device_probe_refreshing
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let ips = lan_ip_vec.clone();
+            let cache = Arc::clone(&panel.sys.device_probe_cache);
+            let flag = Arc::clone(&panel.sys.device_probe_refreshing);
+            let handle = tokio::spawn(async move {
+                let _guard = ProbeRefreshGuard(flag);
+                let fresh = device_fp::probe_lan_snapshot(&ips).await;
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((Instant::now(), fresh.clone()));
+                }
+                fresh
+            });
+            match tokio::time::timeout(Duration::from_millis(300), handle).await {
+                Ok(Ok(snap)) => snap,
+                _ => device_fp::LanProbeSnapshot::default(),
+            }
+        } else {
+            device_fp::LanProbeSnapshot::default()
         }
     };
 
@@ -3329,6 +3469,20 @@ pub(super) struct LogsQuery {
     lines: Option<usize>,
 }
 
+fn normalize_log_source(raw: &str) -> (&'static str, &'static str) {
+    match raw.trim() {
+        "flit-core" | "core7" | "honk-core" | "flit-core.service" => {
+            ("flit-core", "flit-core.service")
+        }
+        "oxidns" | "honk-oxidns" | "flit-oxidns" | "flit-oxidns.service" => {
+            ("oxidns", "flit-oxidns.service")
+        }
+        "flit-panel" | "honkd" | "flit-panel.service" => ("flit-panel", "flit-panel.service"),
+        "flitd" | "flitd.service" | "all" => ("flitd", "flitd.service"),
+        _ => ("flit-core", "flit-core.service"),
+    }
+}
+
 pub(super) async fn system_logs(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -3337,15 +3491,51 @@ pub(super) async fn system_logs(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let src = q.source.unwrap_or_else(|| "flit-core".to_string());
-    let count = q.lines.unwrap_or(150).clamp(1, 1000);
-    let unit = match src.as_str() {
-        "core7" | "honk-core" | "flit-core" => "flit-core.service",
-        "honk-oxidns" | "flit-oxidns" | "oxidns" => "flit-oxidns.service",
-        _ => "flit-panel.service",
-    };
+    let raw_src = q.source.unwrap_or_else(|| "flit-core".to_string());
+    let (canonical, legacy_unit) = normalize_log_source(&raw_src);
+    let count = q.lines.unwrap_or(150).clamp(1, 500);
+
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        let src_send = canonical.to_owned();
+        let rpc_res = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock,
+                "service.logs",
+                json!({ "source": src_send, "lines": count }),
+            )
+        })
+        .await;
+        let lines: Vec<String> = match rpc_res {
+            Ok(Ok(val)) => {
+                let rows: Vec<String> = val["lines"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if rows.is_empty() {
+                    vec![format!("{canonical} 暂无日志")]
+                } else {
+                    rows
+                }
+            }
+            Ok(Err(e)) => vec![format!("读取 {canonical} 日志失败: {e}")],
+            Err(e) => vec![format!("读取 {canonical} 日志失败: {e}")],
+        };
+        return json_resp(
+            StatusCode::OK,
+            json!({
+                "source": canonical,
+                "lines": lines,
+                "count": lines.len(),
+                "log_file": format!("flitd.service ({canonical})"),
+            }),
+        );
+    }
+
     let lines_arg = format!("--lines={count}");
-    let unit_arg = format!("--unit={unit}");
+    let unit_arg = format!("--unit={legacy_unit}");
     let out = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new("journalctl")
@@ -3359,15 +3549,15 @@ pub(super) async fn system_logs(
             .lines()
             .map(str::to_string)
             .collect(),
-        _ => vec![format!("journalctl 不可用或 {unit} 暂无日志")],
+        _ => vec![format!("journalctl 不可用或 {legacy_unit} 暂无日志")],
     };
     json_resp(
         StatusCode::OK,
         json!({
-            "source": src,
+            "source": raw_src,
             "lines": lines,
             "count": lines.len(),
-            "log_file": unit,
+            "log_file": legacy_unit,
         }),
     )
 }
@@ -3825,6 +4015,7 @@ mod dns_rule_tests {
             0,
             &prom,
             0,
+            None,
         );
         assert!(snap["metrics"]["avg_latency_ms"].is_null());
         assert_eq!(snap["kernel_profile"]["release"], "unknown");
@@ -3900,6 +4091,7 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
             0,
             &prom,
             12,
+            None,
         );
         assert_eq!(snap["core7"]["netkit_dns_l1_replies"], 0);
         assert_eq!(snap["metrics"]["forward_cn_queries"], 7802);
@@ -4035,5 +4227,79 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
         assert!(super::is_newer_version("v0.1.0-alpha.10", "0.1.0-alpha.2"));
         assert!(!super::is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.2"));
         assert!(!super::is_newer_version("0.1.0-alpha.1", "0.1.0"));
+    }
+
+    #[test]
+    fn filter_dns_records_for_ips_keeps_only_matching_lan_clients() {
+        let rows = vec![
+            serde_json::json!({"id": 1, "client_ip": "192.168.0.10", "domain": "a.com"}),
+            serde_json::json!({"id": 2, "client_ip": "127.0.0.1", "domain": "local"}),
+            serde_json::json!({"id": 3, "client_ip": "192.168.0.28", "domain": "b.com"}),
+            serde_json::json!({"id": 4, "client_ip": "192.168.0.10 ", "domain": "c.com"}),
+        ];
+        let mut set = std::collections::HashSet::new();
+        set.insert("192.168.0.10".to_string());
+        set.insert("192.168.0.28".to_string());
+        let out = super::filter_dns_records_for_ips(&rows, &set);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["id"], 1);
+        assert_eq!(out[1]["id"], 3);
+        assert_eq!(out[2]["id"], 4);
+    }
+
+    #[test]
+    fn normalize_log_source_maps_canonical_and_legacy_names() {
+        assert_eq!(super::normalize_log_source("flit-core"), ("flit-core", "flit-core.service"));
+        assert_eq!(super::normalize_log_source("core7"), ("flit-core", "flit-core.service"));
+        assert_eq!(super::normalize_log_source("honk-core"), ("flit-core", "flit-core.service"));
+        assert_eq!(super::normalize_log_source("oxidns"), ("oxidns", "flit-oxidns.service"));
+        assert_eq!(super::normalize_log_source("honk-oxidns"), ("oxidns", "flit-oxidns.service"));
+        assert_eq!(super::normalize_log_source("flit-panel"), ("flit-panel", "flit-panel.service"));
+        assert_eq!(super::normalize_log_source("honkd"), ("flit-panel", "flit-panel.service"));
+        assert_eq!(super::normalize_log_source("flitd"), ("flitd", "flitd.service"));
+        assert_eq!(super::normalize_log_source("unknown"), ("flit-core", "flit-core.service"));
+    }
+
+    #[test]
+    fn build_components_snapshot_wires_live_core7_stats() {
+        let prom = super::PromMetrics::default();
+        let stats = serde_json::json!({
+            "quic_icmp_rejects": 21649,
+            "nf_quic_drops": 7,
+            "egress_qos_hi_pkts": 1312243,
+            "sockmap_redirect_pkts": 193,
+            "sockmap_redirect_bytes": 112659,
+            "uring_regular_sends": 408633,
+            "uring_zc_sends": 12,
+            "uring_zc_tx_bytes": 65536,
+            "carrier_degraded_evictions": 3,
+            "feature_flags": 15,
+            "ebpf_datapath_flags": 63
+        });
+        let snap = super::build_components_snapshot(
+            &serde_json::json!({"running": true}),
+            &serde_json::json!({"nodes": []}),
+            &serde_json::json!({}),
+            &serde_json::json!({"kernel": "7.3.3-x64v3-xanmod1"}),
+            &[],
+            None,
+            true,
+            true,
+            0,
+            0,
+            0,
+            &prom,
+            0,
+            Some(&stats),
+        );
+        assert_eq!(snap["nft_counters"]["quic_reject_packets"], 21656);
+        assert_eq!(snap["core7"]["quic_icmp_rejects"], 21649);
+        assert_eq!(snap["core7"]["nf_quic_drops"], 7);
+        assert_eq!(snap["core7"]["egress_qos_hi_pkts"], 1312243);
+        assert_eq!(snap["core7"]["sockmap_redirect_pkts"], 193);
+        assert_eq!(snap["core7"]["uring_regular_sends"], 408633);
+        assert_eq!(snap["core7"]["uring_zc_sends"], 12);
+        assert_eq!(snap["core7"]["feature_flags"], 15);
+        assert_eq!(snap["core7"]["ebpf_datapath_flags"], 63);
     }
 }

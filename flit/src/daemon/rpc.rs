@@ -190,6 +190,26 @@ async fn handle_client(stream: UnixStream, ctx: RpcContext) -> Result<()> {
     Ok(())
 }
 
+fn resolve_log_target(source: Option<&str>, unit: Option<&str>) -> (&'static str, Option<Component>) {
+    let raw = source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| unit.map(str::trim).filter(|s| !s.is_empty()));
+    match raw {
+        Some("flit-core" | "core7" | "honk-core" | "flit-core.service") => {
+            ("flit-core", Some(Component::Core))
+        }
+        Some("oxidns" | "honk-oxidns" | "flit-oxidns" | "flit-oxidns.service") => {
+            ("oxidns", Some(Component::Oxidns))
+        }
+        Some("flit-panel" | "honkd" | "flit-panel.service") => {
+            ("flit-panel", Some(Component::Panel))
+        }
+        Some("flitd" | "flitd.service" | "all") | None => ("flitd", None),
+        Some(_) => ("flitd", None),
+    }
+}
+
 async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
     match req.method.as_str() {
         "service.status" => {
@@ -219,14 +239,35 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             Ok(json!({ "queued": true, "component": comp.as_str() }))
         }
         "service.logs" => {
-            let unit = req.params["unit"].as_str().unwrap_or("flitd.service");
-            let lines = req.params["lines"].as_u64().unwrap_or(120).min(500);
-            let out = tokio::process::Command::new("journalctl")
-                .args(["-u", unit, "-n", &lines.to_string(), "--no-pager"])
-                .output()
-                .await?;
+            let (canonical_source, comp) = resolve_log_target(
+                req.params["source"].as_str(),
+                req.params["unit"].as_str(),
+            );
+            let lines = req.params["lines"].as_u64().unwrap_or(120).clamp(1, 500);
+            let pid = comp.and_then(|c| {
+                ctx.children
+                    .lock()
+                    .unwrap()
+                    .get(&c)
+                    .map(|mc| mc.identity.pid)
+            });
+            let mut cmd = tokio::process::Command::new("journalctl");
+            cmd.args([
+                "-u",
+                "flitd.service",
+                "-n",
+                &lines.to_string(),
+                "--no-pager",
+                "--output=short-iso",
+            ]);
+            if let Some(pid) = pid {
+                cmd.arg(format!("_PID={pid}"));
+            }
+            let out = cmd.output().await?;
             Ok(json!({
-                "unit": unit,
+                "unit": "flitd.service",
+                "source": canonical_source,
+                "pid": pid,
                 "lines": String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(),
             }))
         }
@@ -468,6 +509,53 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_log_target_maps_canonical_legacy_and_untrusted_inputs() {
+        assert_eq!(
+            resolve_log_target(Some("flit-core"), None),
+            ("flit-core", Some(Component::Core))
+        );
+        assert_eq!(
+            resolve_log_target(Some("core7"), None),
+            ("flit-core", Some(Component::Core))
+        );
+        assert_eq!(
+            resolve_log_target(None, Some("flit-core.service")),
+            ("flit-core", Some(Component::Core))
+        );
+        assert_eq!(
+            resolve_log_target(Some("oxidns"), None),
+            ("oxidns", Some(Component::Oxidns))
+        );
+        assert_eq!(
+            resolve_log_target(Some("honk-oxidns"), None),
+            ("oxidns", Some(Component::Oxidns))
+        );
+        assert_eq!(
+            resolve_log_target(None, Some("flit-oxidns.service")),
+            ("oxidns", Some(Component::Oxidns))
+        );
+        assert_eq!(
+            resolve_log_target(Some("flit-panel"), None),
+            ("flit-panel", Some(Component::Panel))
+        );
+        assert_eq!(
+            resolve_log_target(Some("honkd"), None),
+            ("flit-panel", Some(Component::Panel))
+        );
+        assert_eq!(resolve_log_target(Some("flitd"), None), ("flitd", None));
+        assert_eq!(resolve_log_target(Some("all"), None), ("flitd", None));
+        assert_eq!(resolve_log_target(None, None), ("flitd", None));
+        assert_eq!(
+            resolve_log_target(Some("sshd.service"), None),
+            ("flitd", None)
+        );
+        assert_eq!(
+            resolve_log_target(Some("../../etc/passwd"), None),
+            ("flitd", None)
+        );
+    }
 
     #[test]
     fn allowlist_accepts_expected_paths_and_blocks_traversal() {

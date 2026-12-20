@@ -264,7 +264,11 @@ pub(super) fn evaluate_leak_guard(cfg_dir: &Path, oxidns_ok: bool, proj_ok: bool
     let quic_nft = Path::new("/etc/honk/quic-reject.nft").is_file();
     let flit_quic = Path::new("/usr/lib/flit/quic.nft").is_file()
         && service_summary("flit-extra@quic.service").active;
-    let webrtc_guarded = has_quic_rule || quic_nft || flit_quic;
+    let ebpf_quic = super::tune::fetch_core7_stats().is_some_and(|s| {
+        (s["feature_flags"].as_u64().unwrap_or(0) & 1) != 0
+            && (s["ebpf_datapath_flags"].as_u64().unwrap_or(0) & 1) != 0
+    });
+    let webrtc_guarded = has_quic_rule || quic_nft || flit_quic || ebpf_quic;
 
     let dns_guarded = oxidns_ok && proj_ok;
     let status = if dns_guarded && webrtc_guarded {
@@ -285,6 +289,7 @@ pub(super) fn evaluate_leak_guard(cfg_dir: &Path, oxidns_ok: bool, proj_ok: bool
             "oxidns_ready": oxidns_ok,
             "projection_ready": proj_ok,
             "webrtc_udp443_blocked": webrtc_guarded,
+            "ebpf_quic_active": ebpf_quic,
             "routing_rule_present": has_quic_rule,
         }),
         Check {

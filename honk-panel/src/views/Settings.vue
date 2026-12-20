@@ -70,9 +70,7 @@ const shortKernel = computed(() => {
   return idx > 0 ? rel.slice(0, idx) : rel
 })
 
-const logSources = computed(() =>
-  core7Info.value?.active ? ['core7', 'honk-oxidns', 'honkd'] : ['honk-core', 'honk-oxidns', 'honkd']
-)
+const logSources = computed(() => ['flit-core', 'oxidns', 'flit-panel', 'flitd'])
 
 function fmtCompact(n) {
   const v = Number(n || 0)
@@ -141,8 +139,10 @@ const effectivenessCards = computed(() => {
   const proxyCnt = Number(c7?.cgroup_proxy_redirects || 0) + Number(c7?.lan_tproxy_marks || 0)
   const flowTotal = directCnt + proxyCnt
   const directPct = flowTotal > 0 ? Math.round((directCnt / flowTotal) * 1000) / 10 : 100
-  const quicPkts = Number(nft?.quic_reject_packets || 0)
-  const quicBytes = Number(nft?.quic_reject_bytes || 0)
+  const quicPkts =
+    Number(c7?.quic_icmp_rejects || 0) + Number(c7?.nf_quic_drops || 0) ||
+    Number(nft?.quic_reject_packets || 0)
+  const qosHiPkts = Number(c7?.egress_qos_hi_pkts || 0)
 
   const coreMem = extractMB(cm['honk-core']?.summary)
   const dnsMem = extractMB(cm['honk-oxidns']?.summary)
@@ -159,9 +159,10 @@ const effectivenessCards = computed(() => {
       line1: c7?.active
         ? `直通 ${fmtCompact(directCnt)} · 代理 ${fmtCompact(proxyCnt)} · CN LPM ${fmtCompact(c7.cn_lpm_hits)}${coreMem ? ' · ' + coreMem : ''}`
         : (cm['honk-core']?.detail || '经典数据面运行中'),
-      line2: quicPkts > 0
-        ? `QUIC 已阻断 ${fmtCompact(quicPkts)} 包 (${fmtBytesCompact(quicBytes)}) · BBR+CAKE`
-        : `零 iptables (cgroup/TCX/sk_lookup) · BBR+CAKE`,
+      line2:
+        quicPkts > 0 || qosHiPkts > 0
+          ? `eBPF QUIC 阻断 ${fmtCompact(quicPkts)} · QoS 高优 ${fmtCompact(qosHiPkts)} · BBR+CAKE`
+          : `零 iptables (cgroup/TCX/sk_lookup) · BBR+CAKE`,
     },
     {
       id: 'dns-hit',
@@ -399,9 +400,6 @@ async function loadStatus() {
     ])
     if (comp) {
       compState.value = comp
-      if (comp.core7?.active && logSource.value === 'honk-core') {
-        logSource.value = 'core7'
-      }
     }
     if (rt) {
       runtimeInfo.value = rt
@@ -501,7 +499,9 @@ async function doUpdateAllRules() {
 
 /* ===================== 折叠运维区（默认收起，不干扰日常） ===================== */
 const opsOpen = ref(false)
-const diagView = ref('') // '' | 'rules' | 'audit' | 'logs'
+const opsTab = ref('maint') // 'maint' | 'upgrade' | 'diag' | 'logs'
+const diagView = ref('audit') // 'audit' | 'security'
+const dangerResetOpen = ref(false)
 
 // Firmware update & .flitbak encrypted backup state
 const manifestUrlDraft = ref('')
@@ -649,7 +649,7 @@ async function saveTitle() {
 
 async function doQuickOp(action) {
   if (busyKey.value) return
-  if (action === 'restart_honk' && !confirm('确认重启 honk-core？OxiDNS :53 不受影响，代理连接将短暂重连数秒。')) return
+  if (action === 'restart_honk' && !confirm('确认重启 flit-core？OxiDNS :53 不受影响，代理连接将短暂重连数秒。')) return
   busyKey.value = 'op_' + action
   try {
     if (action === 'reload') {
@@ -658,13 +658,10 @@ async function doQuickOp(action) {
       notify('网关配置已热重载')
     } else if (action === 'restart_honk') {
       await sysApi.runSysService('restart')
-      notify('honk-core 已重启完成')
+      notify('flit-core 已重启完成')
     } else if (action === 'flush_dns') {
       await sysApi.flushSysDnsEngineCache()
       notify('OxiDNS 持久化缓存已清理')
-    } else if (action === 'backup') {
-      const res = await sysApi.downloadSysBackup()
-      notify(`已开始下载配置备份：${res.filename}`)
     }
     await loadStatus()
   } catch (e) {
@@ -839,26 +836,18 @@ async function rollbackNetwork() {
 /* ---- 按需查看：自定义拦截规则 / DNS 审计 / 运行日志 ---- */
 const adguardText = ref('')
 const allowText = ref('')
-const logSource = ref('honk-core')
+const logSource = ref('flit-core')
 const logLines = ref([])
 
-async function toggleDiagView(kind) {
-  if (diagView.value === kind) {
-    diagView.value = ''
-    return
-  }
-  diagView.value = kind
-  if (kind === 'rules') {
-    try {
-      const r = await sysApi.getSysDnsEngineRules()
-      adguardText.value = r?.adguard_custom || ''
-      allowText.value = r?.custom_allow || ''
-    } catch (e) {
-      notify('加载自定义规则失败：' + (e.message || '未知错误'), 'bad', 0)
-    }
-  } else if (kind === 'logs') {
+async function selectOpsTab(tab) {
+  opsTab.value = tab
+  if (tab === 'logs' && !logLines.value.length) {
     await loadLogs()
   }
+}
+
+function toggleDiagView(kind) {
+  diagView.value = kind
 }
 
 async function saveCustomRules() {
@@ -1233,207 +1222,228 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- 4. 折叠高级与系统维护（默认完全收起，不干扰日常） -->
+    <!-- 4. 折叠高级与系统维护（默认完全收起，内部 4 个分页标签避免纵深堆积） -->
     <section class="st-card ops-card">
       <button type="button" class="st-ops-trigger" :aria-expanded="opsOpen" @click="toggleOpsPanel">
         <span>高级与系统维护</span>
-        <span class="st-ops-hint">立即更新规则库 · 重载配置 · 清理 DNS 缓存 · 管理 IP · 备份 · 自定义黑白名单 · 审计与日志</span>
+        <span class="st-ops-hint">日常维护 · 固件与备份 · 审计与诊断 · 运行日志</span>
         <span class="st-ops-arrow" :class="{ open: opsOpen }">▾</span>
       </button>
 
       <div v-if="opsOpen" class="st-ops-body">
-        <!-- 快捷维护动作 -->
-        <div class="st-ops-row">
-          <div class="st-ops-lbl">快捷维护</div>
-          <div class="st-ops-acts">
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doUpdateAllRules">
-              {{ busyKey === 'update_rules' ? '更新中…' : '立即更新规则库' }}
-            </button>
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('reload')">热重载配置</button>
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('restart_honk')">重启代理核心</button>
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('flush_dns')">清理 DNS 缓存</button>
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('backup')">导出配置备份</button>
-          </div>
+        <div class="st-ops-tabs" role="tablist" aria-label="高级维护分类">
+          <button
+            type="button"
+            role="tab"
+            class="st-ops-tab"
+            :class="{ active: opsTab === 'maint' }"
+            :aria-selected="opsTab === 'maint'"
+            @click="selectOpsTab('maint')"
+          >
+            日常维护
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="st-ops-tab"
+            :class="{ active: opsTab === 'upgrade' }"
+            :aria-selected="opsTab === 'upgrade'"
+            @click="selectOpsTab('upgrade')"
+          >
+            升级与备份
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="st-ops-tab"
+            :class="{ active: opsTab === 'diag' }"
+            :aria-selected="opsTab === 'diag'"
+            @click="selectOpsTab('diag')"
+          >
+            审计与诊断
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="st-ops-tab"
+            :class="{ active: opsTab === 'logs' }"
+            :aria-selected="opsTab === 'logs'"
+            @click="selectOpsTab('logs')"
+          >
+            运行日志
+          </button>
         </div>
 
-        <!-- 固件升级（Alma Relay / 192.168.0.111 / 离线 .deb） -->
-        <div class="st-ops-row">
-          <div class="st-ops-lbl">固件与更新源</div>
-          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px;">
-            <input
-              v-model="manifestUrlDraft"
-              class="mono"
-              style="min-width: 240px; flex: 1;"
-              placeholder="https://... 或 http://192.168.0.111/flit/release.json"
-            />
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onSaveManifestUrl">保存源</button>
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadUpdateStatus">检查更新</button>
-            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || !manifestUrlDraft.trim()" @click="onUpgradeFromManifest">在线升级</button>
-            <label class="st-btn-sm" style="cursor: pointer;">
-              <span>上传 .deb</span>
-              <input type="file" accept=".deb" style="display: none;" :disabled="!!busyKey" @change="onUploadDeb" />
-            </label>
-          </div>
-          <div v-if="updateInfo" class="st-ops-hint mono" style="margin-top: 4px;">
-            当前 {{ updateInfo.current }} · 最新 {{ updateInfo.latest || '—' }} · {{ updateInfo.arch || '' }}{{ updateInfo.can_rollback ? ' · 可回滚' : '' }}
-          </div>
-        </div>
-
-        <!-- 加密备份与恢复（.flitbak） -->
-        <div class="st-ops-row">
-          <div class="st-ops-lbl">加密备份 (.flitbak)</div>
-          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px;">
-            <input v-model="bakPassphrase" type="password" placeholder="导出加密口令（至少 6 位）" />
-            <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 12px;">
-              <input type="checkbox" v-model="bakIncludeAdmin" /> 含管理员凭据
-            </label>
-            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onExportFlitbak">导出 .flitbak</button>
-          </div>
-          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px; margin-top: 6px;">
-            <input type="file" accept=".flitbak" @change="onPickBakFile" />
-            <input v-model="bakImportPass" type="password" placeholder="解密口令" />
-            <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onImportFlitbak">导入恢复</button>
-          </div>
-        </div>
-
-        <!-- 恢复出厂设置 -->
-        <div class="st-ops-row">
-          <div class="st-ops-lbl">恢复出厂</div>
-          <div class="st-ops-inline" style="flex-wrap: wrap; gap: 6px;">
-            <input v-model="resetConfirmText" class="mono" placeholder="输入 RESET 确认清空全部配置" />
-            <button type="button" class="st-btn-sm danger" :disabled="!!busyKey || resetConfirmText.trim() !== 'RESET'" @click="onFactoryReset">恢复出厂设置</button>
-          </div>
-        </div>
-
-        <!-- 控制台名称 -->
-        <div class="st-ops-row">
-          <div class="st-ops-lbl">控制台名称</div>
-          <div class="st-ops-inline">
-            <input v-model="titleDraft" maxlength="32" placeholder="honk 控制台" />
-            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="saveTitle">保存</button>
-          </div>
-        </div>
-
-        <!-- 本机管理 IP（60s 自动回滚安全保护） -->
-        <div class="st-ops-row">
-          <div class="st-ops-lbl">
-            网关管理 IP
-            <span v-if="netStatus?.interface" class="mono muted">({{ netStatus.interface }})</span>
-            <span v-if="netStatus?.method" class="st-net-chip mono">{{ netStatus.method }}</span>
-          </div>
-          <div class="st-net-grid">
-            <input
-              v-model="netAddr"
-              class="mono"
-              placeholder="本机 IP/掩码，如 192.0.2.10/24"
-              :disabled="!!busyKey || !netSupported || !!netPending"
-              @input="netTouched = true"
-            />
-            <input
-              v-model="netGw"
-              class="mono"
-              placeholder="上级网关，如 192.0.2.1"
-              :disabled="!!busyKey || !netSupported || !!netPending"
-              @input="netTouched = true"
-            />
-            <button type="button" class="st-btn-sm primary" :disabled="!canApplyNetwork" @click="applyNetwork">
-              {{ busyKey === 'net_apply' ? '应用中…' : '安全修改 IP' }}
-            </button>
-          </div>
-          <div v-if="!netSupported && netStatus?.reason" class="st-warn-text">
-            {{ netStatus.reason }}
-          </div>
-          <div v-else-if="(netAddr || netGw) && !netValidation.valid" class="st-warn-text">
-            {{ netValidation.addressError || netValidation.gatewayError }}
-          </div>
-          <div v-if="netPending" class="st-alert warn" style="margin-top: 8px;">
-            <div>
-              变更：<span class="mono">{{ netPending.previous?.address }}</span>（网关 <span class="mono">{{ netPending.previous?.gateway }}</span>）→
-              <span class="mono">{{ netPending.applied?.address }}</span>（网关 <span class="mono">{{ netPending.applied?.gateway }}</span>），
-              剩余确认时间 <b>{{ netRemainSec }}s</b>（超时自动回滚）
-            </div>
-            <div class="st-ops-acts" style="margin-top: 6px;">
-              <button
-                v-if="!netIpChangedInPending"
-                type="button"
-                class="st-btn-sm primary"
-                :disabled="!!busyKey"
-                @click="confirmNetwork"
-              >
-                {{ busyKey === 'net_confirm' ? '确认中…' : '立即确认生效' }}
+        <!-- Tab 1: 日常维护 -->
+        <div v-show="opsTab === 'maint'" class="st-ops-pane" role="tabpanel">
+          <div class="st-ops-row">
+            <div class="st-ops-lbl">快捷维护</div>
+            <div class="st-ops-acts">
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doUpdateAllRules">
+                {{ busyKey === 'update_rules' ? '更新中…' : '立即更新规则库' }}
               </button>
-              <template v-else>
-                <a v-if="netConfirmUrl" :href="netConfirmUrl" class="st-btn-sm primary">前往新地址确认</a>
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('reload')">热重载配置</button>
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('restart_honk')">重启代理核心</button>
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="doQuickOp('flush_dns')">清理 DNS 缓存</button>
+            </div>
+          </div>
+
+          <div class="st-ops-row">
+            <div class="st-ops-lbl">控制台名称</div>
+            <div class="st-ops-inline">
+              <input v-model="titleDraft" maxlength="32" placeholder="FeiOrg 控制台" />
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="saveTitle">保存</button>
+            </div>
+          </div>
+
+          <div class="st-ops-row">
+            <div class="st-ops-lbl">
+              网关管理 IP
+              <span v-if="netStatus?.interface" class="mono muted">({{ netStatus.interface }})</span>
+              <span v-if="netStatus?.method" class="st-net-chip mono">{{ netStatus.method }}</span>
+            </div>
+            <div class="st-net-grid">
+              <input
+                v-model="netAddr"
+                class="mono"
+                placeholder="本机 IP/掩码，如 192.0.2.10/24"
+                :disabled="!!busyKey || !netSupported || !!netPending"
+                @input="netTouched = true"
+              />
+              <input
+                v-model="netGw"
+                class="mono"
+                placeholder="上级网关，如 192.0.2.1"
+                :disabled="!!busyKey || !netSupported || !!netPending"
+                @input="netTouched = true"
+              />
+              <button type="button" class="st-btn-sm primary" :disabled="!canApplyNetwork" @click="applyNetwork">
+                {{ busyKey === 'net_apply' ? '应用中…' : '安全修改 IP' }}
+              </button>
+            </div>
+            <div v-if="!netSupported && netStatus?.reason" class="st-warn-text">
+              {{ netStatus.reason }}
+            </div>
+            <div v-else-if="(netAddr || netGw) && !netValidation.valid" class="st-warn-text">
+              {{ netValidation.addressError || netValidation.gatewayError }}
+            </div>
+            <div v-if="netPending" class="st-alert warn" style="margin-top: 8px;">
+              <div>
+                变更：<span class="mono">{{ netPending.previous?.address }}</span>（网关 <span class="mono">{{ netPending.previous?.gateway }}</span>）→
+                <span class="mono">{{ netPending.applied?.address }}</span>（网关 <span class="mono">{{ netPending.applied?.gateway }}</span>），
+                剩余确认时间 <b>{{ netRemainSec }}s</b>（超时自动回滚）
+              </div>
+              <div class="st-ops-acts" style="margin-top: 6px;">
                 <button
+                  v-if="!netIpChangedInPending"
                   type="button"
-                  class="st-btn-sm"
+                  class="st-btn-sm primary"
                   :disabled="!!busyKey"
                   @click="confirmNetwork"
                 >
-                  {{ busyKey === 'net_confirm' ? '确认中…' : '当前页确认' }}
+                  {{ busyKey === 'net_confirm' ? '确认中…' : '立即确认生效' }}
                 </button>
-              </template>
-              <button type="button" class="st-btn-sm danger" :disabled="!!busyKey" @click="rollbackNetwork">
-                {{ busyKey === 'net_rollback' ? '回滚中…' : '立即回滚' }}
-              </button>
+                <template v-else>
+                  <a v-if="netConfirmUrl" :href="netConfirmUrl" class="st-btn-sm primary">前往新地址确认</a>
+                  <button
+                    type="button"
+                    class="st-btn-sm"
+                    :disabled="!!busyKey"
+                    @click="confirmNetwork"
+                  >
+                    {{ busyKey === 'net_confirm' ? '确认中…' : '当前页确认' }}
+                  </button>
+                </template>
+                <button type="button" class="st-btn-sm danger" :disabled="!!busyKey" @click="rollbackNetwork">
+                  {{ busyKey === 'net_rollback' ? '回滚中…' : '立即回滚' }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
 
-        <!-- 按需诊断查看按钮 -->
-        <div class="st-ops-row">
-          <div class="st-ops-lbl">规则与只读诊断</div>
-          <div class="st-ops-acts">
-            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'rules' }" @click="toggleDiagView('rules')">
-              自定义拦截 / 白名单
+        <!-- Tab 2: 升级与备份 -->
+        <div v-show="opsTab === 'upgrade'" class="st-ops-pane" role="tabpanel">
+          <div class="st-ops-row">
+            <div class="st-ops-lbl">固件与更新源</div>
+            <div class="st-ops-inline" style="gap: 6px;">
+              <input
+                v-model="manifestUrlDraft"
+                class="mono"
+                style="min-width: 240px; flex: 1; max-width: none;"
+                placeholder="https://... 或 http://192.168.0.111/flit/release.json"
+              />
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onSaveManifestUrl">保存源</button>
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadUpdateStatus">检查更新</button>
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || !manifestUrlDraft.trim()" @click="onUpgradeFromManifest">在线升级</button>
+              <label class="st-btn-sm" style="cursor: pointer;">
+                <span>上传 .deb</span>
+                <input type="file" accept=".deb" style="display: none;" :disabled="!!busyKey" @change="onUploadDeb" />
+              </label>
+            </div>
+            <div v-if="updateInfo" class="st-ops-hint mono" style="margin-top: 4px;">
+              当前 {{ updateInfo.current }} · 最新 {{ updateInfo.latest || '—' }} · {{ updateInfo.arch || '' }}{{ updateInfo.can_rollback ? ' · 可回滚' : '' }}
+            </div>
+          </div>
+
+          <div class="st-ops-row">
+            <div class="st-ops-lbl">加密备份 (.flitbak)</div>
+            <div class="st-ops-inline" style="gap: 8px;">
+              <input v-model="bakPassphrase" type="password" placeholder="导出加密口令（至少 6 位）" />
+              <label class="st-check-inline">
+                <input type="checkbox" v-model="bakIncludeAdmin" />
+                <span>含管理员凭据</span>
+              </label>
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onExportFlitbak">导出 .flitbak</button>
+            </div>
+            <div class="st-ops-inline" style="gap: 8px; margin-top: 4px;">
+              <input type="file" accept=".flitbak" @change="onPickBakFile" />
+              <input v-model="bakImportPass" type="password" placeholder="解密口令" />
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onImportFlitbak">导入恢复</button>
+            </div>
+          </div>
+
+          <div class="st-danger-zone">
+            <button
+              type="button"
+              class="st-danger-toggle"
+              :aria-expanded="dangerResetOpen"
+              @click="dangerResetOpen = !dangerResetOpen"
+            >
+              <span>危险操作：恢复出厂设置</span>
+              <span class="st-ops-arrow" :class="{ open: dangerResetOpen }">▾</span>
             </button>
+            <div v-if="dangerResetOpen" class="st-ops-inline" style="margin-top: 8px; gap: 8px;">
+              <input v-model="resetConfirmText" class="mono" placeholder="输入 RESET 确认清空全部配置" />
+              <button type="button" class="st-btn-sm danger" :disabled="!!busyKey || resetConfirmText.trim() !== 'RESET'" @click="onFactoryReset">恢复出厂设置</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: 审计与诊断 -->
+        <div v-if="opsTab === 'diag'" class="st-ops-pane" role="tabpanel">
+          <div class="st-ops-acts">
             <button type="button" class="st-btn-sm" :class="{ active: diagView === 'audit' }" @click="toggleDiagView('audit')">
               DNS 审计与拦截记录
             </button>
             <button type="button" class="st-btn-sm" :class="{ active: diagView === 'security' }" @click="toggleDiagView('security')">
               熔断与出口诊断
             </button>
-            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'logs' }" @click="toggleDiagView('logs')">
-              运行日志
-            </button>
             <button type="button" class="st-btn-sm" @click="router.push('/rules?explain=1')">
               路由推演
             </button>
           </div>
-        </div>
-
-        <!-- 自定义拦截 / 白名单 -->
-        <div v-if="diagView === 'rules'" class="st-diag-panel">
-          <div class="st-rules-grid">
-            <label class="st-field">
-              <span class="st-field-lbl">自定义拦截 (AdGuard 语法，如 <code>||ads.example.com^</code>)</span>
-              <textarea v-model="adguardText" class="mono" rows="5" spellcheck="false" />
-            </label>
-            <label class="st-field">
-              <span class="st-field-lbl">白名单优先放行 (每行一条，如 <code>domain:example.com</code>)</span>
-              <textarea v-model="allowText" class="mono" rows="5" spellcheck="false" />
-            </label>
+          <div v-if="diagView === 'security'" class="st-diag-panel">
+            <M3SecurityPanel @notify="notify" />
           </div>
-          <div class="st-diag-foot">
-            <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="saveCustomRules">
-              {{ busyKey === 'save_dns_rules' ? '重载中…' : '保存并热重载' }}
-            </button>
+          <div v-else class="st-diag-panel">
+            <OxiDnsAuditPanel />
           </div>
         </div>
 
-        <!-- 按需加载 DNS 审计面板 -->
-        <div v-else-if="diagView === 'audit'" class="st-diag-panel">
-          <OxiDnsAuditPanel />
-        </div>
-
-        <!-- 按需加载 M3 熔断保护 / DNS 覆盖 / 出口诊断 -->
-        <div v-else-if="diagView === 'security'" class="st-diag-panel">
-          <M3SecurityPanel @notify="notify" />
-        </div>
-
-        <!-- 只读运行日志 -->
-        <div v-else-if="diagView === 'logs'" class="st-diag-panel">
-          <div class="st-ops-acts" style="margin-bottom: 8px;">
+        <!-- Tab 4: 运行日志 -->
+        <div v-if="opsTab === 'logs'" class="st-ops-pane" role="tabpanel">
+          <div class="st-ops-acts">
             <button
               v-for="src in logSources"
               :key="src"
@@ -1444,7 +1454,9 @@ onBeforeUnmount(() => {
             >
               {{ src }}
             </button>
-            <button type="button" class="st-btn-sm" :disabled="busyKey === 'logs'" @click="loadLogs">刷新</button>
+            <button type="button" class="st-btn-sm" :disabled="busyKey === 'logs'" @click="loadLogs">
+              {{ busyKey === 'logs' ? '读取中…' : '刷新' }}
+            </button>
           </div>
           <pre class="st-log-pre mono">{{ logLines.length ? logLines.join('\n') : '暂无日志记录' }}</pre>
         </div>
@@ -1985,6 +1997,75 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.st-ops-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--sunk);
+  border: 1px solid var(--line-soft);
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+.st-ops-tab {
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s;
+}
+.st-ops-tab:hover { color: var(--ink); }
+.st-ops-tab.active {
+  background: var(--card-bg);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.st-ops-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.st-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.st-check-inline input[type="checkbox"] {
+  width: auto;
+  flex: 0 0 auto;
+}
+.st-danger-zone {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px dashed color-mix(in srgb, var(--bad) 38%, var(--line-soft));
+  background: color-mix(in srgb, var(--bad) 5%, transparent);
+}
+.st-danger-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--bad);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .st-ops-row {

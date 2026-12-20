@@ -329,19 +329,39 @@ pub(crate) fn run() -> Result<()> {
         }
         Operation::Rollback {} => apply(None)?,
         Operation::KernelNet { enabled } => {
-            let (enabled_before, active_before) = unit_state(EXTRA_UNITS[0])?;
-            if (enabled_before, active_before) != (enabled, enabled) {
-                extras([Some(enabled), None, None, None])?;
-                let target = if enabled {
-                    let (params, text, _, _) = render_sysctl_profile("auto", 0, 0, "bbr", "cake")
-                        .map_err(anyhow::Error::msg)?;
-                    Some((params, text))
-                } else {
-                    None
-                };
-                if let Err(err) = apply(target) {
-                    set_unit(EXTRA_UNITS[0], enabled_before, active_before)?;
-                    return Err(err);
+            if flit_config::supervisor::is_available() {
+                let sock = flit_config::supervisor::socket_path();
+                let current = flit_config::supervisor::call(&sock, "host.extras", json!({}))?;
+                let was_enabled = current["cake"].as_bool().unwrap_or(false);
+                if was_enabled != enabled {
+                    extras([Some(enabled), None, None, None])?;
+                    let target = if enabled {
+                        let (params, text, _, _) = render_sysctl_profile("auto", 0, 0, "bbr", "cake")
+                            .map_err(anyhow::Error::msg)?;
+                        Some((params, text))
+                    } else {
+                        None
+                    };
+                    if let Err(err) = apply(target) {
+                        let _ = extras([Some(was_enabled), None, None, None]);
+                        return Err(err);
+                    }
+                }
+            } else {
+                let (enabled_before, active_before) = unit_state(EXTRA_UNITS[0])?;
+                if (enabled_before, active_before) != (enabled, enabled) {
+                    extras([Some(enabled), None, None, None])?;
+                    let target = if enabled {
+                        let (params, text, _, _) = render_sysctl_profile("auto", 0, 0, "bbr", "cake")
+                            .map_err(anyhow::Error::msg)?;
+                        Some((params, text))
+                    } else {
+                        None
+                    };
+                    if let Err(err) = apply(target) {
+                        set_unit(EXTRA_UNITS[0], enabled_before, active_before)?;
+                        return Err(err);
+                    }
                 }
             }
         }

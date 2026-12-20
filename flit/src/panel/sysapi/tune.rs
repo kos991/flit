@@ -150,7 +150,7 @@ pub(super) fn parse_ebpf_extras_status(stats: &Value) -> (Value, Value) {
     )
 }
 
-fn fetch_core7_stats() -> Option<Value> {
+pub(super) fn fetch_core7_stats() -> Option<Value> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -170,6 +170,30 @@ fn fetch_core7_stats() -> Option<Value> {
         return None;
     }
     serde_json::from_str::<Value>(body).ok()
+}
+
+fn read_supervisor_extras() -> Option<Value> {
+    if !flit_config::supervisor::is_available() {
+        return None;
+    }
+    let sock = flit_config::supervisor::socket_path();
+    flit_config::supervisor::call(&sock, "host.extras", json!({})).ok()
+}
+
+pub(super) fn format_supervisor_extras_status(sup: &Value, cake_active: bool) -> (Value, Value) {
+    let cake_state = if cake_active {
+        "flitd-cake"
+    } else if sup["cake"] == true {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let rt_on = sup["route_tune"] == true;
+    let route_state = if rt_on { "flitd" } else { "disabled" };
+    (
+        json!({"active": cake_active, "service_state": cake_state}),
+        json!({"active": rt_on, "service_state": route_state}),
+    )
 }
 
 pub(super) fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
@@ -210,12 +234,16 @@ pub(super) fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
             unit("flit-extra@packets.service"),
         ),
     };
+    let (cake, route_tune) = match read_supervisor_extras() {
+        Some(sup) => format_supervisor_extras_status(&sup, cake_active),
+        None => (unit("flit-cake.service"), unit("flit-extra@route.service")),
+    };
     StackExtrasStatus {
         cake_active,
         quic_reject_rule: quic_reject["active"] == true,
-        route_tune: unit("flit-extra@route.service"),
+        route_tune,
         pkt_qos,
-        cake: unit("flit-cake.service"),
+        cake,
         quic_reject,
         ip_forward,
         tc_summary,
@@ -616,5 +644,22 @@ mod tests {
         assert_eq!(quic["service_state"], "disabled");
         assert_eq!(qos["active"], true);
         assert_eq!(qos["service_state"], "ebpf-core7");
+    }
+
+    #[test]
+    fn format_supervisor_extras_status_uses_flitd_states() {
+        let sup = json!({ "cake": true, "route_tune": true });
+        let (cake, route) = format_supervisor_extras_status(&sup, true);
+        assert_eq!(cake["active"], true);
+        assert_eq!(cake["service_state"], "flitd-cake");
+        assert_eq!(route["active"], true);
+        assert_eq!(route["service_state"], "flitd");
+
+        let sup_off = json!({ "cake": false, "route_tune": false });
+        let (cake_off, route_off) = format_supervisor_extras_status(&sup_off, false);
+        assert_eq!(cake_off["active"], false);
+        assert_eq!(cake_off["service_state"], "disabled");
+        assert_eq!(route_off["active"], false);
+        assert_eq!(route_off["service_state"], "disabled");
     }
 }

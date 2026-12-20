@@ -196,7 +196,8 @@ const dualCoreHealth = computed(() => {
 const warmPoolTelemetry = computed(() => {
   const wp = data.runtime?.warm_pool || null
   const arena = data.runtime?.core7_arena || null
-  if (!wp && !arena) return null
+  const c7 = sysComponents.value?.core7 || null
+  if (!wp && !arena && !c7) return null
   const floor = Number(wp?.floor ?? 0)
   const live = Number(wp?.live ?? 0)
   const idle = Number(wp?.idle ?? 0)
@@ -204,6 +205,9 @@ const warmPoolTelemetry = computed(() => {
   const mode = String(wp?.mode || 'direct')
   const modeLabel = mode === 'mux1' ? 'Mux×1 隔离' : mode === 'mux' ? 'Mux' : '直连'
   const shortMode = mode === 'mux1' ? 'Mux×1' : mode === 'mux' ? 'Mux' : '直连'
+  const quicRejects = Number(c7?.quic_icmp_rejects ?? 0) + Number(c7?.nf_quic_drops ?? 0)
+  const qosHiPkts = Number(c7?.egress_qos_hi_pkts ?? 0)
+  const uringSends = Number(c7?.uring_regular_sends ?? 0) + Number(c7?.uring_zc_sends ?? 0)
   return {
     floor,
     live,
@@ -212,11 +216,15 @@ const warmPoolTelemetry = computed(() => {
     mode,
     modeLabel,
     shortMode,
-    hitsCN: Number(arena?.cn_lpm_hits ?? 0),
-    hitsProj: Number(arena?.proj_hits ?? 0),
-    hitsL1: Number(arena?.dns_l1_hits ?? 0),
-    sockmapPkts: Number(arena?.sockmap_redirect_pkts ?? 0),
+    hitsCN: Number(arena?.cn_lpm_hits ?? c7?.cn_lpm_hits ?? 0),
+    hitsProj: Number(arena?.proj_hits ?? c7?.proj_hits ?? 0),
+    hitsL1: Number(arena?.dns_l1_hits ?? c7?.dns_l1_hits ?? 0),
+    sockmapPkts: Number(arena?.sockmap_redirect_pkts ?? c7?.sockmap_redirect_pkts ?? 0),
+    quicRejects,
+    qosHiPkts,
+    uringSends,
     hasArena: Boolean(arena),
+    has7xExtras: quicRejects > 0 || qosHiPkts > 0 || uringSends > 0,
   }
 })
 
@@ -1383,6 +1391,10 @@ onUnmounted(() => {
           <div v-if="warmPoolTelemetry.hasArena" class="hc-kv wide">
             <span class="k">零拷贝 / 域名投影</span>
             <span class="v mono">投影 {{ warmPoolTelemetry.hitsProj.toLocaleString() }} · Sockmap {{ warmPoolTelemetry.sockmapPkts.toLocaleString() }} pkt</span>
+          </div>
+          <div v-if="warmPoolTelemetry.has7xExtras" class="hc-kv wide">
+            <span class="k">7.x eBPF / io_uring</span>
+            <span class="v mono">QUIC 阻断 {{ warmPoolTelemetry.quicRejects.toLocaleString() }} · QoS 高优 {{ warmPoolTelemetry.qosHiPkts.toLocaleString() }} · uring {{ warmPoolTelemetry.uringSends.toLocaleString() }}</span>
           </div>
         </div>
       </div>
