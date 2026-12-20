@@ -19,7 +19,9 @@ const NETBIRD_CFG_PATH: &str = "/var/lib/flit-panel/netbird.json";
 pub(in crate::panel) struct NetbirdConfig {
     pub management_url: String,
     pub admin_url: String,
+    pub hostname: String,
     pub disable_dns: bool,
+    #[serde(alias = "auto_routing_bypass")]
     pub routing_bypass: bool,
     pub setup_key_configured: bool,
 }
@@ -157,9 +159,12 @@ pub(in crate::panel) async fn get_status(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
+    let st = tokio::task::spawn_blocking(collect_status)
+        .await
+        .unwrap_or_else(|_| collect_status());
     json_resp(
         StatusCode::OK,
-        serde_json::to_value(collect_status()).unwrap_or_default(),
+        serde_json::to_value(st).unwrap_or_default(),
     )
 }
 
@@ -192,8 +197,25 @@ pub(in crate::panel) struct NetbirdUpReq {
     management_url: String,
     admin_url: String,
     setup_key: String,
+    hostname: String,
     disable_dns: Option<bool>,
+    #[serde(alias = "auto_routing_bypass")]
     routing_bypass: Option<bool>,
+}
+
+fn validate_hostname_opt(raw: &str) -> Result<String, String> {
+    let h = raw.trim();
+    if h.is_empty() {
+        return Ok(String::new());
+    }
+    if h.len() > 63
+        || h.starts_with('-')
+        || h.ends_with('-')
+        || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("节点名称仅支持字母、数字与连字符（1–63 位，不能以连字符开头或结尾）".to_string());
+    }
+    Ok(h.to_string())
 }
 
 fn validate_url_opt(raw: &str) -> Result<String, String> {
@@ -247,12 +269,22 @@ pub(in crate::panel) async fn post_up(
     if let Some(rb) = body.routing_bypass {
         cfg.routing_bypass = rb;
     }
+    match validate_hostname_opt(&body.hostname) {
+        Ok(h) => cfg.hostname = h,
+        Err(m) => return err_resp(StatusCode::BAD_REQUEST, "invalid_netbird_config", &m),
+    }
     if !body.setup_key.trim().is_empty() {
         cfg.setup_key_configured = true;
     }
     let token = super::extract_bearer(&headers).unwrap();
-    let op = json!({"action":"netbird_up","management_url":cfg.management_url,"admin_url":cfg.admin_url,
-        "setup_key":body.setup_key.trim(),"disable_dns":cfg.disable_dns});
+    let op = json!({
+        "action": "netbird_up",
+        "management_url": cfg.management_url,
+        "admin_url": cfg.admin_url,
+        "setup_key": body.setup_key.trim(),
+        "hostname": cfg.hostname,
+        "disable_dns": cfg.disable_dns,
+    });
     if let Err(msg) = super::admin::request(&panel, &token, op).await {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "netbird_up_failed", &msg);
     }
@@ -300,6 +332,10 @@ pub(in crate::panel) async fn post_config(
         Ok(u) => cfg.admin_url = u,
         Err(m) => return err_resp(StatusCode::BAD_REQUEST, "invalid_netbird_config", &m),
     }
+    match validate_hostname_opt(&cfg.hostname) {
+        Ok(h) => cfg.hostname = h,
+        Err(m) => return err_resp(StatusCode::BAD_REQUEST, "invalid_netbird_config", &m),
+    }
     if let Err(err) = save_config(&cfg) {
         return err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -331,5 +367,15 @@ mod tests {
         assert_eq!(online, 2);
         assert_eq!(total, 3);
         assert_eq!(url, "https://nb.example.com");
+    }
+
+    #[test]
+    fn validates_netbird_hostname_opt() {
+        assert_eq!(validate_hostname_opt("").unwrap(), "");
+        assert_eq!(validate_hostname_opt("flit-gw-01").unwrap(), "flit-gw-01");
+        assert!(validate_hostname_opt("-bad").is_err());
+        assert!(validate_hostname_opt("bad-").is_err());
+        assert!(validate_hostname_opt("bad_name").is_err());
+        assert!(validate_hostname_opt("a".repeat(64).as_str()).is_err());
     }
 }

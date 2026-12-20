@@ -44,12 +44,28 @@ enum Operation {
         management_url: String,
         admin_url: String,
         setup_key: String,
+        #[serde(default)]
+        hostname: String,
         disable_dns: bool,
     },
     NetbirdDown {},
 }
 
 pub(super) async fn request(panel: &Panel, token: &str, body: Value) -> Result<Value, String> {
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        return tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call_with_timeout(
+                &sock,
+                "host.admin_op",
+                body,
+                std::time::Duration::from_secs(600),
+            )
+        })
+        .await
+        .map_err(|e| format!("守护任务异常: {e}"))?
+        .map_err(|e| format!("{e:#}"));
+    }
     let res = panel
         .client
         .post("http://127.0.0.1:9527/api/v1/x-flit/admin-operation")
@@ -192,8 +208,95 @@ fn checked(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+fn checked_output(cmd: &mut Command, redact: Option<&str>) -> Result<()> {
+    let output = cmd.stdin(Stdio::null()).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut detail = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_owned();
+    if let Some(secret) = redact
+        && !secret.is_empty()
+    {
+        detail = detail.replace(secret, "[REDACTED]");
+    }
+    if detail.len() > 240 {
+        detail.truncate(240);
+    }
+    let prog = cmd.get_program().to_string_lossy();
+    if detail.is_empty() {
+        bail!("{prog} failed ({})", output.status);
+    }
+    bail!("{prog} failed ({}): {detail}", output.status);
+}
+
+fn ensure_netbird_repo() -> Result<()> {
+    if Command::new("/usr/bin/apt-cache")
+        .args(["show", "netbird"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    let key_out = Command::new("/usr/bin/curl")
+        .args(["-fsSL", "--max-time", "20", "https://pkgs.netbird.io/debian/public.key"])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to download NetBird APT signing key")?;
+    ensure!(
+        key_out.status.success(),
+        "NetBird signing key download failed ({})",
+        key_out.status
+    );
+    let key_text = String::from_utf8_lossy(&key_out.stdout);
+    ensure!(
+        key_text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+            && key_text.contains("-----END PGP PUBLIC KEY BLOCK-----"),
+        "invalid NetBird APT PGP key"
+    );
+    let keyring_dir = Path::new("/usr/share/keyrings");
+    fs::create_dir_all(keyring_dir)?;
+    stage_dns_rule(&keyring_dir.join("netbird.asc"), key_out.stdout.as_slice())?;
+    let list_line =
+        "deb [signed-by=/usr/share/keyrings/netbird.asc] https://pkgs.netbird.io/debian stable main\n";
+    stage_dns_rule(
+        Path::new("/etc/apt/sources.list.d/netbird.list"),
+        list_line.as_bytes(),
+    )?;
+    let mut update = Command::new("/usr/bin/apt-get");
+    update.env("DEBIAN_FRONTEND", "noninteractive").arg("update");
+    checked_output(&mut update, None).context("apt-get update for NetBird repo failed")?;
+    Ok(())
+}
+
+fn validate_nb_hostname(raw: &str) -> Result<String> {
+    let h = raw.trim();
+    if h.is_empty() {
+        return Ok(String::new());
+    }
+    ensure!(
+        h.len() <= 63
+            && !h.starts_with('-')
+            && !h.ends_with('-')
+            && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid hostname"
+    );
+    Ok(h.to_owned())
+}
+
 fn install(package: &str, backports: bool) -> Result<()> {
-    // Only configured signed repositories. Never import keys from the network.
+    // Only configured signed repositories. Never import unverified keys.
     let mut apt = Command::new("/usr/bin/apt-get");
     apt.env("DEBIAN_FRONTEND", "noninteractive").args([
         "install",
@@ -204,7 +307,8 @@ fn install(package: &str, backports: bool) -> Result<()> {
     if backports {
         apt.args(["-t", "trixie-backports"]);
     }
-    checked(apt.arg(package)).context("check configured APT sources and package indexes")
+    checked_output(apt.arg(package), None)
+        .context("check configured APT sources and package indexes")
 }
 
 fn netbird() -> Result<Command> {
@@ -388,14 +492,38 @@ pub(crate) fn run() -> Result<()> {
                 checked(Command::new("/usr/bin/systemctl").args(["--no-block", "reboot"]))?;
             }
         }
-        Operation::InstallNetbird {} => install("netbird", false)?,
-        Operation::NetbirdDown {} => checked(netbird()?.arg("down"))?,
+        Operation::InstallNetbird {} => {
+            ensure_netbird_repo()?;
+            install("netbird", false)?;
+            let has_unit = Command::new("/usr/bin/systemctl")
+                .args(["cat", "netbird.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !has_unit {
+                let _ = checked_output(netbird()?.args(["service", "install"]), None);
+            }
+            let _ = checked_output(
+                Command::new("/usr/bin/systemctl").args(["enable", "--now", "netbird.service"]),
+                None,
+            );
+        }
+        Operation::NetbirdDown {} => checked_output(netbird()?.arg("down"), None)?,
         Operation::NetbirdUp {
             management_url,
             admin_url,
             setup_key,
+            hostname,
             disable_dns,
         } => {
+            let _ = Command::new("/usr/bin/systemctl")
+                .args(["start", "netbird.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
             let mut cmd = netbird()?;
             cmd.arg("up");
             for (arg, url) in [
@@ -416,13 +544,20 @@ pub(crate) fn run() -> Result<()> {
                 );
                 cmd.args([arg, parsed.as_str()]);
             }
+            let clean_host = validate_nb_hostname(&hostname)?;
+            if !clean_host.is_empty() {
+                cmd.args(["--hostname", &clean_host]);
+            }
             if disable_dns {
                 cmd.arg("--disable-dns");
             }
             if !setup_key.is_empty() {
-                cmd.env("NB_SETUP_KEY", setup_key);
+                cmd.env("NB_SETUP_KEY", &setup_key);
             }
-            checked(&mut cmd)?;
+            checked_output(
+                &mut cmd,
+                (!setup_key.is_empty()).then_some(setup_key.as_str()),
+            )?;
         }
     }
     println!("{}", json!({"ok":true}));
@@ -446,6 +581,19 @@ mod tests {
         assert!(kernel_package("xanmod", "main", "v3", false).is_err());
         assert!(kernel_package("xanmod", "--help", "v3", true).is_err());
         assert!(kernel_package("xanmod", "main", "v3;bad", true).is_err());
+
+        assert!(serde_json::from_str::<Operation>(
+            r#"{"action":"netbird_up","management_url":"https://nb.example.com","admin_url":"","setup_key":"abc","hostname":"flit-gw","disable_dns":true}"#
+        ).is_ok());
+        assert!(serde_json::from_str::<Operation>(
+            r#"{"action":"netbird_up","management_url":"https://nb.example.com","admin_url":"","setup_key":"","disable_dns":true}"#
+        ).is_ok());
+        assert!(serde_json::from_str::<Operation>(
+            r#"{"action":"netbird_up","management_url":"https://nb.example.com","admin_url":"","setup_key":"","disable_dns":true,"extra":1}"#
+        ).is_err());
+        assert_eq!(validate_nb_hostname("flit-gw").unwrap(), "flit-gw");
+        assert!(validate_nb_hostname("-bad").is_err());
+        assert!(validate_nb_hostname("bad host").is_err());
     }
     #[test]
     fn tuning_roundtrip_and_reject_unknown_keys() -> Result<()> {

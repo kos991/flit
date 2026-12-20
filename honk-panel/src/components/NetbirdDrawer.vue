@@ -8,7 +8,7 @@ import {
   updateSysNetbirdConfig,
 } from '../api/sys'
 
-const DRAFT_KEY = 'honk.netbird.draft.v1'
+const DRAFT_KEY = 'flit.netbird.draft.v1'
 
 const emit = defineEmits(['changed'])
 
@@ -18,15 +18,12 @@ const backendReady = ref(false)
 const statusData = ref(null)
 const feedback = ref(null) // { kind: 'ok' | 'warn' | 'err', text: string }
 const showKey = ref(false)
-const showRulePreview = ref(false)
 
 const form = ref({
   management_url: '',
   setup_key: '',
   hostname: '',
-  proxy_wt0: true,
   disable_dns: true,
-  auto_routing_bypass: true,
 })
 
 function loadLocalDraft() {
@@ -39,9 +36,7 @@ function loadLocalDraft() {
       management_url: String(parsed.management_url || ''),
       setup_key: String(parsed.setup_key || ''),
       hostname: String(parsed.hostname || ''),
-      proxy_wt0: parsed.proxy_wt0 !== false,
       disable_dns: parsed.disable_dns !== false,
-      auto_routing_bypass: parsed.auto_routing_bypass !== false,
     }
   } catch {
     // ignore storage parse error
@@ -54,9 +49,7 @@ function saveLocalDraft() {
       management_url: form.value.management_url.trim(),
       setup_key: form.value.setup_key.trim(),
       hostname: form.value.hostname.trim(),
-      proxy_wt0: Boolean(form.value.proxy_wt0),
       disable_dns: Boolean(form.value.disable_dns),
-      auto_routing_bypass: Boolean(form.value.auto_routing_bypass),
     }))
   } catch {
     // ignore storage error
@@ -72,9 +65,7 @@ function syncFromBackend(data) {
   if (cfg.hostname || data.hostname) {
     form.value.hostname = String(cfg.hostname || data.hostname || '')
   }
-  if (typeof cfg.proxy_wt0 === 'boolean') form.value.proxy_wt0 = cfg.proxy_wt0
   if (typeof cfg.disable_dns === 'boolean') form.value.disable_dns = cfg.disable_dns
-  if (typeof cfg.auto_routing_bypass === 'boolean') form.value.auto_routing_bypass = cfg.auto_routing_bypass
 }
 
 const managementHost = computed(() => {
@@ -124,27 +115,6 @@ const totalPeersCount = computed(() => {
   return peersList.value.length
 })
 
-const generatedRulesPreview = computed(() => {
-  const lines = []
-  if (form.value.auto_routing_bypass) {
-    lines.push('# 30-routing.dae (顶部注入 · 放行打洞与防回环)')
-    lines.push('pname(netbird) -> direct(must)')
-    lines.push('dip(100.64.0.0/10) -> direct(must)')
-    lines.push(`domain(full:${managementHost.value}) -> direct(must)`)
-  }
-  if (form.value.proxy_wt0) {
-    if (lines.length) lines.push('')
-    lines.push('# config.dae (场景 B · 远程设备借道 VLESS 出海)')
-    lines.push('lan_interface: ens192, wt0')
-  }
-  if (form.value.disable_dns) {
-    if (lines.length) lines.push('')
-    lines.push('# netbird 启动参数 (不抢占 :53 端口)')
-    lines.push(`netbird up --management-url ${form.value.management_url.trim() || 'https://<management>'} --disable-dns`)
-  }
-  return lines.join('\n') || '# 未启用任何自动联动项'
-})
-
 async function refresh() {
   loading.value = true
   try {
@@ -177,13 +147,11 @@ async function handleSaveConfig() {
     const res = await updateSysNetbirdConfig({
       management_url: form.value.management_url.trim(),
       hostname: form.value.hostname.trim(),
-      proxy_wt0: Boolean(form.value.proxy_wt0),
       disable_dns: Boolean(form.value.disable_dns),
-      auto_routing_bypass: Boolean(form.value.auto_routing_bypass),
     })
     statusData.value = res
     syncFromBackend(res)
-    feedback.value = { kind: 'ok', text: 'NetBird 联动策略已保存并生效。' }
+    feedback.value = { kind: 'ok', text: 'NetBird 配置已保存。' }
     emit('changed', 'config', res)
   } catch (err) {
     feedback.value = { kind: 'err', text: err?.message || '保存 NetBird 配置失败' }
@@ -210,14 +178,12 @@ async function handleConnect() {
       management_url: url,
       setup_key: form.value.setup_key.trim(),
       hostname: form.value.hostname.trim(),
-      proxy_wt0: Boolean(form.value.proxy_wt0),
       disable_dns: Boolean(form.value.disable_dns),
-      auto_routing_bypass: Boolean(form.value.auto_routing_bypass),
     })
     statusData.value = res
     syncFromBackend(res)
     form.value.setup_key = ''
-    feedback.value = { kind: 'ok', text: '已接入 NetBird 组网并完成路由联动。' }
+    feedback.value = { kind: 'ok', text: '已接入 NetBird 组网。' }
     emit('changed', 'up', res)
   } catch (err) {
     feedback.value = { kind: 'err', text: err?.message || '接入 NetBird 失败' }
@@ -254,7 +220,7 @@ async function handleDisconnect() {
   try {
     const res = await disconnectSysNetbird()
     statusData.value = res
-    feedback.value = { kind: 'ok', text: '已断开 NetBird 组网，并还原 wt0 路由联动。' }
+    feedback.value = { kind: 'ok', text: '已断开 NetBird 组网。' }
     emit('changed', 'down', res)
   } catch (err) {
     feedback.value = { kind: 'err', text: err?.message || '断开 NetBird 失败' }
@@ -271,15 +237,14 @@ onMounted(() => {
 
 <template>
   <div class="nb-wrap">
-    <!-- 顶部状态条 -->
+    <!-- 顶部操作条 -->
     <div class="nb-status-bar">
       <div class="nb-status">
         <span class="nb-dot" :class="statusBadge.dot"></span>
         <span class="nb-status-text">{{ statusBadge.text }}</span>
-        <span v-if="statusData?.version" class="nb-tag mono">v{{ statusData.version }}</span>
-        <span v-if="!backendReady" class="nb-inline-hint">当前 honkd 尚未启用 /sys/netbird，表单可先暂存到本地</span>
+        <span v-if="!backendReady" class="nb-inline-hint">当前 flitd 尚未启用 /sys/netbird</span>
         <span v-else-if="statusData && !statusData.installed" class="nb-inline-hint">
-          {{ statusData.bundle_has_netbird ? '检测到项目内置离线包，点击右侧一键部署' : '可一键自动从官方源安装客户端并配置系统服务' }}
+          点击右侧按钮自动配置官方 APT 源并安装 NetBird 客户端
         </span>
       </div>
       <div class="nb-status-acts">
@@ -298,203 +263,121 @@ onMounted(() => {
           :disabled="loading || Boolean(busy)"
           @click="refresh"
         >
-          {{ loading ? '检测中…' : '刷新状态' }}
+          {{ loading ? '检测中…' : '刷新' }}
         </button>
       </div>
     </div>
 
-    <!-- 运行态摘要（仅后端已接入时显示） -->
-    <div v-if="backendReady" class="nb-metrics">
-      <div class="nb-metric">
-        <span class="nb-metric-k">虚拟网卡 (wt0)</span>
-        <span class="nb-metric-v mono">{{ statusData?.wt0_ip || '—' }}</span>
-      </div>
-      <div class="nb-metric">
-        <span class="nb-metric-k">在线节点 (Peers)</span>
-        <span class="nb-metric-v mono">{{ connectedPeersCount }} / {{ totalPeersCount }}</span>
-      </div>
-      <div class="nb-metric">
-        <span class="nb-metric-k">Exit Node 借道</span>
-        <span class="nb-metric-v">{{ statusData?.wt0_in_lan ? '已纳入 VLESS' : '仅内网组网' }}</span>
-      </div>
-    </div>
+    <!-- 单卡：连接配置与真实支持参数 -->
+    <section class="nb-card">
+      <div class="nb-form">
+        <label class="nb-field">
+          <span class="nb-lbl">管理端地址 (Management URL)</span>
+          <input
+            v-model="form.management_url"
+            type="text"
+            class="nb-input mono"
+            placeholder="https://netbird.yourdomain.com"
+            autocomplete="off"
+          />
+        </label>
 
-    <!-- 双栏对称卡片区 -->
-    <div class="nb-grid">
-      <!-- 左栏：自建管理端连接 -->
-      <section class="nb-card">
-        <div class="nb-card-head">
-          <div class="nb-card-title-row">
-            <span class="nb-card-ico" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="6" cy="12" r="2.5" />
-                <circle cx="18" cy="6" r="2.5" />
-                <circle cx="18" cy="18" r="2.5" />
-                <path d="M8.3 10.9l7.4-3.8M8.3 13.1l7.4 3.8" />
-              </svg>
-            </span>
-            <span class="nb-card-title">自建管理端连接</span>
-          </div>
-          <span class="nb-chip mono">NetBird · 场景 B</span>
-        </div>
-
-        <div class="nb-form">
-          <label class="nb-field">
-            <span class="nb-lbl">管理端地址 (Management URL)</span>
+        <label class="nb-field">
+          <span class="nb-lbl">接入密钥 (Setup Key)</span>
+          <div class="nb-input-row">
             <input
-              v-model="form.management_url"
-              type="text"
+              v-model="form.setup_key"
+              :type="showKey ? 'text' : 'password'"
               class="nb-input mono"
-              placeholder="https://netbird.yourdomain.com"
-              autocomplete="off"
+              placeholder="XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+              autocomplete="new-password"
             />
-          </label>
-
-          <label class="nb-field">
-            <span class="nb-lbl">接入密钥 (Setup Key)</span>
-            <div class="nb-input-row">
-              <input
-                v-model="form.setup_key"
-                :type="showKey ? 'text' : 'password'"
-                class="nb-input mono"
-                placeholder="XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
-                autocomplete="new-password"
-              />
-              <button
-                type="button"
-                class="nb-btn nb-eye"
-                @click="showKey = !showKey"
-              >
-                {{ showKey ? '隐藏' : '显示' }}
-              </button>
-            </div>
-          </label>
-
-          <label class="nb-field">
-            <span class="nb-lbl">节点名称（可选，留空沿用宿主机名）</span>
-            <input
-              v-model="form.hostname"
-              type="text"
-              class="nb-input mono"
-              placeholder="honk-gw"
-              autocomplete="off"
-            />
-          </label>
-        </div>
-
-        <div class="nb-card-foot">
-          <button
-            type="button"
-            class="nb-btn"
-            :disabled="Boolean(busy)"
-            @click="handleSaveConfig"
-          >
-            {{ busy === 'save' ? '保存中…' : (backendReady ? '保存策略' : '暂存预配置') }}
-          </button>
-
-          <button
-            v-if="backendReady && statusData?.connected"
-            type="button"
-            class="nb-btn danger"
-            :disabled="Boolean(busy)"
-            @click="handleDisconnect"
-          >
-            {{ busy === 'down' ? '断开中…' : '断开组网' }}
-          </button>
-
-          <button
-            type="button"
-            class="nb-btn primary"
-            :disabled="Boolean(busy) || !backendReady || !statusData?.installed"
-            :title="!backendReady ? '等待网关后端接入 /sys/netbird 后启用' : (!statusData?.installed ? '请先点击顶部「一键安装 NetBird」' : '使用当前配置连接 NetBird 自建管理端')"
-            @click="handleConnect"
-          >
-            {{ busy === 'up' ? '接入中…' : (statusData?.connected ? '重新接入' : '一键接入组网') }}
-          </button>
-        </div>
-
-        <div v-if="feedback" class="nb-feedback" :class="feedback.kind">
-          {{ feedback.text }}
-        </div>
-      </section>
-
-      <!-- 右栏：网关联动策略 + 在线节点 -->
-      <div class="nb-right-col">
-        <section class="nb-card">
-          <div class="nb-card-head">
-            <div class="nb-card-title-row">
-              <span class="nb-card-ico" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 3l7 4v5c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V7l7-4z" />
-                </svg>
-              </span>
-              <span class="nb-card-title">网关联动策略</span>
-            </div>
-            <span class="nb-chip">与透明代理共存</span>
-          </div>
-
-          <div class="nb-switches">
-            <label class="nb-switch-row">
-              <div class="nb-switch-copy">
-                <span class="nb-switch-title">远程设备借道代理出海（场景 B）</span>
-                <span class="nb-switch-sub">将 <code>wt0</code> 加入 <code>config.dae</code> 的 <code>lan_interface</code>，远程客户端设本机为 Exit Node 后自动走分流。</span>
-              </div>
-              <input v-model="form.proxy_wt0" type="checkbox" class="nb-check" />
-            </label>
-
-            <label class="nb-switch-row">
-              <div class="nb-switch-copy">
-                <span class="nb-switch-title">禁用 NetBird 接管 DNS（<code>--disable-dns</code>）</span>
-                <span class="nb-switch-sub">防止抢占本机 <code>:53</code> 端口，继续由 <code>honk-core</code> + <code>OxiDNS</code> 负责解析。</span>
-              </div>
-              <input v-model="form.disable_dns" type="checkbox" class="nb-check" />
-            </label>
-
-            <label class="nb-switch-row">
-              <div class="nb-switch-copy">
-                <span class="nb-switch-title">自动放行打洞与防回环规则</span>
-                <span class="nb-switch-sub">在 <code>30-routing.dae</code> 顶部注入 <code>pname(netbird)</code>、<code>100.64.0.0/10</code> 及管理端域名直连，避开 STUN/TURN 拦截。</span>
-              </div>
-              <input v-model="form.auto_routing_bypass" type="checkbox" class="nb-check" />
-            </label>
-          </div>
-
-          <!-- 规则预览折叠 -->
-          <div class="nb-preview-box">
             <button
               type="button"
-              class="nb-preview-toggle"
-              @click="showRulePreview = !showRulePreview"
+              class="nb-btn nb-eye"
+              @click="showKey = !showKey"
             >
-              <span>{{ showRulePreview ? '收起联动配置预览' : '查看将自动注入的联动配置' }}</span>
-              <span class="mono">{{ showRulePreview ? '▲' : '▼' }}</span>
+              {{ showKey ? '隐藏' : '显示' }}
             </button>
-            <pre v-if="showRulePreview" class="nb-code mono">{{ generatedRulesPreview }}</pre>
           </div>
-        </section>
+        </label>
 
-        <!-- 在线 Peers 列表（后端返回时展示） -->
-        <section v-if="backendReady && peersList.length > 0" class="nb-card">
-          <div class="nb-card-head">
-            <span class="nb-card-title">组网节点列表</span>
-            <span class="nb-chip mono">{{ connectedPeersCount }}/{{ totalPeersCount }} 在线</span>
+        <label class="nb-field">
+          <span class="nb-lbl">节点名称（可选，留空沿用宿主机名）</span>
+          <input
+            v-model="form.hostname"
+            type="text"
+            class="nb-input mono"
+            placeholder="flit-gw"
+            autocomplete="off"
+          />
+        </label>
+
+        <label class="nb-switch-row">
+          <div class="nb-switch-copy">
+            <span class="nb-switch-title">禁用 NetBird 接管 DNS（<code>--disable-dns</code>）</span>
+            <span class="nb-switch-sub">防止抢占本机 <code>:53</code> 端口，继续由 <code>flit-core</code> + <code>OxiDNS</code> 负责解析。</span>
           </div>
-          <div class="nb-peers">
-            <div v-for="p in peersList" :key="p.ip || p.fqdn || p.name" class="nb-peer-row">
-              <div class="nb-peer-main">
-                <span class="nb-dot" :class="p.connected ? 'ok' : ''"></span>
-                <span class="nb-peer-name">{{ p.name || p.fqdn || 'peer' }}</span>
-                <span class="nb-peer-ip mono">{{ p.ip || '—' }}</span>
-              </div>
-              <div class="nb-peer-meta mono">
-                <span>{{ p.connection_type || (p.connected ? 'P2P' : '离线') }}</span>
-                <span v-if="p.latency_ms != null">· {{ p.latency_ms }}ms</span>
-              </div>
-            </div>
-          </div>
-        </section>
+          <input v-model="form.disable_dns" type="checkbox" class="nb-check" />
+        </label>
       </div>
-    </div>
+
+      <div class="nb-card-foot">
+        <button
+          type="button"
+          class="nb-btn"
+          :disabled="Boolean(busy)"
+          @click="handleSaveConfig"
+        >
+          {{ busy === 'save' ? '保存中…' : '保存配置' }}
+        </button>
+
+        <button
+          v-if="backendReady && statusData?.connected"
+          type="button"
+          class="nb-btn danger"
+          :disabled="Boolean(busy)"
+          @click="handleDisconnect"
+        >
+          {{ busy === 'down' ? '断开中…' : '断开组网' }}
+        </button>
+
+        <button
+          type="button"
+          class="nb-btn primary"
+          :disabled="Boolean(busy) || !backendReady || !statusData?.installed"
+          :title="!backendReady ? '等待网关后端接入 /sys/netbird 后启用' : (!statusData?.installed ? '请先点击顶部「一键安装 NetBird」' : '使用当前配置连接 NetBird 自建管理端')"
+          @click="handleConnect"
+        >
+          {{ busy === 'up' ? '接入中…' : (statusData?.connected ? '重新接入' : '一键接入组网') }}
+        </button>
+      </div>
+
+      <div v-if="feedback" class="nb-feedback" :class="feedback.kind">
+        {{ feedback.text }}
+      </div>
+    </section>
+
+    <!-- 在线 Peers 列表（后端返回时展示） -->
+    <section v-if="backendReady && peersList.length > 0" class="nb-card">
+      <div class="nb-card-head">
+        <span class="nb-card-title">组网节点列表</span>
+        <span class="nb-chip mono">{{ connectedPeersCount }}/{{ totalPeersCount }} 在线</span>
+      </div>
+      <div class="nb-peers">
+        <div v-for="p in peersList" :key="p.ip || p.fqdn || p.name" class="nb-peer-row">
+          <div class="nb-peer-main">
+            <span class="nb-dot" :class="p.connected ? 'ok' : ''"></span>
+            <span class="nb-peer-name">{{ p.name || p.fqdn || 'peer' }}</span>
+            <span class="nb-peer-ip mono">{{ p.ip || '—' }}</span>
+          </div>
+          <div class="nb-peer-meta mono">
+            <span>{{ p.connection_type || (p.connected ? 'P2P' : '离线') }}</span>
+            <span v-if="p.latency_ms != null">· {{ p.latency_ms }}ms</span>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 

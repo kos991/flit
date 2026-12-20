@@ -70,7 +70,28 @@ const shortKernel = computed(() => {
   return idx > 0 ? rel.slice(0, idx) : rel
 })
 
-const logSources = computed(() => ['flit-core', 'oxidns', 'flit-panel', 'flitd'])
+const logSources = computed(() => [
+  { id: 'flitd', label: '全部' },
+  { id: 'flit-core', label: '代理核心' },
+  { id: 'oxidns', label: 'DNS' },
+])
+
+function isOxidnsBannerLine(line) {
+  const idx = line.indexOf(']: ')
+  const msg = idx >= 0 ? line.slice(idx + 3) : line
+  const t = msg.trim()
+  if (!t) return true
+  if (/^\+=+\+$/.test(t)) return true
+  if (/^\|[\s▒█▓░]*\|$/.test(t)) return true
+  if (/^\|\s*(OxiDNS v[\d.]+|https:\/\/github\.com\/svenshi\/oxidns)\s*\|$/.test(t)) return true
+  return false
+}
+
+const displayLogLines = computed(() => {
+  const raw = logLines.value || []
+  const filtered = raw.filter((l) => !isOxidnsBannerLine(String(l)))
+  return filtered.length ? filtered : raw
+})
 
 function fmtCompact(n) {
   const v = Number(n || 0)
@@ -499,8 +520,7 @@ async function doUpdateAllRules() {
 
 /* ===================== 折叠运维区（默认收起，不干扰日常） ===================== */
 const opsOpen = ref(false)
-const opsTab = ref('maint') // 'maint' | 'upgrade' | 'diag' | 'logs'
-const diagView = ref('audit') // 'audit' | 'security'
+const opsTab = ref('maint') // 'maint' | 'upgrade' | 'audit' | 'security' | 'logs'
 const dangerResetOpen = ref(false)
 
 // Firmware update & .flitbak encrypted backup state
@@ -846,10 +866,6 @@ async function selectOpsTab(tab) {
   }
 }
 
-function toggleDiagView(kind) {
-  diagView.value = kind
-}
-
 async function saveCustomRules() {
   if (busyKey.value) return
   busyKey.value = 'save_dns_rules'
@@ -1030,15 +1046,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 内联展开：OxiDNS 原生去广告订阅 + 自定义规则 + 近期拦截记录 -->
+      <!-- 内联展开：去广告订阅 + 自定义规则 + 近期拦截记录 -->
       <div v-if="prefPanel === 'adblock'" class="st-pref-drawer">
         <div class="st-pref-head">
-          <div class="st-pref-chips">
-            <span class="st-net-chip mono">OxiDNS 原生 download + adguard_rule + cron 24h</span>
-            <span class="st-net-chip mono">geosite:category-ads-all (内置常驻)</span>
-            <span class="st-net-chip mono">订阅生效 {{ fmtCompact(dualCoreInfo?.adblock_sub_rules || 0) }} 条</span>
-            <span class="st-net-chip mono">已拦截 {{ fmtCompact(dnsMetrics?.adblock_hits || 0) }} 次</span>
-          </div>
+          <span class="st-field-lbl" style="font-weight: 600;">去广告规则与 24h 拦截记录</span>
           <div class="st-ops-acts">
             <button
               type="button"
@@ -1046,7 +1057,7 @@ onBeforeUnmount(() => {
               :disabled="!!busyKey || prefLoading"
               @click="refreshAdblockSubsNow"
             >
-              {{ busyKey === 'adblock_subs_refresh' ? 'OxiDNS 拉取中…' : '立即拉取热更' }}
+              {{ busyKey === 'adblock_subs_refresh' ? '拉取中…' : '立即拉取热更' }}
             </button>
             <button type="button" class="st-btn-sm" :disabled="prefLoading" @click="loadPrefPanel('adblock')">
               {{ prefLoading ? '加载中…' : '刷新' }}
@@ -1163,13 +1174,7 @@ onBeforeUnmount(() => {
       <!-- 内联展开：国内 CDN 边缘优选记录 -->
       <div v-else-if="prefPanel === 'ip_selector'" class="st-pref-drawer">
         <div class="st-pref-head">
-          <div class="st-pref-chips">
-            <span class="st-net-chip mono">探测方式 TCP:443</span>
-            <span class="st-net-chip mono">策略 best_within_budget</span>
-            <span class="st-net-chip mono">已优选 {{ fmtCompact(dnsMetrics?.ip_selector_selected || 0) }} 次</span>
-            <span class="st-net-chip mono">均耗 {{ Number(dnsMetrics?.ip_selector_avg_probe_ms || 0).toFixed(1) }}ms</span>
-            <span class="st-net-chip mono">缓存 {{ dnsMetrics?.ip_selector_cache_entries || 0 }} 项</span>
-          </div>
+          <span class="st-field-lbl" style="font-weight: 600;">国内 CDN 边缘优选记录（24h）</span>
           <div class="st-ops-acts">
             <button type="button" class="st-btn-sm" :disabled="prefLoading" @click="loadPrefPanel('ip_selector')">
               {{ prefLoading ? '加载中…' : '刷新' }}
@@ -1222,11 +1227,11 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- 4. 折叠高级与系统维护（默认完全收起，内部 4 个分页标签避免纵深堆积） -->
+    <!-- 4. 折叠高级与系统维护（默认完全收起，5 个平级标签页零套娃） -->
     <section class="st-card ops-card">
       <button type="button" class="st-ops-trigger" :aria-expanded="opsOpen" @click="toggleOpsPanel">
         <span>高级与系统维护</span>
-        <span class="st-ops-hint">日常维护 · 固件与备份 · 审计与诊断 · 运行日志</span>
+        <span class="st-ops-hint">日常维护 · 升级与备份 · DNS 审计 · 熔断保护 · 运行日志</span>
         <span class="st-ops-arrow" :class="{ open: opsOpen }">▾</span>
       </button>
 
@@ -1256,11 +1261,21 @@ onBeforeUnmount(() => {
             type="button"
             role="tab"
             class="st-ops-tab"
-            :class="{ active: opsTab === 'diag' }"
-            :aria-selected="opsTab === 'diag'"
-            @click="selectOpsTab('diag')"
+            :class="{ active: opsTab === 'audit' }"
+            :aria-selected="opsTab === 'audit'"
+            @click="selectOpsTab('audit')"
           >
-            审计与诊断
+            DNS 审计
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="st-ops-tab"
+            :class="{ active: opsTab === 'security' }"
+            :aria-selected="opsTab === 'security'"
+            @click="selectOpsTab('security')"
+          >
+            熔断保护
           </button>
           <button
             type="button"
@@ -1420,45 +1435,40 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Tab 3: 审计与诊断 -->
-        <div v-if="opsTab === 'diag'" class="st-ops-pane" role="tabpanel">
-          <div class="st-ops-acts">
-            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'audit' }" @click="toggleDiagView('audit')">
-              DNS 审计与拦截记录
-            </button>
-            <button type="button" class="st-btn-sm" :class="{ active: diagView === 'security' }" @click="toggleDiagView('security')">
-              熔断与出口诊断
-            </button>
-            <button type="button" class="st-btn-sm" @click="router.push('/rules?explain=1')">
-              路由推演
-            </button>
-          </div>
-          <div v-if="diagView === 'security'" class="st-diag-panel">
+        <!-- Tab 3: DNS 审计 -->
+        <div v-if="opsTab === 'audit'" class="st-ops-pane" role="tabpanel">
+          <OxiDnsAuditPanel />
+        </div>
+
+        <!-- Tab 4: 熔断保护 -->
+        <div v-if="opsTab === 'security'" class="st-ops-pane" role="tabpanel">
+          <div class="st-diag-panel">
             <M3SecurityPanel @notify="notify" />
-          </div>
-          <div v-else class="st-diag-panel">
-            <OxiDnsAuditPanel />
           </div>
         </div>
 
-        <!-- Tab 4: 运行日志 -->
+        <!-- Tab 5: 运行日志 -->
         <div v-if="opsTab === 'logs'" class="st-ops-pane" role="tabpanel">
-          <div class="st-ops-acts">
-            <button
-              v-for="src in logSources"
-              :key="src"
-              type="button"
-              class="st-btn-sm mono"
-              :class="{ active: logSource === src }"
-              @click="logSource = src; loadLogs()"
-            >
-              {{ src }}
-            </button>
-            <button type="button" class="st-btn-sm" :disabled="busyKey === 'logs'" @click="loadLogs">
-              {{ busyKey === 'logs' ? '读取中…' : '刷新' }}
-            </button>
+          <div class="st-log-box">
+            <div class="st-log-bar">
+              <div class="st-log-filters">
+                <button
+                  v-for="src in logSources"
+                  :key="src.id"
+                  type="button"
+                  class="st-log-pill"
+                  :class="{ active: logSource === src.id }"
+                  @click="logSource = src.id; loadLogs()"
+                >
+                  {{ src.label }}
+                </button>
+              </div>
+              <button type="button" class="st-btn-sm" :disabled="busyKey === 'logs'" @click="loadLogs">
+                {{ busyKey === 'logs' ? '读取中…' : '刷新' }}
+              </button>
+            </div>
+            <pre class="st-log-pre mono">{{ displayLogLines.length ? displayLogLines.join('\n') : '暂无日志记录' }}</pre>
           </div>
-          <pre class="st-log-pre mono">{{ logLines.length ? logLines.join('\n') : '暂无日志记录' }}</pre>
         </div>
       </div>
     </section>
@@ -2110,14 +2120,47 @@ onBeforeUnmount(() => {
 .st-field-lbl { font-size: var(--fs-xs); color: var(--ink-2); }
 .st-diag-foot { display: flex; justify-content: flex-end; margin-top: 10px; }
 
+.st-log-box {
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+  overflow: hidden;
+}
+.st-log-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.st-log-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.st-log-pill {
+  padding: 2px 0;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+.st-log-pill:hover { color: var(--ink-2); }
+.st-log-pill.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
 .st-log-pre {
   margin: 0;
   padding: 10px 12px;
-  max-height: 320px;
+  max-height: 360px;
   overflow: auto;
-  border-radius: 8px;
   background: var(--card-bg);
-  border: 1px solid var(--line-soft);
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--ink-2);

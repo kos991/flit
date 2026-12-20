@@ -1372,7 +1372,7 @@ async function refreshAll() {
       data.refreshRules(),
       data.refreshGroups(),
       typeof data.refreshConnections === 'function' ? data.refreshConnections() : null,
-      loadLanDevices(),
+      loadLanDevices(true),
     ])
   } finally {
     refreshing.value = false
@@ -1434,6 +1434,9 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="rl-head-right">
+        <button type="button" class="rl-btn" :disabled="refreshing || lanLoading" @click="refreshAll">
+          {{ refreshing || lanLoading ? '刷新中…' : '刷新' }}
+        </button>
         <button type="button" class="rl-btn" @click="showTestModal = true">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9 3h6M10 3v5.2L5.2 17a2 2 0 0 0 1.7 3h10.2a2 2 0 0 0 1.7-3L14 8.2V3" />
@@ -1458,9 +1461,6 @@ onBeforeUnmount(() => {
             <h2 class="rl-sec-title">已配置专属分流设备</h2>
             <span class="rl-cnt mono">{{ configuredDevices.length }}</span>
           </div>
-          <button type="button" class="rl-btn-sm" :disabled="refreshing" @click="refreshAll">
-            {{ refreshing ? '刷新中…' : '刷新状态' }}
-          </button>
         </div>
 
         <div v-if="configuredDevices.length" class="rl-dev-list">
@@ -1632,9 +1632,6 @@ onBeforeUnmount(() => {
             <span class="rl-cnt mono">{{ unconfiguredLanDevices.length }}</span>
             <span class="rl-pill ok live-badge"><i class="dot"></i>实时识别</span>
           </div>
-          <button type="button" class="rl-btn-sm" :disabled="lanLoading" @click="loadLanDevices(true)">
-            {{ lanLoading ? '扫描中…' : '刷新终端' }}
-          </button>
         </div>
 
         <div v-if="unconfiguredLanDevices.length" class="rl-lan-list">
@@ -1746,7 +1743,7 @@ onBeforeUnmount(() => {
     <DeviceServiceDrawer
       :open="Boolean(activeDrawerDevice)"
       :device="activeDrawerDevice"
-      :wave="activeDrawerDevice ? deviceWave(activeDrawerDevice.ip, activeDrawerDevice.stats) : null"
+      :wave="activeDrawerDevice ? deviceWave(activeDrawerDevice.ip, activeDrawerDevice.mac, activeDrawerDevice.stats) : null"
       :base-options="baseOutboundOptions"
       :service-options="serviceOutboundOptions"
       :default-proxy-outbound="defaultProxyOutbound"

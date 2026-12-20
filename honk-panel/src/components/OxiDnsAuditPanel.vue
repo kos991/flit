@@ -9,8 +9,6 @@ import {
 
 const emit = defineEmits(['rules-changed'])
 
-const activeTab = ref('audit') // 'audit' | 'rules'
-
 // Audit state
 const auditLoading = ref(false)
 const auditError = ref('')
@@ -21,17 +19,12 @@ const statusFilter = ref('all')
 const queryFilter = ref('')
 const clientFilter = ref('')
 
-// Rules state
+// Learned CN domains state
 const rulesLoading = ref(false)
 const rulesBusy = ref('')
 const rulesFeedback = ref(null)
-const adguardCustomText = ref('')
-const customAllowText = ref('')
-const adguardCount = ref(0)
-const allowCount = ref(0)
-const subRuleCount = ref(0)
-const subEnabledCount = ref(0)
 const learnedList = ref([])
+const learnedOpen = ref(false)
 const quickRuleBusy = ref('')
 
 const STATUS_TABS = [
@@ -129,43 +122,11 @@ async function loadRules() {
   rulesLoading.value = true
   try {
     const res = await getSysDnsEngineRules()
-    adguardCustomText.value = res?.adguard_custom ?? ''
-    customAllowText.value = res?.custom_allow ?? ''
-    adguardCount.value = Number(res?.adguard_custom_count || 0)
-    allowCount.value = Number(res?.custom_allow_count || 0)
-    const subs = Array.isArray(res?.subscriptions) ? res.subscriptions : []
-    subEnabledCount.value = subs.filter((s) => s?.enabled).length
-    subRuleCount.value = subs
-      .filter((s) => s?.enabled)
-      .reduce((acc, s) => acc + Number(s?.rule_count || 0), 0)
     learnedList.value = Array.isArray(res?.learned_cn) ? res.learned_cn : []
   } catch (e) {
-    rulesFeedback.value = { type: 'err', text: '读取规则失败：' + (e?.message || '未知错误') }
+    rulesFeedback.value = { type: 'err', text: '读取自学习域名失败：' + (e?.message || '未知错误') }
   } finally {
     rulesLoading.value = false
-  }
-}
-
-async function doSaveRules() {
-  if (rulesBusy.value) return
-  rulesBusy.value = 'save'
-  rulesFeedback.value = null
-  try {
-    const res = await saveSysDnsEngineRules({
-      adguard_custom: adguardCustomText.value,
-      custom_allow: customAllowText.value,
-    })
-    adguardCustomText.value = res?.adguard_custom ?? adguardCustomText.value
-    customAllowText.value = res?.custom_allow ?? customAllowText.value
-    adguardCount.value = Number(res?.adguard_custom_count || 0)
-    allowCount.value = Number(res?.custom_allow_count || 0)
-    learnedList.value = Array.isArray(res?.learned_cn) ? res.learned_cn : learnedList.value
-    rulesFeedback.value = { type: 'ok', text: res?.message || '规则已保存并热重载生效' }
-    emit('rules-changed')
-  } catch (e) {
-    rulesFeedback.value = { type: 'err', text: '保存规则失败：' + (e?.message || '未知错误') }
-  } finally {
-    rulesBusy.value = ''
   }
 }
 
@@ -202,9 +163,7 @@ async function quickRuleAction(domain, mode) {
         return
       }
       const next = (existing.trimEnd() ? existing.trimEnd() + '\n' : '') + ruleLine + '\n'
-      const res = await saveSysDnsEngineRules({ custom_allow: next })
-      customAllowText.value = res?.custom_allow ?? next
-      allowCount.value = Number(res?.custom_allow_count || 0)
+      await saveSysDnsEngineRules({ custom_allow: next })
       rulesFeedback.value = { type: 'ok', text: `已放行 ${clean} 并零中断热重载` }
     } else {
       const ruleLine = `||${clean}^`
@@ -215,9 +174,7 @@ async function quickRuleAction(domain, mode) {
         return
       }
       const next = (existing.trimEnd() ? existing.trimEnd() + '\n' : '') + ruleLine + '\n'
-      const res = await saveSysDnsEngineRules({ adguard_custom: next })
-      adguardCustomText.value = res?.adguard_custom ?? next
-      adguardCount.value = Number(res?.adguard_custom_count || 0)
+      await saveSysDnsEngineRules({ adguard_custom: next })
       rulesFeedback.value = { type: 'ok', text: `已添加拦截规则 ${ruleLine} 并零中断热重载` }
     }
     emit('rules-changed')
@@ -251,15 +208,6 @@ function resetFilters() {
   loadAudit()
 }
 
-function switchTab(tab) {
-  activeTab.value = tab
-  if (tab === 'rules') {
-    loadRules()
-  } else {
-    loadAudit()
-  }
-}
-
 async function refresh() {
   await Promise.all([loadAudit(), loadRules()])
 }
@@ -274,35 +222,16 @@ defineExpose({ refresh })
 <template>
   <section class="card oxi-audit-card">
     <div class="oa-head">
-      <div class="oa-tabs" role="tablist" aria-label="OxiDNS 审计与规则面板">
-        <button
-          type="button"
-          role="tab"
-          class="oa-tab"
-          :class="{ active: activeTab === 'audit' }"
-          :aria-selected="activeTab === 'audit'"
-          @click="switchTab('audit')"
-        >
-          查询审计与拦截统计
-          <span v-if="summary.total_queries" class="oa-tab-cnt mono">{{ fmtNum(summary.total_queries) }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="oa-tab"
-          :class="{ active: activeTab === 'rules' }"
-          :aria-selected="activeTab === 'rules'"
-          @click="switchTab('rules')"
-        >
-          去广告规则与自学习
-          <span class="oa-tab-cnt mono">{{ fmtNum(subRuleCount + adguardCount + allowCount + learnedList.length) }}</span>
-        </button>
+      <div class="oa-summary-strip mono">
+        <span v-if="audit" class="oa-pill">总查 {{ fmtNum(summary.total_queries) }}</span>
+        <span v-if="audit" class="oa-pill">拦截 {{ fmtNum(summary.adblock_count) }} ({{ (summary.block_rate_pct ?? 0).toFixed(1) }}%)</span>
+        <span v-if="audit" class="oa-pill">命中 {{ (summary.cache_rate_pct ?? 0).toFixed(1) }}%</span>
+        <span v-if="audit" class="oa-pill">均耗 {{ (summary.avg_elapsed_ms ?? 0).toFixed(1) }}ms</span>
+        <span v-if="audit?.db_size_bytes" class="oa-pill">query.db {{ fmtBytes(audit.db_size_bytes) }}</span>
       </div>
 
       <div class="oa-head-right">
-        <span v-if="audit?.db_size_bytes" class="oa-pill mono">query.db {{ fmtBytes(audit.db_size_bytes) }}</span>
         <select
-          v-if="activeTab === 'audit'"
           v-model.number="hours"
           class="oa-select"
           aria-label="统计窗口"
@@ -313,7 +242,7 @@ defineExpose({ refresh })
           <option :value="24">近 24 小时</option>
           <option :value="72">近 3 天</option>
         </select>
-        <button :disabled="auditLoading || rulesLoading" @click="activeTab === 'audit' ? loadAudit() : loadRules()">
+        <button :disabled="auditLoading || rulesLoading" @click="refresh">
           {{ auditLoading || rulesLoading ? '读取中…' : '刷新' }}
         </button>
       </div>
@@ -328,49 +257,13 @@ defineExpose({ refresh })
       {{ rulesFeedback.text }}
     </div>
 
-    <!-- Tab 1: 查询审计与拦截统计 -->
-    <template v-if="activeTab === 'audit'">
-      <div v-if="auditError" class="alert" style="margin-bottom: 12px">{{ auditError }}</div>
-      <div v-else-if="audit && !audit.available" class="mute small">
-        {{ audit.message || 'OxiDNS 查询审计数据库尚未就绪' }}
-      </div>
+    <div v-if="auditError" class="alert" style="margin-bottom: 12px">{{ auditError }}</div>
+    <div v-else-if="audit && !audit.available" class="mute small">
+      {{ audit.message || 'OxiDNS 查询审计数据库尚未就绪' }}
+    </div>
 
-      <template v-else-if="audit">
-        <!-- KPI 卡片条 -->
-        <div class="oa-kpi-grid">
-          <div class="oa-kpi">
-            <span class="oa-kpi-label">总查询 ({{ summary.window_hours || hours }}h)</span>
-            <span class="oa-kpi-val mono">{{ fmtNum(summary.total_queries) }}</span>
-            <span class="oa-kpi-sub mono">{{ fmtNum(summary.unique_domains) }} 个独立域名</span>
-          </div>
-          <div class="oa-kpi is-adblock">
-            <span class="oa-kpi-label">广告拦截</span>
-            <span class="oa-kpi-val mono">{{ fmtNum(summary.adblock_count) }}</span>
-            <span class="oa-kpi-sub mono">占比 {{ (summary.block_rate_pct ?? 0).toFixed(1) }}%</span>
-          </div>
-          <div class="oa-kpi is-ok">
-            <span class="oa-kpi-label">缓存命中</span>
-            <span class="oa-kpi-val mono">{{ fmtNum(summary.cache_hit_count) }}</span>
-            <span class="oa-kpi-sub mono">有效命中率 {{ (summary.cache_rate_pct ?? 0).toFixed(1) }}%</span>
-          </div>
-          <div class="oa-kpi">
-            <span class="oa-kpi-label">平均延迟</span>
-            <span class="oa-kpi-val mono">{{ (summary.avg_elapsed_ms ?? 0).toFixed(1) }} ms</span>
-            <span class="oa-kpi-sub mono">{{ fmtNum(summary.unique_clients) }} 台设备</span>
-          </div>
-          <div class="oa-kpi">
-            <span class="oa-kpi-label">国内 / 海外上游</span>
-            <span class="oa-kpi-val mono">{{ fmtNum(summary.cn_count) }} / {{ fmtNum(summary.remote_count) }}</span>
-            <span class="oa-kpi-sub mono">实时穿透回源</span>
-          </div>
-          <div class="oa-kpi">
-            <span class="oa-kpi-label">AAAA/HTTPS 过滤</span>
-            <span class="oa-kpi-val mono">{{ fmtNum(summary.nodata_count) }}</span>
-            <span class="oa-kpi-sub mono">异常 {{ fmtNum(summary.error_count) }}</span>
-          </div>
-        </div>
-
-        <!-- Top 榜单 -->
+    <template v-else-if="audit">
+      <!-- Top 榜单 -->
         <div class="oa-rank-grid">
           <div class="oa-rank-box">
             <div class="oa-rank-title">Top 请求域名</div>
@@ -528,83 +421,31 @@ defineExpose({ refresh })
         <p v-else class="mute small">
           {{ auditLoading ? '正在查询审计日志…' : '当前筛选条件下暂无记录' }}
         </p>
-      </template>
     </template>
 
-    <!-- Tab 2: 自定义去广告规则、白名单与自学习域名 -->
-    <template v-else>
-      <div class="oa-learned-box" style="margin-bottom: 10px">
-        <div class="oa-field-head" style="gap: 8px; flex-wrap: wrap">
-          <span class="oa-label">已订阅 AdGuard 规则集 <span class="mono oa-dim">(adguard_subs.txt)</span></span>
-          <span class="oa-pill mono">已启用 {{ subEnabledCount }} 源 · {{ fmtNum(subRuleCount) }} 条规则</span>
-        </div>
-        <p class="oa-hint" style="margin: 4px 0 0">
-          订阅源在上方「全局去广告拦截 → 规则详情」中增删与刷新；下方用于补充自定义规则、放行白名单和查看自学习域名。
-        </p>
-      </div>
-      <div class="oa-rules-grid">
-        <label class="oa-field">
-          <div class="oa-field-head">
-            <span class="oa-label">自定义 AdGuard 拦截规则 <span class="mono oa-dim">(adguard_custom.txt)</span></span>
-            <span class="oa-pill mono">{{ adguardCount }} 条生效</span>
-          </div>
-          <span class="oa-hint">支持标准 AdGuard 语法：<code>||ads.example.com^</code> 拦截，<code>@@||ok.example.com^</code> 例外放行，<code>!</code> 开头为注释</span>
-          <textarea
-            v-model="adguardCustomText"
-            rows="8"
-            spellcheck="false"
-            class="mono"
-            placeholder="! 自定义广告/追踪域名拦截规则&#10;||tracker.example.com^"
-          />
-        </label>
-
-        <label class="oa-field">
-          <div class="oa-field-head">
-            <span class="oa-label">全局放行白名单 <span class="mono oa-dim">(custom_allow.txt)</span></span>
-            <span class="oa-pill mono">{{ allowCount }} 条生效</span>
-          </div>
-          <span class="oa-hint">在 geosite 与 AdGuard 去广告之前优先放行：<code>domain:example.com</code>（含子域名）或 <code>full:api.example.com</code>，<code>#</code> 开头为注释</span>
-          <textarea
-            v-model="customAllowText"
-            rows="8"
-            spellcheck="false"
-            class="mono"
-            placeholder="# 优先放行域名&#10;domain:analytics.trusted.com"
-          />
-        </label>
-      </div>
-
-      <div class="oa-rules-foot">
-        <span class="mute small">保存后通过 OxiDNS API 零中断热重载 provider，不重启进程、不丢解析请求</span>
-        <button class="primary" :disabled="!!rulesBusy" @click="doSaveRules">
-          {{ rulesBusy === 'save' ? '保存热重载中…' : '保存并零中断热重载' }}
+    <!-- 底部紧凑折叠条：自学习国内域名（learned_cn.txt） -->
+    <div class="oa-learned-box" style="margin-top: 12px">
+      <div class="oa-learned-head">
+        <button type="button" class="oa-learned-toggle" @click="learnedOpen = !learnedOpen">
+          <span class="oa-label">自学习国内域名 <span class="mono oa-dim">({{ learnedList.length }} 条)</span></span>
+          <span class="oa-dim mono">{{ learnedOpen ? '▲' : '▼' }}</span>
+        </button>
+        <button
+          type="button"
+          class="danger oa-mini-btn"
+          :disabled="!!rulesBusy || !learnedList.length"
+          @click="doClearLearned"
+        >
+          {{ rulesBusy === 'clear' ? '清空中…' : '清空' }}
         </button>
       </div>
-
-      <div class="oa-learned-box">
-        <div class="oa-learned-head">
-          <div class="oa-field-head" style="gap: 8px">
-            <span class="oa-label">自动学习的国内域名 <span class="mono oa-dim">(learned_cn.txt)</span></span>
-            <span class="oa-pill mono">{{ learnedList.length }} 条</span>
-          </div>
-          <button
-            type="button"
-            class="danger oa-mini-btn"
-            :disabled="!!rulesBusy || !learnedList.length"
-            @click="doClearLearned"
-          >
-            {{ rulesBusy === 'clear' ? '清空中…' : '清空自学习列表' }}
-          </button>
-        </div>
-        <p class="oa-hint" style="margin: 4px 0 8px">
-          未知域名首次经国内上游返回中国 IPv4 并通过验证后自动沉淀到此列表，下次直走国内快速路径。
-        </p>
-        <div v-if="learnedList.length" class="oa-learned-chips mono">
+      <template v-if="learnedOpen">
+        <div v-if="learnedList.length" class="oa-learned-chips mono" style="margin-top: 8px">
           <span v-for="item in learnedList" :key="item" class="oa-learned-chip">{{ item }}</span>
         </div>
-        <p v-else class="mute small">暂未学习到新的国内域名</p>
-      </div>
-    </template>
+        <p v-else class="mute small" style="margin-top: 6px">暂未学习到新的国内域名</p>
+      </template>
+    </div>
   </section>
 </template>
 
@@ -622,6 +463,22 @@ defineExpose({ refresh })
   margin-bottom: 12px;
 }
 
+.oa-summary-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.oa-learned-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+}
 .oa-tabs {
   display: inline-flex;
   align-items: center;

@@ -1384,13 +1384,9 @@ onUnmounted(() => {
               <template v-else>待机 ({{ warmPoolTelemetry.live }})</template>
             </span>
           </div>
-          <div v-if="warmPoolTelemetry.hasArena" class="hc-kv">
-            <span class="k">Kernel 7.x 命中</span>
-            <span class="v mono">CN {{ warmPoolTelemetry.hitsCN.toLocaleString() }} · L1 {{ warmPoolTelemetry.hitsL1.toLocaleString() }}</span>
-          </div>
           <div v-if="warmPoolTelemetry.hasArena" class="hc-kv wide">
-            <span class="k">零拷贝 / 域名投影</span>
-            <span class="v mono">投影 {{ warmPoolTelemetry.hitsProj.toLocaleString() }} · Sockmap {{ warmPoolTelemetry.sockmapPkts.toLocaleString() }} pkt</span>
+            <span class="k">Kernel 7.x 命中</span>
+            <span class="v mono">CN {{ warmPoolTelemetry.hitsCN.toLocaleString() }} · L1 {{ warmPoolTelemetry.hitsL1.toLocaleString() }} · Sockmap {{ warmPoolTelemetry.sockmapPkts.toLocaleString() }}</span>
           </div>
           <div v-if="warmPoolTelemetry.has7xExtras" class="hc-kv wide">
             <span class="k">7.x eBPF / io_uring</span>
@@ -1513,7 +1509,7 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <!-- 右侧垂直 HUD 工具栏（纯 2D 精简三项：连接 / 显示设置 / 节点页） -->
+    <!-- 右侧垂直 HUD 工具栏（纯 2D 精简两项：连接 / 显示设置） -->
     <nav class="right-dock" aria-label="地图工具栏">
       <button
         type="button"
@@ -1543,21 +1539,6 @@ onUnmounted(() => {
           <circle cx="10" cy="17" r="2" />
         </svg>
         <span>显示设置</span>
-      </button>
-
-      <button
-        type="button"
-        class="rd-btn"
-        title="进入节点管理与测速页"
-        @click="router.push('/nodes')"
-      >
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="4" y="4" width="6" height="6" rx="1.2" />
-          <rect x="14" y="4" width="6" height="6" rx="1.2" />
-          <rect x="4" y="14" width="6" height="6" rx="1.2" />
-          <rect x="14" y="14" width="6" height="6" rx="1.2" />
-        </svg>
-        <span>节点页</span>
       </button>
     </nav>
 

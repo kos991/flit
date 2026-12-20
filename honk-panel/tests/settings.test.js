@@ -268,7 +268,7 @@ test('Settings.vue and App.vue preserve 4 top-level pages, remove manual sync bu
   assert.ok(m3Sfc.includes('disarmSysProtection'))
   assert.ok(m3Sfc.includes('upsertSysDnsOverride'))
   assert.ok(m3Sfc.includes('getSysDnsDegradations'))
-  assert.ok(m3Sfc.includes('evaluateSysEgressDiagnostics'))
+  assert.equal(m3Sfc.includes('evaluateSysEgressDiagnostics'), false)
 
   // Strictly 4 top-level nav pages in App.vue
   const navMatch = appSfc.match(/const nav = \[([\s\S]*?)\]/)

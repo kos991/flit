@@ -27,7 +27,7 @@ const newRule = ref({
   reason: '',
 })
 
-// DNS overrides & degradations (Numa)
+// DNS overrides & degradations
 const overrides = ref([])
 const degradations = ref([])
 const newOverride = ref({
@@ -37,50 +37,12 @@ const newOverride = ref({
   reason: '',
 })
 
-// Egress hygiene diagnostics (Opusetta)
-const egressReport = ref(null)
-const evalOpen = ref(false)
-const evalForm = ref({
-  expected_proxy_asn: '',
-  expected_proxy_country: '',
-  ipv4_ip: '',
-  ipv4_asn: '',
-  ipv4_country: '',
-  ipv6_ip: '',
-  ipv6_asn: '',
-  ipv6_country: '',
-  sourcesJson: '',
-})
-
 const failClosedDevicesCount = computed(() => {
   if (protSnapshot.value && typeof protSnapshot.value.fail_closed_count === 'number') {
     return protSnapshot.value.fail_closed_count
   }
   return (policy.value.devices || []).filter((d) => d.fail_mode === 'fail_closed').length
 })
-
-const egressTileStatus = computed(() => {
-  const s = egressReport.value?.dual_stack
-  if (s === 'ipv6_leak' || s === 'split_exit') return 'bad'
-  if (egressReport.value?.conflict_degraded || s === 'ipv4_only') return 'warn'
-  if (s === 'consistent') return 'ok'
-  return ''
-})
-
-function dualStackLabel(status) {
-  switch (status) {
-    case 'consistent':
-      return '双栈一致'
-    case 'ipv4_only':
-      return '仅 IPv4'
-    case 'ipv6_leak':
-      return 'IPv6 泄漏'
-    case 'split_exit':
-      return '双栈分裂'
-    default:
-      return '待评估'
-  }
-}
 
 function degKindLabel(kind) {
   switch (kind) {
@@ -120,11 +82,10 @@ function pickLanDevice(dev) {
 async function refreshAll() {
   loading.value = true
   try {
-    const [protRes, ovRes, degRes, egRes, devRes] = await Promise.allSettled([
+    const [protRes, ovRes, degRes, devRes] = await Promise.allSettled([
       sysApi.getSysProtection(),
       sysApi.getSysDnsOverrides(),
       sysApi.getSysDnsDegradations(),
-      sysApi.getSysEgressDiagnostics(),
       getLanDevices(),
     ])
     if (protRes.status === 'fulfilled' && protRes.value) {
@@ -145,9 +106,6 @@ async function refreshAll() {
     }
     if (degRes.status === 'fulfilled' && Array.isArray(degRes.value?.degradations)) {
       degradations.value = degRes.value.degradations
-    }
-    if (egRes.status === 'fulfilled' && egRes.value) {
-      egressReport.value = egRes.value.report || null
     }
     if (devRes.status === 'fulfilled' && Array.isArray(devRes.value)) {
       lanDevices.value = devRes.value.filter((d) => d && (d.ip || d.mac)).slice(0, 8)
@@ -275,42 +233,6 @@ async function removeOverride(domain) {
   }
 }
 
-async function runEgressEval() {
-  if (busy.value) return
-  busy.value = 'eval_egress'
-  try {
-    let sources = []
-    if (evalForm.value.sourcesJson.trim()) {
-      sources = JSON.parse(evalForm.value.sourcesJson)
-    }
-    const payload = {
-      expected_proxy_asn: evalForm.value.expected_proxy_asn.trim() || null,
-      expected_proxy_country: evalForm.value.expected_proxy_country.trim() || null,
-      ipv4: evalForm.value.ipv4_ip.trim()
-        ? {
-            ip: evalForm.value.ipv4_ip.trim(),
-            asn: evalForm.value.ipv4_asn.trim() || null,
-            country: evalForm.value.ipv4_country.trim() || null,
-          }
-        : null,
-      ipv6: evalForm.value.ipv6_ip.trim()
-        ? {
-            ip: evalForm.value.ipv6_ip.trim(),
-            asn: evalForm.value.ipv6_asn.trim() || null,
-            country: evalForm.value.ipv6_country.trim() || null,
-          }
-        : null,
-      sources,
-    }
-    egressReport.value = await sysApi.evaluateSysEgressDiagnostics(payload)
-    emit('notify', '多源出口卫生诊断已完成')
-  } catch (e) {
-    emit('notify', '出口诊断评估失败：' + (e.message || '输入或请求无效'), 'bad', 0)
-  } finally {
-    busy.value = ''
-  }
-}
-
 onMounted(() => {
   refreshAll()
 })
@@ -326,7 +248,7 @@ onMounted(() => {
           :class="{ active: activeTab === 'protection' }"
           @click="activeTab = 'protection'"
         >
-          熔断保护 ({{ failClosedDevicesCount }})
+          设备熔断保护 ({{ failClosedDevicesCount }})
         </button>
         <button
           type="button"
@@ -334,15 +256,7 @@ onMounted(() => {
           :class="{ active: activeTab === 'dns' }"
           @click="activeTab = 'dns'"
         >
-          DNS 覆盖与审计 ({{ overrides.length }} / {{ degradations.length }})
-        </button>
-        <button
-          type="button"
-          class="m3-tab"
-          :class="{ active: activeTab === 'egress' }"
-          @click="activeTab = 'egress'"
-        >
-          出口卫生诊断
+          静态 DNS 覆盖与降级 ({{ overrides.length }} / {{ degradations.length }})
         </button>
       </div>
       <div class="m3-acts">
@@ -448,8 +362,8 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Tab 2: Numa DNS -->
-    <div v-else-if="activeTab === 'dns'" class="m3-pane">
+    <!-- Tab 2: 静态 DNS 覆盖与降级 -->
+    <div v-else class="m3-pane">
       <div class="m3-sub-title">单调时钟 TTL 临时覆盖（不随系统墙钟跳变，过期自动清除 L1）</div>
       <div class="m3-add-grid">
         <input v-model="newOverride.domain" class="m3-inp mono" placeholder="域名 (如 api.example.com)" />
@@ -478,7 +392,7 @@ onMounted(() => {
       <div v-else class="m3-empty">当前无生效中的临时 DNS 覆盖。</div>
 
       <div class="m3-sub-title" style="margin-top: 4px;">
-        Numa 降级与本地域隔离审计（最近 {{ degradations.length }} 条，严禁静默降级）
+        降级与本地域隔离记录（最近 {{ degradations.length }} 条，严禁静默降级）
       </div>
       <div v-if="degradations.length" class="m3-list">
         <div v-for="(ev, idx) in degradations" :key="`${ev.ts_unix}-${ev.domain}-${idx}`" class="m3-row">
@@ -493,75 +407,6 @@ onMounted(() => {
         </div>
       </div>
       <div v-else class="m3-empty">暂无 DNS 降级或本地域外泄拦截事件。</div>
-    </div>
-
-    <!-- Tab 3: Opusetta Egress -->
-    <div v-else class="m3-pane">
-      <div class="m3-chips">
-        <span class="m3-chip mono" :class="egressTileStatus">
-          双栈状态: <b>{{ dualStackLabel(egressReport?.dual_stack) }}</b>
-        </span>
-        <span class="m3-chip mono">
-          DNS 泄漏:
-          <b>
-            {{
-              egressReport?.dns_leak_detected === true
-                ? '发现泄漏'
-                : egressReport?.dns_leak_detected === false
-                  ? '未泄漏 (已实测)'
-                  : '未观测 (不报假绿)'
-            }}
-          </b>
-        </span>
-        <span class="m3-chip mono" :class="egressReport?.conflict_degraded ? 'warn' : ''">
-          多源冲突降级: {{ egressReport?.conflict_degraded ? '是' : '否' }}
-        </span>
-        <span class="m3-chip mono">
-          自动封禁: 已禁用 (auto_ban_allowed={{ String(egressReport?.auto_ban_allowed ?? false) }})
-        </span>
-      </div>
-
-      <div v-if="egressReport" class="m3-egress-box">
-        <div class="m3-chips">
-          <span v-if="egressReport.ipv4_exit" class="m3-chip mono">IPv4 出口: {{ egressReport.ipv4_exit }}</span>
-          <span v-if="egressReport.ipv6_exit" class="m3-chip mono">IPv6 出口: {{ egressReport.ipv6_exit }}</span>
-          <span class="m3-muted mono">检查时间: {{ fmtUnix(egressReport.checked_at_unix) }}</span>
-        </div>
-        <ul v-if="egressReport.notes?.length" class="m3-notes mono">
-          <li v-for="(n, idx) in egressReport.notes" :key="idx">{{ n }}</li>
-        </ul>
-      </div>
-      <div v-else class="m3-empty">尚未执行出口卫生交叉评估（无缓存报告，不伪造健康结果）。</div>
-
-      <div class="m3-acts">
-        <button type="button" class="m3-btn" @click="evalOpen = !evalOpen">
-          {{ evalOpen ? '收起手动评估输入' : '手动触发多源交叉评估' }}
-        </button>
-      </div>
-
-      <div v-if="evalOpen" class="m3-eval-box">
-        <div class="m3-add-grid">
-          <input v-model="evalForm.expected_proxy_asn" class="m3-inp mono" placeholder="预期代理 ASN (如 AS13335)" />
-          <input v-model="evalForm.expected_proxy_country" class="m3-inp mono" placeholder="预期国家 (如 HK)" />
-          <input v-model="evalForm.ipv4_ip" class="m3-inp mono" placeholder="观测 IPv4 出口" />
-          <input v-model="evalForm.ipv4_asn" class="m3-inp mono" placeholder="IPv4 ASN" />
-          <input v-model="evalForm.ipv4_country" class="m3-inp mono" placeholder="IPv4 国家" />
-          <input v-model="evalForm.ipv6_ip" class="m3-inp mono" placeholder="观测 IPv6 出口" />
-          <input v-model="evalForm.ipv6_asn" class="m3-inp mono" placeholder="IPv6 ASN" />
-          <input v-model="evalForm.ipv6_country" class="m3-inp mono" placeholder="IPv6 国家" />
-        </div>
-        <textarea
-          v-model="evalForm.sourcesJson"
-          class="m3-inp mono m3-json-area"
-          rows="3"
-          placeholder='可选多源证据 JSON 数组，例如 [{"source":"ipinfo","ip":"203.0.113.10","asn":"AS13335","country":"HK","risk_score":10}]'
-        />
-        <div class="m3-acts">
-          <button type="button" class="m3-btn primary" :disabled="!!busy" @click="runEgressEval">
-            {{ busy === 'eval_egress' ? '评估中…' : '提交交叉评估' }}
-          </button>
-        </div>
-      </div>
     </div>
   </div>
 </template>

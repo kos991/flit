@@ -999,7 +999,7 @@ async function probeNewSubscription() {
   if (probingSub.value) return
   if (!sysAvailable.value) await probeSysControlPlane().catch(() => false)
   if (!sysAvailable.value) {
-    notifyDraft('honkd 控制面未连接，无法执行连通性测试', 'bad')
+    notifyDraft('flitd 控制面未连接，无法执行连通性测试', 'bad')
     return
   }
   let u
@@ -1217,14 +1217,6 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="nh-actions">
-        <button type="button" class="nh-btn" title="返回离线航线图概览" @click="router.push('/overview')">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="9" />
-            <path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 0 0 18M12 3a13.5 13.5 0 0 1 0 18" />
-          </svg>
-          <span>航线图</span>
-        </button>
-
         <button
           type="button"
           class="nh-btn"
@@ -1300,7 +1292,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="anc-body">
         <input v-model="newName" placeholder="节点名称（粘贴链接可自动读取备注名）" />
-        <textarea v-model="newLink" rows="3" placeholder="粘贴任意 honk-core 支持的分享链接（自动识别 REALITY / Mux / XUDP / 跳端口 / 混淆，并自动联动双核防回环）…" />
+        <textarea v-model="newLink" rows="3" placeholder="粘贴任意 flit-core 支持的分享链接（自动识别 REALITY / Mux / XUDP / 跳端口 / 混淆，并自动联动双核防回环）…" />
         <div v-if="parsedNewLink" class="link-detect-bar" :class="parsedNewLink.valid ? 'ok' : 'bad'">
           <template v-if="parsedNewLink.valid">
             <span class="ldb-stack mono">{{ parsedNewLink.spec.usageSummary }}</span>
@@ -1542,16 +1534,6 @@ onBeforeUnmount(() => {
                 删除
               </button>
             </template>
-            <button
-              v-else
-              type="button"
-              class="act-btn edit-btn"
-              :disabled="!!busy"
-              title="管理此节点所属远程订阅源"
-              @click="openSubDrawer"
-            >
-              订阅
-            </button>
           </div>
         </div>
       </article>
@@ -1567,7 +1549,7 @@ onBeforeUnmount(() => {
             <input v-model="editName" placeholder="节点名，例如 hk-01" style="width: 100%; box-sizing: border-box;" />
           </div>
           <div>
-            <div class="field-lbl">节点链接（支持全部 honk-core 协议与 Mux / XUDP / 跳端口 / REALITY / ECH 参数）</div>
+            <div class="field-lbl">节点链接（支持全部 flit-core 协议与 Mux / XUDP / 跳端口 / REALITY / ECH 参数）</div>
             <textarea
               v-model="editLink"
               rows="4"
@@ -1611,7 +1593,7 @@ onBeforeUnmount(() => {
       >
         <header class="sd-head">
           <div class="sd-head-main">
-            <div class="sd-kicker mono">HONK · SUBSCRIPTIONS</div>
+            <div class="sd-kicker mono">FLIT · SUBSCRIPTIONS</div>
             <h2>订阅管理</h2>
             <p class="sd-sub">接入任意标准节点订阅，拉取后自动并入代理池并联动双核保护</p>
           </div>
