@@ -83,6 +83,8 @@ struct {
 /* Classify sk_buff into Band 0 (1 = high priority) or Band 1 (0 = bulk). */
 static __always_inline int is_high_priority_skb(struct sk_buff *skb)
 {
+    if (skb->priority == 7U)
+        return 1;
     __u32 len = skb->len;
     /* Any tiny control packet (ARP, TCP pure ACK/SYN/FIN, ICMP echo, DNS query) */
     if (len <= 128)
@@ -241,7 +243,7 @@ int BPF_PROG(core7_prio_init, struct Qdisc *sch, struct nlattr *opt,
         st->lo_head = 0;
         st->lo_tail = 0;
         st->lo_len = 0;
-        st->rate_ns_per_byte = 80; /* 100 Mbit/s = 12.5 MB/s = 80 ns/byte */
+        st->rate_ns_per_byte = 0; /* unshaped line-rate default unless explicitly configured */
         st->next_tx_ns = 0;
     }
     return 0;

@@ -23,7 +23,10 @@ fn main() {
         arch => panic!("unsupported Flit eBPF architecture: {arch:?}"),
     };
 
-    // 1. Ensure vmlinux.h exists (prefer CORE7_VMLINUX_H, else /root/core7-build/vmlinux.h, else generate via bpftool).
+    // 1. Ensure vmlinux.h exists (prefer FLIT_VMLINUX_H/CORE7_VMLINUX_H, else vendored Linux 7.3 BTF header, else /root/core7-build/vmlinux.h, else generate via bpftool).
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let vendored_dir = manifest_dir.join("ebpf/vmlinux").join(&target_arch);
+    let vendored_header = vendored_dir.join("vmlinux.h");
     let vmlinux_dir = if let Some(p) = env::var_os("FLIT_VMLINUX_H").or_else(|| env::var_os("CORE7_VMLINUX_H")) {
         let source = PathBuf::from(p);
         println!("cargo:rerun-if-changed={}", source.display());
@@ -32,6 +35,9 @@ fn main() {
             std::fs::copy(&source, &header).expect("copy supplied vmlinux.h");
         }
         out_dir.clone()
+    } else if vendored_header.exists() {
+        println!("cargo:rerun-if-changed={}", vendored_header.display());
+        vendored_dir
     } else if Path::new("/root/core7-build/vmlinux.h").exists() {
         PathBuf::from("/root/core7-build")
     } else {
