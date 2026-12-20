@@ -4,11 +4,13 @@
 #include <string.h>
 #include "../ebpf/core7_shared.h"
 
-_Static_assert(CORE7_ARENA_VERSION == 5, "ABI v5");
-_Static_assert(sizeof(struct core7_arena_layout) == 406816, "ABI v5 size");
-_Static_assert(sizeof(struct core7_arena_header) == 272, "header size");
+_Static_assert(CORE7_ARENA_VERSION == 6, "ABI v6");
+_Static_assert(sizeof(struct core7_arena_layout) == 472440, "ABI v6 size");
+_Static_assert(sizeof(struct core7_arena_header) == 360, "header size");
+_Static_assert(sizeof(struct core7_carrier_entry) == 64, "carrier size");
 _Static_assert(offsetof(struct core7_arena_header, heartbeat_ns) == 240, "heartbeat offset");
-_Static_assert(offsetof(struct core7_arena_layout, devices) == 405792, "device offset");
+_Static_assert(offsetof(struct core7_arena_layout, devices) == 405880, "device offset");
+_Static_assert(offsetof(struct core7_arena_layout, carriers) == 406904, "carrier offset");
 
 static void protection(void)
 {
@@ -118,4 +120,14 @@ int main(void)
     a.policy_seq = 2;
     a.hdr.userspace_policy = 1;
     assert(device_action(&a, other, mac) == DEVICE_USER);
+    /* Raw selector ignores userspace_policy so Rule Mode QUIC keeps CN/direct exemptions. */
+    assert(core7_device_action_raw(&a, other, mac) == 0);
+    assert(core7_device_action_raw(&a, ip, mac) == DEVICE_DIRECT);
+    /* Carrier degradation threshold helpers. */
+    assert(core7_eval_carrier_retrans_degraded(3, 2, 100000, 0) == 0);
+    assert(core7_eval_carrier_retrans_degraded(4, 3, 100000, 0) == CARRIER_DEG_RETRANS_BURST);
+    assert(core7_eval_carrier_retrans_degraded(4, 10, 400000, 0) == CARRIER_DEG_RETRANS_BURST);
+    unsigned char f = core7_eval_carrier_rtt_degraded(40000, 460000, 2, 1400, 2, 0);
+    assert(f == CARRIER_DEG_RTT_COLLAPSE);
+    assert(core7_eval_carrier_rtt_degraded(40000, 90000, 10, 1400, 0, f) == 0);
 }

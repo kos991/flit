@@ -4,7 +4,7 @@
 /* Shared Linux 7.x zero-copy bpf_arena ABI between core7.bpf.c and Rust userspace. */
 
 #define CORE7_ARENA_MAGIC       0x37434F52U /* "COR7" */
-#define CORE7_ARENA_VERSION     5U
+#define CORE7_ARENA_VERSION     6U
 #define CORE7_ARENA_PAGES       256U        /* 1 MiB shared virtual memory */
 #define CORE7_ARENA_ALLOC_PAGES 128U        /* 512 KiB initial layout allocation */
 
@@ -73,6 +73,75 @@ struct core7_arena_header {
     unsigned int fail_closed_count;
     unsigned int protection_flags;
     unsigned long long fail_closed_drops;
+    /* ABI v6: dynamic feature toggles, routing mode, eBPF telemetry & io_uring stats */
+    unsigned int feature_flags;
+    unsigned int ebpf_datapath_flags;
+    unsigned int routing_mode;            /* 0 = Rule, 1 = Direct, 2 = GlobalProxy */
+    unsigned int abi_pad;
+    unsigned long long quic_icmp_rejects;
+    unsigned long long nf_quic_drops;
+    unsigned long long egress_qos_hi_pkts;
+    unsigned long long carrier_retrans_events;
+    unsigned long long carrier_degraded_evictions;
+    unsigned long long uring_zc_tx_bytes;
+    unsigned long long uring_zc_sends;
+    unsigned long long uring_regular_sends;
+    unsigned long long uring_rx_bytes;
+};
+
+#define CORE7_FEAT_QUIC_REJECT  (1U << 0)
+#define CORE7_FEAT_PKT_QOS      (1U << 1)
+#define CORE7_FEAT_SOCKMAP      (1U << 2)
+#define CORE7_FEAT_URING_RELAY  (1U << 3)
+
+#define CORE7_ATTACHED_TCX_INGRESS (1U << 0)
+#define CORE7_ATTACHED_TCX_EGRESS  (1U << 1)
+#define CORE7_ATTACHED_NF_QUIC     (1U << 2)
+#define CORE7_ATTACHED_SOCKMAP     (1U << 3)
+#define CORE7_ATTACHED_SOCKOPS     (1U << 4)
+#define CORE7_ACTIVE_URING         (1U << 5)
+
+#define CORE7_ROUTE_MODE_RULE   0U
+#define CORE7_ROUTE_MODE_DIRECT 1U
+#define CORE7_ROUTE_MODE_GLOBAL 2U
+
+#define CORE7_CARRIER_SLOTS 1024U
+#define CORE7_CARRIER_MASK  (CORE7_CARRIER_SLOTS - 1U)
+
+/* Scatter sequential Linux SO_COOKIE values uniformly across 1024 slots. */
+static inline __attribute__((always_inline)) unsigned int
+core7_carrier_hash(unsigned long long cookie)
+{
+    unsigned int x = (unsigned int)(cookie ^ (cookie >> 32));
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x & CORE7_CARRIER_MASK;
+}
+
+#define CARRIER_DEG_CLOSE_WAIT    (1U << 0)
+#define CARRIER_DEG_RETRANS_BURST (1U << 1)
+#define CARRIER_DEG_RTT_COLLAPSE  (1U << 2)
+
+/* 64-byte sockops carrier telemetry entry (de-gwd mux1 + Vision + warm pool). */
+struct core7_carrier_entry {
+    unsigned long long cookie;          /* 0 = empty; socket cookie */
+    unsigned int dst_ip4_be;            /* proxy server IPv4 */
+    unsigned short dst_port_host;       /* proxy server port */
+    unsigned char tcp_state;            /* BPF_TCP_* */
+    unsigned char degraded_flags;       /* CARRIER_DEG_* bitmask */
+    unsigned int srtt_us;               /* smoothed RTT in us (skops->srtt_us >> 3) */
+    unsigned int min_rtt_us;            /* observed minimum srtt_us */
+    unsigned int snd_cwnd;              /* current congestion window in pkts */
+    unsigned int mss_cache;             /* current effective MSS */
+    unsigned int total_retrans;         /* cumulative TCP retransmits */
+    unsigned int window_retrans;        /* retransmits inside active 2s window */
+    unsigned int acked_lo32;            /* low 32 bits of skops->bytes_acked */
+    unsigned int reserved_pad;          /* explicit alignment pad */
+    unsigned long long window_start_ns; /* start ktime_ns of 2s retransmit window */
+    unsigned long long last_active_ns;  /* ktime_ns of last real ACK advance or retrans */
 };
 
 /* Network-order endpoints for a live LAN TCP session. */
@@ -156,10 +225,39 @@ struct core7_arena_layout {
     unsigned int policy_seq, device_count;
     unsigned long long policy_generation;
     struct core7_device devices[CORE7_DEVICE_MAX];
+    struct core7_carrier_entry carriers[CORE7_CARRIER_SLOTS];
 };
 
-_Static_assert(sizeof(struct core7_arena_layout) == 406816, "arena ABI v5 size");
+_Static_assert(sizeof(struct core7_arena_header) == 360, "arena ABI v6 header size");
+_Static_assert(sizeof(struct core7_carrier_entry) == 64, "carrier entry size");
+_Static_assert(sizeof(struct core7_arena_layout) == 472440, "arena ABI v6 size");
 _Static_assert(sizeof(struct core7_arena_layout) <= CORE7_ARENA_ALLOC_PAGES * 4096, "arena overflow");
+
+static inline __attribute__((always_inline)) unsigned char
+core7_eval_carrier_rtt_degraded(unsigned int min_rtt_us, unsigned int srtt_us,
+                                unsigned int snd_cwnd, unsigned int mss_cache,
+                                unsigned int window_retrans, unsigned char cur_flags)
+{
+    unsigned char flags = cur_flags;
+    if (min_rtt_us > 0 && srtt_us > 450000U && srtt_us > min_rtt_us * 4U &&
+        (snd_cwnd <= 2U || mss_cache < 536U) && window_retrans >= 2U) {
+        flags |= CARRIER_DEG_RTT_COLLAPSE;
+    } else if (min_rtt_us > 0 && srtt_us < min_rtt_us * 2U + 50000U && snd_cwnd >= 6U) {
+        flags &= (unsigned char)(~CARRIER_DEG_RTT_COLLAPSE);
+    }
+    return flags;
+}
+
+static inline __attribute__((always_inline)) unsigned char
+core7_eval_carrier_retrans_degraded(unsigned int window_retrans, unsigned int snd_cwnd,
+                                    unsigned int srtt_us, unsigned char cur_flags)
+{
+    unsigned char flags = cur_flags;
+    if (window_retrans >= 4U && (snd_cwnd <= 3U || srtt_us > 350000U)) {
+        flags |= CARRIER_DEG_RETRANS_BURST;
+    }
+    return flags;
+}
 
 /* Shared by the BPF program and the native ABI tests. */
 static inline __attribute__((always_inline)) unsigned int
@@ -295,6 +393,39 @@ core7_account_fail_closed(struct core7_arena_layout __arena *a, int drop)
     if (drop)
         __sync_fetch_and_add(&a->hdr.fail_closed_drops, 1);
     return drop;
+}
+
+/* Raw per-device rule lookup ignoring userspace_policy (for QUIC exemption matrix). */
+static inline __attribute__((always_inline)) int
+core7_device_action_raw(struct core7_arena_layout __arena *a,
+                        unsigned int src, const unsigned char *mac)
+{
+    unsigned int seq = sequence(&a->policy_seq);
+    unsigned int count = a->device_count;
+    if ((seq & 1) || count > CORE7_DEVICE_MAX)
+        return DEVICE_USER;
+    int action = 0;
+#ifdef __clang__
+    #pragma clang loop unroll(disable)
+#endif
+    for (int i = 0; i < CORE7_DEVICE_MAX; i++) {
+        if (i >= count)
+            break;
+        struct core7_device __arena *d = &a->devices[i];
+        if ((src & d->mask) != d->network)
+            continue;
+        if (d->has_mac) {
+            if (!mac)
+                return DEVICE_USER;
+            if (d->mac[0] != mac[0] || d->mac[1] != mac[1] ||
+                d->mac[2] != mac[2] || d->mac[3] != mac[3] ||
+                d->mac[4] != mac[4] || d->mac[5] != mac[5])
+                continue;
+        }
+        action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
+        break;
+    }
+    return sequence(&a->policy_seq) == seq ? action : DEVICE_USER;
 }
 
 static inline __attribute__((always_inline)) int device_action(struct core7_arena_layout __arena *a,

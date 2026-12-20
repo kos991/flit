@@ -17,7 +17,29 @@ use serde::{Deserialize, Serialize};
 // aliases, while BPF readers never wait for a writer.
 static ACCESS: Mutex<()> = Mutex::new(());
 pub const DEVICE_MAX: usize = 64;
-pub const CORE7_ARENA_VERSION: u32 = 5;
+pub const CORE7_ARENA_VERSION: u32 = 6;
+pub const CORE7_FEAT_QUIC_REJECT: u32 = 1 << 0;
+pub const CORE7_FEAT_PKT_QOS: u32 = 1 << 1;
+pub const CORE7_FEAT_SOCKMAP: u32 = 1 << 2;
+pub const CORE7_FEAT_URING_RELAY: u32 = 1 << 3;
+
+pub const CORE7_ATTACHED_TCX_INGRESS: u32 = 1 << 0;
+pub const CORE7_ATTACHED_TCX_EGRESS: u32 = 1 << 1;
+pub const CORE7_ATTACHED_NF_QUIC: u32 = 1 << 2;
+pub const CORE7_ATTACHED_SOCKMAP: u32 = 1 << 3;
+pub const CORE7_ATTACHED_SOCKOPS: u32 = 1 << 4;
+pub const CORE7_ACTIVE_URING: u32 = 1 << 5;
+
+pub const CORE7_ROUTE_MODE_RULE: u32 = 0;
+pub const CORE7_ROUTE_MODE_DIRECT: u32 = 1;
+pub const CORE7_ROUTE_MODE_GLOBAL: u32 = 2;
+
+pub const CORE7_CARRIER_SLOTS: usize = 1024;
+pub const CORE7_CARRIER_MASK: usize = CORE7_CARRIER_SLOTS - 1;
+
+pub const CARRIER_DEG_CLOSE_WAIT: u8 = 1 << 0;
+pub const CARRIER_DEG_RETRANS_BURST: u8 = 1 << 1;
+pub const CARRIER_DEG_RTT_COLLAPSE: u8 = 1 << 2;
 pub const CORE7_PROT_ALLOW_LAN_MGMT: u32 = 1;
 pub const DEVICE_FLAG_FAIL_CLOSED: u8 = 0x40;
 #[repr(C)]
@@ -149,6 +171,46 @@ pub struct Core7ArenaHeader {
     pub fail_closed_count: u32,
     pub protection_flags: u32,
     pub fail_closed_drops: u64,
+    pub feature_flags: u32,
+    pub ebpf_datapath_flags: u32,
+    pub routing_mode: u32,
+    pub abi_pad: u32,
+    pub quic_icmp_rejects: u64,
+    pub nf_quic_drops: u64,
+    pub egress_qos_hi_pkts: u64,
+    pub carrier_retrans_events: u64,
+    pub carrier_degraded_evictions: u64,
+    pub uring_zc_tx_bytes: u64,
+    pub uring_zc_sends: u64,
+    pub uring_regular_sends: u64,
+    pub uring_rx_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Core7CarrierEntry {
+    pub cookie: u64,
+    pub dst_ip4_be: u32,
+    pub dst_port_host: u16,
+    pub tcp_state: u8,
+    pub degraded_flags: u8,
+    pub srtt_us: u32,
+    pub min_rtt_us: u32,
+    pub snd_cwnd: u32,
+    pub mss_cache: u32,
+    pub total_retrans: u32,
+    pub window_retrans: u32,
+    pub acked_lo32: u32,
+    pub reserved_pad: u32,
+    pub window_start_ns: u64,
+    pub last_active_ns: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CarrierNodeSummary {
+    pub active: usize,
+    pub degraded: usize,
+    pub close_wait: usize,
 }
 
 #[repr(C)]
@@ -203,6 +265,7 @@ pub struct Core7ArenaLayout {
     device_count: u32,
     policy_generation: u64,
     devices: [Device; DEVICE_MAX],
+    carriers: [Core7CarrierEntry; CORE7_CARRIER_SLOTS],
 }
 
 pub fn hash_ipv4(ip4_be: u32) -> u32 {
@@ -213,6 +276,10 @@ pub fn hash_ipv4(ip4_be: u32) -> u32 {
     x = x.wrapping_mul(0x846c_a68b);
     x ^= x >> 16;
     x
+}
+
+pub fn carrier_hash(cookie: u64) -> usize {
+    hash_ipv4((cookie ^ (cookie >> 32)) as u32) as usize & CORE7_CARRIER_MASK
 }
 
 pub fn fnv1a_64_lower(bytes: &[u8]) -> u64 {
@@ -284,7 +351,9 @@ impl ArenaView {
         // but still stamp it v4. Never accept a v4 mmap in production.
         #[cfg(test)]
         if unsafe {
-            (*ptr).hdr.version == 4 && (*ptr).hdr.generation == 0 && (*ptr).hdr.datapath_ready == 0
+            matches!((*ptr).hdr.version, 4 | 5)
+                && (*ptr).hdr.generation == 0
+                && (*ptr).hdr.datapath_ready == 0
         } {
             unsafe {
                 (*ptr).hdr.version = CORE7_ARENA_VERSION;
@@ -292,7 +361,7 @@ impl ArenaView {
         }
         anyhow::ensure!(
             unsafe { (*ptr).hdr.version } == CORE7_ARENA_VERSION,
-            "expected core7 arena ABI v5"
+            "expected core7 arena ABI v6"
         );
         Ok(Self { ptr })
     }
@@ -312,6 +381,131 @@ impl ArenaView {
             std::ptr::write_volatile(&mut (*self.ptr).hdr.datapath_ready, u32::from(ready));
         }
         fence(Ordering::Release);
+    }
+
+    pub fn set_feature_flags(&self, flags: u32) {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            std::ptr::write_volatile(&mut (*self.ptr).hdr.feature_flags, flags);
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn set_feature_bit(&self, bit: u32, enabled: bool) {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            let p = &raw mut (*self.ptr).hdr.feature_flags;
+            let cur = std::ptr::read_volatile(p);
+            let next = if enabled { cur | bit } else { cur & !bit };
+            std::ptr::write_volatile(p, next);
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn mark_datapath_attached(&self, bit: u32) {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            let p = &raw mut (*self.ptr).hdr.ebpf_datapath_flags;
+            let cur = std::ptr::read_volatile(p);
+            std::ptr::write_volatile(p, cur | bit);
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn set_routing_mode(&self, mode: u32) {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            std::ptr::write_volatile(&mut (*self.ptr).hdr.routing_mode, mode);
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn is_carrier_degraded(&self, cookie: u64) -> bool {
+        if cookie == 0 {
+            return false;
+        }
+        fence(Ordering::Acquire);
+        let base = carrier_hash(cookie);
+        for i in 0..8usize {
+            let slot = (base + i) & CORE7_CARRIER_MASK;
+            let ent = unsafe { std::ptr::read_volatile(&(*self.ptr).carriers[slot]) };
+            if ent.cookie == cookie {
+                return ent.degraded_flags != 0 || ent.tcp_state == 8;
+            }
+        }
+        false
+    }
+
+    pub fn active_node_carrier_summary(
+        &self,
+        server_ips: &[Ipv4Addr],
+        now_ns: u64,
+        active_window_ns: u64,
+    ) -> CarrierNodeSummary {
+        if server_ips.is_empty() {
+            return CarrierNodeSummary::default();
+        }
+        fence(Ordering::Acquire);
+        let targets: Vec<u32> = server_ips
+            .iter()
+            .map(|ip| u32::from_ne_bytes(ip.octets()))
+            .collect();
+        let mut summary = CarrierNodeSummary::default();
+        for i in 0..CORE7_CARRIER_SLOTS {
+            let ent = unsafe { std::ptr::read_volatile(&(*self.ptr).carriers[i]) };
+            if ent.cookie == 0 || !targets.contains(&ent.dst_ip4_be) {
+                continue;
+            }
+            if ent.tcp_state == 8 || (ent.degraded_flags & CARRIER_DEG_CLOSE_WAIT) != 0 {
+                summary.close_wait += 1;
+                continue;
+            }
+            if ent.tcp_state != 1 {
+                continue;
+            }
+            if ent.last_active_ns == 0
+                || now_ns.saturating_sub(ent.last_active_ns) > active_window_ns
+            {
+                continue;
+            }
+            summary.active += 1;
+            if (ent.degraded_flags & (CARRIER_DEG_RETRANS_BURST | CARRIER_DEG_RTT_COLLAPSE)) != 0 {
+                summary.degraded += 1;
+            }
+        }
+        summary
+    }
+
+    pub fn inc_carrier_degraded_evictions(&self) {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            let p = &raw mut (*self.ptr).hdr.carrier_degraded_evictions;
+            let cur = std::ptr::read_volatile(p);
+            std::ptr::write_volatile(p, cur.saturating_add(1));
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn add_uring_stats(&self, zc_bytes: u64, zc_sends: u64, reg_sends: u64, rx_bytes: u64) {
+        unsafe {
+            let hdr = &raw mut (*self.ptr).hdr;
+            if zc_bytes != 0 {
+                std::sync::atomic::AtomicU64::from_ptr(&raw mut (*hdr).uring_zc_tx_bytes)
+                    .fetch_add(zc_bytes, Ordering::Relaxed);
+            }
+            if zc_sends != 0 {
+                std::sync::atomic::AtomicU64::from_ptr(&raw mut (*hdr).uring_zc_sends)
+                    .fetch_add(zc_sends, Ordering::Relaxed);
+            }
+            if reg_sends != 0 {
+                std::sync::atomic::AtomicU64::from_ptr(&raw mut (*hdr).uring_regular_sends)
+                    .fetch_add(reg_sends, Ordering::Relaxed);
+            }
+            if rx_bytes != 0 {
+                std::sync::atomic::AtomicU64::from_ptr(&raw mut (*hdr).uring_rx_bytes)
+                    .fetch_add(rx_bytes, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn set_userspace_policy(&self, policy: impl Into<FastPathPlan>) {
@@ -812,11 +1006,13 @@ mod tests {
     fn plan_matches_c_abi_and_legacy_switch() {
         let (layout, view) = fixture();
         assert_eq!(std::mem::size_of::<Device>(), 16);
-        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 406816);
+        assert_eq!(std::mem::size_of::<Core7CarrierEntry>(), 64);
+        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 472_440);
         assert!(std::mem::size_of::<Core7ArenaLayout>() <= 512 * 1024);
-        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 272);
+        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 360);
         assert_eq!(std::mem::offset_of!(Core7ArenaHeader, heartbeat_ns), 240);
-        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405792);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405_880);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, carriers), 406_904);
         let rule = DeviceFastPathRule {
             device_key: "mac:01:02:03:04:05:06".into(),
             cidr: Some("192.168.5.2/24".into()),
@@ -873,5 +1069,91 @@ mod tests {
         assert_eq!(layout.device_count, 2);
         assert_eq!(layout.devices[0].action, 3);
         assert_eq!(layout.devices[1].action, 4);
+    }
+
+    #[test]
+    fn arena_v6_abi_exact_size_and_alignment() {
+        assert_eq!(std::mem::size_of::<Core7CarrierEntry>(), 64);
+        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 360);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405_880);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, carriers), 406_904);
+        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 472_440);
+        assert!(std::mem::size_of::<Core7ArenaLayout>() <= 128 * 4096);
+    }
+
+    #[test]
+    fn carrier_summary_ignores_idle_warm_carriers_and_flags_active_collapse() {
+        let (mut layout, view) = fixture();
+        let node_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let node_be = u32::from_ne_bytes(node_ip.octets());
+        let now_ns = 10_000_000_000u64;
+
+        let put_carrier = |l: &mut Core7ArenaLayout, cookie: u64, state: u8, deg: u8, last_ns: u64| {
+            let base = carrier_hash(cookie);
+            let slot = (0..8usize)
+                .map(|i| (base + i) & CORE7_CARRIER_MASK)
+                .find(|&s| l.carriers[s].cookie == 0 || l.carriers[s].cookie == cookie)
+                .expect("free carrier slot within 8-slot linear probe");
+            l.carriers[slot] = Core7CarrierEntry {
+                cookie,
+                dst_ip4_be: node_be,
+                dst_port_host: 443,
+                tcp_state: state,
+                degraded_flags: deg,
+                last_active_ns: last_ns,
+                ..Core7CarrierEntry::default()
+            };
+        };
+
+        // 12 idle warm standby sockets (last_active_ns == 0) must not dilute active ratio.
+        for i in 1..=12u64 {
+            put_carrier(&mut layout, 0x1000 + i, 1, 0, 0);
+        }
+        // 3 active degraded sockets within 3s window.
+        for i in 1..=3u64 {
+            put_carrier(
+                &mut layout,
+                0x2000 + i,
+                1,
+                CARRIER_DEG_RETRANS_BURST,
+                now_ns - 500_000_000,
+            );
+        }
+        // 1 CLOSE_WAIT socket.
+        put_carrier(&mut layout, 0x3001, 8, CARRIER_DEG_CLOSE_WAIT, 0);
+
+        let sum = view.active_node_carrier_summary(&[node_ip], now_ns, 3_000_000_000);
+        assert_eq!(sum.active, 3);
+        assert_eq!(sum.degraded, 3);
+        assert_eq!(sum.close_wait, 1);
+        assert!(!view.is_carrier_degraded(0x1001));
+        assert!(view.is_carrier_degraded(0x2001));
+        assert!(view.is_carrier_degraded(0x3001));
+        assert!(!view.is_carrier_degraded(0x9999));
+    }
+
+    #[test]
+    fn feature_flags_and_routing_mode_roundtrip() {
+        let (_layout, view) = fixture();
+        view.set_feature_flags(CORE7_FEAT_QUIC_REJECT | CORE7_FEAT_PKT_QOS);
+        assert_eq!(view.header().feature_flags, CORE7_FEAT_QUIC_REJECT | CORE7_FEAT_PKT_QOS);
+        view.set_feature_bit(CORE7_FEAT_QUIC_REJECT, false);
+        assert_eq!(view.header().feature_flags, CORE7_FEAT_PKT_QOS);
+        view.set_feature_bit(CORE7_FEAT_SOCKMAP, true);
+        assert_eq!(view.header().feature_flags, CORE7_FEAT_PKT_QOS | CORE7_FEAT_SOCKMAP);
+        view.mark_datapath_attached(CORE7_ATTACHED_TCX_EGRESS | CORE7_ATTACHED_NF_QUIC);
+        assert_eq!(
+            view.header().ebpf_datapath_flags,
+            CORE7_ATTACHED_TCX_EGRESS | CORE7_ATTACHED_NF_QUIC
+        );
+        view.set_routing_mode(CORE7_ROUTE_MODE_GLOBAL);
+        assert_eq!(view.header().routing_mode, CORE7_ROUTE_MODE_GLOBAL);
+        view.add_uring_stats(65_536, 1, 2, 12_345);
+        assert_eq!(view.header().uring_zc_tx_bytes, 65_536);
+        assert_eq!(view.header().uring_zc_sends, 1);
+        assert_eq!(view.header().uring_regular_sends, 2);
+        assert_eq!(view.header().uring_rx_bytes, 12_345);
+        view.inc_carrier_degraded_evictions();
+        assert_eq!(view.header().carrier_degraded_evictions, 1);
     }
 }
