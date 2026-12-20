@@ -1731,9 +1731,50 @@ impl ControlPlane {
                         "cgroup_proxy_redirects": h.cgroup_proxy_redirects,
                         "sockmap_redirect_pkts": h.sockmap_redirect_pkts,
                         "sockmap_redirect_bytes": h.sockmap_redirect_bytes,
-                        "sock_destroyed_count": h.sock_destroyed_count
+                        "sock_destroyed_count": h.sock_destroyed_count,
+                        "feature_flags": h.feature_flags,
+                        "ebpf_datapath_flags": h.ebpf_datapath_flags,
+                        "routing_mode": h.routing_mode,
+                        "quic_icmp_rejects": h.quic_icmp_rejects,
+                        "nf_quic_drops": h.nf_quic_drops,
+                        "egress_qos_hi_pkts": h.egress_qos_hi_pkts,
+                        "carrier_retrans_events": h.carrier_retrans_events,
+                        "carrier_degraded_evictions": h.carrier_degraded_evictions,
+                        "uring_zc_tx_bytes": h.uring_zc_tx_bytes,
+                        "uring_zc_sends": h.uring_zc_sends,
+                        "uring_regular_sends": h.uring_regular_sends,
+                        "uring_rx_bytes": h.uring_rx_bytes
                     }),
                 )
+            }
+            ("POST", "/api/v1/datapath/features") => {
+                #[derive(Deserialize)]
+                struct FeatureToggle {
+                    quic_reject: Option<bool>,
+                    pkt_qos: Option<bool>,
+                }
+                match serde_json::from_str::<FeatureToggle>(body) {
+                    Ok(req) => {
+                        if let Some(enabled) = req.quic_reject {
+                            self.arena.set_feature_bit(crate::arena::CORE7_FEAT_QUIC_REJECT, enabled);
+                        }
+                        if let Some(enabled) = req.pkt_qos {
+                            self.arena.set_feature_bit(crate::arena::CORE7_FEAT_PKT_QOS, enabled);
+                        }
+                        let h = self.arena.header();
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "feature_flags": h.feature_flags,
+                                "ebpf_datapath_flags": h.ebpf_datapath_flags,
+                                "quic_reject": (h.feature_flags & crate::arena::CORE7_FEAT_QUIC_REJECT) != 0,
+                                "pkt_qos": (h.feature_flags & crate::arena::CORE7_FEAT_PKT_QOS) != 0
+                            }),
+                        )
+                    }
+                    Err(_) => api_error(400, "invalid_features", "expected {quic_reject?, pkt_qos?}".into()),
+                }
             }
             ("GET", "/api/v1/nodes") => (200, self.build_nodes_json()),
             ("POST", "/api/v1/nodes") => {
@@ -3266,5 +3307,84 @@ mod auto_selector_tests {
             decided = sel.decide(t0 + Duration::from_secs(301), new, None, false);
         }
         assert_eq!(decided, Some(old));
+    }
+
+    #[tokio::test]
+    async fn datapath_features_endpoint_toggles_arena_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        std::fs::write(&cfg, "global {\n}\nrouting {\n fallback: direct\n}\n").unwrap();
+        let outbound = Arc::new(Core7Outbound::load_from_dae(&cfg, None).unwrap());
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (_layout, arena) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = crate::arena::CORE7_ARENA_VERSION;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let projection = Arc::new(crate::projection::ProjectionBridge::new(
+            Arc::clone(&arena),
+            dir.path().join("proj.snap"),
+        ));
+        let mut tokens = HashSet::new();
+        tokens.insert("test-token".to_string());
+        let cp = Arc::new(ControlPlane {
+            outbound,
+            bpf: None,
+            arena: Arc::clone(&arena),
+            started_at: Instant::now(),
+            guardian_tokens: tokens,
+            sessions: RwLock::new(HashMap::new()),
+            idempotency: Default::default(),
+            node_health: RwLock::new(HashMap::new()),
+            quadrant_health: crate::health::SharedQuadrantHealthRegistry::default(),
+            projection,
+            diagnostics: Arc::new(crate::diagnostics::SharedDiagnosticsEngine::new()),
+            protection_policy: RwLock::new(crate::contracts::ProtectionPolicy::default()),
+            operations: RwLock::new(HashMap::new()),
+            history: RwLock::new(VecDeque::with_capacity(16)),
+            runtime_mode: RwLock::new("rule".to_string()),
+            manual_selected: RwLock::new(false),
+            suspended: RwLock::new(false),
+            active_fail_streak: RwLock::new(0),
+            preferred_node_id: RwLock::new(None),
+            preferred_recover_streak: RwLock::new(0),
+            auto_selector: std::sync::Mutex::new(AutoSelector::default()),
+            config_files: Arc::new(ConfigFiles::open(&cfg).unwrap()),
+            config_updates: tokio::sync::Mutex::new(()),
+            provider_fetches: tokio::sync::Semaphore::new(4),
+        });
+
+        let auth = Some("Bearer test-token");
+        let (code, body) = cp
+            .handle_request("POST", "/api/v1/datapath/features", auth, None, r#"{"quic_reject":true,"pkt_qos":true}"#)
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["quic_reject"], true);
+        assert_eq!(body["pkt_qos"], true);
+        let flags = arena.header().feature_flags;
+        assert_ne!(flags & crate::arena::CORE7_FEAT_QUIC_REJECT, 0);
+        assert_ne!(flags & crate::arena::CORE7_FEAT_PKT_QOS, 0);
+
+        let (code, body) = cp
+            .handle_request("POST", "/api/v1/datapath/features", auth, None, r#"{"quic_reject":false}"#)
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["quic_reject"], false);
+        assert_eq!(body["pkt_qos"], true);
+        let flags = arena.header().feature_flags;
+        assert_eq!(flags & crate::arena::CORE7_FEAT_QUIC_REJECT, 0);
+        assert_ne!(flags & crate::arena::CORE7_FEAT_PKT_QOS, 0);
+
+        let (code, dp) = cp
+            .handle_request("GET", "/api/v1/datapath", auth, None, "")
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(dp["feature_flags"], flags);
+        assert!(dp.get("quic_icmp_rejects").is_some());
+        assert!(dp.get("egress_qos_hi_pkts").is_some());
+        assert!(dp.get("uring_zc_tx_bytes").is_some());
     }
 }

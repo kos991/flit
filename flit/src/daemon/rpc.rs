@@ -355,6 +355,32 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
                 (state, changed)
             };
             if changed {
+                if state.get("quic_reject").is_some() || state.get("pkt_qos").is_some() {
+                    let payload = json!({
+                        "quic_reject": state.get("quic_reject").and_then(Value::as_bool),
+                        "pkt_qos": state.get("pkt_qos").and_then(Value::as_bool),
+                    });
+                    tokio::spawn(async move {
+                        let Ok(token) = fs::read_to_string("/var/lib/flit/state/guardian.token") else {
+                            return;
+                        };
+                        let token = token.trim().to_owned();
+                        if token.is_empty() {
+                            return;
+                        }
+                        let client = reqwest::Client::builder()
+                            .timeout(std::time::Duration::from_millis(500))
+                            .build();
+                        if let Ok(client) = client {
+                            let _ = client
+                                .post("http://127.0.0.1:9527/api/v1/datapath/features")
+                                .bearer_auth(token)
+                                .json(&payload)
+                                .send()
+                                .await;
+                        }
+                    });
+                }
                 let _ = ctx.seal_tx.send(()).await;
             }
             Ok(state)

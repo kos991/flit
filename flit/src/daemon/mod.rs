@@ -345,17 +345,14 @@ async fn apply_extras_startup(runtime_dir: &Path) -> route_tune::RouteTuneState 
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    if extras["pkt_qos"] != false
-        && let Ok(rules) = nft::render_ruleset(nft::NftTable::Packets, &[], None, None, None)
-    {
-        let _ = nft::apply_stdin(nft::NftTable::Packets, &rules).await;
-    }
-    if extras["quic_reject"] != false {
-        let cn_raw = fs::read_to_string(runtime_dir.join("oxidns/cn_ip.txt")).unwrap_or_default();
-        let cn_cidrs = nft::parse_cn_cidrs(&cn_raw);
-        if let Ok(rules) = nft::render_ruleset(nft::NftTable::Quic, &cn_cidrs, None, None, None) {
-            let _ = nft::apply_stdin(nft::NftTable::Quic, &rules).await;
-        }
+    // QUIC reject and egress packet QoS are enforced natively in flit-core eBPF
+    // (TCX ingress/egress + SEC("netfilter")). Explicitly remove legacy nft tables.
+    for table in ["flit_packets", "flit_quic"] {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", table])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     if extras["single_arm_nat"] != false {
         let custom_nat = fs::read_to_string(runtime_dir.join("single-arm-nat.nft")).ok();

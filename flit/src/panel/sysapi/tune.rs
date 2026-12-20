@@ -118,6 +118,60 @@ fn active_sysctl_path() -> &'static str {
     }
 }
 
+const CORE7_FEAT_QUIC_REJECT: u64 = 1 << 0;
+const CORE7_FEAT_PKT_QOS: u64 = 1 << 1;
+const CORE7_ATTACHED_TCX_INGRESS: u64 = 1 << 0;
+const CORE7_ATTACHED_TCX_EGRESS: u64 = 1 << 1;
+
+pub(super) fn parse_ebpf_extras_status(stats: &Value) -> (Value, Value) {
+    let feats = stats["feature_flags"].as_u64().unwrap_or(0);
+    let attached = stats["ebpf_datapath_flags"].as_u64().unwrap_or(0);
+    let quic_active = (feats & CORE7_FEAT_QUIC_REJECT) != 0
+        && (attached & CORE7_ATTACHED_TCX_INGRESS) != 0;
+    let qos_active = (feats & CORE7_FEAT_PKT_QOS) != 0
+        && (attached & CORE7_ATTACHED_TCX_EGRESS) != 0;
+    let quic_state = if quic_active {
+        "ebpf-core7"
+    } else if (attached & CORE7_ATTACHED_TCX_INGRESS) != 0 {
+        "disabled"
+    } else {
+        "inactive"
+    };
+    let qos_state = if qos_active {
+        "ebpf-core7"
+    } else if (attached & CORE7_ATTACHED_TCX_EGRESS) != 0 {
+        "disabled"
+    } else {
+        "inactive"
+    };
+    (
+        json!({"active": quic_active, "service_state": quic_state}),
+        json!({"active": qos_active, "service_state": qos_state}),
+    )
+}
+
+fn fetch_core7_stats() -> Option<Value> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr: SocketAddr = "127.0.0.1:19529".parse().ok()?;
+    let timeout = Duration::from_millis(300);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(b"GET /stats HTTP/1.1\r\nHost: 127.0.0.1:19529\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut buf = Vec::with_capacity(2048);
+    stream.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    serde_json::from_str::<Value>(body).ok()
+}
+
 pub(super) fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
     let tc_out = Command::new("tc")
         .args(["-j", "-s", "qdisc", "show"])
@@ -149,12 +203,18 @@ pub(super) fn collect_stack_extras(ip_forward: bool) -> StackExtrasStatus {
             .unwrap_or_default();
         json!({"active":state=="active","service_state":state})
     };
-    let quic_reject = unit("flit-extra@quic.service");
+    let (quic_reject, pkt_qos) = match fetch_core7_stats() {
+        Some(stats) if stats.get("feature_flags").is_some() => parse_ebpf_extras_status(&stats),
+        _ => (
+            unit("flit-extra@quic.service"),
+            unit("flit-extra@packets.service"),
+        ),
+    };
     StackExtrasStatus {
         cake_active,
         quic_reject_rule: quic_reject["active"] == true,
         route_tune: unit("flit-extra@route.service"),
-        pkt_qos: unit("flit-extra@packets.service"),
+        pkt_qos,
         cake: unit("flit-cake.service"),
         quic_reject,
         ip_forward,
@@ -533,5 +593,28 @@ mod tests {
         assert_eq!(low_params.get("net.core.rmem_default").unwrap(), "131072");
         assert_eq!(low_params.get("net.core.wmem_default").unwrap(), "65536");
         assert!(render_sysctl_profile("bogus", 500, 100, "bbr", "fq").is_err());
+    }
+
+    #[test]
+    fn parse_ebpf_extras_status_reports_active_ebpf_core7() {
+        let on = json!({
+            "feature_flags": CORE7_FEAT_QUIC_REJECT | CORE7_FEAT_PKT_QOS,
+            "ebpf_datapath_flags": CORE7_ATTACHED_TCX_INGRESS | CORE7_ATTACHED_TCX_EGRESS
+        });
+        let (quic, qos) = parse_ebpf_extras_status(&on);
+        assert_eq!(quic["active"], true);
+        assert_eq!(quic["service_state"], "ebpf-core7");
+        assert_eq!(qos["active"], true);
+        assert_eq!(qos["service_state"], "ebpf-core7");
+
+        let partial = json!({
+            "feature_flags": CORE7_FEAT_PKT_QOS,
+            "ebpf_datapath_flags": CORE7_ATTACHED_TCX_INGRESS | CORE7_ATTACHED_TCX_EGRESS
+        });
+        let (quic, qos) = parse_ebpf_extras_status(&partial);
+        assert_eq!(quic["active"], false);
+        assert_eq!(quic["service_state"], "disabled");
+        assert_eq!(qos["active"], true);
+        assert_eq!(qos["service_state"], "ebpf-core7");
     }
 }
