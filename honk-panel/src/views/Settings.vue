@@ -23,7 +23,6 @@ import { consoleTitle, setConsoleTitle } from '../theme'
 import { validateNetworkInput, buildNewUiUrl, extractIpFromCidrOrIp } from '../networkConfig'
 import OxiDnsAuditPanel from '../components/OxiDnsAuditPanel.vue'
 import NetbirdDrawer from '../components/NetbirdDrawer.vue'
-import M3SecurityPanel from '../components/M3SecurityPanel.vue'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -71,7 +70,7 @@ const shortKernel = computed(() => {
 })
 
 const logSources = computed(() => [
-  { id: 'flitd', label: '全部' },
+  { id: 'flitd', label: '全部日志' },
   { id: 'flit-core', label: '代理核心' },
   { id: 'oxidns', label: 'DNS' },
 ])
@@ -520,8 +519,9 @@ async function doUpdateAllRules() {
 
 /* ===================== 折叠运维区（默认收起，不干扰日常） ===================== */
 const opsOpen = ref(false)
-const opsTab = ref('maint') // 'maint' | 'upgrade' | 'audit' | 'security' | 'logs'
-const dangerResetOpen = ref(false)
+const opsTab = ref('maint') // 'maint' | 'audit' | 'logs'
+const manifestEditOpen = ref(false)
+const bakMode = ref('') // '' | 'export' | 'import' | 'reset'
 
 // Firmware update & .flitbak encrypted backup state
 const manifestUrlDraft = ref('')
@@ -856,7 +856,7 @@ async function rollbackNetwork() {
 /* ---- 按需查看：自定义拦截规则 / DNS 审计 / 运行日志 ---- */
 const adguardText = ref('')
 const allowText = ref('')
-const logSource = ref('flit-core')
+const logSource = ref('flitd')
 const logLines = ref([])
 
 async function selectOpsTab(tab) {
@@ -1227,11 +1227,11 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- 4. 折叠高级与系统维护（默认完全收起，5 个平级标签页零套娃） -->
+    <!-- 4. 折叠高级与系统维护（默认收起，3 个同风格极简标签页） -->
     <section class="st-card ops-card">
       <button type="button" class="st-ops-trigger" :aria-expanded="opsOpen" @click="toggleOpsPanel">
         <span>高级与系统维护</span>
-        <span class="st-ops-hint">日常维护 · 升级与备份 · DNS 审计 · 熔断保护 · 运行日志</span>
+        <span class="st-ops-hint">系统维护 · DNS 查询 · 运行日志</span>
         <span class="st-ops-arrow" :class="{ open: opsOpen }">▾</span>
       </button>
 
@@ -1245,17 +1245,7 @@ onBeforeUnmount(() => {
             :aria-selected="opsTab === 'maint'"
             @click="selectOpsTab('maint')"
           >
-            日常维护
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="st-ops-tab"
-            :class="{ active: opsTab === 'upgrade' }"
-            :aria-selected="opsTab === 'upgrade'"
-            @click="selectOpsTab('upgrade')"
-          >
-            升级与备份
+            系统维护
           </button>
           <button
             type="button"
@@ -1265,17 +1255,7 @@ onBeforeUnmount(() => {
             :aria-selected="opsTab === 'audit'"
             @click="selectOpsTab('audit')"
           >
-            DNS 审计
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="st-ops-tab"
-            :class="{ active: opsTab === 'security' }"
-            :aria-selected="opsTab === 'security'"
-            @click="selectOpsTab('security')"
-          >
-            熔断保护
+            DNS 查询
           </button>
           <button
             type="button"
@@ -1289,7 +1269,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <!-- Tab 1: 日常维护 -->
+        <!-- Tab 1: 系统维护 -->
         <div v-show="opsTab === 'maint'" class="st-ops-pane" role="tabpanel">
           <div class="st-ops-row">
             <div class="st-ops-lbl">快捷维护</div>
@@ -1375,94 +1355,104 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
-        </div>
 
-        <!-- Tab 2: 升级与备份 -->
-        <div v-show="opsTab === 'upgrade'" class="st-ops-pane" role="tabpanel">
           <div class="st-ops-row">
-            <div class="st-ops-lbl">固件与更新源</div>
-            <div class="st-ops-inline" style="gap: 6px;">
-              <input
-                v-model="manifestUrlDraft"
-                class="mono"
-                style="min-width: 240px; flex: 1; max-width: none;"
-                placeholder="https://... 或 http://192.168.0.111/flit/release.json"
-              />
-              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onSaveManifestUrl">保存源</button>
+            <div class="st-ops-lbl">
+              固件升级
+              <span v-if="updateInfo?.current" class="st-net-chip mono">
+                v{{ updateInfo.current }}<template v-if="updateInfo.latest && updateInfo.latest !== updateInfo.current"> → {{ updateInfo.latest }}</template>
+              </span>
+            </div>
+            <div class="st-ops-acts">
               <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadUpdateStatus">检查更新</button>
               <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || !manifestUrlDraft.trim()" @click="onUpgradeFromManifest">在线升级</button>
               <label class="st-btn-sm" style="cursor: pointer;">
                 <span>上传 .deb</span>
                 <input type="file" accept=".deb" style="display: none;" :disabled="!!busyKey" @change="onUploadDeb" />
               </label>
+              <button
+                type="button"
+                class="st-btn-sm"
+                :class="{ active: manifestEditOpen }"
+                @click="manifestEditOpen = !manifestEditOpen"
+              >
+                更新源
+              </button>
             </div>
-            <div v-if="updateInfo" class="st-ops-hint mono" style="margin-top: 4px;">
-              当前 {{ updateInfo.current }} · 最新 {{ updateInfo.latest || '—' }} · {{ updateInfo.arch || '' }}{{ updateInfo.can_rollback ? ' · 可回滚' : '' }}
+            <div v-if="manifestEditOpen" class="st-ops-subbar">
+              <input
+                v-model="manifestUrlDraft"
+                class="mono"
+                style="flex: 1; min-width: 220px; max-width: none;"
+                placeholder="https://... 或 http://192.168.0.111/flit/release.json"
+              />
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onSaveManifestUrl">保存源</button>
             </div>
           </div>
 
           <div class="st-ops-row">
-            <div class="st-ops-lbl">加密备份 (.flitbak)</div>
-            <div class="st-ops-inline" style="gap: 8px;">
-              <input v-model="bakPassphrase" type="password" placeholder="导出加密口令（至少 6 位）" />
+            <div class="st-ops-lbl">备份与重置</div>
+            <div class="st-ops-acts">
+              <button
+                type="button"
+                class="st-btn-sm"
+                :class="{ active: bakMode === 'export' }"
+                @click="bakMode = bakMode === 'export' ? '' : 'export'"
+              >
+                导出备份
+              </button>
+              <button
+                type="button"
+                class="st-btn-sm"
+                :class="{ active: bakMode === 'import' }"
+                @click="bakMode = bakMode === 'import' ? '' : 'import'"
+              >
+                导入恢复
+              </button>
+              <button
+                type="button"
+                class="st-btn-sm danger"
+                :class="{ active: bakMode === 'reset' }"
+                @click="bakMode = bakMode === 'reset' ? '' : 'reset'"
+              >
+                恢复出厂
+              </button>
+            </div>
+            <div v-if="bakMode === 'export'" class="st-ops-subbar">
+              <input v-model="bakPassphrase" type="password" placeholder="加密口令（至少 6 位）" />
               <label class="st-check-inline">
                 <input type="checkbox" v-model="bakIncludeAdmin" />
                 <span>含管理员凭据</span>
               </label>
-              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onExportFlitbak">导出 .flitbak</button>
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onExportFlitbak">确认导出</button>
             </div>
-            <div class="st-ops-inline" style="gap: 8px; margin-top: 4px;">
-              <input type="file" accept=".flitbak" @change="onPickBakFile" />
+            <div v-else-if="bakMode === 'import'" class="st-ops-subbar">
+              <label class="st-btn-sm" style="cursor: pointer;">
+                <span>{{ bakImportFile ? bakImportFile.name : '选择 .flitbak 文件' }}</span>
+                <input type="file" accept=".flitbak" style="display: none;" @change="onPickBakFile" />
+              </label>
               <input v-model="bakImportPass" type="password" placeholder="解密口令" />
-              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="onImportFlitbak">导入恢复</button>
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onImportFlitbak">确认恢复</button>
             </div>
-          </div>
-
-          <div class="st-danger-zone">
-            <button
-              type="button"
-              class="st-danger-toggle"
-              :aria-expanded="dangerResetOpen"
-              @click="dangerResetOpen = !dangerResetOpen"
-            >
-              <span>危险操作：恢复出厂设置</span>
-              <span class="st-ops-arrow" :class="{ open: dangerResetOpen }">▾</span>
-            </button>
-            <div v-if="dangerResetOpen" class="st-ops-inline" style="margin-top: 8px; gap: 8px;">
+            <div v-else-if="bakMode === 'reset'" class="st-ops-subbar">
               <input v-model="resetConfirmText" class="mono" placeholder="输入 RESET 确认清空全部配置" />
-              <button type="button" class="st-btn-sm danger" :disabled="!!busyKey || resetConfirmText.trim() !== 'RESET'" @click="onFactoryReset">恢复出厂设置</button>
+              <button type="button" class="st-btn-sm danger" :disabled="!!busyKey || resetConfirmText.trim() !== 'RESET'" @click="onFactoryReset">确认恢复出厂</button>
             </div>
           </div>
         </div>
 
-        <!-- Tab 3: DNS 审计 -->
+        <!-- Tab 2: DNS 查询 -->
         <div v-if="opsTab === 'audit'" class="st-ops-pane" role="tabpanel">
           <OxiDnsAuditPanel />
         </div>
 
-        <!-- Tab 4: 熔断保护 -->
-        <div v-if="opsTab === 'security'" class="st-ops-pane" role="tabpanel">
-          <div class="st-diag-panel">
-            <M3SecurityPanel @notify="notify" />
-          </div>
-        </div>
-
-        <!-- Tab 5: 运行日志 -->
+        <!-- Tab 3: 运行日志 -->
         <div v-if="opsTab === 'logs'" class="st-ops-pane" role="tabpanel">
           <div class="st-log-box">
             <div class="st-log-bar">
-              <div class="st-log-filters">
-                <button
-                  v-for="src in logSources"
-                  :key="src.id"
-                  type="button"
-                  class="st-log-pill"
-                  :class="{ active: logSource === src.id }"
-                  @click="logSource = src.id; loadLogs()"
-                >
-                  {{ src.label }}
-                </button>
-              </div>
+              <select v-model="logSource" class="st-select" aria-label="日志来源" @change="loadLogs">
+                <option v-for="src in logSources" :key="src.id" :value="src.id">{{ src.label }}</option>
+              </select>
               <button type="button" class="st-btn-sm" :disabled="busyKey === 'logs'" @click="loadLogs">
                 {{ busyKey === 'logs' ? '读取中…' : '刷新' }}
               </button>
@@ -2058,24 +2048,30 @@ onBeforeUnmount(() => {
   width: auto;
   flex: 0 0 auto;
 }
-.st-danger-zone {
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px dashed color-mix(in srgb, var(--bad) 38%, var(--line-soft));
-  background: color-mix(in srgb, var(--bad) 5%, transparent);
-}
-.st-danger-toggle {
-  width: 100%;
+.st-ops-subbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  border: none;
-  background: transparent;
-  padding: 0;
-  color: var(--bad);
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--sunk);
+}
+.st-ops-subbar input:not([type="checkbox"]) {
+  max-width: 240px;
+}
+.st-select {
+  width: auto;
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card-bg);
+  color: var(--ink);
   font-size: var(--fs-xs);
-  font-weight: 600;
-  cursor: pointer;
 }
 
 .st-ops-row {
@@ -2133,27 +2129,6 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--line-soft);
-}
-.st-log-filters {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-}
-.st-log-pill {
-  padding: 2px 0;
-  border: none;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--ink-3);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  cursor: pointer;
-}
-.st-log-pill:hover { color: var(--ink-2); }
-.st-log-pill.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-  font-weight: 600;
 }
 .st-log-pre {
   margin: 0;

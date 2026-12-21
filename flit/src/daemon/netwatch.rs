@@ -202,6 +202,11 @@ pub async fn run_loop(
 
     let mut last_heartbeat = Instant::now() - Duration::from_secs(60);
     let mut last_snapshot = Instant::now() - Duration::from_secs(60);
+    let mut last_net_probe = Instant::now() - Duration::from_secs(30);
+    let mut cached_dns_cn = true;
+    let mut cached_dns_gl = true;
+    let mut cached_captive = true;
+    let mut cached_proxy = true;
 
     loop {
         tokio::select! {
@@ -211,19 +216,33 @@ pub async fn run_loop(
                 }
             }
             _ = ticker.tick() => {
-                let (dns_cn, dns_gl, captive, proxy, stats, route) = tokio::join!(
-                    dns_probe(dns_addr, "www.baidu.com"),
-                    dns_probe(dns_addr, "www.google.com"),
-                    http_expect_status(&client, "http://captive.apple.com/hotspot-detect.html", 200, 3),
-                    http_expect_status(&client, "https://www.google.com/generate_204", 204, 5),
-                    fetch_stats(&client, &stats_url),
-                    default_route_ok(),
-                );
+                let run_net_probes = last_net_probe.elapsed() >= Duration::from_secs(30);
+                let (stats, route) = if run_net_probes {
+                    last_net_probe = Instant::now();
+                    let (dns_cn, dns_gl, captive, proxy, stats, route) = tokio::join!(
+                        dns_probe(dns_addr, "www.baidu.com"),
+                        dns_probe(dns_addr, "www.google.com"),
+                        http_expect_status(&client, "http://captive.apple.com/hotspot-detect.html", 200, 3),
+                        http_expect_status(&client, "https://www.google.com/generate_204", 204, 5),
+                        fetch_stats(&client, &stats_url),
+                        default_route_ok(),
+                    );
+                    cached_dns_cn = dns_cn;
+                    cached_dns_gl = dns_gl;
+                    cached_captive = captive;
+                    cached_proxy = proxy;
+                    (stats, route)
+                } else {
+                    tokio::join!(
+                        fetch_stats(&client, &stats_url),
+                        default_route_ok(),
+                    )
+                };
                 let res = ProbeResult {
-                    dns_cn_ok: dns_cn,
-                    dns_gl_ok: dns_gl,
-                    captive_ok: captive,
-                    proxy_ok: proxy,
+                    dns_cn_ok: cached_dns_cn,
+                    dns_gl_ok: cached_dns_gl,
+                    captive_ok: cached_captive,
+                    proxy_ok: cached_proxy,
                     core_stats_json: stats,
                     default_route_ok: route,
                     children_ok: children_check(),

@@ -35,7 +35,73 @@ pub(super) async fn network() -> Result<Value, StatusCode> {
     Ok(json!({ "interfaces": interfaces, "default_routes": routes }))
 }
 
+pub(super) async fn host_network_context()
+-> (Option<String>, std::collections::HashSet<String>, Vec<String>) {
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    let (routes_res, addrs_res) = tokio::join!(
+        ip_json(&["-j", "-4", "route", "show", "default"]),
+        ip_json(&["-j", "-4", "addr", "show"]),
+    );
+
+    let mut default_gw: Option<String> = None;
+    let mut exclude_ips: HashSet<String> = HashSet::new();
+    let mut lan_prefixes: Vec<String> = Vec::new();
+
+    if let Ok(Value::Array(routes)) = routes_res {
+        for r in routes {
+            if let Some(gw_s) = r["gateway"].as_str().map(str::trim)
+                && let Ok(gw_ip) = gw_s.parse::<Ipv4Addr>()
+            {
+                let gw = gw_ip.to_string();
+                if default_gw.is_none() {
+                    default_gw = Some(gw.clone());
+                }
+                exclude_ips.insert(gw);
+            }
+        }
+    }
+
+    if let Ok(Value::Array(ifaces)) = addrs_res {
+        for iface in ifaces {
+            let Some(infos) = iface["addr_info"].as_array() else {
+                continue;
+            };
+            for info in infos {
+                if info["family"].as_str() != Some("inet") {
+                    continue;
+                }
+                let Some(local_s) = info["local"].as_str().map(str::trim) else {
+                    continue;
+                };
+                let Ok(ip) = local_s.parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                if ip.is_loopback() || ip.is_unspecified() {
+                    continue;
+                }
+                exclude_ips.insert(ip.to_string());
+                if ip.is_private() {
+                    let o = ip.octets();
+                    let prefix = format!("{}.{}.{}.", o[0], o[1], o[2]);
+                    if !lan_prefixes.contains(&prefix) {
+                        lan_prefixes.push(prefix);
+                    }
+                }
+            }
+        }
+    }
+
+    if lan_prefixes.is_empty() {
+        lan_prefixes = vec!["192.168.".into(), "10.".into(), "172.".into()];
+    }
+
+    (default_gw, exclude_ips, lan_prefixes)
+}
+
 pub(super) async fn lan_devices() -> Value {
+    let (_, exclude_ips, _) = host_network_context().await;
     let mut rows: Vec<(std::net::Ipv4Addr, String, String, String)> = Vec::new();
     if let Ok(Value::Array(entries)) = ip_json(&["-j", "-4", "neigh", "show"]).await {
         for entry in entries {
@@ -46,6 +112,9 @@ pub(super) async fn lan_devices() -> Value {
                 continue;
             };
             if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
+                continue;
+            }
+            if exclude_ips.contains(&ip.to_string()) {
                 continue;
             }
             let Some(mac_raw) = entry["lladdr"].as_str() else {
@@ -83,6 +152,9 @@ pub(super) async fn lan_devices() -> Value {
             let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() else {
                 continue;
             };
+            if exclude_ips.contains(&ip.to_string()) {
+                continue;
+            }
             let Some(mac) = super::routing::normalize_mac(mac_raw) else {
                 continue;
             };

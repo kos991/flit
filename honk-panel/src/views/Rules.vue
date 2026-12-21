@@ -659,13 +659,13 @@ function deviceWave(ip, mac = '', stats = null) {
   const card = buildSparklinePaths(samples, 112, 28, 3)
   const drawer = buildSparklinePaths(samples, 320, 42, 4)
   const rateBps = samples.length ? samples[samples.length - 1] : 0
-  const hasConns = Number(stats?.conns || 0) > 0
+  const hasActiveConns = Number(stats?.activeConns ?? stats?.conns ?? 0) > 0
   return {
     samples,
     rateBps,
-    rateLabel: rateBps > 0 ? formatRate(rateBps) : (hasConns ? '活跃' : '空闲'),
+    rateLabel: rateBps > 0 ? formatRate(rateBps) : (hasActiveConns ? '活跃' : '空闲'),
     peakLabel: formatRate(card.peak),
-    active: card.active || hasConns,
+    active: card.active || hasActiveConns,
     linePath: card.linePath,
     areaPath: card.areaPath,
     drawerLinePath: drawer.linePath,
@@ -846,7 +846,7 @@ const configuredDevices = computed(() => {
         ip: liveIp || null,
         ...pres,
         ...fp,
-        online: Boolean(found) || stats.conns > 0,
+        online: Boolean(found?.online ?? found?.via_gateway) || stats.activeConns > 0,
         stats,
         services: {},
         base: 'none',
@@ -886,7 +886,7 @@ const configuredDevices = computed(() => {
   })
 })
 
-const unconfiguredLanDevices = computed(() => {
+const allUnconfiguredLanDevices = computed(() => {
   const macSet = new Set(configuredDevices.value.map((d) => d.mac?.toLowerCase()).filter(Boolean))
   const ipSet = new Set(configuredDevices.value.map((d) => d.ip?.toLowerCase()).filter(Boolean))
   const seen = new Set()
@@ -910,6 +910,9 @@ const unconfiguredLanDevices = computed(() => {
     })
     const fp = mergeDeviceApps(d, ip, m)
     const stats = effectiveStatsForDevice(ip, m, fp.apps, isConflict)
+    const backendActiveConns = Number(d?.active_conns || 0)
+    if (backendActiveConns > stats.activeConns) stats.activeConns = backendActiveConns
+    const viaGateway = Boolean(d?.online ?? d?.via_gateway) || stats.activeConns > 0
     const occupancy = deviceOccupancy(fp.apps)
     list.push({
       id,
@@ -919,7 +922,10 @@ const unconfiguredLanDevices = computed(() => {
       ip: ip || null,
       ...pres,
       ...fp,
-      online: true,
+      online: viaGateway,
+      via_gateway: viaGateway,
+      arp_only: !viaGateway,
+      recent_dns_hits: Number(d?.recent_dns_hits || 0),
       stats,
       services: {},
       base: 'none',
@@ -928,8 +934,16 @@ const unconfiguredLanDevices = computed(() => {
       wave: deviceWave(ip, m, stats),
     })
   }
-  return list.sort((a, b) => b.stats.conns - a.stats.conns || b.stats.totalBytes - a.stats.totalBytes || ipSortTuple(a.ip) - ipSortTuple(b.ip))
+  return list.sort((a, b) => Number(b.online) - Number(a.online) || b.stats.activeConns - a.stats.activeConns || b.stats.totalBytes - a.stats.totalBytes || ipSortTuple(a.ip) - ipSortTuple(b.ip))
 })
+
+const unconfiguredLanDevices = computed(() =>
+  allUnconfiguredLanDevices.value.filter((d) => d.online),
+)
+
+const modalArpOnlyCandidates = computed(() =>
+  allUnconfiguredLanDevices.value.filter((d) => !d.online),
+)
 
 /* ===================== 右侧单设备细分抽屉 & 规则写入 ===================== */
 const drawerDeviceId = ref('')
@@ -1712,7 +1726,7 @@ onBeforeUnmount(() => {
                 <div class="rl-wave-meta mono">
                   <span class="w-rate" :class="{ active: d.wave.active }">{{ d.wave.rateLabel }}</span>
                   <span class="w-sub">
-                    {{ d.stats.conns > 0 ? `${d.stats.conns}连接 · ${d.stats.totalLabel}` : (d.apps?.length ? `${d.apps.length} 应用` : '0 B') }}
+                    {{ d.stats.activeConns > 0 ? `${d.stats.activeConns}活跃 · ${d.stats.totalLabel}` : (d.stats.totalBytes > 0 ? d.stats.totalLabel : (d.recent_dns_hits > 0 ? `近期 DNS ${d.recent_dns_hits}次` : '空闲')) }}
                   </span>
                 </div>
               </div>
@@ -1734,7 +1748,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else class="rl-empty subtle">
-          {{ lanLoading ? '正在扫描局域网在线终端…' : '暂无未配置的局域网在线终端' }}
+          {{ lanLoading ? '正在扫描经由本网关的终端…' : '暂无经由本网关的在线终端' }}
         </div>
       </section>
     </div>
@@ -1768,10 +1782,26 @@ onBeforeUnmount(() => {
         </div>
         <div class="rl-modal-body">
           <div v-if="unconfiguredLanDevices.length" class="rl-field">
-            <span class="rl-field-lbl">快速选择局域网在线终端</span>
+            <span class="rl-field-lbl">经由本网关的在线终端</span>
             <div class="rl-chip-wrap">
               <button
                 v-for="d in unconfiguredLanDevices"
+                :key="d.id"
+                type="button"
+                class="rl-chip"
+                :class="{ active: (bindMode === 'mac' && d.mac && selectedDeviceMac.toLowerCase() === d.mac) || (bindMode === 'ip' && d.ip && selectedDeviceIp === d.ip) }"
+                @click="onSelectLanInModal(d)"
+              >
+                <b>{{ d.label }}</b>
+                <span v-if="d.mac" class="mono">{{ d.mac }}</span>
+              </button>
+            </div>
+          </div>
+          <div v-if="modalArpOnlyCandidates.length" class="rl-field">
+            <span class="rl-field-lbl">同网段发现（暂未走本网关）</span>
+            <div class="rl-chip-wrap">
+              <button
+                v-for="d in modalArpOnlyCandidates"
                 :key="d.id"
                 type="button"
                 class="rl-chip"

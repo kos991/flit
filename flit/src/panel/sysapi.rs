@@ -1843,7 +1843,14 @@ pub(super) async fn trace_devices(
         q.get("refresh").map(String::as_str),
         Some("1" | "true" | "yes")
     );
-    let (lan_val, conns_res) = tokio::join!(
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    const ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+    let ((default_gw_opt, exclude_ips, lan_prefixes), lan_val, conns_res) = tokio::join!(
+        host::host_network_context(),
         host::lan_devices(),
         panel.request(
             Method::GET,
@@ -1854,37 +1861,83 @@ pub(super) async fn trace_devices(
     );
 
     let mut by_key: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut neigh_keys: HashSet<String> = HashSet::new();
     let mut neigh_mac_by_ip: HashMap<String, String> = HashMap::new();
     for entry in lan_val.as_array().into_iter().flatten() {
         let ip = entry["ip"].as_str().unwrap_or("").trim().to_string();
+        if exclude_ips.contains(&ip) {
+            continue;
+        }
         let mac = entry["mac"]
             .as_str()
             .and_then(routing::normalize_mac)
             .unwrap_or_default();
         if app_fp::is_lan_client_ip(&ip) && !mac.is_empty() {
             neigh_mac_by_ip.insert(ip.to_ascii_lowercase(), mac.clone());
+            neigh_keys.insert(mac.clone());
             by_key.insert(mac.clone(), (ip, mac));
         }
     }
+    let mut active_conn_counts: HashMap<String, usize> = HashMap::new();
+    let mut recent_conn_ts_ms: HashMap<String, i64> = HashMap::new();
     let mut all_conns: Vec<Value> = Vec::new();
     if let Ok(conns) = conns_res.as_ref() {
-        for key in ["connections", "recent"] {
-            for c in conns[key].as_array().into_iter().flatten() {
-                all_conns.push(c.clone());
-                let ip = c["src_ip"].as_str().unwrap_or("").trim().to_string();
-                if !app_fp::is_lan_client_ip(&ip) {
-                    continue;
+        for c in conns["connections"].as_array().into_iter().flatten() {
+            let ip = c["src_ip"].as_str().unwrap_or("").trim().to_string();
+            if !app_fp::is_lan_client_ip(&ip) || exclude_ips.contains(&ip) {
+                continue;
+            }
+            all_conns.push(c.clone());
+            let mac = c["mac"]
+                .as_str()
+                .and_then(routing::normalize_mac)
+                .unwrap_or_default();
+            let ip_low = ip.to_ascii_lowercase();
+            let map_key = if !mac.is_empty() {
+                mac.clone()
+            } else {
+                ip_low.clone()
+            };
+            *active_conn_counts.entry(map_key.clone()).or_insert(0) += 1;
+            by_key.entry(map_key).or_insert((ip, mac));
+        }
+        for c in conns["recent"].as_array().into_iter().flatten() {
+            let ip = c["src_ip"].as_str().unwrap_or("").trim().to_string();
+            if !app_fp::is_lan_client_ip(&ip) || exclude_ips.contains(&ip) {
+                continue;
+            }
+            all_conns.push(c.clone());
+            let mac = c["mac"]
+                .as_str()
+                .and_then(routing::normalize_mac)
+                .unwrap_or_default();
+            let ip_low = ip.to_ascii_lowercase();
+            let map_key = if !mac.is_empty() {
+                mac.clone()
+            } else {
+                ip_low.clone()
+            };
+            let ts_ms = c["closed_at_unix"]
+                .as_i64()
+                .or_else(|| c["last_seen_unix"].as_i64())
+                .map(|s| s.saturating_mul(1000))
+                .or_else(|| {
+                    c["opened_at_unix"].as_i64().map(|s| {
+                        s.saturating_mul(1000)
+                            .saturating_add(c["duration_ms"].as_i64().unwrap_or(0))
+                    })
+                })
+                .or_else(|| c["closed_at_ms"].as_i64())
+                .or_else(|| c["last_seen_ms"].as_i64())
+                .unwrap_or(0);
+            if ts_ms > 0 {
+                let entry = recent_conn_ts_ms.entry(map_key.clone()).or_insert(0);
+                if ts_ms > *entry {
+                    *entry = ts_ms;
                 }
-                let mac = c["mac"]
-                    .as_str()
-                    .and_then(routing::normalize_mac)
-                    .unwrap_or_default();
-                let map_key = if !mac.is_empty() {
-                    mac.clone()
-                } else {
-                    ip.clone()
-                };
-                by_key.entry(map_key).or_insert((ip, mac));
+                if now_ms.saturating_sub(ts_ms) <= ACTIVE_WINDOW_MS {
+                    by_key.entry(map_key).or_insert((ip, mac));
+                }
             }
         }
     }
@@ -1932,26 +1985,18 @@ pub(super) async fn trace_devices(
         None
     };
 
+    let dns_prefixes = lan_prefixes.clone();
     let dns_fut = async {
-        let all_rows = if let Some(rows) = cached_dns_rows {
+        if let Some(rows) = cached_dns_rows {
             rows
         } else {
-            let fetched = host::dns_json(
-                &panel.client,
-                Method::GET,
-                "/api/plugins/recorder/records?limit=1000",
-                None,
-            )
-            .await
-            .ok()
-            .and_then(|val| val["records"].as_array().cloned())
-            .unwrap_or_default();
+            let paths = build_recorder_query_paths("", "", &dns_prefixes);
+            let fetched = fetch_merged_recorder_records(&panel.client, &paths, false).await;
             if let Ok(mut guard) = panel.sys.trace_dns_cache.lock() {
                 *guard = Some((Instant::now(), fetched.clone()));
             }
             fetched
-        };
-        filter_dns_records_for_ips(&all_rows, &lan_ip_set)
+        }
     };
 
     let probe_fut = async {
@@ -2012,6 +2057,29 @@ pub(super) async fn trace_devices(
         }
     };
 
+    let (raw_dns_records, probe_snap) = tokio::join!(dns_fut, probe_fut);
+    let mut recent_dns_by_ip: HashMap<String, usize> = HashMap::new();
+    let mut dns_lan_ip_set = lan_ip_set;
+    for rec in &raw_dns_records {
+        let cip = rec["client_ip"]
+            .as_str()
+            .or_else(|| rec["client"].as_str())
+            .unwrap_or("")
+            .trim();
+        if !app_fp::is_lan_client_ip(cip) || exclude_ips.contains(cip) {
+            continue;
+        }
+        let ts_ms = recorder_row_ts_ms(rec);
+        if ts_ms > 0 && now_ms.saturating_sub(ts_ms) <= ACTIVE_WINDOW_MS {
+            let ip_low = cip.to_ascii_lowercase();
+            *recent_dns_by_ip.entry(ip_low.clone()).or_insert(0) += 1;
+            if !by_key.values().any(|(existing_ip, _)| existing_ip.eq_ignore_ascii_case(cip)) {
+                by_key.entry(ip_low.clone()).or_insert((cip.to_string(), String::new()));
+            }
+            dns_lan_ip_set.insert(ip_low);
+        }
+    }
+    let dns_records = filter_dns_records_for_ips(&raw_dns_records, &dns_lan_ip_set);
     let mut macs_by_ip: HashMap<String, BTreeSet<String>> = HashMap::new();
     for (_, (ip, mac)) in &by_key {
         if !mac.is_empty() && !ip.is_empty() {
@@ -2036,8 +2104,6 @@ pub(super) async fn trace_devices(
             }
         })
         .collect();
-
-    let (dns_records, probe_snap) = tokio::join!(dns_fut, probe_fut);
     let app_reports = app_fp::aggregate_device_apps(
         &all_conns,
         &dns_records,
@@ -2049,9 +2115,35 @@ pub(super) async fn trace_devices(
 
     let aliases = panel.sys.aliases.lock().unwrap().clone();
     let mut devices = Vec::with_capacity(by_key.len());
-    for (_, (ip, mac)) in by_key {
+    for (map_key, (ip, mac)) in by_key {
+        if exclude_ips.contains(&ip) {
+            continue;
+        }
         let ip_low = ip.to_ascii_lowercase();
         let ip_conflict = conflicting_ips.contains(&ip_low);
+        let active_conns = (!mac.is_empty())
+            .then(|| active_conn_counts.get(&mac))
+            .flatten()
+            .or_else(|| (!ip_conflict).then(|| active_conn_counts.get(&ip_low)).flatten())
+            .copied()
+            .unwrap_or(0);
+        let recent_ts = (!mac.is_empty())
+            .then(|| recent_conn_ts_ms.get(&mac))
+            .flatten()
+            .or_else(|| (!ip_conflict).then(|| recent_conn_ts_ms.get(&ip_low)).flatten())
+            .copied()
+            .unwrap_or(0);
+        let has_recent_conn = recent_ts > 0 && now_ms.saturating_sub(recent_ts) <= ACTIVE_WINDOW_MS;
+        let recent_dns = if ip_conflict {
+            0
+        } else {
+            recent_dns_by_ip.get(&ip_low).copied().unwrap_or(0)
+        };
+        let via_gateway = active_conns > 0 || has_recent_conn || recent_dns > 0;
+        let in_neigh = neigh_keys.contains(&map_key);
+        if !in_neigh && !via_gateway {
+            continue;
+        }
         let owns_ip_probe =
             !ip_conflict || neigh_mac_by_ip.get(&ip_low).is_some_and(|m| m == &mac);
         let alias = aliases
@@ -2059,7 +2151,8 @@ pub(super) async fn trace_devices(
             .or_else(|| aliases.get(&ip))
             .cloned()
             .unwrap_or_default();
-        let is_gateway = !probe_snap.default_gw.is_empty() && ip == probe_snap.default_gw;
+        let is_gateway = default_gw_opt.as_deref() == Some(ip.as_str())
+            || (!probe_snap.default_gw.is_empty() && ip == probe_snap.default_gw);
         let dns_profile = if ip_conflict {
             mac_conn_behavior.get(&mac)
         } else {
@@ -2122,6 +2215,11 @@ pub(super) async fn trace_devices(
             "apps": apps,
             "l7_protos": l7_protos,
             "ja4_count": ja4_count,
+            "online": via_gateway,
+            "via_gateway": via_gateway,
+            "active_conns": active_conns,
+            "arp_only": !via_gateway,
+            "recent_dns_hits": recent_dns,
         }));
     }
 
@@ -2779,23 +2877,8 @@ fn summarize_recorder_rows(
         let not_future = now_ms <= 0 || ts_ms <= now_ms + 60_000;
         after_cutoff && not_future
     };
-    let has_non_local = raw_records.iter().any(|r| {
-        let ts_ms = r["created_at_ms"]
-            .as_i64()
-            .or_else(|| r["ts_ms"].as_i64())
-            .or_else(|| r["timestamp_ms"].as_i64())
-            .unwrap_or(0);
-        let cip = r["client_ip"]
-            .as_str()
-            .or_else(|| r["client"].as_str())
-            .unwrap_or("")
-            .trim();
-        in_window(ts_ms) && !cip.is_empty() && cip != "127.0.0.1" && cip != "::1"
-    });
-    let hide_local_probes = has_non_local
-        && client_filter.is_empty()
-        && needle.is_empty()
-        && query.include_local != Some(true);
+    let hide_local_probes =
+        client_filter.is_empty() && needle.is_empty() && query.include_local != Some(true);
 
     for (idx, r) in raw_records.iter().enumerate() {
         let ts_ms = r["created_at_ms"]
@@ -2986,6 +3069,118 @@ fn summarize_recorder_rows(
     })
 }
 
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn looks_like_ip_or_prefix(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    s.contains('.')
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.split('.').filter(|p| !p.is_empty()).all(|p| p.parse::<u8>().is_ok())
+}
+
+fn recorder_row_ts_ms(r: &Value) -> i64 {
+    r["created_at_ms"]
+        .as_i64()
+        .or_else(|| r["ts_ms"].as_i64())
+        .or_else(|| r["timestamp_ms"].as_i64())
+        .unwrap_or(0)
+}
+
+fn build_recorder_query_paths(
+    explicit_client: &str,
+    q_trimmed: &str,
+    lan_prefixes: &[String],
+) -> Vec<String> {
+    if !explicit_client.is_empty() {
+        let mut path = format!(
+            "/api/plugins/recorder/records?limit=500&client_ip={}",
+            encode_query_component(explicit_client)
+        );
+        if !q_trimmed.is_empty() && q_trimmed != explicit_client {
+            path.push_str(&format!("&qname={}", encode_query_component(q_trimmed)));
+        }
+        return vec![path];
+    }
+    if !q_trimmed.is_empty() {
+        if looks_like_ip_or_prefix(q_trimmed) {
+            return vec![format!(
+                "/api/plugins/recorder/records?limit=500&client_ip={}",
+                encode_query_component(q_trimmed)
+            )];
+        }
+        return vec![format!(
+            "/api/plugins/recorder/records?limit=500&qname={}",
+            encode_query_component(q_trimmed)
+        )];
+    }
+    if lan_prefixes.is_empty() {
+        return vec!["/api/plugins/recorder/records?limit=500".to_string()];
+    }
+    lan_prefixes
+        .iter()
+        .map(|p| {
+            format!(
+                "/api/plugins/recorder/records?limit=500&client_ip={}",
+                encode_query_component(p)
+            )
+        })
+        .collect()
+}
+
+async fn fetch_merged_recorder_records(
+    client: &reqwest::Client,
+    paths: &[String],
+    fallback_unfiltered: bool,
+) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::new();
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    for path in paths {
+        if let Ok(val) = host::dns_json(client, Method::GET, path, None).await
+            && let Some(arr) = val["records"].as_array()
+        {
+            for r in arr {
+                if let Some(id) = r["id"].as_i64() {
+                    if !seen_ids.insert(id) {
+                        continue;
+                    }
+                }
+                merged.push(r.clone());
+            }
+        }
+    }
+    if merged.is_empty()
+        && fallback_unfiltered
+        && !paths.iter().any(|p| p == "/api/plugins/recorder/records?limit=500")
+        && let Ok(val) = host::dns_json(
+            client,
+            Method::GET,
+            "/api/plugins/recorder/records?limit=500",
+            None,
+        )
+        .await
+        && let Some(arr) = val["records"].as_array()
+    {
+        merged.extend(arr.iter().cloned());
+    }
+    merged.sort_by(|a, b| recorder_row_ts_ms(b).cmp(&recorder_row_ts_ms(a)));
+    merged
+}
+
 pub(super) async fn dns_engine_audit(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -2994,16 +3189,20 @@ pub(super) async fn dns_engine_audit(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let fetch_limit = query.limit.unwrap_or(100).max(2000);
-    let raw = host::dns_json(
+    let explicit_client = query.client_ip.as_deref().unwrap_or("").trim();
+    let q_trimmed = query.q.as_deref().unwrap_or("").trim();
+    let paths = if explicit_client.is_empty() && q_trimmed.is_empty() {
+        let (_, _, lan_prefixes) = host::host_network_context().await;
+        build_recorder_query_paths("", "", &lan_prefixes)
+    } else {
+        build_recorder_query_paths(explicit_client, q_trimmed, &[])
+    };
+    let raw_records = fetch_merged_recorder_records(
         &panel.client,
-        Method::GET,
-        &format!("/api/plugins/recorder/records?limit={fetch_limit}"),
-        None,
+        &paths,
+        explicit_client.is_empty() && q_trimmed.is_empty(),
     )
-    .await
-    .unwrap_or_else(|_| json!({"records": []}));
-    let raw_records = raw["records"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    .await;
     let cn_cidrs = load_cn_cidrs(CN_IP_PATH);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3014,7 +3213,7 @@ pub(super) async fn dns_engine_audit(
         .unwrap_or(0);
     json_resp(
         StatusCode::OK,
-        summarize_recorder_rows(raw_records, &query, &cn_cidrs, now_ms, db_size_bytes),
+        summarize_recorder_rows(&raw_records, &query, &cn_cidrs, now_ms, db_size_bytes),
     )
 }
 
@@ -4301,5 +4500,60 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
         assert_eq!(snap["core7"]["uring_zc_sends"], 12);
         assert_eq!(snap["core7"]["feature_flags"], 15);
         assert_eq!(snap["core7"]["ebpf_datapath_flags"], 63);
+    }
+
+    #[test]
+    fn build_recorder_query_paths_forwards_qname_client_ip_and_lan_prefixes() {
+        let p_dom = super::build_recorder_query_paths("", "taobao", &["192.168.0.".into()]);
+        assert_eq!(p_dom, vec!["/api/plugins/recorder/records?limit=500&qname=taobao"]);
+
+        let p_ip = super::build_recorder_query_paths("", "192.168.0.28", &["192.168.0.".into()]);
+        assert_eq!(
+            p_ip,
+            vec!["/api/plugins/recorder/records?limit=500&client_ip=192.168.0.28"]
+        );
+
+        let p_both = super::build_recorder_query_paths("192.168.0.28", "taobao", &[]);
+        assert_eq!(
+            p_both,
+            vec!["/api/plugins/recorder/records?limit=500&client_ip=192.168.0.28&qname=taobao"]
+        );
+
+        let p_def = super::build_recorder_query_paths("", "", &["192.168.0.".into()]);
+        assert_eq!(
+            p_def,
+            vec!["/api/plugins/recorder/records?limit=500&client_ip=192.168.0."]
+        );
+    }
+
+    #[test]
+    fn dns_audit_hides_local_probes_even_when_only_local_rows_exist() {
+        let now_ms = 1_800_000_100_000i64;
+        let rows = vec![
+            serde_json::json!({
+                "id": 1,
+                "created_at_ms": now_ms - 1_000,
+                "elapsed_ms": 0,
+                "client_ip": "127.0.0.1",
+                "rcode": "No Error",
+                "questions_json": [{"name": "www.baidu.com.", "qtype": "A"}],
+                "answers_json": [{"rr_type": "A", "payload_text": "180.101.51.73"}]
+            }),
+        ];
+        let def = super::summarize_recorder_rows(&rows, &super::AuditQuery::default(), &[], now_ms, 0);
+        assert_eq!(def["records"].as_array().unwrap().len(), 0);
+        assert_eq!(def["summary"]["total_queries"], 0);
+
+        let inc = super::summarize_recorder_rows(
+            &rows,
+            &super::AuditQuery {
+                include_local: Some(true),
+                ..Default::default()
+            },
+            &[],
+            now_ms,
+            0,
+        );
+        assert_eq!(inc["records"].as_array().unwrap().len(), 1);
     }
 }
