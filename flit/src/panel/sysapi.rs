@@ -436,11 +436,33 @@ pub(crate) fn validate_manifest_url(raw: &str) -> Result<String, &'static str> {
     Err("更新源仅支持 https:// 或局域网 http://")
 }
 
-fn parse_simple_semver(raw: &str) -> Option<(u64, u64, u64, String)> {
+fn split_pre_and_rev(rest: &str, allow_bare_rev: bool) -> (String, u64) {
+    if rest.is_empty() {
+        return (String::new(), 0);
+    }
+    if allow_bare_rev {
+        if let Ok(rev) = rest.parse::<u64>() {
+            return (String::new(), rev);
+        }
+    }
+    if let Some((left, right)) = rest.rsplit_once('-') {
+        if let Ok(rev) = right.parse::<u64>() {
+            return (left.to_owned(), rev);
+        }
+    }
+    (rest.to_owned(), 0)
+}
+
+fn parse_simple_semver(raw: &str) -> Option<(u64, u64, u64, String, u64)> {
     let s = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, p.to_owned()),
-        None => (s, String::new()),
+    let (core, pre, rev) = if let Some((c, rest)) = s.split_once('~') {
+        let (p, r) = split_pre_and_rev(rest, false);
+        (c, p, r)
+    } else if let Some((c, rest)) = s.split_once('-') {
+        let (p, r) = split_pre_and_rev(rest, true);
+        (c, p, r)
+    } else {
+        (s, String::new(), 0)
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -449,11 +471,11 @@ fn parse_simple_semver(raw: &str) -> Option<(u64, u64, u64, String)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch, pre))
+    Some((major, minor, patch, pre, rev))
 }
 
 pub(super) fn is_newer_version(latest: &str, current: &str) -> bool {
-    let (Some((la, lb, lc, lp)), Some((ca, cb, cc, cp))) =
+    let (Some((la, lb, lc, lp, lrev)), Some((ca, cb, cc, cp, crev))) =
         (parse_simple_semver(latest), parse_simple_semver(current))
     else {
         return false;
@@ -462,9 +484,9 @@ pub(super) fn is_newer_version(latest: &str, current: &str) -> bool {
         return (la, lb, lc) > (ca, cb, cc);
     }
     match (lp.is_empty(), cp.is_empty()) {
-        (true, false) => true,
-        (false, true) => false,
-        (true, true) => false,
+        (true, false) => return true,
+        (false, true) => return false,
+        (true, true) => {}
         (false, false) => {
             let lparts: Vec<&str> = lp.split('.').collect();
             let cparts: Vec<&str> = cp.split('.').collect();
@@ -483,9 +505,9 @@ pub(super) fn is_newer_version(latest: &str, current: &str) -> bool {
                     _ => {}
                 }
             }
-            false
         }
     }
+    lrev > crev
 }
 
 pub(crate) fn manifest_base_url(manifest_url: &str) -> Option<String> {
@@ -498,6 +520,13 @@ pub(crate) fn manifest_base_url(manifest_url: &str) -> Option<String> {
     Some(valid[..scheme_end + slash].trim_end_matches('/').to_owned())
 }
 
+pub(super) fn extract_manifest_url_from_extras(v: &Value) -> String {
+    match v.get("manifest_url") {
+        Some(val) => val.as_str().unwrap_or("").trim().to_owned(),
+        None => crate::setup::DEFAULT_MANIFEST_URL.to_owned(),
+    }
+}
+
 pub(super) fn read_configured_manifest_url_sync() -> String {
     if !flit_config::supervisor::is_available() {
         return String::new();
@@ -505,7 +534,7 @@ pub(super) fn read_configured_manifest_url_sync() -> String {
     let sock = flit_config::supervisor::socket_path();
     flit_config::supervisor::call(&sock, "host.extras", json!({}))
         .ok()
-        .and_then(|v| v["manifest_url"].as_str().map(str::to_owned))
+        .map(|v| extract_manifest_url_from_extras(&v))
         .unwrap_or_default()
 }
 
@@ -520,7 +549,7 @@ pub(super) async fn read_configured_manifest_url() -> String {
     .await
     .ok()
     .and_then(|r| r.ok())
-    .and_then(|v| v["manifest_url"].as_str().map(str::to_owned))
+    .map(|v| extract_manifest_url_from_extras(&v))
     .unwrap_or_default()
 }
 
@@ -850,11 +879,27 @@ pub(super) async fn updater_upgrade(State(panel): State<Panel>, headers: HeaderM
     }
 }
 
+async fn current_installed_version() -> String {
+    tokio::task::spawn_blocking(|| {
+        std::process::Command::new("dpkg-query")
+            .args(["-W", "-f=${Version}", "flit-gateway"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
 pub(super) async fn updater_check(State(panel): State<Panel>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let ver = env!("CARGO_PKG_VERSION");
+    let ver = current_installed_version().await;
     let arch = current_deb_arch();
     let manifest_url = read_configured_manifest_url().await;
     let can_rollback = Path::new(crate::upgrade::PREVIOUS).is_file();
@@ -888,7 +933,7 @@ pub(super) async fn updater_check(State(panel): State<Panel>, headers: HeaderMap
                 let latest = manifest["version"].as_str().map(str::to_owned);
                 let has_update = latest
                     .as_deref()
-                    .is_some_and(|l| is_newer_version(l, ver));
+                    .is_some_and(|l| is_newer_version(l, &ver));
                 let arch_entry = &manifest["arch"][arch];
                 json_resp(
                     StatusCode::OK,
@@ -4471,6 +4516,30 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
         assert!(super::is_newer_version("v0.1.0-alpha.10", "0.1.0-alpha.2"));
         assert!(!super::is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.2"));
         assert!(!super::is_newer_version("0.1.0-alpha.1", "0.1.0"));
+        assert!(super::is_newer_version("0.1.0~alpha.2-48", "0.1.0~alpha.2-47"));
+        assert!(!super::is_newer_version("0.1.0~alpha.2-47", "0.1.0~alpha.2-47"));
+        assert!(!super::is_newer_version("0.1.0~alpha.2-47", "0.1.0~alpha.2-48"));
+        assert!(super::is_newer_version("0.1.0~alpha.2-48", "0.1.0-alpha.2"));
+        assert!(super::is_newer_version("0.1.0-48", "0.1.0~alpha.2-47"));
+        assert!(super::is_newer_version("0.1.0-2", "0.1.0-1"));
+    }
+
+    #[test]
+    fn extract_manifest_url_from_extras_handles_missing_and_empty() {
+        let missing = serde_json::json!({"cake": true});
+        assert_eq!(
+            super::extract_manifest_url_from_extras(&missing),
+            crate::setup::DEFAULT_MANIFEST_URL
+        );
+
+        let disabled = serde_json::json!({"manifest_url": ""});
+        assert_eq!(super::extract_manifest_url_from_extras(&disabled), "");
+
+        let custom = serde_json::json!({"manifest_url": " https://example.com/release.json "});
+        assert_eq!(
+            super::extract_manifest_url_from_extras(&custom),
+            "https://example.com/release.json"
+        );
     }
 
     #[test]

@@ -533,16 +533,55 @@ const bakImportPass = ref('')
 const bakImportFile = ref(null)
 const resetConfirmText = ref('')
 
-async function loadUpdateStatus() {
+const updateStatusLine = computed(() => {
+  const info = updateInfo.value
+  if (!info) return null
+  if (info.error_message) {
+    return { cls: 'bad', text: `检查失败：${info.error_message}` }
+  }
+  if (!info.manifest_url) {
+    return { cls: 'warn', text: '未配置更新源，请先点击「更新源」设置' }
+  }
+  if (info.has_update) {
+    return { cls: 'ok', text: `发现新版本 ${info.latest}，可点击「在线升级」` }
+  }
+  if (info.core_checked) {
+    return { cls: 'muted', text: `已是最新版本（${info.current}）` }
+  }
+  return null
+})
+
+async function loadUpdateStatus({ silent = false } = {}) {
+  if (!silent) {
+    if (busyKey.value) return
+    busyKey.value = 'update_check'
+  }
   try {
     const info = await checkCoreUpdate()
     updateInfo.value = info
-    if (typeof info?.manifest_url === 'string') {
+    if (typeof info?.manifest_url === 'string' && (!manifestEditOpen.value || !manifestUrlDraft.value)) {
       manifestUrlDraft.value = info.manifest_url
     }
-    notify(info?.has_update ? `发现新版本 ${info.latest}` : `当前版本 ${info?.current || ''}`)
+    if (!silent) {
+      if (!info?.manifest_url) {
+        manifestEditOpen.value = true
+        notify('未配置更新源地址，请先保存更新源', 'warn', 5000)
+      } else if (info?.error_message) {
+        notify('检查更新失败：' + info.error_message, 'bad', 0)
+      } else if (info?.has_update) {
+        notify(`发现新版本 ${info.latest}（当前 ${info.current || ''}）`)
+      } else {
+        notify(`当前已是最新版本（${info?.current || ''}）`)
+      }
+    }
   } catch (e) {
-    notify('检查更新失败：' + (e.message || '未知错误'), 'bad', 0)
+    if (!silent) {
+      notify('检查更新失败：' + (e.message || '未知错误'), 'bad', 0)
+    }
+  } finally {
+    if (!silent && busyKey.value === 'update_check') {
+      busyKey.value = ''
+    }
   }
 }
 
@@ -553,6 +592,7 @@ async function onSaveManifestUrl() {
     const res = await saveManifestUrl(manifestUrlDraft.value)
     manifestUrlDraft.value = res?.manifest_url || ''
     notify('更新源地址已保存')
+    await loadUpdateStatus({ silent: true })
   } catch (e) {
     notify('保存更新源失败：' + (e.message || '未知错误'), 'bad', 0)
   } finally {
@@ -899,6 +939,9 @@ function toggleOpsPanel() {
   opsOpen.value = !opsOpen.value
   if (opsOpen.value) {
     loadNetwork()
+    if (!updateInfo.value) {
+      loadUpdateStatus({ silent: true })
+    }
   }
 }
 
@@ -938,7 +981,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div v-if="msg" class="st-alert" :class="msgKind" role="status">{{ msg }}</div>
+    <div v-if="msg" class="st-alert st-toast" :class="msgKind" role="status">{{ msg }}</div>
 
     <!-- 1. 核心组件与引擎实效（1 行 4 卡，零重复；底层组件仅异常时自动弹出修复条） -->
     <section class="st-card">
@@ -1365,7 +1408,9 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="st-ops-acts">
-              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadUpdateStatus">检查更新</button>
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadUpdateStatus()">
+                {{ busyKey === 'update_check' ? '检查中…' : '检查更新' }}
+              </button>
               <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || !manifestUrlDraft.trim()" @click="onUpgradeFromManifest">在线升级</button>
               <label class="st-btn-sm" style="cursor: pointer;">
                 <span>上传 .deb</span>
@@ -1380,12 +1425,14 @@ onBeforeUnmount(() => {
                 更新源
               </button>
             </div>
+            <div v-if="updateStatusLine" class="st-update-note" :class="updateStatusLine.cls">
+              {{ updateStatusLine.text }}
+            </div>
             <div v-if="manifestEditOpen" class="st-ops-subbar">
               <input
                 v-model="manifestUrlDraft"
-                class="mono"
-                style="flex: 1; min-width: 220px; max-width: none;"
-                placeholder="https://... 或 http://192.168.0.111/flit/release.json"
+                class="mono st-manifest-input"
+                placeholder="https://resh.jinfei.org:9998/release.json"
               />
               <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="onSaveManifestUrl">保存源</button>
             </div>
@@ -2063,6 +2110,19 @@ onBeforeUnmount(() => {
 .st-ops-subbar input:not([type="checkbox"]) {
   max-width: 240px;
 }
+.st-ops-subbar .st-manifest-input {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+}
+.st-update-note {
+  font-size: 12px;
+  line-height: 1.4;
+}
+.st-update-note.ok { color: var(--ok); }
+.st-update-note.warn { color: var(--warn); }
+.st-update-note.bad { color: var(--bad); }
+.st-update-note.muted { color: var(--ink-3); }
 .st-select {
   width: auto;
   flex: 0 0 auto;
@@ -2193,6 +2253,33 @@ onBeforeUnmount(() => {
   .st-net-grid { grid-template-columns: 1fr; }
   .st-inline-btn { padding: 5px 11px; }
   .st-ops-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .st-toast {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(70px + env(safe-area-inset-bottom));
+    z-index: 60;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    backdrop-filter: blur(10px);
+  }
+  .st-toast.ok {
+    background: color-mix(in srgb, var(--card-bg) 92%, var(--ok) 8%);
+  }
+  .st-toast.warn {
+    background: color-mix(in srgb, var(--card-bg) 92%, var(--warn) 8%);
+  }
+  .st-toast.bad {
+    background: color-mix(in srgb, var(--card-bg) 92%, var(--bad) 8%);
+  }
+  .st-btn-sm {
+    min-height: 36px;
+    padding: 6px 12px;
+  }
+  .st-ops-subbar input:not([type="checkbox"]) {
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+  }
 }
 @media (max-width: 768px) {
   .st-mobile-account-card { display: block; }
