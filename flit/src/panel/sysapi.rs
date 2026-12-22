@@ -1541,6 +1541,7 @@ fn build_components_snapshot(
             "adblock_sub_rules": sub_rules,
             "adguard_custom_count": adguard_custom_count,
             "projection_bridge": {
+                "active_ips": proj_records,
                 "injected_ips": proj_injected,
                 "requests": proj_requests,
                 "errors": proj_errors,
@@ -4303,6 +4304,7 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
         assert_eq!(snap["metrics"]["cache_lazy_refreshes"], 7500);
         assert_eq!(snap["metrics"]["main_entries"], 789);
         assert_eq!(snap["dual_core"]["learned_cn_count"], 12);
+        assert_eq!(snap["dual_core"]["projection_bridge"]["active_ips"], 444);
         assert_eq!(snap["dual_core"]["projection_bridge"]["requests"], 8511);
     }
 

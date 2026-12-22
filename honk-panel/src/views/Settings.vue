@@ -149,9 +149,10 @@ const effectivenessCards = computed(() => {
   const cnPct = fwdTotal > 0 ? Math.round((cnFwd / fwdTotal) * 1000) / 10 : 0
   const rescues = Number(m?.cn_guard_rescues || 0)
   const checks = Number(m?.cn_guard_checks || 0)
+  const cnGuardOn = toggles.value?.cn_ip_guard === true
 
   const learned = Number(dc?.learned_cn_count || 0)
-  const projInj = Number(dc?.projection_bridge?.injected_ips || 0)
+  const projActive = Number(dc?.projection_bridge?.active_ips ?? dc?.projection_bridge?.injected_ips ?? 0)
   const projReqs = Number(dc?.projection_bridge?.requests || 0)
   const projErrs = Number(dc?.projection_bridge?.errors || 0)
 
@@ -204,7 +205,7 @@ const effectivenessCards = computed(() => {
       barPct: fwdTotal > 0 ? Math.min(100, Math.max(0, cnPct)) : 100,
       barTone: 'split',
       line1: `国内直析 ${fmtCompact(cnFwd)} 次 · 海外防污染 DoH ${fmtCompact(remoteFwd)} 次`,
-      line2: `CN-IP 校验 ${fmtCompact(checks)} 次 · 污染纠偏 ${fmtCompact(rescues)} 次 · 0 泄露`,
+      line2: `CN-IP 校验 ${fmtCompact(checks)} 次 · 兜底纠偏 ${fmtCompact(rescues)} 次 · ${cnGuardOn ? '未知域先走 DoH' : '已关闭防护'}`,
     },
     {
       id: 'self-learn',
@@ -214,7 +215,7 @@ const effectivenessCards = computed(() => {
       badgeCls: 'accent',
       barPct: Math.min(100, Math.max(12, Math.min(learned, 200) / 2)),
       barTone: 'accent',
-      line1: `自学习直连 ${fmtCompact(learned)} 域 · bpf_arena 已注入 ${fmtCompact(projInj)} IP`,
+      line1: `自学习直连 ${fmtCompact(learned)} 域 · bpf_arena 活跃 ${fmtCompact(projActive)} IP`,
       line2: `Arena 命中 ${fmtCompact(c7?.proj_hits || 0)} 次 · 推送 ${fmtCompact(projReqs)} 次 · ${projErrs} 错误`,
     },
   ]
