@@ -459,3 +459,27 @@ test('synchronous config writes never poll a source ID', async () => {
     env.restore()
   }
 })
+
+test('401 on authenticated request clears token and triggers unauthorizedHandler, but login 401 does not', async () => {
+  const env = installMockEnv(() => ({
+    status: 401,
+    body: { error: { code: 'unauthorized', message: 'invalid or missing bearer token' } },
+  }))
+  let calls = 0
+  try {
+    api.setUnauthorizedHandler(() => {
+      calls += 1
+    })
+
+    await assert.rejects(() => api.login('admin', 'wrongpass123'), (err) => err.status === 401)
+    assert.equal(calls, 0)
+    assert.equal(api.getToken(), 'test-bearer-token')
+
+    await assert.rejects(() => api.nodes(), (err) => err.status === 401)
+    assert.equal(calls, 1)
+    assert.equal(api.getToken(), '')
+  } finally {
+    api.setUnauthorizedHandler(null)
+    env.restore()
+  }
+})

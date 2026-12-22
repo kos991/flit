@@ -13,6 +13,12 @@ const TOKEN_KEY = 'honk.token'
 const TOKEN_EXP_KEY = 'honk.tokenExpires'
 const ORIGIN_KEY = 'honk.origin'
 
+let unauthorizedHandler = null
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === 'function' ? fn : null
+}
+
 function storage() {
   return typeof globalThis !== 'undefined' && globalThis.localStorage ? globalThis.localStorage : null
 }
@@ -165,7 +171,16 @@ async function request(path, { method = 'GET', body, headers = {}, auth = true, 
 
   if (!res.ok) {
     const err = payload && payload.error ? payload.error : {}
-    if (res.status === 401 && auth) clearSession()
+    if (res.status === 401 && auth) {
+      clearSession()
+      if (unauthorizedHandler) {
+        try {
+          unauthorizedHandler()
+        } catch {
+          /* ignore listener errors */
+        }
+      }
+    }
     throw new ApiError(res.status, err.code || 'http_error', err.message || `HTTP ${res.status}`, err.details)
   }
 

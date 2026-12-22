@@ -3,6 +3,7 @@ import { createPinia } from 'pinia'
 import { createRouter, createWebHashHistory } from 'vue-router'
 import App from './App.vue'
 import { useAuthStore, useDataStore } from './store'
+import { setUnauthorizedHandler } from './api/honk.js'
 import { initTheme } from './theme'
 import { extractNetworkConfirmNonce } from './networkConfig'
 import './style.css'
@@ -35,6 +36,12 @@ app.use(pinia)
 
 const auth = useAuthStore(pinia)
 const data = useDataStore(pinia)
+setUnauthorizedHandler(() => {
+  auth.authed = false
+  if (router.currentRoute.value.path !== '/login') {
+    router.replace('/login').catch(() => {})
+  }
+})
 const confirmNonce = typeof window !== 'undefined' ? extractNetworkConfirmNonce(window.location.search) : ''
 if (confirmNonce) {
   data.confirmNetworkWithNonce(confirmNonce)

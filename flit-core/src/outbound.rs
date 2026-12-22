@@ -742,7 +742,19 @@ impl Core7Outbound {
         let (pref_id, _, _) = self.active_node();
         let mut futs = Vec::new();
         for (id, name, proto, host, port) in snapshots {
+            let reg = Arc::clone(&self.registry);
+            let gen_reg = self.current_generation();
             futs.push(tokio::spawn(async move {
+                if crate::api::is_udp_only_protocol(proto) {
+                    let nh = crate::api::probe_http_target(reg, gen_reg, id).await;
+                    return (
+                        nh.alive,
+                        Duration::from_millis(nh.latency_ms.unwrap_or(1)),
+                        id,
+                        name,
+                        proto,
+                    );
+                }
                 let t0 = Instant::now();
                 let addr_str = format!("{host}:{port}");
                 let timeout = Duration::from_millis(1500);

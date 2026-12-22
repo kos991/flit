@@ -539,23 +539,27 @@ impl ControlPlane {
             futs.push(async move {
                 // Active node uses real end-to-end L7 proxy probe (HEAD /generate_204) to catch
                 // "fake-alive" outages where TCP:443 opens but VMess/VLESS/upstream egress is dead.
-                // Backup nodes use lightweight TCP probe to avoid burning idle proxy connections.
-                let tcp = probe_tcp_endpoint(&host, port, proto).await;
-                let tcp_latency = tcp.latency_ms;
-                let tcp_alive = tcp.alive;
-                let tcp_quadrant = if host.trim().starts_with('[')
-                    || host.trim().parse::<std::net::Ipv6Addr>().is_ok()
-                {
-                    crate::health::Quadrant::Tcp6
+                // UDP-only protocols (Hysteria2/TUIC/Juicity) have no TCP listener, so always use
+                // end-to-end HTTP probing and record into the UDP quadrant.
+                // Backup TCP nodes use lightweight TCP probe to avoid burning idle proxy connections.
+                let quadrant = probe_quadrant_for(&host, proto);
+                let (health, sample_latency, sample_alive) = if is_udp_only_protocol(proto) {
+                    let h = probe_http_target(reg, gen_reg, id).await;
+                    let lat = h.latency_ms;
+                    let alive = h.alive;
+                    (h, lat, alive)
                 } else {
-                    crate::health::Quadrant::Tcp4
+                    let tcp = probe_tcp_endpoint(&host, port, proto).await;
+                    let tcp_latency = tcp.latency_ms;
+                    let tcp_alive = tcp.alive;
+                    let health = if is_active {
+                        probe_http_target(reg, gen_reg, id).await
+                    } else {
+                        tcp
+                    };
+                    (health, tcp_latency, tcp_alive)
                 };
-                let health = if is_active {
-                    probe_http_target(reg, gen_reg, id).await
-                } else {
-                    tcp
-                };
-                (id, health, tcp_latency, tcp_quadrant, tcp_alive)
+                (id, health, sample_latency, quadrant, sample_alive)
             });
         }
         let mut handles = Vec::with_capacity(futs.len());
@@ -1435,32 +1439,27 @@ impl ControlPlane {
             let reg = Arc::clone(&self.outbound.registry);
             let gen_c = self.outbound.current_generation();
             futs.push(tokio::spawn(async move {
-                let nh = match kind {
+                let actual_kind = effective_probe_kind(kind, proto);
+                let nh = match actual_kind {
                     ProbeKind::Http => probe_http_target(reg, gen_c, id).await,
                     ProbeKind::TcpConnect => probe_tcp_endpoint(&host, port, proto).await,
                 };
-                let tcp_quadrant = if host.trim().starts_with('[')
-                    || host.trim().parse::<std::net::Ipv6Addr>().is_ok()
-                {
-                    crate::health::Quadrant::Tcp6
-                } else {
-                    crate::health::Quadrant::Tcp4
-                };
-                (id, name, nh, tcp_quadrant)
+                let quadrant = probe_quadrant_for(&host, proto);
+                (id, name, nh, quadrant, proto)
             }));
         }
         let mut rows = Vec::new();
         let observed_at = now_unix();
         for f in futs {
-            if let Ok((id, name, nh, tcp_quadrant)) = f.await {
-                if kind == ProbeKind::TcpConnect {
+            if let Ok((id, name, nh, quadrant, proto)) = f.await {
+                if kind == ProbeKind::TcpConnect || is_udp_only_protocol(proto) {
                     let outcome = if nh.alive {
                         crate::health::ProbeOutcome::Success
                     } else {
                         crate::health::ProbeOutcome::Failure
                     };
                     self.quadrant_health
-                        .observe(&id.to_string(), tcp_quadrant, outcome, observed_at);
+                        .observe(&id.to_string(), quadrant, outcome, observed_at);
                 }
                 self.node_health.write().unwrap().insert(id, nh.clone());
                 let mut row = nh.result();
@@ -2313,7 +2312,33 @@ const HTTP_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 const HTTP_PROBE_BUDGET: Duration = Duration::from_secs(5);
 const TCP_PROBE_BUDGET: Duration = Duration::from_secs(2);
 
-async fn probe_http_target(
+pub(crate) fn is_udp_only_protocol(protocol: NodeProtocol) -> bool {
+    matches!(
+        protocol,
+        NodeProtocol::Hysteria2 | NodeProtocol::Tuic | NodeProtocol::Juicity
+    )
+}
+
+fn effective_probe_kind(requested: ProbeKind, protocol: NodeProtocol) -> ProbeKind {
+    if is_udp_only_protocol(protocol) {
+        ProbeKind::Http
+    } else {
+        requested
+    }
+}
+
+fn probe_quadrant_for(host: &str, protocol: NodeProtocol) -> crate::health::Quadrant {
+    let trimmed = host.trim();
+    let is_v6 = trimmed.starts_with('[') || trimmed.parse::<std::net::Ipv6Addr>().is_ok();
+    match (is_udp_only_protocol(protocol), is_v6) {
+        (true, true) => crate::health::Quadrant::Udp6,
+        (true, false) => crate::health::Quadrant::Udp4,
+        (false, true) => crate::health::Quadrant::Tcp6,
+        (false, false) => crate::health::Quadrant::Tcp4,
+    }
+}
+
+pub(crate) async fn probe_http_target(
     registry: Arc<honk_outbound::proxy::ProxyRegistry>,
     generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     id: Uuid,
@@ -2912,6 +2937,47 @@ mod probe_status_tests {
         assert_eq!(result["probe_status"], "succeeded");
         assert_eq!(result["probe_kind"], "tcp_connect");
         assert!(result["latency_ms"].as_u64().is_some());
+    }
+
+    #[test]
+    fn udp_only_protocols_use_http_probe_and_udp_quadrant() {
+        for proto in [NodeProtocol::Hysteria2, NodeProtocol::Tuic, NodeProtocol::Juicity] {
+            assert!(is_udp_only_protocol(proto), "{proto:?} should be udp-only");
+        }
+        for proto in [
+            NodeProtocol::VLess,
+            NodeProtocol::VMess,
+            NodeProtocol::SS,
+            NodeProtocol::Trojan,
+            NodeProtocol::Socks5,
+            NodeProtocol::AnyTLS,
+        ] {
+            assert!(!is_udp_only_protocol(proto), "{proto:?} should not be udp-only");
+        }
+        assert_eq!(
+            effective_probe_kind(ProbeKind::TcpConnect, NodeProtocol::Hysteria2),
+            ProbeKind::Http
+        );
+        assert_eq!(
+            effective_probe_kind(ProbeKind::TcpConnect, NodeProtocol::VLess),
+            ProbeKind::TcpConnect
+        );
+        assert_eq!(
+            probe_quadrant_for("cao.wwa.im", NodeProtocol::Hysteria2),
+            crate::health::Quadrant::Udp4
+        );
+        assert_eq!(
+            probe_quadrant_for("[2001:db8::1]", NodeProtocol::Hysteria2),
+            crate::health::Quadrant::Udp6
+        );
+        assert_eq!(
+            probe_quadrant_for("bwg.wwa.im", NodeProtocol::VLess),
+            crate::health::Quadrant::Tcp4
+        );
+        assert_eq!(
+            probe_quadrant_for("2001:db8::1", NodeProtocol::VLess),
+            crate::health::Quadrant::Tcp6
+        );
     }
 
     #[test]
