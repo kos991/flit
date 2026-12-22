@@ -247,8 +247,16 @@ pub(super) fn collect_status() -> KernelStatus {
     } else {
         String::new()
     };
-    let xanmod_repo_configured =
-        Path::new(XANMOD_LIST_PATH).is_file() && Path::new(XANMOD_KEYRING_PATH).is_file();
+    let xanmod_repo_configured = (Path::new(XANMOD_LIST_PATH).is_file()
+        || Path::new("/etc/apt/sources.list.d/xanmod.sources").is_file())
+        && [
+            "/usr/share/keyrings/xanmod-archive-keyring.asc",
+            "/usr/share/keyrings/xanmod-archive-keyring.gpg",
+            "/etc/apt/keyrings/xanmod-archive-keyring.asc",
+            "/etc/apt/keyrings/xanmod-archive-keyring.gpg",
+        ]
+        .iter()
+        .any(|p| Path::new(p).is_file());
     let installed_kernels = list_installed_kernels();
     let recommended_package = recommend_package(&arch, &psabi_level);
     KernelStatus {
@@ -418,7 +426,7 @@ pub(in crate::panel) async fn post_upgrade(
         );
     }
     let status = collect_status();
-    let plan = match build_plan(&req, &status) {
+    let mut plan = match build_plan(&req, &status) {
         Ok(p) => p,
         Err(msg) => {
             return err_resp(
@@ -427,6 +435,26 @@ pub(in crate::panel) async fn post_upgrade(
                 &msg,
             );
         }
+    };
+    let addon_key = format!("{}-{}-{}", plan.flavor, plan.branch, plan.level);
+    let (deb_url, deb_sha256) = if let Some((manifest_url, manifest)) =
+        super::fetch_manifest_json(&panel.client).await
+    {
+        let entry = &manifest["addons"]["kernel"][&status.arch][&addon_key];
+        let u = entry["deb_url"].as_str().unwrap_or("").trim().to_owned();
+        let s = entry["deb_sha256"].as_str().unwrap_or("").trim().to_owned();
+        if !u.is_empty() && !s.is_empty() && super::validate_manifest_url(&u).is_ok() {
+            let pkg_name = entry["package"].as_str().unwrap_or(&plan.package);
+            plan.message = format!("已生成内核升级方案：{pkg_name}（镜像源 {manifest_url}）");
+            if let Some(first) = plan.steps.first_mut() {
+                first.description = format!("从镜像源下载并校验安装 {pkg_name}");
+            }
+            (u, s)
+        } else {
+            (String::new(), String::new())
+        }
+    } else {
+        (String::new(), String::new())
     };
     if req.dry_run {
         return json_resp(
@@ -477,8 +505,16 @@ pub(in crate::panel) async fn post_upgrade(
         let res = super::admin::request(
             &panel_bg,
             &token,
-            json!({"action":"kernel","flavor":plan_bg.flavor,
-             "branch":plan_bg.branch,"level":plan_bg.level,"yes":req.yes,"reboot":req.reboot}),
+            json!({
+                "action": "kernel",
+                "flavor": plan_bg.flavor,
+                "branch": plan_bg.branch,
+                "level": plan_bg.level,
+                "yes": req.yes,
+                "reboot": req.reboot,
+                "deb_url": deb_url,
+                "deb_sha256": deb_sha256,
+            }),
         )
         .await
         .map(|_| ());

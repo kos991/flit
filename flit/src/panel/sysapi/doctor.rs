@@ -317,6 +317,14 @@ pub(super) fn evaluate_leak_guard(cfg_dir: &Path, oxidns_ok: bool, proj_ok: bool
     )
 }
 
+const EXPECTED_CONFIGS: [&str; 5] = [
+    "config.dae",
+    "config.d/10-nodes.dae",
+    "config.d/20-groups.dae",
+    "config.d/30-routing.dae",
+    "oxidns.yaml",
+];
+
 pub(super) async fn collect_report(panel: &Panel, token: &str) -> DoctorReport {
     let (cfg_dir, data_dir) = detect_config_and_data_dirs();
     let hostname = std::fs::read_to_string("/etc/hostname")
@@ -336,13 +344,7 @@ pub(super) async fn collect_report(panel: &Panel, token: &str) -> DoctorReport {
     let systemctl_path = find_binary(&["/usr/bin/systemctl", "/bin/systemctl"]);
     let interfaces = collect_interfaces().unwrap_or_default();
 
-    let expected_configs = [
-        "config.dae",
-        "config.d/10-nodes.dae",
-        "config.d/20-groups.dae",
-        "config.d/30-routing.dae",
-        "config.d/40-dns.dae",
-    ];
+    let expected_configs = EXPECTED_CONFIGS;
     let mut config_files = std::collections::BTreeMap::new();
     let mut missing_cfg = 0usize;
     for rel in expected_configs {
@@ -536,5 +538,11 @@ mod tests {
         assert_eq!(guard["dns_guarded"], true);
         assert_eq!(guard["webrtc_udp443_blocked"], true);
         assert_eq!(check.status, "ok");
+    }
+
+    #[test]
+    fn expected_configs_checks_oxidns_yaml_not_legacy_40_dns() {
+        assert!(EXPECTED_CONFIGS.contains(&"oxidns.yaml"));
+        assert!(!EXPECTED_CONFIGS.contains(&"config.d/40-dns.dae"));
     }
 }

@@ -27,10 +27,13 @@ const AUX_ENABLE_UNITS: [&str; 7] = [
     "flit-adblock-refresh.timer",
 ];
 
+pub const DEFAULT_MANIFEST_URL: &str = "https://resh.jinfei.org:9998/release.json";
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AutoSetupOptions {
     pub interface: Option<String>,
     pub address: Option<String>,
+    pub manifest_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +76,11 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupCommand> {
             "--ip" => {
                 let val = args.get(i + 1).context("--ip requires a value")?;
                 opts.address = Some(val.clone());
+                i += 2;
+            }
+            "--manifest-url" => {
+                let val = args.get(i + 1).context("--manifest-url requires a value")?;
+                opts.manifest_url = Some(val.clone());
                 i += 2;
             }
             other if other.starts_with('-') => bail!("unknown setup flag {other}"),
@@ -129,13 +137,29 @@ pub fn run_auto(opts: AutoSetupOptions) -> Result<()> {
     fs::create_dir_all("/var/lib/flit/oxidns")?;
     fs::create_dir_all("/var/lib/flit/state")?;
 
+    let manifest_url = opts
+        .manifest_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("FLIT_MANIFEST_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_owned());
+    let manifest_url = crate::panel::sysapi::validate_manifest_url(&manifest_url)
+        .map_err(|msg| anyhow::anyhow!("invalid manifest_url: {msg}"))?;
+
     // Rewrite oxidns list paths for private MountNS runtime before validating/sealing.
     let dns_yaml_path = stage.path().join("oxidns.yaml");
     if let Ok(raw) = fs::read_to_string(&dns_yaml_path) {
-        fs::write(
-            &dns_yaml_path,
-            raw.replace("/etc/flit/oxidns", "/run/flit/runtime/oxidns"),
-        )?;
+        let mut updated = raw.replace("/etc/flit/oxidns", "/run/flit/runtime/oxidns");
+        if let Some(base) = crate::panel::sysapi::manifest_base_url(&manifest_url) {
+            updated = updated.replace(
+                "https://cdn.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute",
+                &format!("{base}/rules/cn_ip.txt"),
+            );
+        }
+        fs::write(&dns_yaml_path, updated)?;
     }
 
     let geoip_dat = Path::new("/var/lib/flit/geoip.dat");
@@ -164,6 +188,7 @@ pub fn run_auto(opts: AutoSetupOptions) -> Result<()> {
             "pkt_qos": true,
             "quic_reject": true,
             "single_arm_nat": true,
+            "manifest_url": manifest_url,
         }))?,
     );
     files.insert(
@@ -317,7 +342,33 @@ fn validate_interface_name(interface: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_kernel_prereqs(release: &str, btf_exists: bool) -> Result<()> {
+    let trimmed = release.trim();
+    let mut parts = trimmed.split('.');
+    let major: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let minor: u32 = parts
+        .next()
+        .and_then(|s| s.split(['-', '+']).next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let ver_ok = major > 6 || (major == 6 && minor >= 12);
+    ensure!(
+        ver_ok,
+        "Flit requires Linux kernel >= 6.12 (Debian 13 LTS minimum, XanMod 7.x recommended); detected '{trimmed}'. Upgrade the kernel (e.g. install.sh --install-xanmod) and reboot first."
+    );
+    ensure!(
+        btf_exists,
+        "Flit requires kernel BTF (/sys/kernel/btf/vmlinux), which is missing on '{trimmed}'. Upgrade to Debian 13 (6.12 LTS) or XanMod 7.x and reboot first."
+    );
+    Ok(())
+}
+
 fn preflight_host(interface: &str, address: Ipv4Addr) -> Result<()> {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    check_kernel_prereqs(&release, Path::new("/sys/kernel/btf/vmlinux").is_file())?;
     validate_interface_name(interface)?;
     verify_interface(interface, address)?;
     for unit in UNITS {
@@ -987,9 +1038,33 @@ mod tests {
             SetupCommand::Auto(AutoSetupOptions {
                 interface: Some("eth0".into()),
                 address: Some("10.0.0.2".into()),
+                manifest_url: None,
+            })
+        );
+        assert_eq!(
+            parse_setup_args(&s(&[
+                "--auto",
+                "--manifest-url",
+                "https://resh.jinfei.org:9998/release.json"
+            ]))
+            .unwrap(),
+            SetupCommand::Auto(AutoSetupOptions {
+                interface: None,
+                address: None,
+                manifest_url: Some("https://resh.jinfei.org:9998/release.json".into()),
             })
         );
         assert!(parse_setup_args(&s(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn validates_kernel_prerequisites_for_ebpf_arena() {
+        assert!(check_kernel_prereqs("6.1.0-28-amd64", true).is_err());
+        assert!(check_kernel_prereqs("6.11.5-amd64", true).is_err());
+        assert!(check_kernel_prereqs("6.12.117+deb13-amd64", false).is_err());
+        assert!(check_kernel_prereqs("6.12.117+deb13-amd64", true).is_ok());
+        assert!(check_kernel_prereqs("7.3.9-x64v3-xanmod1", true).is_ok());
+        assert!(check_kernel_prereqs("7.3.10-x64v3-xanmod2", true).is_ok());
     }
 
     #[test]

@@ -393,7 +393,7 @@ pub(super) fn current_deb_arch() -> &'static str {
     }
 }
 
-pub(super) fn validate_manifest_url(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn validate_manifest_url(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -488,7 +488,28 @@ pub(super) fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
-async fn read_configured_manifest_url() -> String {
+pub(crate) fn manifest_base_url(manifest_url: &str) -> Option<String> {
+    let valid = validate_manifest_url(manifest_url).ok()?;
+    if valid.is_empty() {
+        return None;
+    }
+    let scheme_end = valid.find("://")? + 3;
+    let slash = valid[scheme_end..].rfind('/')?;
+    Some(valid[..scheme_end + slash].trim_end_matches('/').to_owned())
+}
+
+pub(super) fn read_configured_manifest_url_sync() -> String {
+    if !flit_config::supervisor::is_available() {
+        return String::new();
+    }
+    let sock = flit_config::supervisor::socket_path();
+    flit_config::supervisor::call(&sock, "host.extras", json!({}))
+        .ok()
+        .and_then(|v| v["manifest_url"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+pub(super) async fn read_configured_manifest_url() -> String {
     if !flit_config::supervisor::is_available() {
         return String::new();
     }
@@ -501,6 +522,25 @@ async fn read_configured_manifest_url() -> String {
     .and_then(|r| r.ok())
     .and_then(|v| v["manifest_url"].as_str().map(str::to_owned))
     .unwrap_or_default()
+}
+
+pub(super) async fn fetch_manifest_json(client: &reqwest::Client) -> Option<(String, Value)> {
+    let manifest_url = read_configured_manifest_url().await;
+    let valid = validate_manifest_url(&manifest_url).ok()?;
+    if valid.is_empty() {
+        return None;
+    }
+    let resp = client
+        .get(&valid)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    Some((valid, body))
 }
 
 pub(super) async fn updater_save_manifest(

@@ -45,9 +45,9 @@ fi
 const PRERM: &[u8] = br#"#!/bin/sh
 set -eu
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-    /usr/bin/flit network recover || true
-    systemctl disable --now flitd.service || true
-    /usr/bin/flit daemon cleanup || true
+    /usr/bin/flit network recover >/dev/null 2>&1 || true
+    systemctl disable --now flitd.service >/dev/null 2>&1 || true
+    /usr/bin/flit daemon cleanup >/dev/null 2>&1 || true
 fi
 "#;
 

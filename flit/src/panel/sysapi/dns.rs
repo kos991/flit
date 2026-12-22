@@ -110,11 +110,58 @@ pub(super) fn save_prefs(prefs: &DnsPrefs) {
     }
 }
 
+fn default_adblock_subs(base_url: Option<&str>) -> Vec<AdblockSub> {
+    let (awavenue_url, hagezi_url) = if let Some(base) = base_url {
+        let base = base.trim_end_matches('/');
+        (
+            format!("{base}/rules/awavenue_ads.txt"),
+            format!("{base}/rules/hagezi_multi_normal.txt"),
+        )
+    } else {
+        (
+            "https://gcore.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/AWAvenue-Ads-Rule.txt".to_owned(),
+            "https://gcore.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt".to_owned(),
+        )
+    };
+    vec![
+        AdblockSub {
+            id: "awavenue_ads".to_owned(),
+            name: "秋风广告规则 (AWAvenue)".to_owned(),
+            url: awavenue_url,
+            enabled: true,
+            rule_count: 0,
+            updated_at: String::new(),
+            last_error: String::new(),
+        },
+        AdblockSub {
+            id: "hagezi_multi_normal".to_owned(),
+            name: "HaGeZi Multi Normal".to_owned(),
+            url: hagezi_url,
+            enabled: true,
+            rule_count: 0,
+            updated_at: String::new(),
+            last_error: String::new(),
+        },
+    ]
+}
+
+fn load_adblock_subs_from(path: &Path, base_url: Option<&str>) -> Vec<AdblockSub> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_adblock_subs(base_url),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub(super) fn load_adblock_subs() -> Vec<AdblockSub> {
-    std::fs::read_to_string(ADBLOCK_SUBS_STATE_PATH)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let configured = super::read_configured_manifest_url_sync();
+    let effective = if configured.trim().is_empty() {
+        crate::setup::DEFAULT_MANIFEST_URL
+    } else {
+        configured.as_str()
+    };
+    let base = super::manifest_base_url(effective);
+    load_adblock_subs_from(Path::new(ADBLOCK_SUBS_STATE_PATH), base.as_deref())
 }
 
 fn save_adblock_subs(subs: &[AdblockSub]) -> std::io::Result<()> {
@@ -616,24 +663,58 @@ pub(in crate::panel) async fn update_cn_ip(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let url = "https://raw.githubusercontent.com/jacyl4/chnroute/main/IPchnroute";
-    let checksum = format!("{url}.sha256sum");
-    let (Ok(bytes), Ok(hash)) = tokio::join!(
-        download(&panel.client, url, 16 << 20),
-        download(&panel.client, &checksum, 65536)
-    ) else {
-        return err_resp(
-            StatusCode::BAD_GATEWAY,
-            "cnip_fetch_failed",
-            "下载失败，保留原规则",
-        );
-    };
-    let Some((count, digest)) = validate_cn(&bytes, &hash) else {
-        return err_resp(
-            StatusCode::BAD_GATEWAY,
-            "cnip_invalid",
-            "校验失败，保留原规则",
-        );
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some((_, manifest)) = super::fetch_manifest_json(&panel.client).await
+        && let Some(url) = manifest["rules"]["cn_ip"]["url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        && super::validate_manifest_url(url).is_ok()
+    {
+        let sha_url = manifest["rules"]["cn_ip"]["sha256_url"]
+            .as_str()
+            .filter(|s| !s.is_empty() && super::validate_manifest_url(s).is_ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{url}.sha256sum"));
+        candidates.push((url.to_owned(), sha_url));
+    }
+    for url in [
+        "https://gcore.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute",
+        "https://cdn.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute",
+        "https://fastly.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute",
+        "https://raw.githubusercontent.com/jacyl4/chnroute/main/IPchnroute",
+    ] {
+        candidates.push((url.to_owned(), format!("{url}.sha256sum")));
+    }
+
+    let mut fetched: Option<(String, Vec<u8>, usize, String)> = None;
+    let mut saw_invalid = false;
+    for (url, checksum) in candidates {
+        let (Ok(bytes), Ok(hash)) = tokio::join!(
+            download(&panel.client, &url, 16 << 20),
+            download(&panel.client, &checksum, 65536)
+        ) else {
+            continue;
+        };
+        if let Some((count, digest)) = validate_cn(&bytes, &hash) {
+            fetched = Some((url, bytes, count, digest));
+            break;
+        }
+        saw_invalid = true;
+    }
+    let Some((url, bytes, count, digest)) = fetched else {
+        return if saw_invalid {
+            err_resp(
+                StatusCode::BAD_GATEWAY,
+                "cnip_invalid",
+                "校验失败，保留原规则",
+            )
+        } else {
+            err_resp(
+                StatusCode::BAD_GATEWAY,
+                "cnip_fetch_failed",
+                "下载失败，保留原规则",
+            )
+        };
     };
     let _guard = panel.sys.dns_rules_lock.lock().await;
     let path = PathBuf::from(super::CN_IP_PATH);
@@ -1165,5 +1246,23 @@ mod tests {
     fn resolves_oxidns_dir_for_supervisor_and_legacy_modes() {
         assert_eq!(runtime_oxidns_dir_for(true), "/run/flit/runtime/oxidns");
         assert_eq!(runtime_oxidns_dir_for(false), "/etc/flit/oxidns");
+    }
+
+    #[test]
+    fn seeds_default_adblock_subs_only_when_state_file_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adblock-subs.json");
+        let defaults = load_adblock_subs_from(&path, Some("https://resh.jinfei.org:9998"));
+        assert_eq!(defaults.len(), 2);
+        assert_eq!(
+            defaults[0].url,
+            "https://resh.jinfei.org:9998/rules/awavenue_ads.txt"
+        );
+        assert_eq!(
+            defaults[1].url,
+            "https://resh.jinfei.org:9998/rules/hagezi_multi_normal.txt"
+        );
+        std::fs::write(&path, "[]").unwrap();
+        assert!(load_adblock_subs_from(&path, Some("https://resh.jinfei.org:9998")).is_empty());
     }
 }

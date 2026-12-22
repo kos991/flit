@@ -3,7 +3,7 @@ use std::{
     fs,
     io::Write,
     path::{Component as PathComponent, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -320,6 +320,22 @@ pub fn uninstall_all(confirm: bool) -> Result<()> {
     ensure!(confirm, "uninstall aborted: confirmation required");
     ensure!(cfg!(target_os = "linux"), "uninstall requires Debian Linux");
 
+    // Stop flitd first so cleanup does not race with the active supervisor.
+    let _ = Command::new("systemctl")
+        .args(["disable", "--now", crate::CORE_UNIT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let _ = crate::network::run(&["recover".to_owned()]);
+    let _ = Command::new("/usr/lib/flit/flit-core")
+        .arg("cleanup-gateway-route")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
     // Delete ONLY Flit-owned nftables tables; never flush the full ruleset.
     #[cfg(target_os = "linux")]
     {
@@ -327,28 +343,34 @@ pub fn uninstall_all(confirm: bool) -> Result<()> {
         for table in [NftTable::Packets, NftTable::Quic, NftTable::Nat] {
             let _ = Command::new("nft")
                 .args(["delete", "table", "inet", table.name()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
         }
     }
 
-    let _ = crate::network::run(&["recover".to_owned()]);
-    let _ = Command::new("/usr/lib/flit/flit-core")
-        .arg("cleanup-gateway-route")
-        .status();
     for fam in ["-6", "-4"] {
         let _ = Command::new("ip")
             .args([fam, "rule", "del", "priority", "177"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
     }
     remove_if_exists(Path::new("/etc/sysctl.d/99-flit-tcp.conf"))?;
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", crate::CORE_UNIT])
-        .status();
 
-    for dir in ["/var/lib/flit", "/var/lib/flit-panel"] {
+    for dir in [
+        "/var/lib/flit",
+        "/var/lib/flit-panel",
+        "/run/flit",
+        "/var/log/flit-netwatch",
+    ] {
         let p = Path::new(dir);
-        if p.exists() {
-            fs::remove_dir_all(p)?;
+        match fs::remove_dir_all(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {dir}")),
         }
     }
     Ok(())

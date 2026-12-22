@@ -181,7 +181,32 @@ pub(in crate::panel) async fn post_install(
         return json_resp(StatusCode::OK, serde_json::to_value(st).unwrap_or_default());
     }
     let token = super::extract_bearer(&headers).unwrap();
-    match super::admin::request(&panel, &token, json!({"action":"install_netbird"})).await {
+    let arch = super::current_deb_arch();
+    let (deb_url, deb_sha256) = if let Some((_, manifest)) =
+        super::fetch_manifest_json(&panel.client).await
+    {
+        let entry = &manifest["addons"]["netbird"][arch];
+        let u = entry["deb_url"].as_str().unwrap_or("").trim().to_owned();
+        let s = entry["deb_sha256"].as_str().unwrap_or("").trim().to_owned();
+        if !u.is_empty() && !s.is_empty() && super::validate_manifest_url(&u).is_ok() {
+            (u, s)
+        } else {
+            (String::new(), String::new())
+        }
+    } else {
+        (String::new(), String::new())
+    };
+    match super::admin::request(
+        &panel,
+        &token,
+        json!({
+            "action": "install_netbird",
+            "deb_url": deb_url,
+            "deb_sha256": deb_sha256,
+        }),
+    )
+    .await
+    {
         Ok(_) => json_resp(StatusCode::OK, json!(collect_status())),
         Err(msg) => err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,

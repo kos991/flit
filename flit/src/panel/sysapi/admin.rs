@@ -38,8 +38,17 @@ enum Operation {
         level: String,
         yes: bool,
         reboot: bool,
+        #[serde(default)]
+        deb_url: String,
+        #[serde(default)]
+        deb_sha256: String,
     },
-    InstallNetbird {},
+    InstallNetbird {
+        #[serde(default)]
+        deb_url: String,
+        #[serde(default)]
+        deb_sha256: String,
+    },
     NetbirdUp {
         management_url: String,
         admin_url: String,
@@ -236,6 +245,173 @@ fn checked_output(cmd: &mut Command, redact: Option<&str>) -> Result<()> {
         bail!("{prog} failed ({})", output.status);
     }
     bail!("{prog} failed ({}): {detail}", output.status);
+}
+
+const XANMOD_FALLBACK_PGP_KEY: &str = "\
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+Version: GnuPG v2
+
+mQENBFhxW04BCAC61HuxBVf1XJiQjXu/DSAtVcnuK38geDoDjcqFtHskFy32NgJG
+X118EFNym6noF+oibaSftI9yjHthWvMnYZ/+DPwd7YZhbAjBvxMIQCsP6cFVxrgc
+VV8g+uh4TCfbpalDBFoncRhQCgkmDN9Vd4kIWRh6BHJuzpKB/h2KxUHZVEKgWlK2
+dR1xUtbrc+kp8gLwPbxTgC3tZ4x2uMMMlnbyCMSRa5oJ/AvoW4W1XphKL9ivsFHM
+PSQkUBDvgv2RPw+0XBxPy8SYE0r0onx0ZIpjJRTODt3bSV6/0owwlpNogV9bT8HY
+kl3+w3mTwax6S1akHZuJtLkZS0uUBz1BHt5bABEBAAG0IVhhbk1vZCBLZXJuZWwg
+PGtlcm5lbEB4YW5tb2Qub3JnPokBNwQTAQgAIQUCWHFbTgIbAwULCQgHAgYVCAkK
+CwIEFgIDAQIeAQIXgAAKCRCG99Ce5zTmIwTmB/9/S4rmwU6efDgEaBDwBDbOfLBA
+P2+kDpabjG4K+V4NSvDqlPN49KrI7C21jHghAa2VuTPbSZVQ9ziUd5DjX9OuXov8
+CYVG+rrlG1UadHS8SBpgw0gNylEvo9/U6u0hl8mrbVOlpzu+eE+e4cMTHax2y580
+fC2xmnM8wKgyRFEyVc6ilWU+UNTAeUFlg0YfU3cV1Ut4DzVFfamtNYg0p7Q/9MSy
+VgFpt5C2U5prk4wi++51OgrtaNhMrUhzYXLINWVF6IrXhQ+mkI/FWXUZ0oyVo55v
++dQzuds/gos90q+tKyE514pYAmwQSftSjf+RmHOMpPQyMZZKSywrz4vlfveDuQEN
+BFhxW04BCACs5bXq73MDb2+AsvNL2XkkbnzmE4K3k0gejB9OxrO+puAZn3wWyYIk
+b0Op8qVUh+/FIiW/uFfmdFD8BypC3YkCNfg6e74f5TT3qQciccpMGy62teo3jfhT
+T8E1OL1i76ALq7eNbByJKiKLBrTUDM6BDIeRZBWXQMase4+aqUAP47Kd/ByPsmCh
+/pzb6yPdDPKwkspELssdPXYI7enddjQsCPoBko0j8CTPgKqMTeCuKMXCtD2gtRBN
+eoVj4cbjZoZvBh8oJktzbYA8FX8eKdxIXhSP9MoVOPSWhxIQdwzkzUPK+0vUV8jA
+NBTnGOkrRJPOHGPJWFWnTUGrzvcwi7czABEBAAGJAR8EGAEIAAkFAlhxW04CGwwA
+CgkQhvfQnuc05iMIswgAmzSpCHFGKdkFLdC673FidJcL8adKFTO5Mpyholc5N8vG
+ROJbpso+DpssF14NKoBfBWqPRgHxYzHakxHiNf0R2+EEwXH3rblzpx3PXzB0OgNe
+T9T0UStrGgc9nZ8nZVURHZZ2z5zakEWS+rB2TiSxz3YArR3wiTHQW49G09uZvfp6
+5Mim2w+eUxbQ689eT0DlDI1d2eDP/j5lrv1elsg3kBE2Awzdvi8DdGUpMFrSsYJw
+WS85uZrwbeAs/nPO62wNIvAbbRsWnDg3AV3vc02eRvy52tTBY1W/67N02M4AxgPd
+ukDDFZMifwa03yTHD/a57O4dFOnzsEVojBnbzQ7W7w==
+=HKlF
+-----END PGP PUBLIC KEY BLOCK-----
+";
+
+fn install_verified_deb(deb_url: &str, deb_sha256: &str, name: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let url = super::validate_manifest_url(deb_url).map_err(anyhow::Error::msg)?;
+    ensure!(!url.is_empty(), "empty deb_url");
+    let expected = deb_sha256.trim().to_ascii_lowercase();
+    ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid deb_sha256"
+    );
+    let safe_name = if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !name.is_empty() {
+        name
+    } else {
+        "addon"
+    };
+    let dir = tempfile::Builder::new().prefix("flit-addon-").tempdir()?;
+    let deb_path = dir.path().join(format!("{safe_name}.deb"));
+    let mut dl = Command::new("/usr/bin/curl");
+    dl.args([
+        "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "300",
+        "-o",
+    ])
+    .arg(&deb_path)
+    .arg(&url);
+    checked_output(&mut dl, None).with_context(|| format!("download {safe_name} deb failed"))?;
+
+    let mut hasher = Sha256::new();
+    let mut file = fs::File::open(&deb_path)?;
+    std::io::copy(&mut file, &mut hasher)?;
+    let actual = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual == expected,
+        "{safe_name} deb SHA-256 mismatch (expected {expected}, got {actual})"
+    );
+
+    let mut apt = Command::new("/usr/bin/apt-get");
+    apt.env("DEBIAN_FRONTEND", "noninteractive")
+        .args(["install", "-y", "--no-install-recommends", "--no-remove"])
+        .arg(&deb_path);
+    checked_output(&mut apt, None).with_context(|| format!("install {safe_name} deb failed"))?;
+    Ok(())
+}
+
+fn detect_debian_codename() -> String {
+    let raw = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let parsed = super::kernel::parse_os_release(&raw).version_codename;
+    if !parsed.is_empty()
+        && parsed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        parsed
+    } else {
+        "trixie".to_owned()
+    }
+}
+
+fn ensure_xanmod_repo(package: &str) -> Result<()> {
+    if Command::new("/usr/bin/apt-cache")
+        .args(["show", package])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Ok(());
+    }
+    let mut key_bytes: Option<Vec<u8>> = None;
+    for key_url in [
+        "https://gitlab.com/afrd.gpg",
+        "https://dl.xanmod.org/archive.key",
+    ] {
+        if let Ok(out) = Command::new("/usr/bin/curl")
+            .args(["-fsSL", "--max-time", "10", key_url])
+            .stdin(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+                && text.contains("-----END PGP PUBLIC KEY BLOCK-----")
+            {
+                key_bytes = Some(out.stdout);
+                break;
+            }
+        }
+    }
+    let key_bytes = key_bytes.unwrap_or_else(|| XANMOD_FALLBACK_PGP_KEY.as_bytes().to_vec());
+    let keyring_dir = Path::new("/usr/share/keyrings");
+    fs::create_dir_all(keyring_dir)?;
+    stage_dns_rule(&keyring_dir.join("xanmod-archive-keyring.asc"), &key_bytes)?;
+
+    let codename = detect_debian_codename();
+    let mirrors = [
+        "https://mirror.nju.edu.cn/xanmod",
+        "https://mirrors.cernet.edu.cn/xanmod",
+        "https://mirrors.tuna.tsinghua.edu.cn/xanmod",
+        "https://deb.xanmod.org",
+    ];
+    let selected = mirrors
+        .iter()
+        .copied()
+        .find(|mirror| {
+            Command::new("/usr/bin/curl")
+                .args([
+                    "-fsSI",
+                    "--max-time",
+                    "5",
+                    &format!("{mirror}/dists/{codename}/Release"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .unwrap_or(mirrors[0]);
+    let list_line = format!(
+        "deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.asc] {selected} {codename} main\n"
+    );
+    stage_dns_rule(
+        Path::new("/etc/apt/sources.list.d/xanmod-release.list"),
+        list_line.as_bytes(),
+    )?;
+    let mut update = Command::new("/usr/bin/apt-get");
+    update.env("DEBIAN_FRONTEND", "noninteractive").arg("update");
+    checked_output(&mut update, None).context("apt-get update for XanMod repo failed")?;
+    Ok(())
 }
 
 fn ensure_netbird_repo() -> Result<()> {
@@ -481,20 +657,36 @@ pub(crate) fn run() -> Result<()> {
             level,
             yes,
             reboot,
+            deb_url,
+            deb_sha256,
         } => {
             ensure!(
                 flavor != "xanmod" || cfg!(target_arch = "x86_64"),
                 "unsupported architecture"
             );
             let pkg = kernel_package(&flavor, &branch, &level, yes)?;
-            install(&pkg, flavor == "debian-backports")?;
+            if !deb_url.is_empty() && !deb_sha256.is_empty() {
+                install_verified_deb(&deb_url, &deb_sha256, "kernel")?;
+            } else if flavor == "xanmod" {
+                ensure_xanmod_repo(&pkg)?;
+                install(&pkg, false)?;
+            } else {
+                install(&pkg, true)?;
+            }
             if reboot {
                 checked(Command::new("/usr/bin/systemctl").args(["--no-block", "reboot"]))?;
             }
         }
-        Operation::InstallNetbird {} => {
-            ensure_netbird_repo()?;
-            install("netbird", false)?;
+        Operation::InstallNetbird {
+            deb_url,
+            deb_sha256,
+        } => {
+            if !deb_url.is_empty() && !deb_sha256.is_empty() {
+                install_verified_deb(&deb_url, &deb_sha256, "netbird")?;
+            } else {
+                ensure_netbird_repo()?;
+                install("netbird", false)?;
+            }
             let has_unit = Command::new("/usr/bin/systemctl")
                 .args(["cat", "netbird.service"])
                 .stdin(Stdio::null())
@@ -591,6 +783,12 @@ mod tests {
         assert!(serde_json::from_str::<Operation>(
             r#"{"action":"netbird_up","management_url":"https://nb.example.com","admin_url":"","setup_key":"","disable_dns":true,"extra":1}"#
         ).is_err());
+        assert!(serde_json::from_str::<Operation>(
+            r#"{"action":"install_netbird","deb_url":"https://resh.jinfei.org:9998/addons/netbird/nb.deb","deb_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#
+        ).is_ok());
+        assert!(serde_json::from_str::<Operation>(
+            r#"{"action":"kernel","flavor":"xanmod","branch":"main","level":"v3","yes":true,"reboot":false,"deb_url":"https://resh.jinfei.org:9998/addons/kernel/k.deb","deb_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#
+        ).is_ok());
         assert_eq!(validate_nb_hostname("flit-gw").unwrap(), "flit-gw");
         assert!(validate_nb_hostname("-bad").is_err());
         assert!(validate_nb_hostname("bad host").is_err());
