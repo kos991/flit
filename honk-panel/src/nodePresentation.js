@@ -1002,6 +1002,82 @@ export function extractNodesFromConfig(config) {
   return map
 }
 
+/**
+ * 将新节点插入 DAE 配置的 `node { ... }` 块闭合 `}` 之前，
+ * 严格跳过注释与字符串字面量，避免误插到末尾的 `subscription { }` 等其他块中。
+ * 未找到有效 `node { ... }` 块时返回 `null`。
+ */
+export function insertNodeIntoDaeContent(content, name, link) {
+  if (typeof content !== 'string' || !content) return null
+  const len = content.length
+  let i = 0
+  let depth = 0
+  let inQuote = ''
+  let nodeBlockClose = -1
+  let nodeBlockOpen = -1
+
+  while (i < len) {
+    const ch = content[i]
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 2
+        continue
+      }
+      if (ch === inQuote) inQuote = ''
+      i += 1
+      continue
+    }
+    if (ch === '#') {
+      const nl = content.indexOf('\n', i)
+      i = nl === -1 ? len : nl + 1
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch
+      i += 1
+      continue
+    }
+    if (depth === 0 && content.startsWith('node', i)) {
+      const prev = i > 0 ? content[i - 1] : ''
+      const afterIdx = i + 4
+      const next = afterIdx < len ? content[afterIdx] : ''
+      const prevOk = !prev || !/[a-zA-Z0-9_-]/.test(prev)
+      const nextOk = !next || /\s|\{/.test(next)
+      if (prevOk && nextOk) {
+        let j = afterIdx
+        while (j < len && /\s/.test(content[j])) j += 1
+        if (content[j] === '{') {
+          nodeBlockOpen = j
+          depth = 1
+          i = j + 1
+          continue
+        }
+      }
+    }
+    if (ch === '{') {
+      depth += 1
+    } else if (ch === '}') {
+      depth -= 1
+      if (depth === 0 && nodeBlockOpen >= 0) {
+        nodeBlockClose = i
+        break
+      }
+    }
+    i += 1
+  }
+
+  if (nodeBlockOpen < 0 || nodeBlockClose < 0) return null
+  const eol = content.includes('\r\n') ? '\r\n' : '\n'
+  const formattedName = /^[a-zA-Z0-9_-]+$/.test(name) ? name : `'${name}'`
+  const entry = `    ${formattedName}: '${link}'`
+  const before = content.slice(0, nodeBlockClose)
+  const after = content.slice(nodeBlockClose)
+  const inner = content.slice(nodeBlockOpen + 1, nodeBlockClose)
+  const trimmedBefore = before.replace(/[ \t]+$/, '')
+  const sep = inner.trim() === '' ? (trimmedBefore.endsWith('\n') ? '' : eol) : (trimmedBefore.endsWith('\n') ? '' : eol)
+  return `${trimmedBefore}${sep}${entry}${eol}${after}`
+}
+
 // Web Mercator world pixels. Tiles remain 256px at every viewport size.
 export function mapTiles(geo, rangeX = 2) {
   if (!geo || typeof geo.lat !== 'number' || typeof geo.lon !== 'number') return []

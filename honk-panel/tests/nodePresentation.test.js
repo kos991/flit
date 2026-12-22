@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mapTiles, probeResults, backgroundHealth, nodePresentation, presentationSource, parseNodeLink, normalizeNodeLinkForGateway, describeNodeProtocol, parseMistgateNodeMeta, extractNodesFromConfig } from '../src/nodePresentation.js'
+import { mapTiles, probeResults, backgroundHealth, nodePresentation, presentationSource, parseNodeLink, normalizeNodeLinkForGateway, describeNodeProtocol, parseMistgateNodeMeta, extractNodesFromConfig, insertNodeIntoDaeContent } from '../src/nodePresentation.js'
 import { performRemoveNode, buildGroupsConfigContent } from '../src/store.js'
 
 test('failed and cancelled operations cannot publish a successful latency', () => {
@@ -561,4 +561,34 @@ test('probeResults prioritizes probe_status independently when error is omitted'
   assert.equal(res.n8.cls, 'ok')
   assert.equal(res.n9.ms, 23)
   assert.equal(res.n9.cls, 'ok')
+})
+
+test('insertNodeIntoDaeContent inserts into node {} block and never touches trailing subscription {}', () => {
+  const withSub = [
+    '# managed: nodes',
+    'node {',
+    "    bwg_vless: 'vless://uuid@bwg.example:8443?x=1#bwg_vless'",
+    '}',
+    '',
+    'subscription {',
+    '}',
+    '',
+  ].join('\n')
+  const hy2 = 'hy2://pw@cao.wwa.im:15300/?sni=cao.wwa.im#cao_hy2'
+  const out = insertNodeIntoDaeContent(withSub, 'cao_hy2', hy2)
+  assert.ok(out.includes(`    bwg_vless: 'vless://uuid@bwg.example:8443?x=1#bwg_vless'\n    cao_hy2: '${hy2}'\n}\n\nsubscription {\n}`))
+
+  // Empty node {} block + trailing subscription {}
+  const emptyNode = 'node {}\n\nsubscription {\n}\n'
+  const outEmpty = insertNodeIntoDaeContent(emptyNode, 'cao_hy2', hy2)
+  assert.equal(outEmpty, `node {\n    cao_hy2: '${hy2}'\n}\n\nsubscription {\n}\n`)
+
+  // Quoted brace inside link must not close node {} prematurely
+  const withBrace = "node {\n    a: 'vless://u@h:443#a}b'\n}\n\nsubscription {\n}\n"
+  const outBrace = insertNodeIntoDaeContent(withBrace, 'cao_hy2', hy2)
+  assert.ok(outBrace.includes(`    cao_hy2: '${hy2}'\n}\n\nsubscription {\n}`))
+
+  // Commented node { } must be ignored
+  const onlyComment = '# node {\n# }\nsubscription {\n}\n'
+  assert.equal(insertNodeIntoDaeContent(onlyComment, 'cao_hy2', hy2), null)
 })

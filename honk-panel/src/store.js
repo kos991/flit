@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import * as api from './api/honk.js'
 import { confirmSysNetwork } from './api/sys.js'
 import { getNodesGeo, getGatewayWan, getNodeRoute } from './api/trace.js'
-import { extractNodesFromConfig, normalizeNodeLinkForGateway } from './nodePresentation.js'
+import { extractNodesFromConfig, insertNodeIntoDaeContent, normalizeNodeLinkForGateway } from './nodePresentation.js'
 import { isMistgatePlaceholderNode } from './management-draft.js'
 import { stripNetworkConfirmFromUrl } from './networkConfig.js'
 
@@ -1175,13 +1175,9 @@ export const useDataStore = defineStore('data', {
       {
         const cfg = await api.config().catch(() => null)
         const nodesSrc = cfg?.sources?.find((s) => s.path?.includes('10-nodes.dae') || s.id?.includes('10-nodes.dae'))
-        if (nodesSrc?.content && /node\s*\{[\s\S]*\}/.test(nodesSrc.content)) {
-          const formattedName = /^[a-zA-Z0-9_-]+$/.test(name) ? name : `'${name}'`
-          const nextContent = nodesSrc.content.replace(
-            /(\r?\n\s*\})\s*$/,
-            `\n    ${formattedName}: '${link}'$1\n`
-          )
-          if (nextContent !== nodesSrc.content) {
+        if (nodesSrc?.content) {
+          const nextContent = insertNodeIntoDaeContent(nodesSrc.content, name, link)
+          if (nextContent && nextContent !== nodesSrc.content) {
             const wRes = await api.writeConfigSource(nodesSrc.id, nextContent, '*')
             await api.waitForConfigWrite(wRes)
             writtenToSubSource = true
