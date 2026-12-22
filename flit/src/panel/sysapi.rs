@@ -2761,7 +2761,10 @@ pub(super) struct AuditQuery {
 }
 
 fn oxidns_vault_rel(path: &Path) -> Option<String> {
-    let rest = path.strip_prefix("/etc/flit/oxidns").ok()?;
+    let rest = path
+        .strip_prefix("/etc/flit/oxidns")
+        .or_else(|_| path.strip_prefix("/run/flit/runtime/oxidns"))
+        .ok()?;
     let name = rest.to_str()?;
     if name.is_empty() || name.contains('/') || !name.ends_with(".txt") {
         return None;
@@ -2769,7 +2772,7 @@ fn oxidns_vault_rel(path: &Path) -> Option<String> {
     Some(format!("oxidns/{name}"))
 }
 
-fn read_dns_text(path: &str) -> String {
+pub(super) fn read_dns_text(path: &str) -> String {
     if flit_config::supervisor::is_available()
         && let Some(rel) = oxidns_vault_rel(Path::new(path))
     {

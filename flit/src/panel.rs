@@ -56,7 +56,7 @@ pub async fn serve(listen: Option<&str>) -> Result<()> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(90))
         .build()?;
     let stream_client = Client::builder()
         .no_proxy()
@@ -1177,7 +1177,7 @@ fn router(panel: Panel) -> Router {
         .route("/sys/backup/export", post(sysapi::backup_export))
         .route(
             "/sys/backup/import",
-            post(sysapi::backup_import).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            post(sysapi::backup_import).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
         )
         .route("/sys/factory-reset", post(sysapi::factory_reset))
         .route("/sys/components", get(sysapi::get_components))

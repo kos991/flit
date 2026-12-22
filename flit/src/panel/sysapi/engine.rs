@@ -106,7 +106,15 @@ fn patch(text: &str, body: &Value) -> Option<String> {
         let args = &mut p["args"];
         if tag == "adguard_custom" && body["bind_subscription_rules"] == true {
             let files = args["files"].as_array_mut()?;
-            let file = json!(super::dns::ADBLOCK_COMPILED_PATH);
+            let runtime_path = super::dns::runtime_oxidns_file("adguard_subs.txt");
+            if runtime_path != super::dns::ADBLOCK_COMPILED_PATH {
+                for entry in files.iter_mut() {
+                    if entry.as_str() == Some(super::dns::ADBLOCK_COMPILED_PATH) {
+                        *entry = json!(runtime_path);
+                    }
+                }
+            }
+            let file = json!(runtime_path);
             if !files.contains(&file) {
                 files.push(file);
             }

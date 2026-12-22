@@ -35,7 +35,7 @@ pub const UPGRADE_LOCK_PATH: &str = "/var/lib/flit/packages/upgrade.lock";
 pub const CORE_BIN: &str = "/usr/lib/flit/flit-core";
 pub const OXIDNS_BIN: &str = "/usr/lib/flit/oxidns";
 pub const PANEL_USER: &str = "flit-panel";
-const TMPFS_SIZE_MB: usize = 16;
+const TMPFS_SIZE_MB: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Component {

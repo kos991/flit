@@ -13,7 +13,7 @@ use super::{ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, colle
 use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
 use flit_config::vault::{Vault, host_machine_id};
 
-const MAX_RPC_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RPC_BYTES: usize = 64 * 1024 * 1024;
 const ALLOWED_TOP_FILES: &[&str] = &[
     "config.dae",
     "oxidns.yaml",
@@ -287,7 +287,7 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             let rel = req.params["path"].as_str().context("missing path")?;
             ensure!(is_allowed_vault_path(rel), "forbidden vault path: {rel}");
             let content = req.params["content"].as_str().context("missing content")?;
-            ensure!(content.len() <= 5 * 1024 * 1024, "file too large");
+            ensure!(content.len() <= 16 * 1024 * 1024, "file too large");
             let target = ensure_no_symlink_under(&ctx.runtime_dir, rel)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;

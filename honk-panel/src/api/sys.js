@@ -358,7 +358,7 @@ export function saveSysDnsAdblockSubscriptions(subscriptions = []) {
     method: 'POST',
     body: { subscriptions },
     auth: true,
-    timeoutMs: 65_000,
+    timeoutMs: 120_000,
   })
 }
 
@@ -366,7 +366,7 @@ export function refreshSysDnsAdblockSubscriptions() {
   return sysRequest('/sys/dns-engine/adblock-subscriptions/refresh', {
     method: 'POST',
     auth: true,
-    timeoutMs: 65_000,
+    timeoutMs: 120_000,
   })
 }
 

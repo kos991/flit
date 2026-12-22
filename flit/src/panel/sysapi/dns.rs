@@ -26,7 +26,23 @@ const WARMUP_PATH: &str = "/var/lib/flit-panel/dns-warmup.json";
 const PREF_STATE_PATH: &str = "/var/lib/flit-panel/dns-prefs.json";
 pub(super) const ADBLOCK_COMPILED_PATH: &str = "/etc/flit/oxidns/adguard_subs.txt";
 const MAX_SUB_FETCH_BYTES: usize = 10 * 1024 * 1024;
-const MAX_ADBLOCK_BYTES: usize = 5 * 1024 * 1024;
+const MAX_ADBLOCK_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) fn runtime_oxidns_dir_for(supervisor_active: bool) -> &'static str {
+    if supervisor_active {
+        "/run/flit/runtime/oxidns"
+    } else {
+        "/etc/flit/oxidns"
+    }
+}
+
+pub(super) fn runtime_oxidns_dir() -> &'static str {
+    runtime_oxidns_dir_for(flit_config::supervisor::is_available())
+}
+
+pub(super) fn runtime_oxidns_file(filename: &str) -> String {
+    format!("{}/{filename}", runtime_oxidns_dir())
+}
 
 const CN_TOP_DOMAINS: &[&str] = &[
     "www.baidu.com",
@@ -111,11 +127,25 @@ fn save_adblock_subs(subs: &[AdblockSub]) -> std::io::Result<()> {
 }
 
 fn oxidns_dir() -> PathBuf {
-    PathBuf::from("/etc/flit/oxidns")
+    PathBuf::from(runtime_oxidns_dir())
 }
 
 fn cn_ip_file_path() -> PathBuf {
-    let dir = oxidns_dir();
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        for name in ["cn_ip.txt", "chnroutes.txt", "cn-ip.txt"] {
+            if let Ok(val) = flit_config::supervisor::call(
+                &sock,
+                "vault.read_file",
+                json!({ "path": format!("oxidns/{name}") }),
+            ) && val["exists"] == true
+            {
+                return PathBuf::from(format!("/run/flit/runtime/oxidns/{name}"));
+            }
+        }
+        return PathBuf::from("/run/flit/runtime/oxidns/cn_ip.txt");
+    }
+    let dir = PathBuf::from("/etc/flit/oxidns");
     for name in ["cn_ip.txt", "chnroutes.txt", "cn-ip.txt"] {
         let p = dir.join(name);
         if p.is_file() {
@@ -126,15 +156,15 @@ fn cn_ip_file_path() -> PathBuf {
 }
 
 fn count_valid_cidrs(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|raw| {
-            raw.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains('/'))
-                .count()
-        })
-        .unwrap_or(0)
+    let raw = if flit_config::supervisor::is_available() {
+        super::read_dns_text(&path.to_string_lossy())
+    } else {
+        std::fs::read_to_string(path).unwrap_or_default()
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains('/'))
+        .count()
 }
 
 fn active_dns_service_state() -> (&'static str, bool) {
@@ -606,8 +636,13 @@ pub(in crate::panel) async fn update_cn_ip(
         );
     };
     let _guard = panel.sys.dns_rules_lock.lock().await;
-    let path = cn_ip_file_path();
-    let changed = std::fs::read(&path).ok().as_ref() != Some(&bytes);
+    let path = PathBuf::from(super::CN_IP_PATH);
+    let current = if flit_config::supervisor::is_available() {
+        super::read_dns_text(super::CN_IP_PATH).into_bytes()
+    } else {
+        std::fs::read(cn_ip_file_path()).unwrap_or_default()
+    };
+    let changed = current != bytes;
     if changed && let Err(resp) = apply_rules(&panel, &[path], &bytes).await {
         return resp;
     }
@@ -648,17 +683,21 @@ fn validate_cn(bytes: &[u8], checksum: &[u8]) -> Option<(usize, String)> {
 async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>, String> {
     let mut response = client
         .get(url)
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(45))
         .send()
         .await
-        .map_err(|_| "下载失败")?;
+        .map_err(|e| format!("下载失败: {e}"))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "读取失败")? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("读取失败: {e}"))?
+    {
         if bytes.len() + chunk.len() > limit {
-            return Err("文件超限".into());
+            return Err(format!("文件超过 {} MiB 上限", limit / (1024 * 1024)));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -764,8 +803,14 @@ async fn refresh_and_compile_subs(
             let data = download(&panel.client, &sub.url, MAX_ADBLOCK_BYTES).await?;
             let cleaned =
                 sanitize_adblock_rules(std::str::from_utf8(&data).map_err(|_| "订阅编码错误")?);
-            if cleaned.trim().is_empty() || combined.len() + cleaned.len() > MAX_ADBLOCK_BYTES {
-                return Err("无有效规则或规则总量超限".into());
+            if cleaned.trim().is_empty() {
+                return Err("订阅内容无有效规则".into());
+            }
+            if combined.len() + cleaned.len() > MAX_ADBLOCK_BYTES {
+                return Err(format!(
+                    "去广告规则合并后超过 {} MiB 上限",
+                    MAX_ADBLOCK_BYTES / (1024 * 1024)
+                ));
             }
             sub.rule_count = cleaned.lines().count();
             sub.updated_at = iso_now();
@@ -1019,12 +1064,36 @@ pub(in crate::panel) async fn backup_archive(
         hdr.set_mode(0o600);
         hdr.set_cksum();
         tar.append_data(&mut hdr, "manifest.json", raw.as_slice())?;
-        for (prefix, path) in [
-            ("dns-rules", "/etc/flit/oxidns"),
-            ("panel", "/var/lib/flit-panel"),
-        ] {
-            if Path::new(path).try_exists()? {
-                tar.append_dir_all(prefix, path)?;
+        if flit_config::supervisor::is_available() {
+            for name in [
+                "adguard_custom.txt",
+                "custom_allow.txt",
+                "learned_cn.txt",
+                "cn_ip.txt",
+                "adguard_subs.txt",
+                "geosite_cn.txt",
+            ] {
+                let text = super::read_dns_text(&format!("/run/flit/runtime/oxidns/{name}"));
+                if !text.is_empty() {
+                    let bytes = text.as_bytes();
+                    let mut fh = tar::Header::new_gnu();
+                    fh.set_size(bytes.len() as u64);
+                    fh.set_mode(0o600);
+                    fh.set_cksum();
+                    tar.append_data(&mut fh, format!("dns-rules/{name}"), bytes)?;
+                }
+            }
+            if Path::new("/var/lib/flit-panel").try_exists()? {
+                tar.append_dir_all("panel", "/var/lib/flit-panel")?;
+            }
+        } else {
+            for (prefix, path) in [
+                ("dns-rules", "/etc/flit/oxidns"),
+                ("panel", "/var/lib/flit-panel"),
+            ] {
+                if Path::new(path).try_exists()? {
+                    tar.append_dir_all(prefix, path)?;
+                }
             }
         }
         tar.into_inner()?.finish()
@@ -1090,5 +1159,11 @@ mod tests {
         assert!(normalize_sub_url("https://example.com/sub.txt").is_ok());
         assert!(normalize_sub_url("file:///etc/passwd").is_err());
         assert!(normalize_sub_url("not a url").is_err());
+    }
+
+    #[test]
+    fn resolves_oxidns_dir_for_supervisor_and_legacy_modes() {
+        assert_eq!(runtime_oxidns_dir_for(true), "/run/flit/runtime/oxidns");
+        assert_eq!(runtime_oxidns_dir_for(false), "/etc/flit/oxidns");
     }
 }

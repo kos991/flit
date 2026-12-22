@@ -89,12 +89,16 @@ fn find_binary(candidates: &[&str]) -> String {
 }
 
 pub(super) fn detect_config_and_data_dirs() -> (PathBuf, PathBuf) {
-    let flit_cfg = PathBuf::from("/etc/flit");
-    let honk_cfg = PathBuf::from("/etc/honk");
-    let cfg = if flit_cfg.is_dir() || !honk_cfg.is_dir() {
-        flit_cfg
+    let cfg = if flit_config::supervisor::is_available() {
+        PathBuf::from("/run/flit/runtime")
     } else {
-        honk_cfg
+        let flit_cfg = PathBuf::from("/etc/flit");
+        let honk_cfg = PathBuf::from("/etc/honk");
+        if flit_cfg.is_dir() || !honk_cfg.is_dir() {
+            flit_cfg
+        } else {
+            honk_cfg
+        }
     };
     let flit_data = PathBuf::from("/var/lib/flit");
     let honk_data = PathBuf::from("/var/lib/honk");
@@ -104,6 +108,20 @@ pub(super) fn detect_config_and_data_dirs() -> (PathBuf, PathBuf) {
         honk_data
     };
     (cfg, data)
+}
+
+fn read_config_entry(cfg_dir: &Path, rel: &str) -> Option<String> {
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        if let Ok(val) =
+            flit_config::supervisor::call(&sock, "vault.read_file", json!({ "path": rel }))
+            && val["exists"] == true
+            && let Some(content) = val["content"].as_str()
+        {
+            return Some(content.to_owned());
+        }
+    }
+    std::fs::read_to_string(cfg_dir.join(rel)).ok()
 }
 
 pub(super) fn read_kernel_release() -> String {
@@ -254,8 +272,7 @@ pub(super) fn service_summary(unit: &str) -> ServiceSummary {
 }
 
 pub(super) fn evaluate_leak_guard(cfg_dir: &Path, oxidns_ok: bool, proj_ok: bool) -> (Value, Check) {
-    let routing_path = cfg_dir.join("config.d").join("30-routing.dae");
-    let routing_raw = std::fs::read_to_string(&routing_path).unwrap_or_default();
+    let routing_raw = read_config_entry(cfg_dir, "config.d/30-routing.dae").unwrap_or_default();
     let has_quic_rule = routing_raw
         .lines()
         .map(str::trim)
@@ -309,7 +326,12 @@ pub(super) async fn collect_report(panel: &Panel, token: &str) -> DoctorReport {
         .unwrap_or_else(|| "flit".to_string());
     let kernel_version = read_kernel_release();
     let (btf_available, btf_detail) = check_btf();
-    let flit_core_path = find_binary(&["/usr/bin/flit-core", "/usr/local/bin/flit-core", "/usr/local/bin/core7"]);
+    let flit_core_path = find_binary(&[
+        "/usr/lib/flit/flit-core",
+        "/usr/bin/flit-core",
+        "/usr/local/bin/flit-core",
+        "/usr/local/bin/core7",
+    ]);
     let oxidns_path = find_binary(&["/usr/lib/flit/oxidns", "/usr/local/bin/oxidns"]);
     let systemctl_path = find_binary(&["/usr/bin/systemctl", "/bin/systemctl"]);
     let interfaces = collect_interfaces().unwrap_or_default();
@@ -324,7 +346,7 @@ pub(super) async fn collect_report(panel: &Panel, token: &str) -> DoctorReport {
     let mut config_files = std::collections::BTreeMap::new();
     let mut missing_cfg = 0usize;
     for rel in expected_configs {
-        let ok = cfg_dir.join(rel).is_file();
+        let ok = read_config_entry(&cfg_dir, rel).is_some();
         if !ok {
             missing_cfg += 1;
         }

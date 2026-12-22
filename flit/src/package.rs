@@ -34,7 +34,7 @@ if [ "$1" = configure ]; then
                 > /var/lib/flit/state/legacy-extras-hint.json
             chmod 0600 /var/lib/flit/state/legacy-extras-hint.json
         fi
-        for legacy in flit-adblock-refresh.timer flit-adblock-refresh.service flit-netwatch.service flit-cake.service flit-extra@route.service flit-extra@packets.service flit-extra@quic.service flit-single-arm-nat.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service; do
+        for legacy in flit-adblock-refresh.timer flit-adblock-refresh.service flit-netwatch.service flit-cake.service flit-ingress-cake.service flit-route-tune.service flit-extra@route.service flit-extra@packets.service flit-extra@quic.service flit-single-arm-nat.service flit-panel.service flit-oxidns.service flit-core.service flit-network-recover.service; do
             systemctl disable --now "$legacy" >/dev/null 2>&1 || true
         done
         systemctl daemon-reload

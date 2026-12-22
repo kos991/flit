@@ -45,12 +45,13 @@ pub(super) fn flags(plugins: &[Value]) -> (bool, bool) {
 }
 
 fn schedule(plugins: &mut Vec<Value>, on: bool) -> Option<()> {
+    let dns_dir = super::dns::runtime_oxidns_dir();
     if on {
         let cn = plugins.iter().find(|p| p["tag"] == "cn_ip")?;
         if !cn["args"]["files"]
             .as_array()?
             .iter()
-            .any(|s| s == "/etc/flit/oxidns/cn_ip.txt")
+            .any(|s| matches!(s.as_str(), Some("/etc/flit/oxidns/cn_ip.txt" | "/run/flit/runtime/oxidns/cn_ip.txt")))
         {
             return None;
         }
@@ -58,7 +59,7 @@ fn schedule(plugins: &mut Vec<Value>, on: bool) -> Option<()> {
             plugins,
             "dl_cnip",
             "download",
-            json!({"timeout":"30s","startup_if_missing":false,"downloads":[{"url":"https://cdn.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute","dir":"/etc/flit/oxidns","filename":"cn_ip.txt"}]}),
+            json!({"timeout":"30s","startup_if_missing":false,"downloads":[{"url":"https://cdn.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute","dir":dns_dir,"filename":"cn_ip.txt"}]}),
         );
         add(plugins, "reload_cnip", "reload_provider", json!(["$cn_ip"]));
         add(
@@ -139,9 +140,12 @@ fn has_subscription_adblock(plugins: &[Value], body: &Value) -> bool {
         .find(|p| p["tag"] == "adguard_custom")
         .and_then(|p| p["args"]["files"].as_array())
         .is_some_and(|files| {
-            files
-                .iter()
-                .any(|f| f.as_str() == Some(super::dns::ADBLOCK_COMPILED_PATH))
+            files.iter().any(|f| {
+                matches!(
+                    f.as_str(),
+                    Some("/etc/flit/oxidns/adguard_subs.txt" | "/run/flit/runtime/oxidns/adguard_subs.txt")
+                )
+            })
         })
 }
 
@@ -172,7 +176,7 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             plugins,
             "cn_ip",
             "ip_set",
-            json!({"files":["/etc/flit/oxidns/cn_ip.txt"],"ips":["10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16"]}),
+            json!({"files":[super::dns::runtime_oxidns_file("cn_ip.txt")],"ips":["10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16"]}),
         );
         add(
             plugins,
@@ -237,13 +241,13 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             plugins,
             "custom_allow",
             "domain_set",
-            json!({"files":["/etc/flit/oxidns/custom_allow.txt"]}),
+            json!({"files":[super::dns::runtime_oxidns_file("custom_allow.txt")]}),
         );
         add(
             plugins,
             "adguard_custom",
             "adguard_rule",
-            json!({"files":["/etc/flit/oxidns/adguard_custom.txt"]}),
+            json!({"files":[super::dns::runtime_oxidns_file("adguard_custom.txt")]}),
         );
         add(
             plugins,
@@ -330,7 +334,7 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             plugins,
             "learned_cn",
             "dynamic_domain_set",
-            json!({"path":"/etc/flit/oxidns/learned_cn.txt"}),
+            json!({"path":super::dns::runtime_oxidns_file("learned_cn.txt")}),
         );
         add(
             plugins,
@@ -476,6 +480,13 @@ mod tests {
         assert!(seq.iter().any(|s| s.to_string().contains("adguard_custom")));
         let rec = with_subs.iter().find(|p| p["tag"] == "recorder").unwrap();
         assert_eq!(rec["args"]["retention_days"], 3);
+
+        let blackbox_plugins = vec![json!({
+            "tag": "adguard_custom",
+            "type": "adguard_rule",
+            "args": {"files": ["/run/flit/runtime/oxidns/adguard_subs.txt"]}
+        })];
+        assert!(has_subscription_adblock(&blackbox_plugins, &json!({})));
     }
 
     #[test]

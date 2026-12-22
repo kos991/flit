@@ -1,13 +1,32 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 
 const ADGUARD_SUBS_STATE_PATH: &str = "/var/lib/flit-panel/adblock-subs.json";
 const GUARDIAN_TOKEN_PATH: &str = "/var/lib/flit/state/guardian.token";
-const REFRESH_URL: &str = "http://127.0.0.1:80/sys/dns-engine/adblock-subscriptions/refresh";
 
-/// Computes duration until the next 04:05 UTC+8/local slot plus deterministic jitter (0..120s).
+fn local_now_secs(now_secs: u64) -> u64 {
+    let t = now_secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok {
+        (now_secs as i64 + tm.tm_gmtoff).max(0) as u64
+    } else {
+        now_secs
+    }
+}
+
+fn panel_refresh_endpoint() -> (&'static str, bool) {
+    if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from)
+        && (dir.join("panel.crt").is_file() || dir.join("panel.key").is_file())
+    {
+        return ("https://127.0.0.1:443/sys/dns-engine/adblock-subscriptions/refresh", true);
+    }
+    ("http://127.0.0.1:80/sys/dns-engine/adblock-subscriptions/refresh", false)
+}
+
+/// Computes duration until the next 04:05 local-day slot plus deterministic jitter (0..120s).
 pub fn duration_until_next_slot(now_secs: u64, jitter_secs: u64) -> Duration {
     const DAY: u64 = 86_400;
     const TARGET: u64 = 4 * 3600 + 5 * 60;
@@ -28,18 +47,37 @@ pub async fn trigger_adblock_refresh() {
         return;
     }
     let Ok(tok) = std::fs::read_to_string(token_path) else {
+        eprintln!("flitd: adblock refresh skipped: unable to read {GUARDIAN_TOKEN_PATH}");
         return;
     };
     let tok = tok.trim();
     if tok.is_empty() {
         return;
     }
-    if let Ok(client) = reqwest::Client::builder()
+    let (url, use_tls) = panel_refresh_endpoint();
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(60))
-        .build()
-    {
-        let _ = client.post(REFRESH_URL).bearer_auth(tok).send().await;
+        .timeout(Duration::from_secs(180));
+    if use_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    match builder.build() {
+        Ok(client) => match client.post(url).bearer_auth(tok).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                eprintln!("flitd: scheduled adblock refresh succeeded");
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                eprintln!("flitd: scheduled adblock refresh HTTP {status}: {body}");
+            }
+            Err(err) => {
+                eprintln!("flitd: scheduled adblock refresh request failed: {err}");
+            }
+        },
+        Err(err) => {
+            eprintln!("flitd: scheduled adblock refresh client build failed: {err}");
+        }
     }
 }
 
@@ -49,8 +87,9 @@ pub async fn run_adblock_loop(mut shutdown: watch::Receiver<bool>) {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let local_secs = local_now_secs(now_secs);
         let jitter = now_secs.wrapping_mul(2654435761) % 120;
-        let wait = duration_until_next_slot(now_secs, jitter);
+        let wait = duration_until_next_slot(local_secs, jitter);
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
