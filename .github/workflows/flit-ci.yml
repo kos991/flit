@@ -21,7 +21,7 @@ jobs:
   rust:
     name: Rust fmt / clippy / unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
     container:
       # Pin both the Rust toolchain and the Debian release. This matches the
       # local acceptance environment used for candidate alpha.2-10.
@@ -29,10 +29,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      # flit-core/build.rs always compiles ebpf/core7.bpf.c and needs a
-      # vmlinux.h. Generate it from the runner's own kernel BTF below instead
-      # of committing a header that only matches one kernel build.
-      FLIT_VMLINUX_H: ${{ github.workspace }}/vmlinux.h
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,12 +44,22 @@ jobs:
       - name: Pin Rust components
         run: rustup component add rustfmt clippy
 
-      - name: Generate vmlinux.h from the runner kernel BTF
+      - name: Select vendored vmlinux.h or generate from runner kernel BTF
+        shell: bash
         run: |
           set -euo pipefail
-          test -r /sys/kernel/btf/vmlinux
-          bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$FLIT_VMLINUX_H"
-          wc -l "$FLIT_VMLINUX_H"
+          VENDORED="$GITHUB_WORKSPACE/flit-core/ebpf/vmlinux/$(uname -m)/vmlinux.h"
+          if [ -r "$VENDORED" ]; then
+            echo "Using vendored vmlinux.h: $VENDORED"
+            echo "FLIT_VMLINUX_H=$VENDORED" >> "$GITHUB_ENV"
+            wc -l "$VENDORED"
+          else
+            test -r /sys/kernel/btf/vmlinux
+            GEN="$GITHUB_WORKSPACE/vmlinux.h"
+            bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$GEN"
+            echo "FLIT_VMLINUX_H=$GEN" >> "$GITHUB_ENV"
+            wc -l "$GEN"
+          fi
 
       - name: Cache Cargo builds
         uses: Swatinem/rust-cache@v2
@@ -91,7 +97,7 @@ jobs:
           set -euo pipefail
           for project in crates/flit-auth crates/flit-config flit flit-core; do
             echo "::group::cargo clippy ($project)"
-            cargo clippy --locked --no-default-features --all-targets \
+            cargo clippy --locked --all-targets \
               --manifest-path "$project/Cargo.toml"
             echo "::endgroup::"
           done
@@ -118,10 +124,32 @@ jobs:
           set -euo pipefail
           for project in crates/flit-auth crates/flit-config flit flit-core; do
             echo "::group::cargo test ($project)"
-            cargo test --locked --no-default-features \
+            cargo test --locked \
               --manifest-path "$project/Cargo.toml"
             echo "::endgroup::"
           done
+
+      - name: Build Linux release binaries
+        shell: bash
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/s --remap-path-prefix=/usr/local/cargo=/c --remap-path-prefix=/usr/local/rustup=/r
+        run: |
+          set -euo pipefail
+          mkdir -p out-release
+          for project in flit flit-core; do
+            echo "::group::cargo build --release ($project)"
+            cargo build --locked --release --manifest-path "$project/Cargo.toml"
+            cp "$CARGO_TARGET_DIR/release/$project" "out-release/$project"
+            echo "::endgroup::"
+          done
+          (cd out-release && sha256sum flit flit-core > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: flit-release-amd64
+          path: out-release/
+          retention-days: 7
 
   panel:
     name: Vue panel unit tests
@@ -149,3 +177,7 @@ jobs:
       - name: Unit tests
         working-directory: honk-panel
         run: npm test
+
+      - name: Build panel
+        working-directory: honk-panel
+        run: npm run build
