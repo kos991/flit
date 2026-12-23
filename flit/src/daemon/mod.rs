@@ -457,6 +457,7 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
         .with_extras_lock(Arc::clone(&extras_lock)),
     );
     let rpc_listener = rpc::bind_socket(&sock_path)?;
+    let reconciler_seal = Arc::clone(&reconciler);
     let rpc_ctx = rpc::RpcContext {
         runtime_dir: runtime_dir.clone(),
         children: Arc::clone(&children),
@@ -521,8 +522,12 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
             _ = int.recv() => break,
             _ = shutdown_rx.changed() => if *shutdown_rx.borrow() { break; },
             Some(()) = seal_rx.recv() => {
-                if let Err(err) = rpc::seal_runtime_to_vault(&runtime_dir) {
-                    eprintln!("flitd: vault seal failed: {err:#}");
+                let _write_guard = reconciler_seal.lock_write().await;
+                let seal_dir = runtime_dir.clone();
+                match tokio::task::spawn_blocking(move || rpc::seal_runtime_to_vault(&seal_dir)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => eprintln!("flitd: vault seal failed: {err:#}"),
+                    Err(err) => eprintln!("flitd: vault seal task failed: {err:#}"),
                 }
             }
             Some(comp) = restart_rx.recv() => {

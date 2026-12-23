@@ -297,25 +297,30 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             ensure!(is_allowed_vault_path(rel), "forbidden vault path: {rel}");
             let content = req.params["content"].as_str().context("missing content")?;
             ensure!(content.len() <= 16 * 1024 * 1024, "file too large");
-            let target = ensure_no_symlink_under(&ctx.runtime_dir, rel)?;
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-                let canon_root = ctx.runtime_dir.canonicalize()?;
-                let canon_parent = parent.canonicalize()?;
-                ensure!(
-                    canon_parent.starts_with(&canon_root),
-                    "resolved vault parent escapes runtime_dir"
-                );
+            {
+                // Hold write_lock only for filesystem mutation; release before seal_tx.send().await
+                // so the seal_rx handler can acquire write_lock without deadlocking on a full channel.
+                let _write_guard = ctx.reconciler.lock_write().await;
+                let target = ensure_no_symlink_under(&ctx.runtime_dir, rel)?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                    let canon_root = ctx.runtime_dir.canonicalize()?;
+                    let canon_parent = parent.canonicalize()?;
+                    ensure!(
+                        canon_parent.starts_with(&canon_root),
+                        "resolved vault parent escapes runtime_dir"
+                    );
+                }
+                if target.exists() {
+                    let meta = fs::symlink_metadata(&target)?;
+                    ensure!(meta.is_file(), "target must be a regular file");
+                }
+                let tmp = tempfile::NamedTempFile::new_in(
+                    target.parent().unwrap_or(&ctx.runtime_dir),
+                )?;
+                fs::write(tmp.path(), content)?;
+                tmp.persist(&target).map_err(|e| e.error)?;
             }
-            if target.exists() {
-                let meta = fs::symlink_metadata(&target)?;
-                ensure!(meta.is_file(), "target must be a regular file");
-            }
-            let tmp = tempfile::NamedTempFile::new_in(
-                target.parent().unwrap_or(&ctx.runtime_dir),
-            )?;
-            fs::write(tmp.path(), content)?;
-            tmp.persist(&target).map_err(|e| e.error)?;
             let _ = ctx.seal_tx.send(()).await;
             Ok(json!({ "path": rel, "written": true }))
         }
@@ -379,6 +384,8 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
         }
         "host.extras" => {
             let (state, changed) = {
+                // Lock order: write_lock -> extras_lock; release both before seal_tx.send().await.
+                let _write_guard = ctx.reconciler.lock_write().await;
                 let _g = ctx.extras_lock.lock().unwrap();
                 let extras_path = ctx.runtime_dir.join("extras.json");
                 let mut state: Value = fs::read_to_string(&extras_path)

@@ -16,8 +16,15 @@ use sha2::{Digest, Sha256};
 use super::store::ControlStore;
 use crate::daemon::rpc;
 
+pub const MIN_HEALTH_TIMEOUT_MS: u64 = 1_000;
 pub const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_HEALTH_TIMEOUT_MS: u64 = 10_000;
+/// Recommended supervisor RPC timeout for `control.apply` and `control.rollback`.
+/// Callers must use `flit_config::supervisor::call_with_timeout(..., CONTROL_APPLY_RPC_TIMEOUT)`.
+pub const CONTROL_APPLY_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const CORE_RELOAD_TIMEOUT_SECS: u64 = 6;
+const OXIDNS_RELOAD_TIMEOUT_SECS: u64 = 6;
+const OXIDNS_STATUS_HTTP_TIMEOUT_SECS: u64 = 2;
 const MAX_STAGED_FILE_BYTES: usize = 16 * 1024 * 1024;
 const SNAPSHOTS_DIR_NAME: &str = ".snapshots";
 const GUARDIAN_TOKEN_PATH: &str = "/var/lib/flit/state/guardian.token";
@@ -134,7 +141,7 @@ pub struct Reconciler<B: ReconcileBackend> {
     store: Arc<ControlStore>,
     runtime_dir: PathBuf,
     backend: B,
-    write_lock: tokio::sync::Mutex<()>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
     extras_lock: Arc<Mutex<()>>,
     poll_interval: Duration,
     enforce_health_bounds: bool,
@@ -146,11 +153,22 @@ impl<B: ReconcileBackend> Reconciler<B> {
             store,
             runtime_dir,
             backend,
-            write_lock: tokio::sync::Mutex::new(()),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
             extras_lock: Arc::new(Mutex::new(())),
             poll_interval: Duration::from_millis(250),
             enforce_health_bounds: true,
         }
+    }
+
+    pub async fn lock_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
+    }
+
+    #[allow(dead_code)]
+    pub fn try_lock_write(
+        &self,
+    ) -> std::result::Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
+        self.write_lock.try_lock()
     }
 
     pub fn with_extras_lock(mut self, extras_lock: Arc<Mutex<()>>) -> Self {
@@ -352,25 +370,48 @@ impl<B: ReconcileBackend> Reconciler<B> {
             }
         };
 
-        // Health gate passed: snapshot committed generation, promote vault last_good, then control.db.
+        // Health gate passed: snapshot committed generation (without pruning previous last_good),
+        // promote vault last_good and control.db, and prune older snapshots only after both succeed.
         let snapshot_files = {
             let _extras_guard = self.extras_lock.lock().expect("extras lock poisoned");
-            collect_allowed_files(&self.runtime_dir)?
+            collect_allowed_files(&self.runtime_dir)
         };
-        save_snapshot(&self.runtime_dir, generation, &snapshot_files)?;
+        let snapshot_files = match snapshot_files {
+            Ok(files) => files,
+            Err(err) => {
+                let msg = format!("collect snapshot files failed: {err:#}");
+                self.record_commit_failure(generation, &diff_summary, &subsystems, started, &msg);
+                return Err(err).context(msg);
+            }
+        };
+        if let Err(err) = save_snapshot_no_prune(&self.runtime_dir, generation, &snapshot_files) {
+            let msg = format!("save snapshot failed: {err:#}");
+            self.record_commit_failure(generation, &diff_summary, &subsystems, started, &msg);
+            return Err(err).context(msg);
+        }
         if let Err(err) = self.backend.seal_vault(&self.runtime_dir, true).await {
+            remove_snapshot(&self.runtime_dir, generation);
             let msg = format!("promote vault last_good failed: {err:#}");
-            let elapsed = elapsed_ms(started);
-            let _ = self.store.set_generation_status(generation, "active", Some(&msg));
-            let _ = self
-                .store
-                .record_audit(generation, &diff_summary, &subsystems, elapsed, false, &msg);
+            self.record_commit_failure(generation, &diff_summary, &subsystems, started, &msg);
             return Err(err).context(msg);
         }
 
-        self.store.set_generation_status(generation, "active", None)?;
-        self.store
-            .set_generation_status(generation, "last_good", None)?;
+        if let Err(err) = self.store.set_generation_status(generation, "active", None) {
+            remove_snapshot(&self.runtime_dir, generation);
+            let msg = format!("mark generation active failed: {err:#}");
+            self.record_commit_failure(generation, &diff_summary, &subsystems, started, &msg);
+            return Err(err).context(msg);
+        }
+        if let Err(err) = self
+            .store
+            .set_generation_status(generation, "last_good", None)
+        {
+            remove_snapshot(&self.runtime_dir, generation);
+            let msg = format!("mark generation last_good failed: {err:#}");
+            self.record_commit_failure(generation, &diff_summary, &subsystems, started, &msg);
+            return Err(err).context(msg);
+        }
+        prune_snapshots_except(&self.runtime_dir, generation);
         let _ = self.store.save_observed(&json!({
             "control_generation": generation,
             "datapath_ready": health.datapath_ready,
@@ -395,6 +436,23 @@ impl<B: ReconcileBackend> Reconciler<B> {
         })
     }
 
+    fn record_commit_failure(
+        &self,
+        generation: u64,
+        diff_summary: &str,
+        subsystems: &str,
+        started: Instant,
+        msg: &str,
+    ) {
+        let elapsed = elapsed_ms(started);
+        let _ = self
+            .store
+            .set_generation_status(generation, "failed", Some(msg));
+        let _ = self
+            .store
+            .record_audit(generation, diff_summary, subsystems, elapsed, false, msg);
+    }
+
     pub async fn rollback_to_last_good(&self, reason: &str) -> Result<ApplyOutcome> {
         let started = Instant::now();
         let _guard = self.write_lock.lock().await;
@@ -404,7 +462,7 @@ impl<B: ReconcileBackend> Reconciler<B> {
             .last_good_generation()?
             .context("no last_good generation available to roll back to")?;
 
-        let snapshot = match load_snapshot(&self.runtime_dir, lg)? {
+        let raw_snapshot = match load_snapshot(&self.runtime_dir, lg)? {
             Some(files) => files,
             None => self
                 .backend
@@ -412,6 +470,15 @@ impl<B: ReconcileBackend> Reconciler<B> {
                 .await?
                 .with_context(|| format!("no snapshot available for last_good generation {lg}"))?,
         };
+        let raw_was_empty = raw_snapshot.is_empty();
+        let snapshot: BTreeMap<String, Vec<u8>> = raw_snapshot
+            .into_iter()
+            .filter(|(rel, _)| rpc::is_allowed_vault_path(rel))
+            .collect();
+        ensure!(
+            raw_was_empty || !snapshot.is_empty(),
+            "fallback snapshot for generation {lg} contains no allowlisted vault paths"
+        );
 
         {
             let _extras_guard = self.extras_lock.lock().expect("extras lock poisoned");
@@ -449,7 +516,7 @@ impl<B: ReconcileBackend> Reconciler<B> {
             generation: lg,
             status: "rolled_back".to_owned(),
             rolled_back: true,
-            error: Some(detail),
+            error: if ok { None } else { Some(detail) },
             elapsed_ms: elapsed,
         })
     }
@@ -626,7 +693,7 @@ fn bounded_health_timeout(raw_ms: u64, enforce_bounds: bool) -> Duration {
         return Duration::from_millis(DEFAULT_HEALTH_TIMEOUT_MS);
     }
     if enforce_bounds {
-        Duration::from_millis(raw_ms.clamp(DEFAULT_HEALTH_TIMEOUT_MS, MAX_HEALTH_TIMEOUT_MS))
+        Duration::from_millis(raw_ms.clamp(MIN_HEALTH_TIMEOUT_MS, MAX_HEALTH_TIMEOUT_MS))
     } else {
         Duration::from_millis(raw_ms)
     }
@@ -836,7 +903,7 @@ fn snapshots_root(runtime_dir: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn save_snapshot(
+fn save_snapshot_no_prune(
     runtime_dir: &Path,
     generation: u64,
     files: &BTreeMap<String, Vec<u8>>,
@@ -861,8 +928,27 @@ fn save_snapshot(
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(err).context("commit generation snapshot");
     }
-    // Retain only the newest committed last_good snapshot inside tmpfs.
-    let keep = format!("gen-{generation}");
+    Ok(())
+}
+
+fn remove_snapshot(runtime_dir: &Path, generation: u64) {
+    let Ok(root) = snapshots_root(runtime_dir) else {
+        return;
+    };
+    let dir = root.join(format!("gen-{generation}"));
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn prune_snapshots_except(runtime_dir: &Path, keep_generation: u64) {
+    let Ok(root) = snapshots_root(runtime_dir) else {
+        return;
+    };
+    let keep = format!("gen-{keep_generation}");
     if let Ok(rd) = fs::read_dir(&root) {
         for entry in rd.flatten() {
             let name = entry.file_name();
@@ -874,7 +960,6 @@ fn save_snapshot(
             }
         }
     }
-    Ok(())
 }
 
 fn load_snapshot(
@@ -968,12 +1053,14 @@ impl ReconcileBackend for LiveReconcileBackend {
                     crate::obf::decode_zeroizing(crate::obf::assets::OBF_ROOT_MATERIAL);
                 let mid =
                     flit_config::vault::host_machine_id().context("resolve host machine-id")?;
-                let vault = flit_config::vault::Vault::open_at(
-                    Path::new(crate::daemon::VAULT_PATH),
+                // Open `.last_good` read-only with the shared vault lock so `vault.bin` is NOT
+                // overwritten before allowlist filtering and runtime restoration succeed.
+                let lg_vault = flit_config::vault::Vault::open_at(
+                    &lg_path,
                     Path::new(crate::daemon::VAULT_LOCK_PATH),
                     root_key.as_bytes(),
                 )?;
-                let payload = vault.restore_last_good(&mid)?;
+                let payload = lg_vault.read_with_machine_id(&mid)?;
                 Ok(Some(payload.files))
             })
             .await
@@ -983,56 +1070,61 @@ impl ReconcileBackend for LiveReconcileBackend {
 
     fn reload_core<'a>(&'a self, target_generation: u64) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let client = build_local_client(15)?;
-            let mut req = client
-                .post("http://127.0.0.1:9527/api/v1/operations/reload")
-                .json(&json!({ "target_generation": target_generation }));
-            if let Ok(token) = fs::read_to_string(GUARDIAN_TOKEN_PATH) {
-                let token = token.trim();
-                if !token.is_empty() {
-                    req = req.bearer_auth(token);
+            tokio::time::timeout(Duration::from_secs(CORE_RELOAD_TIMEOUT_SECS), async {
+                let client = build_local_client(CORE_RELOAD_TIMEOUT_SECS)?;
+                let mut req = client
+                    .post("http://127.0.0.1:9527/api/v1/operations/reload")
+                    .json(&json!({ "target_generation": target_generation }));
+                if let Ok(token) = fs::read_to_string(GUARDIAN_TOKEN_PATH) {
+                    let token = token.trim();
+                    if !token.is_empty() {
+                        req = req.bearer_auth(token);
+                    }
                 }
-            }
-            let resp = req
-                .send()
-                .await
-                .context("call flit-core /api/v1/operations/reload")?;
-            ensure!(
-                resp.status().is_success(),
-                "flit-core reload returned HTTP {}",
-                resp.status()
-            );
-            if let Ok(body) = resp.json::<Value>().await
-                && body.get("ok") == Some(&Value::Bool(false))
-            {
-                bail!("flit-core reload returned ok=false: {body}");
-            }
-            Ok(())
+                let resp = req
+                    .send()
+                    .await
+                    .context("call flit-core /api/v1/operations/reload")?;
+                ensure!(
+                    resp.status().is_success(),
+                    "flit-core reload returned HTTP {}",
+                    resp.status()
+                );
+                if let Ok(body) = resp.json::<Value>().await
+                    && body.get("ok") == Some(&Value::Bool(false))
+                {
+                    bail!("flit-core reload returned ok=false: {body}");
+                }
+                Ok(())
+            })
+            .await
+            .context("flit-core reload timed out")?
         })
     }
 
     fn reload_oxidns<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let client = build_local_client(5)?;
-            let before: Value = client
-                .get("http://127.0.0.1:9099/api/reload/status")
-                .send()
-                .await?
-                .json()
-                .await
-                .unwrap_or(Value::Null);
-            let resp = client
-                .post("http://127.0.0.1:9099/api/reload")
-                .send()
-                .await?;
-            ensure!(
-                resp.status().is_success(),
-                "oxidns /api/reload HTTP {}",
-                resp.status()
-            );
-            tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::time::timeout(Duration::from_secs(OXIDNS_RELOAD_TIMEOUT_SECS), async {
+                let client = build_local_client(OXIDNS_STATUS_HTTP_TIMEOUT_SECS)?;
+                let before: Value = match client
+                    .get("http://127.0.0.1:9099/api/reload/status")
+                    .send()
+                    .await
+                {
+                    Ok(r) => r.json().await.unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                };
+                let resp = client
+                    .post("http://127.0.0.1:9099/api/reload")
+                    .send()
+                    .await?;
+                ensure!(
+                    resp.status().is_success(),
+                    "oxidns /api/reload HTTP {}",
+                    resp.status()
+                );
                 loop {
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     let Ok(r) = client
                         .get("http://127.0.0.1:9099/api/reload/status")
                         .send()
@@ -1055,7 +1147,7 @@ impl ReconcileBackend for LiveReconcileBackend {
                 }
             })
             .await
-            .context("oxidns reload status timed out")?
+            .context("oxidns reload timed out")?
         })
     }
 
@@ -1113,16 +1205,19 @@ mod tests {
         validate_results: VecDeque<std::result::Result<(), String>>,
         health_results: VecDeque<HealthStatus>,
         seal_calls: Vec<bool>,
+        fail_seal_last_good: Option<String>,
         core_reloads: Vec<u64>,
         oxidns_reloads: usize,
         saw_stage_dir: bool,
         saw_stage_config: Option<Vec<u8>>,
+        last_good_vault_files: Option<BTreeMap<String, Vec<u8>>>,
     }
 
     #[derive(Clone, Default)]
     struct MockBackend {
         state: Arc<Mutex<MockState>>,
         validate_count: Arc<AtomicUsize>,
+        validate_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     }
 
     impl ReconcileBackend for MockBackend {
@@ -1137,7 +1232,12 @@ mod tests {
                 st.saw_stage_config = fs::read(stage_dir.join("config.dae")).ok();
                 st.validate_results.pop_front().unwrap_or(Ok(()))
             };
+            let gate = self.validate_gate.clone();
             Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
                 match res {
                     Ok(()) => Ok(()),
                     Err(msg) => bail!("{msg}"),
@@ -1150,8 +1250,29 @@ mod tests {
             _runtime_dir: &'a Path,
             mark_last_good: bool,
         ) -> BoxFuture<'a, Result<()>> {
-            self.state.lock().unwrap().seal_calls.push(mark_last_good);
-            Box::pin(async { Ok(()) })
+            let err = {
+                let mut st = self.state.lock().unwrap();
+                st.seal_calls.push(mark_last_good);
+                if mark_last_good {
+                    st.fail_seal_last_good.take()
+                } else {
+                    None
+                }
+            };
+            Box::pin(async move {
+                if let Some(msg) = err {
+                    bail!("{msg}");
+                }
+                Ok(())
+            })
+        }
+
+        fn restore_last_good_vault<'a>(
+            &'a self,
+            _runtime_dir: &'a Path,
+        ) -> BoxFuture<'a, Result<Option<BTreeMap<String, Vec<u8>>>>> {
+            let files = self.state.lock().unwrap().last_good_vault_files.clone();
+            Box::pin(async move { Ok(files) })
         }
 
         fn reload_core<'a>(&'a self, target_generation: u64) -> BoxFuture<'a, Result<()>> {
@@ -1499,7 +1620,198 @@ mod tests {
         assert_eq!(rb.generation, 1);
         assert_eq!(rb.status, "rolled_back");
         assert!(rb.rolled_back);
+        assert_eq!(rb.error, None);
         assert_eq!(fs::read(runtime.join("config.dae")).unwrap(), b"good-v1\n");
         assert!(!runtime.join("config.d/extra.dae").exists());
+    }
+
+    #[tokio::test]
+    async fn commit_failure_preserves_previous_snapshot_and_marks_failed() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("control.db");
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let store = Arc::new(ControlStore::open(&db_path).unwrap());
+        let backend = MockBackend::default();
+        let reconciler = Reconciler::new(Arc::clone(&store), runtime.clone(), backend.clone())
+            .with_fast_health_timing(Duration::from_millis(10));
+
+        let mut g1 = BTreeMap::new();
+        g1.insert("config.dae".to_owned(), b"good-v1\n".to_vec());
+        reconciler
+            .apply(ApplyRequest {
+                source: "panel".to_owned(),
+                files: g1,
+                extras_patch: None,
+                reload_core: true,
+                reload_oxidns: false,
+                health_timeout_ms: 50,
+            })
+            .await
+            .unwrap();
+        assert!(runtime.join(".snapshots/gen-1/config.dae").is_file());
+
+        backend.state.lock().unwrap().fail_seal_last_good =
+            Some("disk full during vault promote".to_owned());
+        let mut g2 = BTreeMap::new();
+        g2.insert("config.dae".to_owned(), b"good-v2\n".to_vec());
+        let err = reconciler
+            .apply(ApplyRequest {
+                source: "panel".to_owned(),
+                files: g2,
+                extras_patch: None,
+                reload_core: true,
+                reload_oxidns: false,
+                health_timeout_ms: 50,
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("disk full"));
+
+        assert!(
+            runtime.join(".snapshots/gen-1/config.dae").is_file(),
+            "previous last_good snapshot must remain until commit succeeds"
+        );
+        assert!(
+            !runtime.join(".snapshots/gen-2").exists(),
+            "uncommitted snapshot gen-2 must be cleaned up"
+        );
+        assert_eq!(store.last_good_generation().unwrap(), Some(1));
+        let (status2, err2) = generation_status(&db_path, 2);
+        assert_eq!(status2, "failed");
+        assert!(err2.as_deref().is_some_and(|e| e.contains("disk full")));
+        let audits2 = audit_rows(&db_path, 2);
+        assert_eq!(audits2.len(), 1);
+        assert!(!audits2[0].0);
+    }
+
+    #[tokio::test]
+    async fn rollback_filters_non_allowlisted_entries_from_vault_fallback() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("control.db");
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let store = Arc::new(ControlStore::open(&db_path).unwrap());
+        let backend = MockBackend::default();
+        let reconciler = Reconciler::new(Arc::clone(&store), runtime.clone(), backend.clone())
+            .with_fast_health_timing(Duration::from_millis(10));
+
+        let mut g1 = BTreeMap::new();
+        g1.insert("config.dae".to_owned(), b"good-v1\n".to_vec());
+        reconciler
+            .apply(ApplyRequest {
+                source: "panel".to_owned(),
+                files: g1,
+                extras_patch: None,
+                reload_core: true,
+                reload_oxidns: false,
+                health_timeout_ms: 50,
+            })
+            .await
+            .unwrap();
+
+        // Simulate post-restart tmpfs with no `.snapshots/gen-1`.
+        fs::remove_dir_all(runtime.join(".snapshots/gen-1")).unwrap();
+        fs::write(runtime.join("config.dae"), b"corrupt\n").unwrap();
+
+        let mut fallback = BTreeMap::new();
+        fallback.insert("config.dae".to_owned(), b"good-v1\n".to_vec());
+        fallback.insert("legacy/unlisted.txt".to_owned(), b"skip-me".to_vec());
+        fallback.insert("../escape.dae".to_owned(), b"nope".to_vec());
+        backend.state.lock().unwrap().last_good_vault_files = Some(fallback);
+
+        let rb = reconciler
+            .rollback_to_last_good("post-restart rollback")
+            .await
+            .unwrap();
+        assert_eq!(rb.generation, 1);
+        assert_eq!(rb.status, "rolled_back");
+        assert!(rb.rolled_back);
+        assert_eq!(rb.error, None);
+        assert_eq!(fs::read(runtime.join("config.dae")).unwrap(), b"good-v1\n");
+        assert!(!runtime.join("legacy/unlisted.txt").exists());
+        assert!(!dir.path().join("escape.dae").exists());
+    }
+
+    #[tokio::test]
+    async fn write_lock_serializes_concurrent_writer_against_apply() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("control.db");
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let store = Arc::new(ControlStore::open(&db_path).unwrap());
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend = MockBackend {
+            state: Arc::new(Mutex::new(MockState::default())),
+            validate_count: Arc::new(AtomicUsize::new(0)),
+            validate_gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        };
+        let reconciler = Arc::new(
+            Reconciler::new(Arc::clone(&store), runtime.clone(), backend)
+                .with_fast_health_timing(Duration::from_millis(10)),
+        );
+
+        let r_apply = Arc::clone(&reconciler);
+        let apply_task = tokio::spawn(async move {
+            let mut files = BTreeMap::new();
+            files.insert("config.dae".to_owned(), b"v1\n".to_vec());
+            r_apply
+                .apply(ApplyRequest {
+                    source: "panel".to_owned(),
+                    files,
+                    extras_patch: None,
+                    reload_core: false,
+                    reload_oxidns: false,
+                    health_timeout_ms: 50,
+                })
+                .await
+        });
+
+        entered.notified().await;
+        assert!(
+            reconciler.try_lock_write().is_err(),
+            "write_lock must be held during apply"
+        );
+
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_c = Arc::clone(&acquired);
+        let r_writer = Arc::clone(&reconciler);
+        let writer_task = tokio::spawn(async move {
+            let _g = r_writer.lock_write().await;
+            acquired_c.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "concurrent writer must wait for apply write_lock"
+        );
+
+        release.notify_one();
+        let outcome = apply_task.await.unwrap().unwrap();
+        assert_eq!(outcome.status, "last_good");
+        writer_task.await.unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn health_timeout_and_rpc_timeout_bounds() {
+        assert_eq!(
+            bounded_health_timeout(0, true),
+            Duration::from_millis(DEFAULT_HEALTH_TIMEOUT_MS)
+        );
+        assert_eq!(
+            bounded_health_timeout(100, true),
+            Duration::from_millis(MIN_HEALTH_TIMEOUT_MS)
+        );
+        assert_eq!(
+            bounded_health_timeout(99_999, true),
+            Duration::from_millis(MAX_HEALTH_TIMEOUT_MS)
+        );
+        assert_eq!(CONTROL_APPLY_RPC_TIMEOUT, Duration::from_secs(60));
     }
 }
