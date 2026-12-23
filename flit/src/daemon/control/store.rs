@@ -70,6 +70,12 @@ CREATE TABLE IF NOT EXISTS pending_network_confirm (
     record_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pending_topology_confirm (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    payload_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +517,81 @@ impl ControlStore {
         tx.commit().context("commit pending network transaction")?;
         Ok(output)
     }
+
+    pub fn set_pending_topology(&self, payload: &Value) -> Result<()> {
+        let payload_json =
+            serde_json::to_string(payload).context("serialize pending topology record")?;
+        let conn = self.conn.lock().expect("control store mutex poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_topology_confirm (id, payload_json, updated_at)
+             VALUES (1, ?1, CAST(strftime('%s', 'now') AS INTEGER))",
+            params![payload_json],
+        )
+        .context("save pending topology confirm")?;
+        Ok(())
+    }
+
+    pub fn get_pending_topology(&self) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("control store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM pending_topology_confirm WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("load pending topology confirm")?;
+        raw.map(|s| serde_json::from_str(&s).context("parse pending topology confirm JSON"))
+            .transpose()
+    }
+
+    pub fn clear_pending_topology(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("control store mutex poisoned");
+        conn.execute("DELETE FROM pending_topology_confirm", [])
+            .context("clear pending topology confirm")?;
+        Ok(())
+    }
+
+    pub fn update_pending_topology_atomic<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(Option<Value>) -> Result<(Option<Option<Value>>, T)>,
+    {
+        let conn = self.conn.lock().expect("control store mutex poisoned");
+        let tx = conn
+            .unchecked_transaction()
+            .context("begin pending topology transaction")?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM pending_topology_confirm WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("load pending topology confirm")?;
+        let current = raw
+            .map(|s| serde_json::from_str(&s).context("parse pending topology confirm JSON"))
+            .transpose()?;
+        let (mutation, output) = f(current)?;
+        match mutation {
+            None => {}
+            Some(None) => {
+                tx.execute("DELETE FROM pending_topology_confirm", [])
+                    .context("clear pending topology confirm")?;
+            }
+            Some(Some(next)) => {
+                let payload_json =
+                    serde_json::to_string(&next).context("serialize pending topology record")?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO pending_topology_confirm (id, payload_json, updated_at)
+                     VALUES (1, ?1, CAST(strftime('%s', 'now') AS INTEGER))",
+                    params![payload_json],
+                )
+                .context("save pending topology confirm")?;
+            }
+        }
+        tx.commit().context("commit pending topology transaction")?;
+        Ok(output)
+    }
 }
 
 fn json_from_sql_error(col: usize, err: serde_json::Error) -> rusqlite::Error {
@@ -662,6 +743,32 @@ mod tests {
         assert_eq!(reopened.load_pending_network().unwrap(), Some(record));
         reopened.clear_pending_network().unwrap();
         assert_eq!(reopened.load_pending_network().unwrap(), None);
+    }
+
+    #[test]
+    fn pending_topology_isolated_from_pending_network() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("control.db");
+        let net_rec = json!({"id": "net-1", "nonce": "n-net", "token": "t-net", "deadline_epoch": 1798000100u64});
+        let topo_rec = json!({"kind": "topology_switch", "id": "topo-1", "nonce": "n-topo", "token": "t-topo", "deadline_epoch": 1798000200u64});
+
+        {
+            let store = ControlStore::open(&db_path).unwrap();
+            assert_eq!(store.get_pending_topology().unwrap(), None);
+            store.save_pending_network(&net_rec).unwrap();
+            store.set_pending_topology(&topo_rec).unwrap();
+        }
+
+        let reopened = ControlStore::open(&db_path).unwrap();
+        assert_eq!(reopened.load_pending_network().unwrap(), Some(net_rec.clone()));
+        assert_eq!(reopened.get_pending_topology().unwrap(), Some(topo_rec.clone()));
+
+        reopened.clear_pending_network().unwrap();
+        assert_eq!(reopened.load_pending_network().unwrap(), None);
+        assert_eq!(reopened.get_pending_topology().unwrap(), Some(topo_rec));
+
+        reopened.clear_pending_topology().unwrap();
+        assert_eq!(reopened.get_pending_topology().unwrap(), None);
     }
 
     #[test]

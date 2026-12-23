@@ -512,15 +512,14 @@ struct TopologyInner {
 impl TopologyInner {
     fn clear_pending_if_id(&self, id: &str) {
         let id = id.to_owned();
-        let _ = self.store.update_pending_network_atomic(|cur| {
+        let _ = self.store.update_pending_topology_atomic(|cur| {
             let Some(val) = cur else {
                 return Ok((None, ()));
             };
-            let is_match = val.get("kind").and_then(Value::as_str) == Some(PENDING_TOPOLOGY_KIND)
-                && val
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|stored| ct_eq(stored, &id));
+            let is_match = val
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|stored| ct_eq(stored, &id));
             if is_match {
                 Ok((Some(None), ()))
             } else {
@@ -533,13 +532,10 @@ impl TopologyInner {
         let _guard = self.op_lock.lock().await;
         let rec_opt = self
             .store
-            .update_pending_network_atomic(|cur| {
+            .update_pending_topology_atomic(|cur| {
                 let Some(val) = cur else {
                     return Ok((None, None));
                 };
-                if val.get("kind").and_then(Value::as_str) != Some(PENDING_TOPOLOGY_KIND) {
-                    return Ok((None, None));
-                }
                 let Ok(rec) = serde_json::from_value::<PendingTopologySwitch>(val) else {
                     return Ok((Some(None), None));
                 };
@@ -604,12 +600,9 @@ impl TopologyManager {
     }
 
     pub fn pending(&self) -> Result<Option<PendingTopologySwitch>> {
-        let Some(val) = self.inner.store.load_pending_network()? else {
+        let Some(val) = self.inner.store.get_pending_topology()? else {
             return Ok(None);
         };
-        if val.get("kind").and_then(Value::as_str) != Some(PENDING_TOPOLOGY_KIND) {
-            return Ok(None);
-        }
         Ok(serde_json::from_value::<PendingTopologySwitch>(val).ok())
     }
 
@@ -651,18 +644,19 @@ impl TopologyManager {
         };
         let rec_val = serde_json::to_value(&rec).context("serialize pending topology switch")?;
 
-        self.inner.store.update_pending_network_atomic(|cur| {
-            if let Some(existing) = cur {
-                if existing.get("kind").and_then(Value::as_str) == Some(PENDING_TOPOLOGY_KIND) {
-                    bail!("a topology switch is already awaiting confirmation or rollback");
-                }
-                let existing_deadline = existing
-                    .get("deadline_epoch")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if existing_deadline >= now {
-                    bail!("another network change is awaiting confirmation");
-                }
+        if let Some(existing_net) = self.inner.store.load_pending_network()? {
+            let existing_deadline = existing_net
+                .get("deadline_epoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if existing_deadline >= now {
+                bail!("another network change is awaiting confirmation");
+            }
+        }
+
+        self.inner.store.update_pending_topology_atomic(|cur| {
+            if cur.is_some() {
+                bail!("a topology switch is already awaiting confirmation or rollback");
             }
             Ok((Some(Some(rec_val)), ()))
         })?;
@@ -699,13 +693,10 @@ impl TopologyManager {
         }
         let _guard = self.inner.op_lock.lock().await;
         let now = now_epoch();
-        let confirmed = self.inner.store.update_pending_network_atomic(|cur| {
+        let confirmed = self.inner.store.update_pending_topology_atomic(|cur| {
             let Some(val) = cur else {
                 return Ok((None, false));
             };
-            if val.get("kind").and_then(Value::as_str) != Some(PENDING_TOPOLOGY_KIND) {
-                return Ok((None, false));
-            }
             let Ok(rec) = serde_json::from_value::<PendingTopologySwitch>(val) else {
                 return Ok((Some(None), false));
             };
@@ -1088,5 +1079,129 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(260)).await;
         assert!(!topo_path.exists());
         assert!(mgr.pending().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn network_confirm_store_cannot_interfere_with_pending_topology_rollback() {
+        use super::super::network::{NetworkConfirmStore, PendingNetworkConfirm};
+
+        let dir = tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let topo_path = runtime.join(TOPOLOGY_FILE);
+
+        let initial = TopologyConfig {
+            mode: TopologyMode::SingleArm,
+            ingress_if: "eth0".to_owned(),
+            ingress_ip: "192.168.0.128".to_owned(),
+            ..TopologyConfig::default()
+        };
+        let initial_raw = serde_json::to_string_pretty(&initial).unwrap();
+        fs::write(&topo_path, &initial_raw).unwrap();
+
+        let store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let net_store = NetworkConfirmStore::new(Arc::clone(&store));
+        let revert_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let revert_count_cb = Arc::clone(&revert_count);
+
+        let mgr = TopologyManager::new(
+            Arc::clone(&store),
+            runtime.clone(),
+            Duration::from_millis(120),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(move |_, _| {
+                revert_count_cb.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+        );
+
+        let outcome = mgr.begin_apply(sample_transit()).await.unwrap();
+        assert!(mgr.pending().unwrap().is_some());
+
+        // NetworkConfirmStore must not see, consume, or clear the pending topology switch.
+        assert_eq!(net_store.load().unwrap(), None);
+        assert!(
+            !net_store.take_confirm_if_matches(&outcome.id, &outcome.nonce, &outcome.token)
+        );
+        assert!(
+            net_store
+                .take_confirm_by_nonce(&outcome.nonce, outcome.deadline_epoch)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            net_store
+                .take_confirm_by_nonce(&outcome.nonce, outcome.deadline_epoch + 60)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!net_store.clear_if_id(&outcome.id).unwrap());
+
+        // Even saving, taking (expired & matching nonce), and clearing a network confirm row
+        // must leave pending_topology_confirm untouched.
+        let spoof = PendingNetworkConfirm {
+            id: outcome.id.clone(),
+            nonce: outcome.nonce.clone(),
+            token: outcome.token.clone(),
+            deadline_epoch: outcome.deadline_epoch,
+        };
+        net_store.save(&spoof).unwrap();
+        assert_eq!(net_store.load().unwrap(), Some(spoof.clone()));
+        assert!(
+            net_store
+                .take_confirm_by_nonce(&outcome.nonce, outcome.deadline_epoch + 60)
+                .unwrap()
+                .is_none()
+        );
+        net_store.save(&spoof).unwrap();
+        assert!(net_store.clear_if_id(&outcome.id).unwrap());
+        assert_eq!(net_store.load().unwrap(), None);
+
+        // Topology switch is still pending and dead-man rollback fires on schedule.
+        assert_eq!(
+            mgr.pending().unwrap().as_ref().map(|p| p.id.as_str()),
+            Some(outcome.id.as_str())
+        );
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert_eq!(fs::read_to_string(&topo_path).unwrap(), initial_raw);
+        assert!(mgr.pending().unwrap().is_none());
+        assert_eq!(revert_count.load(Ordering::SeqCst), 1);
+
+        // Post-expiry: expired pending_topology_confirm survives NetworkConfirmStore operations
+        // and still rolls back on boot recovery.
+        let expired_target = sample_transit();
+        let expired_raw = serde_json::to_string_pretty(&expired_target).unwrap();
+        fs::write(&topo_path, &expired_raw).unwrap();
+        let expired_rec = PendingTopologySwitch {
+            kind: PENDING_TOPOLOGY_KIND.to_owned(),
+            id: "topo-expired".to_owned(),
+            nonce: "nonce-expired".to_owned(),
+            token: "token-expired".to_owned(),
+            deadline_epoch: now_epoch().saturating_sub(10),
+            previous_raw: Some(initial_raw.clone()),
+            previous: initial,
+            target: expired_target,
+        };
+        store
+            .set_pending_topology(&serde_json::to_value(&expired_rec).unwrap())
+            .unwrap();
+        assert_eq!(net_store.load().unwrap(), None);
+        assert!(!net_store.take_confirm_if_matches(
+            &expired_rec.id,
+            &expired_rec.nonce,
+            &expired_rec.token
+        ));
+        assert!(
+            net_store
+                .take_confirm_by_nonce(&expired_rec.nonce, now_epoch())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!net_store.clear_if_id(&expired_rec.id).unwrap());
+
+        mgr.recover_on_boot().await.unwrap();
+        assert_eq!(fs::read_to_string(&topo_path).unwrap(), initial_raw);
+        assert!(mgr.pending().unwrap().is_none());
+        assert_eq!(revert_count.load(Ordering::SeqCst), 2);
     }
 }
