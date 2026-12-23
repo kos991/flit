@@ -402,6 +402,12 @@ struct NetworkRequest {
     #[serde(default)] id: String,
 }
 
+#[derive(Deserialize, Default)]
+struct ReloadRequest {
+    #[serde(default)]
+    target_generation: Option<u64>,
+}
+
 impl ControlPlane {
     pub fn new(
         outbound: Arc<Core7Outbound>,
@@ -1067,7 +1073,21 @@ impl ControlPlane {
         });
     }
 
-    async fn hot_reload_config(&self) -> (u16, Value) {
+    async fn hot_reload_config(&self, body: &str) -> (u16, Value) {
+        let target_generation = if body.trim().is_empty() {
+            None
+        } else {
+            match serde_json::from_str::<ReloadRequest>(body) {
+                Ok(req) => req.target_generation,
+                Err(err) => {
+                    return api_error(
+                        400,
+                        "invalid_request",
+                        format!("invalid reload payload: {err}"),
+                    );
+                }
+            }
+        };
         let _update = self.config_updates.lock().await;
         let loaded = match self.config_files.load() {
             Ok(loaded) => loaded,
@@ -1076,10 +1096,15 @@ impl ControlPlane {
         match Core7Outbound::prepare_gateway(loaded).await {
             Ok(prepared) => {
                 let rule_count = self.apply_prepared(prepared);
+                // Publish control_generation only after apply_gateway and policy_seq seqlock complete.
+                if let Some(target_gen) = target_generation {
+                    self.arena.set_control_generation(target_gen);
+                }
                 Self::notify_supervisor_seal("flit-core.reload", "hot reload committed");
                 (200, json!({
                     "state": "reloaded",
                     "rule_count": rule_count,
+                    "control_generation": self.arena.header().control_generation,
                     "ok": true,
                     "engine": "flit-core"
                 }))
@@ -2137,7 +2162,7 @@ impl ControlPlane {
                 if query_param(query, "restart").is_some_and(|v| v == "true" || v == "1") {
                     self.queue_restart().await
                 } else {
-                    self.hot_reload_config().await
+                    self.hot_reload_config(body).await
                 }
             }
             ("POST", "/api/v1/operations/restart") => self.queue_restart().await,
@@ -3552,5 +3577,86 @@ mod auto_selector_tests {
         assert_eq!(req["params"]["source"], "flit-core.edit_node");
         assert_eq!(req["params"]["detail"], "added node");
         assert_eq!(req["params"]["subsystems"], "core");
+    }
+
+    #[tokio::test]
+    async fn reload_endpoint_publishes_control_generation_only_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        std::fs::write(&cfg, "global {\n}\nrouting {\n fallback: direct\n}\n").unwrap();
+        let outbound = Arc::new(Core7Outbound::load_from_dae(&cfg, None).unwrap());
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (_layout, arena) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = crate::arena::CORE7_ARENA_VERSION;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let projection = Arc::new(crate::projection::ProjectionBridge::new(
+            Arc::clone(&arena),
+            dir.path().join("proj.snap"),
+        ));
+        let mut tokens = HashSet::new();
+        tokens.insert("test-token".to_string());
+        let cp = Arc::new(ControlPlane {
+            outbound,
+            bpf: None,
+            arena: Arc::clone(&arena),
+            started_at: Instant::now(),
+            guardian_tokens: tokens,
+            sessions: RwLock::new(HashMap::new()),
+            idempotency: Default::default(),
+            node_health: RwLock::new(HashMap::new()),
+            quadrant_health: crate::health::SharedQuadrantHealthRegistry::default(),
+            projection,
+            diagnostics: Arc::new(crate::diagnostics::SharedDiagnosticsEngine::new()),
+            protection_policy: RwLock::new(crate::contracts::ProtectionPolicy::default()),
+            operations: RwLock::new(HashMap::new()),
+            history: RwLock::new(VecDeque::with_capacity(16)),
+            runtime_mode: RwLock::new("rule".to_string()),
+            manual_selected: RwLock::new(false),
+            suspended: RwLock::new(false),
+            active_fail_streak: RwLock::new(0),
+            preferred_node_id: RwLock::new(None),
+            preferred_recover_streak: RwLock::new(0),
+            auto_selector: std::sync::Mutex::new(AutoSelector::default()),
+            config_files: Arc::new(ConfigFiles::open(&cfg).unwrap()),
+            config_updates: tokio::sync::Mutex::new(()),
+            provider_fetches: tokio::sync::Semaphore::new(4),
+        });
+
+        let auth = Some("Bearer test-token");
+        let (code, body) = cp
+            .handle_request("POST", "/api/v1/operations/reload", auth, None, r#"{"target_generation":42}"#)
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["control_generation"], 42);
+        assert_eq!(arena.header().control_generation, 42);
+
+        // Empty body stays compatible and preserves current control_generation.
+        let (code, body) = cp
+            .handle_request("POST", "/api/v1/operations/reload", auth, None, "")
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["control_generation"], 42);
+        assert_eq!(arena.header().control_generation, 42);
+
+        // Malformed payload is rejected without changing control_generation.
+        let (code, _) = cp
+            .handle_request("POST", "/api/v1/operations/reload", auth, None, "{bad")
+            .await;
+        assert_eq!(code, 400);
+        assert_eq!(arena.header().control_generation, 42);
+
+        // Invalid config fails reload without advancing control_generation.
+        std::fs::write(&cfg, "routing { unclosed").unwrap();
+        let (code, _) = cp
+            .handle_request("POST", "/api/v1/operations/reload", auth, None, r#"{"target_generation":43}"#)
+            .await;
+        assert_eq!(code, 422);
+        assert_eq!(arena.header().control_generation, 42);
     }
 }

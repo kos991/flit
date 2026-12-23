@@ -46,6 +46,70 @@ pub struct PreparedGateway {
     direct_id: Uuid,
 }
 
+fn reconcile_bypass_ip4s(
+    old_cands: &[CandidateNode],
+    old_proxy_ips: &[Ipv4Addr],
+    old_resolved: &HashMap<Uuid, Vec<Ipv4Addr>>,
+    new_cands: &[CandidateNode],
+) -> (Vec<Ipv4Addr>, HashMap<Uuid, Vec<Ipv4Addr>>, Vec<Ipv4Addr>) {
+    use std::collections::BTreeSet;
+
+    let mut new_proxy_ips = Vec::new();
+    let mut new_resolved: HashMap<Uuid, Vec<Ipv4Addr>> = HashMap::new();
+    let mut new_domain_hosts: HashMap<String, Vec<Uuid>> = HashMap::new();
+
+    for (id, _, _, host, _) in new_cands {
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            if !new_proxy_ips.contains(&ip) {
+                new_proxy_ips.push(ip);
+            }
+            let entry = new_resolved.entry(*id).or_default();
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        } else {
+            new_domain_hosts
+                .entry(host.to_ascii_lowercase())
+                .or_default()
+                .push(*id);
+        }
+    }
+
+    for (old_id, _, _, old_host, _) in old_cands {
+        if old_host.parse::<Ipv4Addr>().is_ok() {
+            continue;
+        }
+        let Some(target_ids) = new_domain_hosts.get(&old_host.to_ascii_lowercase()) else {
+            continue;
+        };
+        let Some(ips) = old_resolved.get(old_id) else {
+            continue;
+        };
+        for target_id in target_ids {
+            let entry = new_resolved.entry(*target_id).or_default();
+            for &ip in ips {
+                if !entry.contains(&ip) {
+                    entry.push(ip);
+                }
+            }
+        }
+    }
+
+    let old_all: BTreeSet<Ipv4Addr> = old_proxy_ips
+        .iter()
+        .copied()
+        .chain(old_resolved.values().flat_map(|ips| ips.iter().copied()))
+        .collect();
+    let new_all: BTreeSet<Ipv4Addr> = new_proxy_ips
+        .iter()
+        .copied()
+        .chain(new_resolved.values().flat_map(|ips| ips.iter().copied()))
+        .collect();
+    let to_remove = old_all.difference(&new_all).copied().collect();
+
+    (new_proxy_ips, new_resolved, to_remove)
+}
+
 pub struct Core7Outbound {
     pub registry: Arc<ProxyRegistry>,
     generation: RwLock<Arc<OutboundRuntimeRegistry>>,
@@ -124,31 +188,29 @@ impl Core7Outbound {
     pub fn apply_gateway(&self, prepared: PreparedGateway, bpf: Option<&Core7Bpf>) -> usize {
         let rule_count = prepared.router.route_count();
         let node_count = prepared.candidates.len();
-        let mut new_proxy_ips = Vec::new();
-        for (id, _, _, host, _) in &prepared.candidates {
-            if let Ok(ip) = host.parse::<Ipv4Addr>() {
-                if !new_proxy_ips.contains(&ip) {
-                    new_proxy_ips.push(ip);
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(bpf) = bpf {
+        #[cfg(target_os = "linux")]
+        if let Some(bpf) = bpf {
+            for (_, _, _, host, _) in &prepared.candidates {
+                if let Ok(ip) = host.parse::<Ipv4Addr>() {
                     let _ = bpf.add_bypass_ip4(ip);
                 }
-                self.record_resolved_ip(*id, ip);
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = bpf;
 
         *self.router.write().unwrap() = Some(prepared.router);
         *self.rule_expressions.write().unwrap() = prepared.expressions;
         *self.groups.write().unwrap() = prepared.groups;
-        *self.proxy_server_ips.write().unwrap() = new_proxy_ips;
-        // Hold candidate_nodes -> active in the same order as switch_active_node()
-        // so a concurrent manual node switch cannot be overwritten across reload.
-        let old_gen = {
+        // Hold candidate_nodes -> active -> proxy_server_ips -> resolved_node_ips
+        // in a fixed order so concurrent manual switches or DNS resolutions stay consistent.
+        let (old_gen, stale_bypass_ips) = {
             let mut cands = self.candidate_nodes.write().unwrap();
             let mut active = self.active.write().unwrap();
+            let mut proxy_ips = self.proxy_server_ips.write().unwrap();
+            let mut resolved_ips = self.resolved_node_ips.write().unwrap();
+            let (new_proxy_ips, new_resolved, stale_bypass_ips) =
+                reconcile_bypass_ip4s(&cands, &proxy_ips, &resolved_ips, &prepared.candidates);
+            *proxy_ips = new_proxy_ips;
+            *resolved_ips = new_resolved;
             let cur_name = active.1.clone();
             let next_active = if prepared.candidates.is_empty() {
                 (prepared.direct_id, "direct".to_string(), NodeProtocol::Direct)
@@ -167,8 +229,16 @@ impl Core7Outbound {
             );
             *cands = prepared.candidates;
             *active = next_active;
-            old_gen
+            (old_gen, stale_bypass_ips)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(bpf) = bpf {
+            for ip in stale_bypass_ips {
+                let _ = bpf.del_bypass_ip4(ip);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (bpf, stale_bypass_ips);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 old_gen.retire_reusable_state().await;
@@ -2671,8 +2741,9 @@ fn compile_fast_path(
                 overrides.push(DeviceFastPathRule {
                     device_key,
                     cidr,
-                    decision,
+                    decision: Some(decision),
                     reason: r.name.clone(),
+                    qos_tier: 0,
                 });
                 true
             };
@@ -2788,7 +2859,7 @@ routing {
         );
         assert_eq!(
             plan.per_device_overrides[0].decision,
-            FastPathDecision::Proxy
+            Some(FastPathDecision::Proxy)
         );
         assert_eq!(plan.policy_generation, 7);
 
@@ -2901,7 +2972,7 @@ routing {
         );
         assert_eq!(
             p.per_device_overrides[0].decision,
-            FastPathDecision::Userspace
+            Some(FastPathDecision::Userspace)
         );
     }
 
@@ -3469,5 +3540,50 @@ routing {
         assert!(m.zc_tx_bytes > 0 || m.regular_sends > 0, "expected tx activity: {m:?}");
         assert_eq!(m.active_pinned_slots, 0, "slab leak: {m:?}");
         pool.shutdown();
+    }
+
+    #[test]
+    fn reconcile_bypass_ip4s_prunes_stale_literals_and_removed_domains() {
+        let old_lit_id = Uuid::new_v4();
+        let kept_lit_id = Uuid::new_v4();
+        let kept_dom_old_id = Uuid::new_v4();
+        let kept_dom_new_id = Uuid::new_v4();
+        let removed_dom_id = Uuid::new_v4();
+        let new_lit_id = Uuid::new_v4();
+
+        let ip_old_lit = Ipv4Addr::new(198, 51, 100, 1);
+        let ip_kept_lit = Ipv4Addr::new(198, 51, 100, 2);
+        let ip_new_lit = Ipv4Addr::new(198, 51, 100, 3);
+        let ip_kept_dom = Ipv4Addr::new(203, 0, 113, 10);
+        let ip_removed_dom = Ipv4Addr::new(203, 0, 113, 20);
+
+        let old_cands = vec![
+            (old_lit_id, "old-lit".into(), NodeProtocol::Socks5, ip_old_lit.to_string(), 443),
+            (kept_lit_id, "kept-lit".into(), NodeProtocol::Socks5, ip_kept_lit.to_string(), 443),
+            (kept_dom_old_id, "kept-dom".into(), NodeProtocol::Socks5, "Keep.Example.com".into(), 443),
+            (removed_dom_id, "rem-dom".into(), NodeProtocol::Socks5, "gone.example.com".into(), 443),
+        ];
+        let old_proxy_ips = vec![ip_old_lit, ip_kept_lit];
+        let mut old_resolved = HashMap::new();
+        old_resolved.insert(old_lit_id, vec![ip_old_lit]);
+        old_resolved.insert(kept_lit_id, vec![ip_kept_lit]);
+        old_resolved.insert(kept_dom_old_id, vec![ip_kept_dom]);
+        old_resolved.insert(removed_dom_id, vec![ip_removed_dom]);
+
+        let new_cands = vec![
+            (kept_lit_id, "kept-lit".into(), NodeProtocol::Socks5, ip_kept_lit.to_string(), 443),
+            (new_lit_id, "new-lit".into(), NodeProtocol::Socks5, ip_new_lit.to_string(), 443),
+            (kept_dom_new_id, "kept-dom".into(), NodeProtocol::Socks5, "keep.example.com".into(), 443),
+        ];
+
+        let (new_proxy, new_resolved, stale) =
+            reconcile_bypass_ip4s(&old_cands, &old_proxy_ips, &old_resolved, &new_cands);
+        assert_eq!(new_proxy, vec![ip_kept_lit, ip_new_lit]);
+        assert_eq!(new_resolved.get(&kept_dom_new_id), Some(&vec![ip_kept_dom]));
+        assert_eq!(new_resolved.get(&kept_lit_id), Some(&vec![ip_kept_lit]));
+        assert_eq!(new_resolved.get(&new_lit_id), Some(&vec![ip_new_lit]));
+        assert!(!new_resolved.contains_key(&old_lit_id));
+        assert!(!new_resolved.contains_key(&removed_dom_id));
+        assert_eq!(stale, vec![ip_old_lit, ip_removed_dom]);
     }
 }

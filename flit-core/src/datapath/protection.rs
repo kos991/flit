@@ -180,8 +180,9 @@ mod tests {
         let route = DeviceFastPathRule {
             device_key: "mac:00:11:22:33:44:55".into(),
             cidr: None,
-            decision: FastPathDecision::Proxy,
+            decision: Some(FastPathDecision::Proxy),
             reason: String::new(),
+            qos_tier: 0,
         };
         let plan = FastPathPlan {
             policy_generation: 7,

@@ -4,7 +4,7 @@
 /* Shared Linux 7.x zero-copy bpf_arena ABI between core7.bpf.c and Rust userspace. */
 
 #define CORE7_ARENA_MAGIC       0x37434F52U /* "COR7" */
-#define CORE7_ARENA_VERSION     6U
+#define CORE7_ARENA_VERSION     7U
 #define CORE7_ARENA_PAGES       256U        /* 1 MiB shared virtual memory */
 #define CORE7_ARENA_ALLOC_PAGES 128U        /* 512 KiB initial layout allocation */
 
@@ -87,6 +87,19 @@ struct core7_arena_header {
     unsigned long long uring_zc_sends;
     unsigned long long uring_regular_sends;
     unsigned long long uring_rx_bytes;
+    /* ABI v7: control-plane handshake, topology/qdisc modes, UDP/qdisc/sockmap telemetry */
+    unsigned long long control_generation;
+    unsigned int topology_mode;              /* 0 = single_arm, 1 = transit_pbr */
+    unsigned int qdisc_mode;                 /* 0 = cake, 1 = core7_qdisc */
+    unsigned long long udp_batch_rx_pkts;
+    unsigned long long udp_batch_tx_pkts;
+    unsigned long long udp_fastpath_direct_pkts;
+    unsigned long long udp_fastpath_proxy_pkts;
+    unsigned long long qdisc_hi_pkts;
+    unsigned long long qdisc_med_pkts;
+    unsigned long long qdisc_lo_pkts;
+    unsigned long long qdisc_drops;
+    unsigned long long sockmap_active_pairs;
 };
 
 #define CORE7_FEAT_QUIC_REJECT  (1U << 0)
@@ -214,6 +227,12 @@ static inline unsigned int core7_tproxy_mark(unsigned int mark)
 struct core7_device {
     unsigned int network, mask;
     unsigned char mac[6], has_mac, action;
+    /* ABI v7 */
+    unsigned char qos_tier;          /* 0 = default, 1 = interactive(hi), 2 = normal(med), 3 = bulk(lo) */
+    unsigned char device_flags;
+    unsigned short reserved_u16;
+    unsigned int rate_limit_kbps;
+    unsigned long long reserved_u64;
 };
 struct core7_arena_layout {
     struct core7_arena_header hdr;
@@ -228,9 +247,11 @@ struct core7_arena_layout {
     struct core7_carrier_entry carriers[CORE7_CARRIER_SLOTS];
 };
 
-_Static_assert(sizeof(struct core7_arena_header) == 360, "arena ABI v6 header size");
+_Static_assert(sizeof(struct core7_arena_header) == 448, "arena ABI v7 header size");
+_Static_assert(sizeof(struct core7_device) == 32, "arena ABI v7 device size");
 _Static_assert(sizeof(struct core7_carrier_entry) == 64, "carrier entry size");
-_Static_assert(sizeof(struct core7_arena_layout) == 472440, "arena ABI v6 size");
+_Static_assert(__builtin_offsetof(struct core7_arena_layout, devices) == 405968, "arena ABI v7 devices offset");
+_Static_assert(sizeof(struct core7_arena_layout) == 473552, "arena ABI v7 size");
 _Static_assert(sizeof(struct core7_arena_layout) <= CORE7_ARENA_ALLOC_PAGES * 4096, "arena overflow");
 
 static inline __attribute__((always_inline)) unsigned char
@@ -422,6 +443,8 @@ core7_device_action_raw(struct core7_arena_layout __arena *a,
                 d->mac[4] != mac[4] || d->mac[5] != mac[5])
                 continue;
         }
+        if ((d->action & ~DEVICE_FLAG_FAIL_CLOSED) == 0)
+            continue;
         action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
         break;
     }
@@ -453,6 +476,8 @@ static inline __attribute__((always_inline)) int device_action(struct core7_aren
                 d->mac[4] != mac[4] || d->mac[5] != mac[5])
                 continue;
         }
+        if ((d->action & ~DEVICE_FLAG_FAIL_CLOSED) == 0)
+            continue;
         action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
         break;
     }

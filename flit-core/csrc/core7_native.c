@@ -979,6 +979,15 @@ int core7_bpf_add_bypass_ip4(struct core7_bpf_handle *h, uint32_t ip4_be)
     return 0;
 }
 
+int core7_bpf_del_bypass_ip4(struct core7_bpf_handle *h, uint32_t ip4_be)
+{
+    if (!h || h->bypass_ip4_fd < 0)
+        return -EINVAL;
+    if (bpf_map_delete_elem(h->bypass_ip4_fd, &ip4_be) != 0 && errno != ENOENT)
+        return -errno;
+    return 0;
+}
+
 int core7_bpf_pop_orig_dst(struct core7_bpf_handle *h,
                            uint32_t sport_host,
                            uint32_t *ip4_be_out,

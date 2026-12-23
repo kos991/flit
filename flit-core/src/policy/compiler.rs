@@ -188,8 +188,9 @@ fn overflow_plan(policy_generation: u64) -> FastPathPlan {
         per_device_overrides: vec![DeviceFastPathRule {
             device_key: GLOBAL_DEVICE_KEY.to_string(),
             cidr: None,
-            decision: FastPathDecision::Userspace,
+            decision: Some(FastPathDecision::Userspace),
             reason: "plan_overflow:promote_to_userspace".to_string(),
+            qos_tier: 0,
         }],
     }
 }
@@ -272,8 +273,9 @@ pub fn compile_fast_path_plan(router: &Router, policy_generation: u64) -> FastPa
                     DeviceFastPathRule {
                         device_key: GLOBAL_DEVICE_KEY.to_string(),
                         cidr: Some(cidr.clone()),
-                        decision,
+                        decision: Some(decision),
                         reason: route_reason(route, "global_cidr"),
+                        qos_tier: 0,
                     },
                 );
             }
@@ -298,11 +300,12 @@ pub fn compile_fast_path_plan(router: &Router, policy_generation: u64) -> FastPa
                     DeviceFastPathRule {
                         device_key,
                         cidr: None,
-                        decision: FastPathDecision::Userspace,
+                        decision: Some(FastPathDecision::Userspace),
                         reason: format!(
                             "{}:userspace({predicate})",
                             route_reason(route, "device")
                         ),
+                        qos_tier: 0,
                     },
                 );
                 continue;
@@ -314,8 +317,9 @@ pub fn compile_fast_path_plan(router: &Router, policy_generation: u64) -> FastPa
                     DeviceFastPathRule {
                         device_key,
                         cidr: None,
-                        decision,
+                        decision: Some(decision),
                         reason: route_reason(route, "device_no_destination"),
+                        qos_tier: 0,
                     },
                 );
                 continue;
@@ -326,8 +330,9 @@ pub fn compile_fast_path_plan(router: &Router, policy_generation: u64) -> FastPa
                     DeviceFastPathRule {
                         device_key: device_key.clone(),
                         cidr: Some(cidr.clone()),
-                        decision,
+                        decision: Some(decision),
                         reason: route_reason(route, "device_cidr"),
+                        qos_tier: 0,
                     },
                 );
             }
@@ -381,11 +386,14 @@ pub fn resolve_plan_decision(
         if !override_matches_device(rule, device) {
             continue;
         }
+        let Some(decision) = rule.decision else {
+            continue;
+        };
         match rule.cidr.as_deref() {
-            None => return rule.decision,
+            None => return decision,
             Some(cidr) => {
                 if LiteNet::parse(cidr).is_some_and(|net| net.contains(&dst_ip)) {
-                    return rule.decision;
+                    return decision;
                 }
             }
         }
@@ -504,7 +512,7 @@ mod tests {
         assert!(
             a_specific
                 .iter()
-                .all(|entry| entry.decision == FastPathDecision::Proxy)
+                .all(|entry| entry.decision == Some(FastPathDecision::Proxy))
         );
         assert!(device_overrides(&plan, &device_b()).iter().all(|entry| {
             entry.device_key == GLOBAL_DEVICE_KEY
@@ -624,7 +632,7 @@ mod tests {
             FastPathDecision::Userspace
         );
         let entry = device_overrides(&plan, &device_a())[0];
-        assert_eq!(entry.decision, FastPathDecision::Userspace);
+        assert_eq!(entry.decision, Some(FastPathDecision::Userspace));
         assert!(entry.reason.contains("domain"), "reason={}", entry.reason);
     }
 
@@ -643,7 +651,7 @@ mod tests {
         );
         let plan = compile_fast_path_plan(&router, 5);
         let entry = device_overrides(&plan, &device_a())[0];
-        assert_eq!(entry.decision, FastPathDecision::Userspace);
+        assert_eq!(entry.decision, Some(FastPathDecision::Userspace));
         assert!(entry.reason.contains("negated_condition"));
     }
 

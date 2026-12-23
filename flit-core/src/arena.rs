@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 // aliases, while BPF readers never wait for a writer.
 static ACCESS: Mutex<()> = Mutex::new(());
 pub const DEVICE_MAX: usize = 64;
-pub const CORE7_ARENA_VERSION: u32 = 6;
+pub const CORE7_ARENA_VERSION: u32 = 7;
 pub const CORE7_FEAT_QUIC_REJECT: u32 = 1 << 0;
 pub const CORE7_FEAT_PKT_QOS: u32 = 1 << 1;
 pub const CORE7_FEAT_SOCKMAP: u32 = 1 << 2;
@@ -50,17 +50,25 @@ pub(crate) struct Device {
     mac: [u8; 6],
     has_mac: u8,
     action: u8,
+    pub(crate) qos_tier: u8,
+    pub(crate) device_flags: u8,
+    reserved_u16: u16,
+    pub(crate) rate_limit_kbps: u32,
+    reserved_u64: u64,
 }
 
 impl Device {
     fn compile(rule: &DeviceFastPathRule) -> Result<Self> {
+        anyhow::ensure!(rule.qos_tier <= 3, "invalid qos_tier {}", rule.qos_tier);
         let mut d = Self::selector(rule.device_key.strip_prefix("mac:"), rule.cidr.as_deref())?;
         d.action = match rule.decision {
-            FastPathDecision::Direct => 1,
-            FastPathDecision::Block => 2,
-            FastPathDecision::Proxy => 3,
-            FastPathDecision::Userspace => 4,
+            None => 0,
+            Some(FastPathDecision::Direct) => 1,
+            Some(FastPathDecision::Block) => 2,
+            Some(FastPathDecision::Proxy) => 3,
+            Some(FastPathDecision::Userspace) => 4,
         };
+        d.qos_tier = rule.qos_tier;
         Ok(d)
     }
 
@@ -184,6 +192,18 @@ pub struct Core7ArenaHeader {
     pub uring_zc_sends: u64,
     pub uring_regular_sends: u64,
     pub uring_rx_bytes: u64,
+    pub control_generation: u64,
+    pub topology_mode: u32,
+    pub qdisc_mode: u32,
+    pub udp_batch_rx_pkts: u64,
+    pub udp_batch_tx_pkts: u64,
+    pub udp_fastpath_direct_pkts: u64,
+    pub udp_fastpath_proxy_pkts: u64,
+    pub qdisc_hi_pkts: u64,
+    pub qdisc_med_pkts: u64,
+    pub qdisc_lo_pkts: u64,
+    pub qdisc_drops: u64,
+    pub sockmap_active_pairs: u64,
 }
 
 #[repr(C)]
@@ -361,7 +381,7 @@ impl ArenaView {
         }
         anyhow::ensure!(
             unsafe { (*ptr).hdr.version } == CORE7_ARENA_VERSION,
-            "expected core7 arena ABI v6"
+            "expected core7 arena ABI v7"
         );
         Ok(Self { ptr })
     }
@@ -416,6 +436,14 @@ impl ArenaView {
         let _guard = ACCESS.lock().unwrap();
         unsafe {
             std::ptr::write_volatile(&mut (*self.ptr).hdr.routing_mode, mode);
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn set_control_generation(&self, generation: u64) {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            std::ptr::write_volatile(&mut (*self.ptr).hdr.control_generation, generation);
         }
         fence(Ordering::Release);
     }
@@ -972,8 +1000,9 @@ mod tests {
             per_device_overrides: vec![DeviceFastPathRule {
                 device_key: "mac:01:02:03:04:05:06".into(),
                 cidr: None,
-                decision: FastPathDecision::Proxy,
+                decision: Some(FastPathDecision::Proxy),
                 reason: String::new(),
+                qos_tier: 0,
             }],
         };
         let mac = Device::selector(Some("01:02:03:04:05:06"), None).unwrap();
@@ -1005,19 +1034,20 @@ mod tests {
     #[test]
     fn plan_matches_c_abi_and_legacy_switch() {
         let (layout, view) = fixture();
-        assert_eq!(std::mem::size_of::<Device>(), 16);
+        assert_eq!(std::mem::size_of::<Device>(), 32);
         assert_eq!(std::mem::size_of::<Core7CarrierEntry>(), 64);
-        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 472_440);
+        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 473_552);
         assert!(std::mem::size_of::<Core7ArenaLayout>() <= 512 * 1024);
-        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 360);
+        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 448);
         assert_eq!(std::mem::offset_of!(Core7ArenaHeader, heartbeat_ns), 240);
-        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405_880);
-        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, carriers), 406_904);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405_968);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, carriers), 408_016);
         let rule = DeviceFastPathRule {
             device_key: "mac:01:02:03:04:05:06".into(),
             cidr: Some("192.168.5.2/24".into()),
-            decision: FastPathDecision::Block,
+            decision: Some(FastPathDecision::Block),
             reason: String::new(),
+            qos_tier: 0,
         };
         let mut plan = FastPathPlan {
             policy_generation: 42,
@@ -1052,14 +1082,16 @@ mod tests {
                 DeviceFastPathRule {
                     device_key: "mac:aa:bb:cc:dd:ee:01".into(),
                     cidr: None,
-                    decision: FastPathDecision::Proxy,
+                    decision: Some(FastPathDecision::Proxy),
                     reason: "device_proxy".into(),
+                    qos_tier: 0,
                 },
                 DeviceFastPathRule {
                     device_key: "source_cidr".into(),
                     cidr: Some("192.168.1.50/32".into()),
-                    decision: FastPathDecision::Userspace,
+                    decision: Some(FastPathDecision::Userspace),
                     reason: "device_fallback".into(),
+                    qos_tier: 0,
                 },
             ],
         };
@@ -1072,13 +1104,37 @@ mod tests {
     }
 
     #[test]
-    fn arena_v6_abi_exact_size_and_alignment() {
+    fn arena_v7_abi_exact_size_and_alignment() {
+        assert_eq!(CORE7_ARENA_VERSION, 7);
         assert_eq!(std::mem::size_of::<Core7CarrierEntry>(), 64);
-        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 360);
-        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405_880);
-        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, carriers), 406_904);
-        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 472_440);
-        assert!(std::mem::size_of::<Core7ArenaLayout>() <= 128 * 4096);
+        assert_eq!(std::mem::size_of::<Core7ArenaHeader>(), 448);
+        assert_eq!(std::mem::size_of::<Device>(), 32);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, devices), 405_968);
+        assert_eq!(std::mem::offset_of!(Core7ArenaLayout, carriers), 408_016);
+        assert_eq!(std::mem::size_of::<Core7ArenaLayout>(), 473_552);
+        assert!(std::mem::size_of::<Core7ArenaLayout>() <= 524_288);
+    }
+
+    #[test]
+    fn qos_tier_json_defaults_and_does_not_override_routing_action() {
+        let legacy_json = r#"{"device_key":"mac:01:02:03:04:05:06","cidr":null,"decision":"proxy","reason":"legacy"}"#;
+        let legacy_rule: DeviceFastPathRule = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_rule.qos_tier, 0);
+        let compiled_legacy = Device::compile(&legacy_rule).unwrap();
+        assert_eq!(compiled_legacy.action, 3);
+        assert_eq!(compiled_legacy.qos_tier, 0);
+
+        let qos_only_json = r#"{"device_key":"mac:01:02:03:04:05:06","cidr":null,"reason":"interactive","qos_tier":1}"#;
+        let qos_only_rule: DeviceFastPathRule = serde_json::from_str(qos_only_json).unwrap();
+        assert_eq!(qos_only_rule.decision, None);
+        assert_eq!(qos_only_rule.qos_tier, 1);
+        let compiled_qos = Device::compile(&qos_only_rule).unwrap();
+        assert_eq!(compiled_qos.action, 0);
+        assert_eq!(compiled_qos.qos_tier, 1);
+
+        let mut bad_tier = qos_only_rule;
+        bad_tier.qos_tier = 4;
+        assert!(Device::compile(&bad_tier).is_err());
     }
 
     #[test]

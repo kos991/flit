@@ -71,8 +71,12 @@ pub enum FastPathDecision {
 pub struct DeviceFastPathRule {
     pub device_key: String,
     pub cidr: Option<String>,
-    pub decision: FastPathDecision,
+    #[serde(default)]
+    pub decision: Option<FastPathDecision>,
     pub reason: String,
+    /// 0 = default, 1 = interactive (hi), 2 = normal (med), 3 = bulk (lo).
+    #[serde(default)]
+    pub qos_tier: u8,
 }
 
 /// Compiled fastpath plan consumed by the eBPF/Rust policy bridge.
@@ -369,8 +373,9 @@ mod tests {
             per_device_overrides: vec![DeviceFastPathRule {
                 device_key: "mac:aa:bb:cc:dd:ee:ff".to_string(),
                 cidr: Some("192.168.0.50/32".to_string()),
-                decision: FastPathDecision::Userspace,
+                decision: Some(FastPathDecision::Userspace),
                 reason: "device_proxy_rule".to_string(),
+                qos_tier: 0,
             }],
         };
         let health = QuadrantHealthSnapshot {

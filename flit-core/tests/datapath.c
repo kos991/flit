@@ -4,13 +4,14 @@
 #include <string.h>
 #include "../ebpf/core7_shared.h"
 
-_Static_assert(CORE7_ARENA_VERSION == 6, "ABI v6");
-_Static_assert(sizeof(struct core7_arena_layout) == 472440, "ABI v6 size");
-_Static_assert(sizeof(struct core7_arena_header) == 360, "header size");
+_Static_assert(CORE7_ARENA_VERSION == 7, "ABI v7");
+_Static_assert(sizeof(struct core7_arena_layout) == 473552, "ABI v7 size");
+_Static_assert(sizeof(struct core7_arena_header) == 448, "header size");
+_Static_assert(sizeof(struct core7_device) == 32, "device size");
 _Static_assert(sizeof(struct core7_carrier_entry) == 64, "carrier size");
 _Static_assert(offsetof(struct core7_arena_header, heartbeat_ns) == 240, "heartbeat offset");
-_Static_assert(offsetof(struct core7_arena_layout, devices) == 405880, "device offset");
-_Static_assert(offsetof(struct core7_arena_layout, carriers) == 406904, "carrier offset");
+_Static_assert(offsetof(struct core7_arena_layout, devices) == 405968, "device offset");
+_Static_assert(offsetof(struct core7_arena_layout, carriers) == 408016, "carrier offset");
 
 static void protection(void)
 {
@@ -123,6 +124,17 @@ int main(void)
     /* Raw selector ignores userspace_policy so Rule Mode QUIC keeps CN/direct exemptions. */
     assert(core7_device_action_raw(&a, other, mac) == 0);
     assert(core7_device_action_raw(&a, ip, mac) == DEVICE_DIRECT);
+    /* qos_tier-only entry (action == 0) must not override later routing rules. */
+    a.hdr.userspace_policy = 0;
+    a.device_count = 3;
+    a.devices[2] = a.devices[1];
+    a.devices[0].action = 0;
+    a.devices[0].qos_tier = 1;
+    a.devices[0].has_mac = 0;
+    a.devices[1].action = DEVICE_PROXY;
+    a.devices[1].has_mac = 0;
+    assert(device_action(&a, ip, mac) == DEVICE_PROXY);
+    assert(core7_device_action_raw(&a, ip, mac) == DEVICE_PROXY);
     /* Carrier degradation threshold helpers. */
     assert(core7_eval_carrier_retrans_degraded(3, 2, 100000, 0) == 0);
     assert(core7_eval_carrier_retrans_degraded(4, 3, 100000, 0) == CARRIER_DEG_RETRANS_BURST);

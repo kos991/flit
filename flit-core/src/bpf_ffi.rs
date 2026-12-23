@@ -152,6 +152,7 @@ unsafe extern "C" {
     fn core7_bpf_attach_cgroup(h: *mut Core7BpfHandle, cgroup_fd: i32) -> i32;
     fn core7_bpf_add_cn_cidr(h: *mut Core7BpfHandle, ip4_be: u32, prefixlen: u32) -> i32;
     fn core7_bpf_add_bypass_ip4(h: *mut Core7BpfHandle, ip4_be: u32) -> i32;
+    fn core7_bpf_del_bypass_ip4(h: *mut Core7BpfHandle, ip4_be: u32) -> i32;
     fn core7_bpf_pop_orig_dst(
         h: *mut Core7BpfHandle,
         sport_host: u32,
@@ -462,6 +463,16 @@ impl Core7Bpf {
         let err = unsafe { core7_bpf_add_bypass_ip4(self.raw, ip4_be) };
         if err != 0 {
             bail!("core7_bpf_add_bypass_ip4 failed: {err}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn del_bypass_ip4(&self, ip: std::net::Ipv4Addr) -> Result<()> {
+        let ip4_be = u32::from_ne_bytes(ip.octets());
+        let err = unsafe { core7_bpf_del_bypass_ip4(self.raw, ip4_be) };
+        if err != 0 {
+            bail!("core7_bpf_del_bypass_ip4 failed: {err}");
         }
         Ok(())
     }
