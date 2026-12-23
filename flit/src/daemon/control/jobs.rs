@@ -2370,14 +2370,24 @@ mod tests {
         let (seal_tx, _seal_rx) = mpsc::channel(4);
         let (restart_tx, _restart_rx) = mpsc::channel(4);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let extras_lock = Arc::new(Mutex::new(()));
+        let reconciler = Arc::new(
+            crate::daemon::control::reconciler::Reconciler::new(
+                Arc::clone(&store),
+                runtime.clone(),
+                crate::daemon::control::reconciler::LiveReconcileBackend,
+            )
+            .with_extras_lock(Arc::clone(&extras_lock)),
+        );
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             seal_tx,
             restart_tx,
-            extras_lock: Arc::new(Mutex::new(())),
+            extras_lock,
             control_store: Arc::clone(&store),
             jobs: Arc::clone(&jobs),
+            reconciler,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 

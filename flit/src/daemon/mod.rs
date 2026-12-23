@@ -213,7 +213,7 @@ fn spawn_component(component: Component, runtime_dir: &Path) -> Result<ManagedCh
     Ok(ManagedChild { child, identity })
 }
 
-fn validate_staged_migration(stage: &Path) -> Result<()> {
+pub(crate) fn validate_staged_migration(stage: &Path) -> Result<()> {
     let core_status = Command::new(CORE_BIN)
         .args(["check-config", &stage.join("config.dae").to_string_lossy()])
         .status()
@@ -320,6 +320,7 @@ pub fn run(args: &[String]) -> Result<()> {
             .context("vault unreadable and last_good unavailable")?,
     };
     materialize_vault_files(runtime_dir, &payload.files)?;
+    ensure_boot_extras_defaults(runtime_dir)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -338,6 +339,32 @@ fn cleanup_sync() {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+fn ensure_boot_extras_defaults(runtime_dir: &Path) -> Result<()> {
+    let path = runtime_dir.join("extras.json");
+    let raw_opt = match fs::read_to_string(&path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut extras = match raw_opt {
+        Some(ref s) => match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => serde_json::json!({}),
+            Err(_) => return Ok(()),
+        },
+        None => serde_json::json!({}),
+    };
+    let before = extras.clone();
+    control::apply_default_extras(&mut extras);
+    if raw_opt.is_none() || extras != before {
+        let bytes = serde_json::to_vec_pretty(&extras)?;
+        let tmp = tempfile::NamedTempFile::new_in(runtime_dir)?;
+        fs::write(tmp.path(), &bytes)?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+    }
+    Ok(())
 }
 
 async fn apply_extras_startup(runtime_dir: &Path) -> route_tune::RouteTuneState {
@@ -420,15 +447,25 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
         Ok(n) => eprintln!("flitd: reconciled {n} interrupted job(s) on boot"),
         Err(err) => eprintln!("flitd: failed to reconcile interrupted jobs: {err:#}"),
     }
+    let extras_lock = Arc::new(Mutex::new(()));
+    let reconciler = Arc::new(
+        control::Reconciler::new(
+            Arc::clone(&control_store),
+            runtime_dir.clone(),
+            control::LiveReconcileBackend,
+        )
+        .with_extras_lock(Arc::clone(&extras_lock)),
+    );
     let rpc_listener = rpc::bind_socket(&sock_path)?;
     let rpc_ctx = rpc::RpcContext {
         runtime_dir: runtime_dir.clone(),
         children: Arc::clone(&children),
         seal_tx: seal_tx.clone(),
         restart_tx,
-        extras_lock: Arc::new(Mutex::new(())),
+        extras_lock,
         control_store,
         jobs,
+        reconciler,
     };
     tokio::spawn(rpc::serve(rpc_listener, rpc_ctx, shutdown_rx.clone()));
 

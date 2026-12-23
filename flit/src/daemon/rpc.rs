@@ -11,7 +11,10 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::{
     ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, collect_runtime_files,
-    control::{ControlStore, JobManager},
+    control::{
+        ApplyRequest, ControlStore, JobManager, LiveReconcileBackend, Reconciler,
+        apply_default_extras,
+    },
 };
 use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
 use flit_config::vault::{Vault, host_machine_id};
@@ -52,7 +55,7 @@ pub fn is_allowed_vault_path(rel: &str) -> bool {
     false
 }
 
-fn ensure_no_symlink_under(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn ensure_no_symlink_under(root: &Path, rel: &str) -> Result<PathBuf> {
     let mut cur = root.to_path_buf();
     for comp in Path::new(rel).components() {
         let PathComponent::Normal(seg) = comp else {
@@ -78,6 +81,7 @@ pub struct RpcContext {
     pub extras_lock: Arc<Mutex<()>>,
     pub control_store: Arc<ControlStore>,
     pub jobs: Arc<JobManager>,
+    pub reconciler: Arc<Reconciler<LiveReconcileBackend>>,
 }
 
 pub fn seal_runtime_to_vault(runtime_dir: &Path) -> Result<u64> {
@@ -543,7 +547,12 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             let observed = ctx.control_store.latest_observed()?;
             let defaults = {
                 let _g = ctx.extras_lock.lock().unwrap();
-                super::control::jobs::read_extras_with_defaults(&ctx.runtime_dir)
+                let mut extras: Value = fs::read_to_string(ctx.runtime_dir.join("extras.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                apply_default_extras(&mut extras);
+                extras
             };
             Ok(json!({
                 "last_good_generation": last_good_generation,
@@ -551,6 +560,80 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
                 "observed": observed,
                 "defaults": defaults,
             }))
+        }
+        "control.apply" => {
+            let source = req
+                .params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("rpc")
+                .to_owned();
+            let mut files = std::collections::BTreeMap::new();
+            if let Some(raw_files) = req.params.get("files").filter(|v| !v.is_null()) {
+                let obj = raw_files
+                    .as_object()
+                    .context("files must be a JSON object")?;
+                for (rel, val) in obj {
+                    ensure!(is_allowed_vault_path(rel), "forbidden vault path: {rel}");
+                    let content = val
+                        .as_str()
+                        .with_context(|| format!("file content must be a string: {rel}"))?;
+                    ensure!(content.len() <= 16 * 1024 * 1024, "file too large: {rel}");
+                    files.insert(rel.clone(), content.as_bytes().to_vec());
+                }
+            }
+            let extras_patch = match req.params.get("extras_patch") {
+                Some(v) if !v.is_null() => {
+                    ensure!(v.is_object(), "extras_patch must be a JSON object");
+                    Some(v.clone())
+                }
+                _ => None,
+            };
+            let reload_core = match req.params.get("reload_core") {
+                Some(v) if !v.is_null() => v.as_bool().context("reload_core must be a boolean")?,
+                _ => files
+                    .keys()
+                    .any(|k| k == "config.dae" || k.starts_with("config.d/")),
+            };
+            let reload_oxidns = match req.params.get("reload_oxidns") {
+                Some(v) if !v.is_null() => {
+                    v.as_bool().context("reload_oxidns must be a boolean")?
+                }
+                _ => files
+                    .keys()
+                    .any(|k| k == "oxidns.yaml" || k.starts_with("oxidns/")),
+            };
+            let health_timeout_ms = match req.params.get("health_timeout_ms") {
+                Some(v) if !v.is_null() => {
+                    v.as_u64().context("health_timeout_ms must be an integer")?
+                }
+                _ => super::control::reconciler::DEFAULT_HEALTH_TIMEOUT_MS,
+            };
+            let outcome = ctx
+                .reconciler
+                .apply(ApplyRequest {
+                    source,
+                    files,
+                    extras_patch,
+                    reload_core,
+                    reload_oxidns,
+                    health_timeout_ms,
+                })
+                .await?;
+            Ok(serde_json::to_value(outcome)?)
+        }
+        "control.rollback" => {
+            let reason = req
+                .params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("manual rollback");
+            let outcome = ctx.reconciler.rollback_to_last_good(reason).await?;
+            Ok(serde_json::to_value(outcome)?)
         }
         other => bail!("unknown supervisor method: {other}"),
     }
@@ -639,14 +722,24 @@ mod tests {
             Arc::clone(&control_store),
             runtime.clone(),
         ));
+        let extras_lock = Arc::new(Mutex::new(()));
+        let reconciler = Arc::new(
+            Reconciler::new(
+                Arc::clone(&control_store),
+                runtime.clone(),
+                LiveReconcileBackend,
+            )
+            .with_extras_lock(Arc::clone(&extras_lock)),
+        );
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             seal_tx,
             restart_tx,
-            extras_lock: Arc::new(Mutex::new(())),
+            extras_lock,
             control_store,
             jobs,
+            reconciler,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 
