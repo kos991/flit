@@ -226,6 +226,12 @@ impl Shaping {
     pub fn replace_egress_cake(&mut self, upload_kbit: u32) -> Result<()> {
         if !self.root_owned {
             self.ensure_no_foreign_root()?;
+        } else if needs_root_delete_before_replace(
+            self.root_owned,
+            self.root_kind.as_deref(),
+            "cake",
+        ) {
+            self.remove_egress();
         }
         replace_cake(&self.wan, upload_kbit, "egress", "dual-srchost")?;
         self.root_owned = true;
@@ -236,6 +242,12 @@ impl Shaping {
     pub fn replace_egress_core7(&mut self) -> Result<()> {
         if !self.root_owned {
             self.ensure_no_foreign_root()?;
+        } else if needs_root_delete_before_replace(
+            self.root_owned,
+            self.root_kind.as_deref(),
+            CORE7_QDISC_ID,
+        ) {
+            self.remove_egress();
         }
         command(
             "tc",
@@ -331,6 +343,14 @@ impl Drop for Shaping {
         self.remove_ingress();
         self.remove_egress();
     }
+}
+
+fn needs_root_delete_before_replace(
+    root_owned: bool,
+    current_kind: Option<&str>,
+    target_kind: &str,
+) -> bool {
+    root_owned && current_kind != Some(target_kind)
 }
 
 fn replace_cake(interface: &str, rate: u32, direction: &str, fairness: &str) -> Result<()> {
@@ -448,8 +468,35 @@ pub fn parse_cake_qdisc_stats(raw: &[Value]) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cake_qdisc_stats;
+    use super::{CORE7_QDISC_ID, needs_root_delete_before_replace, parse_cake_qdisc_stats};
     use serde_json::json;
+
+    #[test]
+    fn needs_root_delete_only_on_owned_kind_change() {
+        assert!(!needs_root_delete_before_replace(false, None, "cake"));
+        assert!(!needs_root_delete_before_replace(
+            false,
+            Some(CORE7_QDISC_ID),
+            "cake"
+        ));
+        assert!(!needs_root_delete_before_replace(true, Some("cake"), "cake"));
+        assert!(!needs_root_delete_before_replace(
+            true,
+            Some(CORE7_QDISC_ID),
+            CORE7_QDISC_ID
+        ));
+        assert!(needs_root_delete_before_replace(
+            true,
+            Some(CORE7_QDISC_ID),
+            "cake"
+        ));
+        assert!(needs_root_delete_before_replace(
+            true,
+            Some("cake"),
+            CORE7_QDISC_ID
+        ));
+        assert!(needs_root_delete_before_replace(true, None, "cake"));
+    }
 
     #[test]
     fn parses_cake_diffserv4_tins_and_skips_non_cake_qdiscs() {
