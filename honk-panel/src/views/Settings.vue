@@ -956,12 +956,14 @@ function hydrateQdisc(st, { force = false } = {}) {
   }
 }
 
-async function loadQdisc({ force = false } = {}) {
+async function loadQdisc({ force = false, silent = false } = {}) {
   try {
     const st = await sysApi.getSysQdisc()
     hydrateQdisc(st, { force })
-  } catch {
-    // ignore when daemon control channel unavailable
+  } catch (e) {
+    if (!silent) {
+      notify('读取队列状态失败：' + (e.message || '未知错误'), 'bad', 0)
+    }
   }
 }
 
@@ -1098,7 +1100,9 @@ function hydrateTopology(res, { force = false } = {}) {
       }
     }
     tick()
-    topoCountdown = setInterval(tick, 1000)
+    if (topoRemainSec.value > 0) {
+      topoCountdown = setInterval(tick, 1000)
+    }
   } else {
     clearTopoTimer()
     topoRemainSec.value = 0
@@ -1134,7 +1138,7 @@ async function applyTopology() {
       egress_if: topoForm.value.egress_if,
       egress_ip: topoForm.value.egress_ip,
       upstream_router_ip: topoForm.value.upstream_router_ip,
-      lan_subnets: topoForm.value.lan_subnets,
+      lan_subnets: topoForm.value.mode === 'transit_pbr' ? topoForm.value.lan_subnets : [],
       egress_snat_direct: topoForm.value.egress_snat_direct,
       icmp_gate_on_unhealthy: topoForm.value.icmp_gate_on_unhealthy,
     })
@@ -1194,7 +1198,7 @@ function toggleOpsPanel() {
   opsOpen.value = !opsOpen.value
   if (opsOpen.value) {
     loadNetwork()
-    loadQdisc()
+    loadQdisc({ silent: true })
     loadTopology()
     if (!updateInfo.value) {
       loadUpdateStatus({ silent: true })
@@ -1205,7 +1209,7 @@ function toggleOpsPanel() {
 onMounted(() => {
   loadStatus()
   loadNetwork()
-  loadQdisc()
+  loadQdisc({ silent: true })
   loadTopology()
 })
 

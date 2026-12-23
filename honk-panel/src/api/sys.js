@@ -722,7 +722,7 @@ export function applySysTopology(topology = {}) {
     method: 'POST',
     body: { topology: cfg },
     auth: true,
-    timeoutMs: 20_000,
+    timeoutMs: 35_000,
   })
 }
 

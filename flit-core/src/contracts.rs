@@ -218,6 +218,8 @@ pub struct DeviceProtectionRule {
     pub strict_dns: bool,
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub qos_tier: u8,
 }
 
 /// Gateway-wide protection policy enforcing Fail-Closed and LAN management exceptions.
@@ -468,6 +470,7 @@ mod tests {
                 fail_mode: FailMode::FailClosed,
                 strict_dns: true,
                 reason: "strict workstation".to_string(),
+                qos_tier: 0,
             }],
         };
         assert_eq!(

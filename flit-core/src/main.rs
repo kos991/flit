@@ -1098,6 +1098,17 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             if let Err(err) = datapath::protection::apply_protection_policy(&bpf.arena, &initial_policy) {
                 eprintln!("core7 protection policy apply warning: {err:#}");
             }
+            match datapath::protection::merge_protection_qos_tiers(
+                ob.userspace_policy(),
+                &initial_policy,
+            ) {
+                Ok(merged) => {
+                    if let Err(err) = bpf.arena.apply_fast_path_plan(&merged) {
+                        eprintln!("core7 protection qos_tier apply warning: {err:#}");
+                    }
+                }
+                Err(err) => eprintln!("core7 protection qos_tier merge warning: {err:#}"),
+            }
             bridge.set_strict_dns_scopes(api::strict_dns_scopes_from_policy(&initial_policy));
             let diagnostics = Arc::new(diagnostics::SharedDiagnosticsEngine::new());
 

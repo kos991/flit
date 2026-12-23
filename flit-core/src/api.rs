@@ -1113,9 +1113,24 @@ impl ControlPlane {
         }
     }
 
+    fn sync_fast_path_plan(&self, policy: &crate::contracts::ProtectionPolicy) -> Result<(), String> {
+        let merged = crate::datapath::protection::merge_protection_qos_tiers(
+            self.outbound.userspace_policy(),
+            policy,
+        )
+        .map_err(|err| format!("{err:#}"))?;
+        self.arena
+            .apply_fast_path_plan(&merged)
+            .map_err(|err| format!("{err:#}"))
+    }
+
     fn apply_prepared(&self, prepared: crate::outbound::PreparedGateway) -> usize {
         let rule_count = self.outbound.apply_gateway(prepared, self.bpf.as_deref());
-        self.arena.set_userspace_policy(self.outbound.userspace_policy());
+        let prot = self.protection_policy.read().unwrap().clone();
+        if let Err(err) = self.sync_fast_path_plan(&prot) {
+            eprintln!("fast path disabled: {err}");
+            self.arena.set_userspace_policy(true);
+        }
         let active_id = self.outbound.active_node().0;
         let candidates = self.outbound.candidate_nodes_snapshot();
         {
@@ -1937,7 +1952,11 @@ impl ControlPlane {
                             "global" => crate::arena::CORE7_ROUTE_MODE_GLOBAL,
                             _ => crate::arena::CORE7_ROUTE_MODE_RULE,
                         });
-                        self.arena.set_userspace_policy(self.outbound.userspace_policy());
+                        let prot = self.protection_policy.read().unwrap().clone();
+                        if let Err(err) = self.sync_fast_path_plan(&prot) {
+                            eprintln!("fast path disabled: {err}");
+                            self.arena.set_userspace_policy(true);
+                        }
                         let is_suspended = *self.suspended.read().unwrap();
                         let active = !is_suspended && norm != "direct";
                         self.arena.set_datapath_ready(active);
@@ -2254,8 +2273,52 @@ impl ControlPlane {
                 if let Err(msg) = validate_protection_policy(&policy) {
                     return api_error(422, "invalid_protection_policy", msg);
                 }
-                if let Err(err) = crate::datapath::protection::apply_protection_policy(&self.arena, &policy) {
-                    return api_error(422, "protection_apply_failed", format!("{err:#}"));
+                let prev_policy = self.protection_policy.read().unwrap().clone();
+                let prev_plan = crate::datapath::protection::merge_protection_qos_tiers(
+                    self.outbound.userspace_policy(),
+                    &prev_policy,
+                )
+                .unwrap_or_else(|_| self.outbound.userspace_policy());
+                let merged_plan = match crate::datapath::protection::merge_protection_qos_tiers(
+                    self.outbound.userspace_policy(),
+                    &policy,
+                ) {
+                    Ok(plan) => plan,
+                    Err(err) => return api_error(422, "protection_apply_failed", format!("{err:#}")),
+                };
+                let new_strict = match crate::datapath::protection::count_fail_closed_selectors(&policy) {
+                    Ok(n) => n,
+                    Err(err) => return api_error(422, "protection_apply_failed", format!("{err:#}")),
+                };
+                if merged_plan.per_device_overrides.len() + new_strict > crate::arena::DEVICE_MAX {
+                    return api_error(
+                        422,
+                        "protection_apply_failed",
+                        format!(
+                            "device rules ({}) + fail-closed selectors ({}) exceed {}",
+                            merged_plan.per_device_overrides.len(),
+                            new_strict,
+                            crate::arena::DEVICE_MAX
+                        ),
+                    );
+                }
+                let old_strict = self.arena.header().fail_closed_count as usize;
+                if new_strict <= old_strict {
+                    if let Err(err) = crate::datapath::protection::apply_protection_policy(&self.arena, &policy) {
+                        return api_error(422, "protection_apply_failed", format!("{err:#}"));
+                    }
+                    if let Err(err) = self.arena.apply_fast_path_plan(&merged_plan) {
+                        let _ = crate::datapath::protection::apply_protection_policy(&self.arena, &prev_policy);
+                        return api_error(422, "protection_apply_failed", format!("{err:#}"));
+                    }
+                } else {
+                    if let Err(err) = self.arena.apply_fast_path_plan(&merged_plan) {
+                        return api_error(422, "protection_apply_failed", format!("{err:#}"));
+                    }
+                    if let Err(err) = crate::datapath::protection::apply_protection_policy(&self.arena, &policy) {
+                        let _ = self.arena.apply_fast_path_plan(&prev_plan);
+                        return api_error(422, "protection_apply_failed", format!("{err:#}"));
+                    }
                 }
                 if let Err(err) = save_persisted_protection_policy(&policy) {
                     return api_error(503, "protection_persist_failed", format!("{err:#}"));
@@ -2953,6 +3016,9 @@ fn validate_protection_policy(policy: &crate::contracts::ProtectionPolicy) -> Re
         if d.cidr.is_none() && d.mac.is_none() {
             return Err(format!("device {:?} must specify cidr or mac", d.device_key));
         }
+        if d.qos_tier > 3 {
+            return Err(format!("device {:?} qos_tier must be in 0..=3", d.device_key));
+        }
     }
     Ok(())
 }
@@ -3148,6 +3214,7 @@ mod probe_status_tests {
                     fail_mode: FailMode::FailClosed,
                     strict_dns: true,
                     reason: "workstation".to_string(),
+                    qos_tier: 0,
                 },
                 DeviceProtectionRule {
                     device_key: "normal-dev".to_string(),
@@ -3156,6 +3223,7 @@ mod probe_status_tests {
                     fail_mode: FailMode::FailOpen,
                     strict_dns: false,
                     reason: String::new(),
+                    qos_tier: 0,
                 },
             ],
         };
@@ -3164,9 +3232,36 @@ mod probe_status_tests {
 
         let bad = ProtectionPolicy {
             heartbeat_timeout_ms: 700_000,
-            ..policy
+            ..policy.clone()
         };
         assert!(validate_protection_policy(&bad).is_err());
+
+        let legacy: ProtectionPolicy = serde_json::from_str(
+            r#"{
+                "policy_generation": 1,
+                "heartbeat_timeout_ms": 5000,
+                "allow_lan_management": true,
+                "devices": [{
+                    "device_key": "legacy",
+                    "cidr": "192.168.0.10/32",
+                    "fail_mode": "fail_open",
+                    "strict_dns": false,
+                    "reason": ""
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.devices[0].qos_tier, 0);
+
+        let mut with_qos = policy;
+        with_qos.devices[0].qos_tier = 2;
+        let roundtrip: ProtectionPolicy =
+            serde_json::from_str(&serde_json::to_string(&with_qos).unwrap()).unwrap();
+        assert_eq!(roundtrip.devices[0].qos_tier, 2);
+        assert!(validate_protection_policy(&roundtrip).is_ok());
+
+        with_qos.devices[0].qos_tier = 4;
+        assert!(validate_protection_policy(&with_qos).is_err());
     }
 }
 

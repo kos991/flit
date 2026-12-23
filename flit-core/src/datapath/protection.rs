@@ -1,9 +1,9 @@
 //! Per-device degraded-mode policy. The gateway control loop owns heartbeat cadence.
 use crate::arena::{ArenaView, CORE7_PROT_ALLOW_LAN_MGMT, DEVICE_MAX, Device};
-use crate::contracts::{DeviceProtectionRule, FailMode, ProtectionPolicy};
-use anyhow::{Context, Result, ensure};
+use crate::contracts::{DeviceFastPathRule, DeviceProtectionRule, FailMode, FastPathPlan, ProtectionPolicy};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 const NS_PER_MS: u64 = 1_000_000;
 
@@ -25,7 +25,7 @@ pub fn touch_heartbeat(arena: &ArenaView) -> u64 {
     arena.refresh_heartbeat(monotonic_now_ns())
 }
 
-fn selector(rule: &DeviceProtectionRule) -> Result<Device> {
+fn extract_selector_parts(rule: &DeviceProtectionRule) -> Result<(Option<String>, Option<String>)> {
     let key = rule.device_key.trim();
     let mac_key = key
         .strip_prefix("mac:")
@@ -42,23 +42,26 @@ fn selector(rule: &DeviceProtectionRule) -> Result<Device> {
         .strip_prefix("ip:")
         .or_else(|| key.strip_prefix("cidr:"))
         .or_else(|| (key.parse::<Ipv4Addr>().is_ok() || key.contains('/')).then_some(key));
-    let cidr = rule.cidr.as_deref().map(str::trim).or(ip_key);
-    let host;
-    let cidr = match cidr {
-        Some(ip) if !ip.contains('/') => {
-            host = format!("{}/32", ip.parse::<Ipv4Addr>()?);
-            Some(host.as_str())
-        }
-        other => other,
-    };
-    Device::selector(mac.or(mac_key), cidr)
+    let cidr = rule
+        .cidr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(ip_key)
+        .map(str::to_owned);
+    Ok((mac.or(mac_key).map(str::to_ascii_lowercase), cidr))
 }
 
-pub fn apply_protection_policy(arena: &ArenaView, policy: &ProtectionPolicy) -> Result<Value> {
-    let timeout = policy
-        .heartbeat_timeout_ms
-        .checked_mul(NS_PER_MS)
-        .context("heartbeat timeout overflow")?;
+fn selector(rule: &DeviceProtectionRule) -> Result<Device> {
+    let (mac, cidr) = extract_selector_parts(rule)?;
+    let cidr = match cidr {
+        Some(ref ip) if !ip.contains('/') => Some(format!("{}/32", ip.parse::<Ipv4Addr>()?)),
+        other => other,
+    };
+    Device::selector(mac.as_deref(), cidr.as_deref())
+}
+
+fn collect_fail_closed_selectors(policy: &ProtectionPolicy) -> Result<Vec<Device>> {
     let mut strict = Vec::new();
     for rule in policy
         .devices
@@ -72,6 +75,81 @@ pub fn apply_protection_policy(arena: &ArenaView, policy: &ProtectionPolicy) -> 
             strict.push(d);
         }
     }
+    Ok(strict)
+}
+
+pub fn count_fail_closed_selectors(policy: &ProtectionPolicy) -> Result<usize> {
+    Ok(collect_fail_closed_selectors(policy)?.len())
+}
+
+fn is_ipv6_cidr_or_ip(raw: &str) -> bool {
+    let ip_part = raw.split_once('/').map_or(raw, |(ip, _)| ip);
+    ip_part.parse::<Ipv6Addr>().is_ok()
+}
+
+pub fn merge_protection_qos_tiers(
+    mut plan: FastPathPlan,
+    policy: &ProtectionPolicy,
+) -> Result<FastPathPlan> {
+    for rule in &policy.devices {
+        ensure!(
+            rule.qos_tier <= 3,
+            "device rule {:?} qos_tier must be in 0..=3",
+            rule.device_key
+        );
+        if rule.qos_tier == 0 {
+            continue;
+        }
+        let (mac, raw_cidr) = extract_selector_parts(rule)
+            .with_context(|| format!("invalid qos_tier selector {:?}", rule.device_key))?;
+        let cidr = match raw_cidr {
+            Some(ref c) if is_ipv6_cidr_or_ip(c) => {
+                if mac.is_some() {
+                    None
+                } else {
+                    bail!(
+                        "device rule {:?} specifies IPv6 CIDR without MAC selector",
+                        rule.device_key
+                    );
+                }
+            }
+            Some(ref ip) if !ip.contains('/') => Some(format!("{}/32", ip.parse::<Ipv4Addr>()?)),
+            other => other,
+        };
+        let candidate = DeviceFastPathRule {
+            device_key: match &mac {
+                Some(m) => format!("mac:{m}"),
+                None => rule.device_key.clone(),
+            },
+            cidr,
+            decision: None,
+            reason: format!("protection_qos:{}", rule.device_key),
+            qos_tier: rule.qos_tier,
+        };
+        let compiled = Device::compile(&candidate)
+            .with_context(|| format!("compile qos_tier selector {:?}", rule.device_key))?;
+        let mut matched = false;
+        for existing in &mut plan.per_device_overrides {
+            if let Ok(existing_dev) = Device::compile(existing)
+                && existing_dev.same_selector(compiled)
+            {
+                existing.qos_tier = rule.qos_tier;
+                matched = true;
+            }
+        }
+        if !matched {
+            plan.per_device_overrides.push(candidate);
+        }
+    }
+    Ok(plan)
+}
+
+pub fn apply_protection_policy(arena: &ArenaView, policy: &ProtectionPolicy) -> Result<Value> {
+    let timeout = policy
+        .heartbeat_timeout_ms
+        .checked_mul(NS_PER_MS)
+        .context("heartbeat timeout overflow")?;
+    let strict = collect_fail_closed_selectors(policy)?;
     let flags = if policy.allow_lan_management {
         CORE7_PROT_ALLOW_LAN_MGMT
     } else {
@@ -135,6 +213,7 @@ mod tests {
             mac: None,
             strict_dns: false,
             reason: String::new(),
+            qos_tier: 0,
         }
     }
 
@@ -217,5 +296,75 @@ mod tests {
         assert_eq!(layout.hdr.fail_closed_count, 1);
         disarm_protection(&arena);
         arena.apply_fast_path_plan(&full).unwrap();
+    }
+
+    #[test]
+    fn merge_protection_qos_tiers_preserves_routing_and_coexists_with_fail_closed() {
+        let (layout, arena) = fixture();
+        let existing_route = DeviceFastPathRule {
+            device_key: "mac:02:11:22:33:44:55".into(),
+            cidr: None,
+            decision: Some(FastPathDecision::Proxy),
+            reason: "route".into(),
+            qos_tier: 0,
+        };
+        let base_plan = FastPathPlan {
+            policy_generation: 3,
+            global_cn_lpm_enabled: true,
+            per_device_overrides: vec![existing_route],
+        };
+
+        let mut routed_hi = rule("workstation", FailMode::FailClosed);
+        routed_hi.mac = Some("02:11:22:33:44:55".into());
+        routed_hi.qos_tier = 1;
+
+        let mut qos_only = rule("bulk-nas", FailMode::FailOpen);
+        qos_only.cidr = Some("192.168.0.200".into());
+        qos_only.qos_tier = 3;
+
+        let mut v6_with_mac = rule("phone-v6", FailMode::FailOpen);
+        v6_with_mac.mac = Some("02:AA:BB:CC:DD:EE".into());
+        v6_with_mac.cidr = Some("fe80::1/64".into());
+        v6_with_mac.qos_tier = 2;
+
+        let policy = ProtectionPolicy {
+            policy_generation: 4,
+            heartbeat_timeout_ms: 5000,
+            allow_lan_management: true,
+            devices: vec![routed_hi, qos_only, v6_with_mac],
+        };
+
+        let merged = merge_protection_qos_tiers(base_plan.clone(), &policy).unwrap();
+        assert_eq!(merged.per_device_overrides.len(), 3);
+        assert_eq!(merged.per_device_overrides[0].decision, Some(FastPathDecision::Proxy));
+        assert_eq!(merged.per_device_overrides[0].qos_tier, 1);
+        assert_eq!(merged.per_device_overrides[1].decision, None);
+        assert_eq!(merged.per_device_overrides[1].cidr.as_deref(), Some("192.168.0.200/32"));
+        assert_eq!(merged.per_device_overrides[1].qos_tier, 3);
+        assert_eq!(merged.per_device_overrides[2].device_key, "mac:02:aa:bb:cc:dd:ee");
+        assert_eq!(merged.per_device_overrides[2].cidr, None);
+        assert_eq!(merged.per_device_overrides[2].qos_tier, 2);
+
+        arena.apply_fast_path_plan(&merged).unwrap();
+        apply_protection_policy(&arena, &policy).unwrap();
+        assert_eq!(count_fail_closed_selectors(&policy).unwrap(), 1);
+        assert_eq!(layout.device_count, 3);
+        assert_eq!(layout.hdr.fail_closed_count, 1);
+        assert_eq!(layout.devices[0].qos_tier, 1);
+        assert_eq!(layout.devices[1].qos_tier, 3);
+        assert_eq!(layout.devices[2].qos_tier, 2);
+
+        let mut bad_tier = policy.clone();
+        bad_tier.devices[0].qos_tier = 4;
+        assert!(merge_protection_qos_tiers(base_plan.clone(), &bad_tier).is_err());
+
+        let mut bad_v6 = rule("v6-only", FailMode::FailOpen);
+        bad_v6.cidr = Some("2001:db8::1/128".into());
+        bad_v6.qos_tier = 1;
+        let bad_v6_policy = ProtectionPolicy {
+            devices: vec![bad_v6],
+            ..Default::default()
+        };
+        assert!(merge_protection_qos_tiers(base_plan, &bad_v6_policy).is_err());
     }
 }

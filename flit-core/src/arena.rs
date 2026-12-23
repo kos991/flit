@@ -63,7 +63,7 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    fn compile(rule: &DeviceFastPathRule) -> Result<Self> {
+    pub(crate) fn compile(rule: &DeviceFastPathRule) -> Result<Self> {
         anyhow::ensure!(rule.qos_tier <= 3, "invalid qos_tier {}", rule.qos_tier);
         let mut d = Self::selector(rule.device_key.strip_prefix("mac:"), rule.cidr.as_deref())?;
         d.action = match rule.decision {
@@ -75,6 +75,13 @@ impl Device {
         };
         d.qos_tier = rule.qos_tier;
         Ok(d)
+    }
+
+    pub(crate) fn same_selector(self, other: Self) -> bool {
+        self.network == other.network
+            && self.mask == other.mask
+            && self.has_mac == other.has_mac
+            && self.mac == other.mac
     }
 
     pub(crate) fn selector(mac: Option<&str>, cidr: Option<&str>) -> Result<Self> {
@@ -287,9 +294,9 @@ pub struct Core7ArenaLayout {
     proj_seq: [AtomicU32; CORE7_PROJ_SLOTS],
     dns_seq: [AtomicU32; CORE7_DNS_L1_SLOTS],
     policy_seq: AtomicU32,
-    device_count: u32,
+    pub(crate) device_count: u32,
     policy_generation: u64,
-    devices: [Device; DEVICE_MAX],
+    pub(crate) devices: [Device; DEVICE_MAX],
     carriers: [Core7CarrierEntry; CORE7_CARRIER_SLOTS],
 }
 
