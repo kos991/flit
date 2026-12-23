@@ -484,11 +484,20 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             Ok(json!({ "path": rel, "written": true }))
         }
         "vault.seal" => {
-            let rev = if ctx.runtime_dir == Path::new(RUNTIME_DIR) && Path::new(VAULT_PATH).exists() {
-                seal_runtime_to_vault(&ctx.runtime_dir)?
-            } else {
-                let _ = ctx.seal_tx.send(()).await;
-                0
+            let rev = {
+                // Serialize vault sealing with Reconciler::apply; release write_lock before
+                // awaiting seal_tx so the seal_rx handler cannot deadlock on a full channel.
+                let _write_guard = ctx.reconciler.lock_write().await;
+                if ctx.runtime_dir == Path::new(RUNTIME_DIR) && Path::new(VAULT_PATH).exists() {
+                    let runtime_dir = ctx.runtime_dir.clone();
+                    tokio::task::spawn_blocking(move || seal_runtime_to_vault(&runtime_dir))
+                        .await
+                        .context("join vault seal task")??
+                } else {
+                    drop(_write_guard);
+                    let _ = ctx.seal_tx.send(()).await;
+                    0
+                }
             };
             if let Some(source) = req
                 .params
@@ -1092,6 +1101,73 @@ mod tests {
             .unwrap();
         assert_eq!(diff_summary, "flit-core.edit_node");
         assert_eq!(detail, "added node");
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn vault_seal_waits_for_reconciler_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = bind_socket(&sock).unwrap();
+
+        let (seal_tx, mut seal_rx) = mpsc::channel(4);
+        let (restart_tx, _restart_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let control_store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let jobs = Arc::new(JobManager::new(
+            Arc::clone(&control_store),
+            runtime.clone(),
+        ));
+        let extras_lock = Arc::new(Mutex::new(()));
+        let reconciler = Arc::new(
+            Reconciler::new(
+                Arc::clone(&control_store),
+                runtime.clone(),
+                LiveReconcileBackend,
+            )
+            .with_extras_lock(Arc::clone(&extras_lock)),
+        );
+        let hold = reconciler.lock_write().await;
+
+        let ctx = RpcContext {
+            runtime_dir: runtime,
+            children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            seal_tx,
+            restart_tx,
+            extras_lock,
+            control_store,
+            jobs,
+            reconciler: Arc::clone(&reconciler),
+        };
+        let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
+
+        let sock_seal = sock.clone();
+        let seal_task = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(&sock_seal, "vault.seal", json!({}))
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !seal_task.is_finished(),
+            "vault.seal must block while Reconciler::write_lock is held"
+        );
+        assert!(
+            seal_rx.try_recv().is_err(),
+            "vault.seal must not enqueue seal before acquiring write_lock"
+        );
+
+        drop(hold);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(2), seal_task)
+            .await
+            .expect("vault.seal timed out after releasing write_lock")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp["sealed"], true);
+        assert!(seal_rx.try_recv().is_ok());
 
         let _ = shutdown_tx.send(true);
         let _ = srv.await;

@@ -74,6 +74,14 @@ pub trait ReconcileBackend: Send + Sync {
     fn reload_core<'a>(&'a self, target_generation: u64) -> BoxFuture<'a, Result<()>>;
     fn reload_oxidns<'a>(&'a self) -> BoxFuture<'a, Result<()>>;
     fn probe_health<'a>(&'a self, expected_generation: u64) -> BoxFuture<'a, Result<HealthStatus>>;
+    fn probe_health_for<'a>(
+        &'a self,
+        expected_generation: u64,
+        _check_core: bool,
+        _check_dns: bool,
+    ) -> BoxFuture<'a, Result<HealthStatus>> {
+        self.probe_health(expected_generation)
+    }
 }
 
 /// Backfills missing non-sensitive defaults (e.g. `manifest_url`) only when the key is absent.
@@ -346,28 +354,33 @@ impl<B: ReconcileBackend> Reconciler<B> {
                 .await;
         }
 
-        // Step 6: Bounded 5s-10s health gate verifying control_generation, datapath_ready, dns_ok.
-        let timeout = bounded_health_timeout(req.health_timeout_ms, self.enforce_health_bounds);
-        let health = match self
-            .wait_for_health_gate(generation, req.reload_core, timeout)
-            .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                return self
-                    .rollback_after_failure(
-                        generation,
-                        prev_last_good,
-                        &rollback_files,
-                        &diff_summary,
-                        &subsystems,
-                        started,
-                        req.reload_core,
-                        req.reload_oxidns,
-                        format!("{err:#}"),
-                    )
-                    .await;
+        // Step 6: Bounded 5s-10s health gate verifying only affected subsystems.
+        // Skip network health probes completely when neither core nor oxidns is reloaded.
+        let health = if req.reload_core || req.reload_oxidns {
+            let timeout = bounded_health_timeout(req.health_timeout_ms, self.enforce_health_bounds);
+            match self
+                .wait_for_health_gate(generation, req.reload_core, req.reload_oxidns, timeout)
+                .await
+            {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    return self
+                        .rollback_after_failure(
+                            generation,
+                            prev_last_good,
+                            &rollback_files,
+                            &diff_summary,
+                            &subsystems,
+                            started,
+                            req.reload_core,
+                            req.reload_oxidns,
+                            format!("{err:#}"),
+                        )
+                        .await;
+                }
             }
+        } else {
+            None
         };
 
         // Health gate passed: snapshot committed generation (without pruning previous last_good),
@@ -412,11 +425,13 @@ impl<B: ReconcileBackend> Reconciler<B> {
             return Err(err).context(msg);
         }
         prune_snapshots_except(&self.runtime_dir, generation);
-        let _ = self.store.save_observed(&json!({
-            "control_generation": generation,
-            "datapath_ready": health.datapath_ready,
-            "dns_ok": health.dns_ok,
-        }));
+        if let Some(health) = health {
+            let _ = self.store.save_observed(&json!({
+                "control_generation": generation,
+                "datapath_ready": health.datapath_ready,
+                "dns_ok": health.dns_ok,
+            }));
+        }
         let elapsed = elapsed_ms(started);
         self.store.record_audit(
             generation,
@@ -574,18 +589,25 @@ impl<B: ReconcileBackend> Reconciler<B> {
     async fn wait_for_health_gate(
         &self,
         expected_gen: u64,
-        require_core_gen: bool,
+        require_core: bool,
+        require_dns: bool,
         timeout: Duration,
     ) -> Result<HealthStatus> {
         let deadline = Instant::now() + timeout;
         let mut last_reason;
         loop {
-            match self.backend.probe_health(expected_gen).await {
-                Ok(status) if health_gate_passes(&status, expected_gen, require_core_gen) => {
+            match self
+                .backend
+                .probe_health_for(expected_gen, require_core, require_dns)
+                .await
+            {
+                Ok(status)
+                    if health_gate_passes(&status, expected_gen, require_core, require_dns) =>
+                {
                     return Ok(status);
                 }
                 Ok(status) => {
-                    let expected_label = if require_core_gen {
+                    let expected_label = if require_core {
                         expected_gen.to_string()
                     } else {
                         "any".to_owned()
@@ -681,11 +703,19 @@ impl<B: ReconcileBackend> Reconciler<B> {
     }
 }
 
-fn health_gate_passes(status: &HealthStatus, expected_gen: u64, require_core_gen: bool) -> bool {
-    if require_core_gen && status.control_generation != Some(expected_gen) {
+fn health_gate_passes(
+    status: &HealthStatus,
+    expected_gen: u64,
+    require_core: bool,
+    require_dns: bool,
+) -> bool {
+    if require_core && (status.control_generation != Some(expected_gen) || !status.datapath_ready) {
         return false;
     }
-    status.datapath_ready && status.dns_ok
+    if require_dns && !status.dns_ok {
+        return false;
+    }
+    true
 }
 
 fn bounded_health_timeout(raw_ms: u64, enforce_bounds: bool) -> Duration {
@@ -1151,34 +1181,48 @@ impl ReconcileBackend for LiveReconcileBackend {
         })
     }
 
-    fn probe_health<'a>(&'a self, _expected_generation: u64) -> BoxFuture<'a, Result<HealthStatus>> {
+    fn probe_health<'a>(&'a self, expected_generation: u64) -> BoxFuture<'a, Result<HealthStatus>> {
+        self.probe_health_for(expected_generation, true, true)
+    }
+
+    fn probe_health_for<'a>(
+        &'a self,
+        _expected_generation: u64,
+        check_core: bool,
+        check_dns: bool,
+    ) -> BoxFuture<'a, Result<HealthStatus>> {
         Box::pin(async move {
-            let client = build_local_client(2)?;
-            let dns_addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
-            let (stats_res, dns_ok) = tokio::join!(
-                client.get("http://127.0.0.1:19529/stats").send(),
-                crate::daemon::netwatch::dns_probe(dns_addr, "www.baidu.com"),
-            );
-            let (control_generation, datapath_ready, detail) = match stats_res {
-                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                    Ok(v) => {
-                        let ready = match v.get("datapath_ready") {
-                            Some(Value::Number(n)) => n.as_i64() == Some(1),
-                            Some(Value::Bool(b)) => *b,
-                            _ => false,
-                        };
-                        let control_gen = v.get("control_generation").and_then(Value::as_u64);
-                        let detail = if control_gen.is_none() {
-                            Some("stats missing control_generation".to_owned())
-                        } else {
-                            None
-                        };
-                        (control_gen, ready, detail)
-                    }
-                    Err(err) => (None, false, Some(format!("parse /stats: {err}"))),
-                },
-                Ok(resp) => (None, false, Some(format!("/stats HTTP {}", resp.status()))),
-                Err(err) => (None, false, Some(format!("/stats error: {err}"))),
+            let (control_generation, datapath_ready, detail) = if check_core {
+                let client = build_local_client(2)?;
+                match client.get("http://127.0.0.1:19529/stats").send().await {
+                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                        Ok(v) => {
+                            let ready = match v.get("datapath_ready") {
+                                Some(Value::Number(n)) => n.as_i64() == Some(1),
+                                Some(Value::Bool(b)) => *b,
+                                _ => false,
+                            };
+                            let control_gen = v.get("control_generation").and_then(Value::as_u64);
+                            let detail = if control_gen.is_none() {
+                                Some("stats missing control_generation".to_owned())
+                            } else {
+                                None
+                            };
+                            (control_gen, ready, detail)
+                        }
+                        Err(err) => (None, false, Some(format!("parse /stats: {err}"))),
+                    },
+                    Ok(resp) => (None, false, Some(format!("/stats HTTP {}", resp.status()))),
+                    Err(err) => (None, false, Some(format!("/stats error: {err}"))),
+                }
+            } else {
+                (None, false, None)
+            };
+            let dns_ok = if check_dns {
+                let dns_addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+                crate::daemon::netwatch::dns_probe(dns_addr, "www.baidu.com").await
+            } else {
+                false
             };
             Ok(HealthStatus {
                 control_generation,
@@ -1208,6 +1252,7 @@ mod tests {
         fail_seal_last_good: Option<String>,
         core_reloads: Vec<u64>,
         oxidns_reloads: usize,
+        probe_count: usize,
         saw_stage_dir: bool,
         saw_stage_config: Option<Vec<u8>>,
         last_good_vault_files: Option<BTreeMap<String, Vec<u8>>>,
@@ -1289,18 +1334,14 @@ mod tests {
             &'a self,
             expected_generation: u64,
         ) -> BoxFuture<'a, Result<HealthStatus>> {
-            let status = self
-                .state
-                .lock()
-                .unwrap()
-                .health_results
-                .pop_front()
-                .unwrap_or(HealthStatus {
-                    control_generation: Some(expected_generation),
-                    datapath_ready: true,
-                    dns_ok: true,
-                    detail: None,
-                });
+            let mut st = self.state.lock().unwrap();
+            st.probe_count += 1;
+            let status = st.health_results.pop_front().unwrap_or(HealthStatus {
+                control_generation: Some(expected_generation),
+                datapath_ready: true,
+                dns_ok: true,
+                detail: None,
+            });
             Box::pin(async move { Ok(status) })
         }
     }
@@ -1813,5 +1854,75 @@ mod tests {
             Duration::from_millis(MAX_HEALTH_TIMEOUT_MS)
         );
         assert_eq!(CONTROL_APPLY_RPC_TIMEOUT, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn health_gate_checks_only_affected_subsystems() {
+        let dir = tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(runtime.join("oxidns")).unwrap();
+        let db_path = dir.path().join("control.db");
+        let store = Arc::new(ControlStore::open(&db_path).unwrap());
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.health_results.push_back(HealthStatus {
+                control_generation: None,
+                datapath_ready: false,
+                dns_ok: false,
+                detail: Some("core down".to_owned()),
+            });
+        }
+        let backend = MockBackend {
+            state: Arc::clone(&state),
+            ..Default::default()
+        };
+        let reconciler = Reconciler::new(Arc::clone(&store), runtime.clone(), backend)
+            .with_fast_health_timing(Duration::from_millis(5));
+
+        // (a) Extras-only write skips probe_health entirely even when core and dns are down.
+        let extras_out = reconciler
+            .apply(ApplyRequest {
+                source: "panel.updater_manifest".to_owned(),
+                files: BTreeMap::new(),
+                extras_patch: Some(json!({ "manifest_url": "https://example.com/release.json" })),
+                reload_core: false,
+                reload_oxidns: false,
+                health_timeout_ms: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(extras_out.status, "last_good");
+        assert!(!extras_out.rolled_back);
+        assert_eq!(state.lock().unwrap().probe_count, 0);
+
+        // (b) DNS-only write succeeds when dns_ok=true and datapath_ready=false.
+        {
+            let mut st = state.lock().unwrap();
+            st.health_results.clear();
+            st.health_results.push_back(HealthStatus {
+                control_generation: None,
+                datapath_ready: false,
+                dns_ok: true,
+                detail: None,
+            });
+        }
+        let mut dns_files = BTreeMap::new();
+        dns_files.insert("oxidns/adguard_custom.txt".to_owned(), b"||ads.example^\n".to_vec());
+        let dns_out = reconciler
+            .apply(ApplyRequest {
+                source: "panel.dns_rules".to_owned(),
+                files: dns_files,
+                extras_patch: None,
+                reload_core: false,
+                reload_oxidns: true,
+                health_timeout_ms: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dns_out.status, "last_good");
+        assert!(!dns_out.rolled_back);
+        assert_eq!(state.lock().unwrap().probe_count, 1);
     }
 }
