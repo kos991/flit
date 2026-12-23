@@ -4,28 +4,67 @@ use std::{
     mem::{size_of, zeroed},
     net::SocketAddr,
     os::fd::{AsRawFd, RawFd},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use tokio::{io::Interest, net::UdpSocket};
 
-pub const LIMIT: usize = 16;
+pub const LIMIT: usize = 32;
+pub const SLOT_BYTES: usize = 4096;
 type Metadata = (usize, SocketAddr, SocketAddr);
+
+static TOTAL_TRUNC_DROPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn total_trunc_drops() -> u64 {
+    TOTAL_TRUNC_DROPS.load(Ordering::Relaxed)
+}
 
 pub struct ReceiveBatch {
     data: Vec<Vec<u8>>,
     meta: [Option<Metadata>; LIMIT],
+    trunc_drops: AtomicU64,
 }
 
 impl ReceiveBatch {
     pub fn new() -> Self {
         Self {
-            data: (0..LIMIT).map(|_| vec![0; 65536]).collect(),
+            data: (0..LIMIT).map(|_| vec![0; SLOT_BYTES]).collect(),
             meta: [None; LIMIT],
+            trunc_drops: AtomicU64::new(0),
         }
+    }
+
+    pub fn trunc_drops(&self) -> u64 {
+        self.trunc_drops.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn slot_bytes_total(&self) -> usize {
+        self.data.iter().map(Vec::len).sum()
     }
 
     pub fn packet(&self, i: usize) -> Option<(&[u8], SocketAddr, SocketAddr)> {
         let (len, src, dst) = self.meta[i]?;
         Some((&self.data[i][..len], src, dst))
+    }
+
+    unsafe fn ingest_mmsg(
+        &mut self,
+        i: usize,
+        m: &libc::mmsghdr,
+        name: socket2::SockAddrStorage,
+    ) -> io::Result<()> {
+        let h = &m.msg_hdr;
+        let msg_len = m.msg_len as usize;
+        if (h.msg_flags & libc::MSG_TRUNC) != 0 || msg_len > SLOT_BYTES {
+            self.trunc_drops.fetch_add(1, Ordering::Relaxed);
+            TOTAL_TRUNC_DROPS.fetch_add(1, Ordering::Relaxed);
+            self.meta[i] = None;
+            return Ok(());
+        }
+        if let Some(src) = unsafe { SockAddr::new(name, h.msg_namelen) }.as_socket() {
+            self.meta[i] = unsafe { crate::transparent::original_destination(h, src, msg_len)? };
+        }
+        Ok(())
     }
 
     pub fn receive(&mut self, fd: RawFd) -> io::Result<usize> {
@@ -40,7 +79,7 @@ impl ReceiveBatch {
                 let h = &mut m.msg_hdr;
                 vectors[i] = libc::iovec {
                     iov_base: self.data[i].as_mut_ptr().cast(),
-                    iov_len: 65536,
+                    iov_len: SLOT_BYTES,
                 };
                 h.msg_iov = &mut vectors[i];
                 h.msg_iovlen = 1;
@@ -61,11 +100,7 @@ impl ReceiveBatch {
             }
             self.meta.fill(None);
             for (i, (m, name)) in messages.iter().zip(names).take(n as usize).enumerate() {
-                let h = &m.msg_hdr;
-                if let Some(src) = SockAddr::new(name, h.msg_namelen).as_socket() {
-                    self.meta[i] =
-                        crate::transparent::original_destination(h, src, m.msg_len as usize)?;
-                }
+                self.ingest_mmsg(i, m, name)?;
             }
             Ok(n as usize)
         }
@@ -145,5 +180,54 @@ async fn loopback_preserves_datagrams_and_orig_dst() -> io::Result<()> {
             io::ErrorKind::WouldBlock
         );
     }
+    Ok(())
+}
+
+#[test]
+fn hot_slab_dimensions_and_msg_trunc_drop() {
+    assert_eq!(LIMIT, 32);
+    assert_eq!(SLOT_BYTES, 4096);
+    let mut batch = ReceiveBatch::new();
+    assert_eq!(batch.slot_bytes_total(), 131_072);
+    assert_eq!(batch.trunc_drops(), 0);
+
+    let mut msg: libc::mmsghdr = unsafe { zeroed() };
+    msg.msg_hdr.msg_flags = libc::MSG_TRUNC;
+    msg.msg_len = 5000;
+    let name: socket2::SockAddrStorage = unsafe { zeroed() };
+    unsafe { batch.ingest_mmsg(0, &msg, name) }.unwrap();
+    assert!(batch.packet(0).is_none());
+    assert_eq!(batch.trunc_drops(), 1);
+}
+
+#[tokio::test]
+async fn loopback_oversized_datagram_triggers_msg_trunc_drop() -> io::Result<()> {
+    let rx = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let dst = rx.local_addr()?;
+    let enable = 1i32;
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                rx.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVORIGDSTADDR,
+                (&raw const enable).cast(),
+                4,
+            )
+        },
+        0
+    );
+    let tx = UdpSocket::bind("127.0.0.1:0").await?;
+    let packets = [vec![0xABu8; SLOT_BYTES + 256], vec![0xCDu8; 64]];
+    send(&tx, &packets, dst).await?;
+    let mut batch = ReceiveBatch::new();
+    let count = batch.receive(rx.as_raw_fd())?;
+    assert_eq!(count, 2);
+    assert!(batch.packet(0).is_none());
+    assert_eq!(batch.trunc_drops(), 1);
+    assert_eq!(
+        batch.packet(1),
+        Some((packets[1].as_slice(), tx.local_addr()?, dst))
+    );
     Ok(())
 }

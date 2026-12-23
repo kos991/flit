@@ -536,6 +536,128 @@ impl ArenaView {
         }
     }
 
+    pub fn add_udp_batch_rx_pkts(&self, pkts: u64) {
+        if pkts != 0 {
+            unsafe {
+                std::sync::atomic::AtomicU64::from_ptr(
+                    &raw mut (*self.ptr).hdr.udp_batch_rx_pkts,
+                )
+                .fetch_add(pkts, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn add_udp_batch_tx_pkts(&self, pkts: u64) {
+        if pkts != 0 {
+            unsafe {
+                std::sync::atomic::AtomicU64::from_ptr(
+                    &raw mut (*self.ptr).hdr.udp_batch_tx_pkts,
+                )
+                .fetch_add(pkts, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn inc_udp_fastpath_direct(&self) {
+        unsafe {
+            std::sync::atomic::AtomicU64::from_ptr(
+                &raw mut (*self.ptr).hdr.udp_fastpath_direct_pkts,
+            )
+            .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn inc_udp_fastpath_proxy(&self) {
+        unsafe {
+            std::sync::atomic::AtomicU64::from_ptr(
+                &raw mut (*self.ptr).hdr.udp_fastpath_proxy_pkts,
+            )
+            .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Lock-free `bpf_arena` pre-classification hint for LAN UDP new-session misses.
+    /// Returns `Some` only when `userspace_policy == 0 && routing_mode == CORE7_ROUTE_MODE_RULE`
+    /// and an exact `devices[]` or `proj[]` slot produces a definitive decision.
+    pub fn udp_fastpath_hint(&self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr) -> Option<FastPathDecision> {
+        fence(Ordering::Acquire);
+        let (userspace_policy, routing_mode) = unsafe {
+            (
+                std::ptr::read_volatile(&(*self.ptr).hdr.userspace_policy),
+                std::ptr::read_volatile(&(*self.ptr).hdr.routing_mode),
+            )
+        };
+        if userspace_policy != 0 || routing_mode != CORE7_ROUTE_MODE_RULE {
+            return None;
+        }
+
+        let src_be = u32::from_ne_bytes(src_ip.octets());
+        let mut dev_decision: Option<FastPathDecision> = None;
+        unsafe {
+            let seq = (*self.ptr).policy_seq.load(Ordering::Acquire);
+            if (seq & 1) != 0 {
+                return None;
+            }
+            let count = std::ptr::read_volatile(&(*self.ptr).device_count) as usize;
+            if count > DEVICE_MAX {
+                return None;
+            }
+            for i in 0..count {
+                let d = std::ptr::read_volatile(&(*self.ptr).devices[i]);
+                let entry_action = d.action & !DEVICE_FLAG_FAIL_CLOSED;
+                if entry_action == 0 {
+                    continue;
+                }
+                if (src_be & d.mask) != d.network {
+                    continue;
+                }
+                if d.has_mac != 0 {
+                    return None;
+                }
+                dev_decision = match entry_action {
+                    1 => Some(FastPathDecision::Direct),
+                    2 => Some(FastPathDecision::Block),
+                    3 => Some(FastPathDecision::Proxy),
+                    4 => Some(FastPathDecision::Userspace),
+                    _ => None,
+                };
+                break;
+            }
+            if (*self.ptr).policy_seq.load(Ordering::Acquire) != seq {
+                return None;
+            }
+        }
+        if dev_decision.is_some() {
+            return dev_decision;
+        }
+
+        let dst_be = u32::from_ne_bytes(dst_ip.octets());
+        let slot = (hash_ipv4(dst_be) as usize) & CORE7_PROJ_MASK;
+        let now_ns = crate::projection::monotonic_now_ns();
+        let entry = unsafe {
+            let seq = (*self.ptr).proj_seq[slot].load(Ordering::Acquire);
+            if (seq & 1) != 0 {
+                return None;
+            }
+            let e = std::ptr::read_volatile(&(*self.ptr).proj[slot]);
+            if (*self.ptr).proj_seq[slot].load(Ordering::Acquire) != seq {
+                return None;
+            }
+            e
+        };
+        if (entry.flags & 1) == 0
+            || entry.ip4_be != dst_be
+            || (entry.expires_ns != 0 && now_ns >= entry.expires_ns)
+        {
+            return None;
+        }
+        match entry.outbound_id {
+            CORE7_OUT_DIRECT => Some(FastPathDecision::Direct),
+            CORE7_OUT_BLOCK => Some(FastPathDecision::Block),
+            _ => None,
+        }
+    }
+
     pub fn set_userspace_policy(&self, policy: impl Into<FastPathPlan>) {
         if let Err(e) = self.apply_fast_path_plan(&policy.into()) {
             eprintln!("fast path disabled: {e}");
@@ -1211,5 +1333,72 @@ mod tests {
         assert_eq!(view.header().uring_rx_bytes, 12_345);
         view.inc_carrier_degraded_evictions();
         assert_eq!(view.header().carrier_degraded_evictions, 1);
+    }
+
+    #[test]
+    fn udp_fastpath_hint_respects_policy_mode_devices_and_projection() {
+        let (mut layout, view) = fixture();
+        let src_ip = Ipv4Addr::new(192, 168, 0, 100);
+        let dst_ip = Ipv4Addr::new(180, 101, 51, 73);
+        let other_dst = Ipv4Addr::new(1, 1, 1, 1);
+
+        view.upsert_projection(dst_ip, "www.baidu.com", CORE7_OUT_DIRECT, 0, 0);
+        view.upsert_projection(other_dst, "one.one.one.one", CORE7_OUT_PROXY_BASE, 0, 0);
+
+        // Rule mode + userspace_policy == 0 -> exact proj[] Direct returns Some(Direct).
+        assert_eq!(
+            view.udp_fastpath_hint(src_ip, dst_ip),
+            Some(FastPathDecision::Direct)
+        );
+        // Unknown / PROXY_BASE projection does not override .dae rules.
+        assert_eq!(view.udp_fastpath_hint(src_ip, other_dst), None);
+
+        // Non-rule routing mode -> None.
+        view.set_routing_mode(CORE7_ROUTE_MODE_DIRECT);
+        assert_eq!(view.udp_fastpath_hint(src_ip, dst_ip), None);
+        view.set_routing_mode(CORE7_ROUTE_MODE_GLOBAL);
+        assert_eq!(view.udp_fastpath_hint(src_ip, dst_ip), None);
+        view.set_routing_mode(CORE7_ROUTE_MODE_RULE);
+
+        // userspace_policy == 1 -> None.
+        layout.hdr.userspace_policy = 1;
+        assert_eq!(view.udp_fastpath_hint(src_ip, dst_ip), None);
+        layout.hdr.userspace_policy = 0;
+
+        // Exact CIDR device rule overrides projection; MAC-based rule bails to None.
+        let cidr_proxy_plan = FastPathPlan {
+            policy_generation: 1,
+            global_cn_lpm_enabled: true,
+            per_device_overrides: vec![DeviceFastPathRule {
+                device_key: "ip:192.168.0.100/32".into(),
+                cidr: Some("192.168.0.100/32".into()),
+                decision: Some(FastPathDecision::Proxy),
+                reason: "device_proxy".into(),
+                qos_tier: 0,
+            }],
+        };
+        view.apply_fast_path_plan(&cidr_proxy_plan).unwrap();
+        assert_eq!(
+            view.udp_fastpath_hint(src_ip, dst_ip),
+            Some(FastPathDecision::Proxy)
+        );
+        assert_eq!(
+            view.udp_fastpath_hint(Ipv4Addr::new(192, 168, 0, 101), dst_ip),
+            Some(FastPathDecision::Direct)
+        );
+
+        let mac_plan = FastPathPlan {
+            policy_generation: 2,
+            global_cn_lpm_enabled: true,
+            per_device_overrides: vec![DeviceFastPathRule {
+                device_key: "mac:aa:bb:cc:dd:ee:ff".into(),
+                cidr: None,
+                decision: Some(FastPathDecision::Proxy),
+                reason: "mac_proxy".into(),
+                qos_tier: 0,
+            }],
+        };
+        view.apply_fast_path_plan(&mac_plan).unwrap();
+        assert_eq!(view.udp_fastpath_hint(src_ip, dst_ip), None);
     }
 }

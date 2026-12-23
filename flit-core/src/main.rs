@@ -1199,7 +1199,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                         let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode) =
                             stats_ob.warm_pool_snapshot();
                         let body = format!(
-                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"warm_pool\":{{\"floor\":{},\"live\":{},\"idle\":{},\"busy\":{},\"rotations\":{},\"mode\":\"{}\"}},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{},\"feature_flags\":{},\"ebpf_datapath_flags\":{},\"routing_mode\":{},\"quic_icmp_rejects\":{},\"nf_quic_drops\":{},\"egress_qos_hi_pkts\":{},\"carrier_retrans_events\":{},\"carrier_degraded_evictions\":{},\"uring_zc_tx_bytes\":{},\"uring_zc_sends\":{},\"uring_regular_sends\":{},\"uring_rx_bytes\":{},\"control_generation\":{},\"topology_mode\":{},\"qdisc_mode\":{}}}\n",
+                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"warm_pool\":{{\"floor\":{},\"live\":{},\"idle\":{},\"busy\":{},\"rotations\":{},\"mode\":\"{}\"}},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{},\"feature_flags\":{},\"ebpf_datapath_flags\":{},\"routing_mode\":{},\"quic_icmp_rejects\":{},\"nf_quic_drops\":{},\"egress_qos_hi_pkts\":{},\"carrier_retrans_events\":{},\"carrier_degraded_evictions\":{},\"uring_zc_tx_bytes\":{},\"uring_zc_sends\":{},\"uring_regular_sends\":{},\"uring_rx_bytes\":{},\"control_generation\":{},\"topology_mode\":{},\"qdisc_mode\":{},\"udp_batch_rx_pkts\":{},\"udp_batch_tx_pkts\":{},\"udp_fastpath_direct_pkts\":{},\"udp_fastpath_proxy_pkts\":{},\"udp_trunc_drops\":{}}}\n",
                             aname,
                             h.datapath_ready,
                             tx,
@@ -1237,7 +1237,12 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                             h.uring_rx_bytes,
                             h.control_generation,
                             h.topology_mode,
-                            h.qdisc_mode
+                            h.qdisc_mode,
+                            h.udp_batch_rx_pkts,
+                            h.udp_batch_tx_pkts,
+                            h.udp_fastpath_direct_pkts,
+                            h.udp_fastpath_proxy_pkts,
+                            crate::datapath::udp_batch::total_trunc_drops()
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

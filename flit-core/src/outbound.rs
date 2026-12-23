@@ -437,6 +437,16 @@ impl Core7Outbound {
         self.config_gen.fetch_add(1, Ordering::AcqRel);
     }
 
+    pub fn is_proxy_server_ip(&self, v4: Ipv4Addr) -> bool {
+        self.proxy_server_ips.read().unwrap().contains(&v4)
+            || self
+                .resolved_node_ips
+                .read()
+                .unwrap()
+                .values()
+                .any(|ips| ips.contains(&v4))
+    }
+
     pub fn route(&self, flow: &ConnectionInfo) -> (String, String, Option<u32>) {
         if let Some(pname) = flow.process_name.as_deref() {
             if (pname.eq_ignore_ascii_case("oxidns") || pname.eq_ignore_ascii_case("mosdns"))
@@ -451,17 +461,10 @@ impl Core7Outbound {
         if is_builtin_direct_ip(flow.dst_ip) {
             return ("direct".to_string(), "builtin:private_ip".to_string(), None);
         }
-        if let IpAddr::V4(v4) = flow.dst_ip.to_canonical() {
-            let is_proxy_ip = self.proxy_server_ips.read().unwrap().contains(&v4)
-                || self
-                    .resolved_node_ips
-                    .read()
-                    .unwrap()
-                    .values()
-                    .any(|ips| ips.contains(&v4));
-            if is_proxy_ip {
-                return ("direct".to_string(), "builtin:proxy_server_ip".to_string(), None);
-            }
+        if let IpAddr::V4(v4) = flow.dst_ip.to_canonical()
+            && self.is_proxy_server_ip(v4)
+        {
+            return ("direct".to_string(), "builtin:proxy_server_ip".to_string(), None);
         }
 
         let router_opt = self.router.read().unwrap().clone();
@@ -2114,6 +2117,69 @@ fn is_fake_ip_v4(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
 }
 
+#[cfg(target_os = "linux")]
+fn classify_lan_udp_miss_with_arena(
+    outbound: &Core7Outbound,
+    arena: &ArenaView,
+    projection: &ProjectionBridge,
+    client_addr: SocketAddr,
+    orig_dst: SocketAddr,
+    resolve_l2: impl FnOnce(IpAddr) -> (Option<String>, Option<u8>),
+) -> (ConnectionInfo, String, String, Option<u32>) {
+    let make_conn = |domain, mac, dscp| ConnectionInfo {
+        domain,
+        dst_ip: orig_dst.ip(),
+        dst_port: orig_dst.port(),
+        src_ip: client_addr.ip(),
+        src_port: client_addr.port(),
+        protocol: "udp",
+        process_name: None,
+        mac,
+        dscp,
+    };
+    let hint = match (client_addr.ip().to_canonical(), orig_dst.ip().to_canonical()) {
+        (IpAddr::V4(src_v4), IpAddr::V4(dst_v4))
+            if !is_builtin_direct_ip(orig_dst.ip()) && !outbound.is_proxy_server_ip(dst_v4) =>
+        {
+            arena.udp_fastpath_hint(src_v4, dst_v4)
+        }
+        _ => None,
+    };
+    match hint {
+        Some(FastPathDecision::Direct) => {
+            arena.inc_udp_fastpath_direct();
+            (
+                make_conn(None, None, None),
+                "direct".to_string(),
+                "arena:fastpath_direct".to_string(),
+                None,
+            )
+        }
+        Some(FastPathDecision::Block) => (
+            make_conn(None, None, None),
+            "block".to_string(),
+            "arena:fastpath_block".to_string(),
+            None,
+        ),
+        Some(FastPathDecision::Proxy) => {
+            arena.inc_udp_fastpath_proxy();
+            (
+                make_conn(None, None, None),
+                "Proxy".to_string(),
+                "arena:fastpath_proxy".to_string(),
+                None,
+            )
+        }
+        Some(FastPathDecision::Userspace) | None => {
+            let (mac, dscp) = resolve_l2(client_addr.ip());
+            let domain = projection.lookup_domain_by_ip(orig_dst.ip());
+            let conn_info = make_conn(domain, mac, dscp);
+            let (target, matched_rule, mark) = outbound.route(&conn_info);
+            (conn_info, target, matched_rule, mark)
+        }
+    }
+}
+
 /// LAN-forwarded transparent UDP proxy using TCX and transparent sockets.
 /// Zero nftables: evaluates full `30-routing.dae` rules (including per-device `mac(...)`),
 /// supports `Proxy`, dedicated `G_*` groups, `direct`, and `block`/`reject`, and tracks
@@ -2152,10 +2218,12 @@ pub async fn serve_lan_udp_transparent(
                 }
                 Err(_would_block) => break,
             };
+            let mut batch_rx_pkts = 0u64;
             for index in 0..count {
                 let Some((recv_buf, client_addr, orig_dst)) = batch.packet(index) else {
                     continue;
                 };
+                batch_rx_pkts += 1;
                 if recv_buf.is_empty() || client_addr.port() == 0 || orig_dst.port() == 0 {
                     continue;
                 }
@@ -2181,20 +2249,14 @@ pub async fn serve_lan_udp_transparent(
                     }
                 }
 
-                let (mac, dscp) = outbound.resolve_lan_mac(client_addr.ip(), &bpf);
-                let domain = projection.lookup_domain_by_ip(orig_dst.ip());
-                let conn_info = ConnectionInfo {
-                    domain,
-                    dst_ip: orig_dst.ip(),
-                    dst_port: orig_dst.port(),
-                    src_ip: client_addr.ip(),
-                    src_port: client_addr.port(),
-                    protocol: "udp",
-                    process_name: None,
-                    mac,
-                    dscp,
-                };
-                let (target, matched_rule, mark) = outbound.route(&conn_info);
+                let (conn_info, target, matched_rule, mark) = classify_lan_udp_miss_with_arena(
+                    &outbound,
+                    &bpf.arena,
+                    &projection,
+                    client_addr,
+                    orig_dst,
+                    |ip| outbound.resolve_lan_mac(ip, &bpf),
+                );
                 let target_low = target.to_ascii_lowercase();
                 if matches!(
                     target_low.as_str(),
@@ -2239,6 +2301,7 @@ pub async fn serve_lan_udp_transparent(
                     }
                     let sessions_c = Arc::clone(&sessions);
                     let ob_c = Arc::clone(&outbound);
+                    let bpf_c = Arc::clone(&bpf);
                     tokio::spawn(async move {
                         run_lan_udp_direct_session(
                             key,
@@ -2250,6 +2313,7 @@ pub async fn serve_lan_udp_transparent(
                             udp_fp,
                             rx,
                             ob_c,
+                            bpf_c,
                             sessions_c,
                         )
                         .await;
@@ -2287,6 +2351,7 @@ pub async fn serve_lan_udp_transparent(
                     }
                     let sessions_c = Arc::clone(&sessions);
                     let ob_c = Arc::clone(&outbound);
+                    let bpf_c = Arc::clone(&bpf);
                     tokio::spawn(async move {
                         run_lan_udp_direct_session(
                             key,
@@ -2298,6 +2363,7 @@ pub async fn serve_lan_udp_transparent(
                             udp_fp,
                             rx,
                             ob_c,
+                            bpf_c,
                             sessions_c,
                         )
                         .await;
@@ -2340,6 +2406,7 @@ pub async fn serve_lan_udp_transparent(
                     .await;
                 });
             }
+            bpf.arena.add_udp_batch_rx_pkts(batch_rx_pkts);
         }
     }
 }
@@ -2365,6 +2432,7 @@ async fn run_lan_udp_direct_session(
     fp: FlowFingerprint,
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     outbound: Arc<Core7Outbound>,
+    bpf: Arc<Core7Bpf>,
     sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), UdpSessionEntry>>>,
 ) {
     let (client_addr, orig_dst) = key;
@@ -2425,6 +2493,8 @@ async fn run_lan_udp_direct_session(
                     eprintln!("flit-core lan udp direct send err ({orig_dst}): {e}");
                     break;
                 }
+                let sent_pkts = packets.len() as u64;
+                bpf.arena.add_udp_batch_tx_pkts(sent_pkts);
                 let n = packets.iter().map(|p| p.len() as u64).sum();
                 packets.clear();
                 conn_guard.add_upload(n);
@@ -3585,5 +3655,121 @@ routing {
         assert!(!new_resolved.contains_key(&old_lit_id));
         assert!(!new_resolved.contains_key(&removed_dom_id));
         assert_eq!(stale, vec![ip_old_lit, ip_removed_dom]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lan_udp_miss_uses_arena_fastpath_hint_without_overriding_builtins() {
+        use crate::arena::{CORE7_OUT_DIRECT, CORE7_ROUTE_MODE_RULE};
+
+        let mut diags = Vec::new();
+        let config = honk_config::parser::parse_dae_sources(
+            &[(
+                std::path::PathBuf::from("test.dae"),
+                Arc::from("node {\n test-node: 'socks5://203.0.113.10:443'\n}\ngroup {\n Proxy {\n }\n}\nrouting {\n fallback: Proxy\n}\n"),
+            )],
+            honk_config::parser::SourceLimits::DEFAULT,
+            &mut diags,
+        )
+        .unwrap()
+        .config;
+        let node = config.nodes[0].clone();
+        let (router, _) = compile_test_router("routing {\n fallback: Proxy\n}");
+        let outbound = Core7Outbound {
+            registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            generation: RwLock::new(Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap())),
+            active: Arc::new(RwLock::new((node.id, node.name.clone(), node.protocol()))),
+            selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
+            healthy_order: RwLock::new(vec![node.id]),
+            mux_warm_carriers: 1,
+            proxy_server_ips: RwLock::new(vec![Ipv4Addr::new(203, 0, 113, 10)]),
+            candidate_nodes: RwLock::new(vec![(
+                node.id,
+                node.name.clone(),
+                node.protocol(),
+                node.host.clone(),
+                node.port,
+            )]),
+            resolved_node_ips: RwLock::new(HashMap::new()),
+            active_dial_fail_streak: AtomicU32::new(0),
+            manual_pinned: AtomicBool::new(false),
+            on_dataplane_failover: RwLock::new(None),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            direct_tx_bytes: AtomicU64::new(0),
+            direct_rx_bytes: AtomicU64::new(0),
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            connections: Connections::default(),
+            router: RwLock::new(Some(Arc::new(router))),
+            rule_expressions: RwLock::new(Vec::new()),
+            groups: RwLock::new(Arc::new(GroupManager::new(&config.groups, &config.nodes))),
+            mode: AtomicU32::new(0),
+            config_gen: AtomicU64::new(1),
+            arp_cache: Mutex::new((Instant::now(), HashMap::new())),
+            uring_pool: RwLock::new(None),
+        };
+
+        let tb = crate::projection::test_support::TestBridge::new();
+        tb.view.set_routing_mode(CORE7_ROUTE_MODE_RULE);
+        let direct_ip = Ipv4Addr::new(180, 101, 51, 73);
+        tb.view
+            .upsert_projection(direct_ip, "www.baidu.com", CORE7_OUT_DIRECT, 0, 0);
+
+        let src: SocketAddr = "192.168.0.50:55555".parse().unwrap();
+        let (_, target, rule, _) = classify_lan_udp_miss_with_arena(
+            &outbound,
+            &tb.view,
+            &tb.bridge,
+            src,
+            SocketAddr::new(IpAddr::V4(direct_ip), 443),
+            |_| panic!("fastpath hint should skip L2 resolution"),
+        );
+        assert_eq!(target, "direct");
+        assert_eq!(rule, "arena:fastpath_direct");
+        assert_eq!(tb.view.header().udp_fastpath_direct_pkts, 1);
+
+        // Device CIDR Proxy hint applies to public destinations, but never overrides private/proxy IPs.
+        tb.view
+            .apply_fast_path_plan(&FastPathPlan {
+                policy_generation: 1,
+                global_cn_lpm_enabled: true,
+                per_device_overrides: vec![DeviceFastPathRule {
+                    device_key: "ip:192.168.0.50/32".into(),
+                    cidr: Some("192.168.0.50/32".into()),
+                    decision: Some(FastPathDecision::Proxy),
+                    reason: "device_proxy".into(),
+                    qos_tier: 0,
+                }],
+            })
+            .unwrap();
+        let (_, target, rule, _) = classify_lan_udp_miss_with_arena(
+            &outbound,
+            &tb.view,
+            &tb.bridge,
+            src,
+            "8.8.8.8:443".parse().unwrap(),
+            |_| panic!("fastpath proxy hint should skip L2 resolution"),
+        );
+        assert_eq!(target, "Proxy");
+        assert_eq!(rule, "arena:fastpath_proxy");
+        assert_eq!(tb.view.header().udp_fastpath_proxy_pkts, 1);
+
+        let mut l2_called = false;
+        let (_, target, rule, _) = classify_lan_udp_miss_with_arena(
+            &outbound,
+            &tb.view,
+            &tb.bridge,
+            src,
+            "203.0.113.10:443".parse().unwrap(),
+            |_| {
+                l2_called = true;
+                (None, None)
+            },
+        );
+        assert!(l2_called);
+        assert_eq!(target, "direct");
+        assert_eq!(rule, "builtin:proxy_server_ip");
+        assert_eq!(tb.view.header().udp_fastpath_proxy_pkts, 1);
     }
 }
