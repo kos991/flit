@@ -2137,21 +2137,41 @@ async fn run_command_output_cancellable(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd.spawn()?;
+    let stdout_task = child.stdout.take().map(|mut out| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+            buf
+        })
+    });
+    let stderr_task = child.stderr.take().map(|mut err| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await;
+            buf
+        })
+    });
     tokio::select! {
         status = child.wait() => {
             let status = status?;
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut stdout).await;
-            }
-            if let Some(mut err) = child.stderr.take() {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut stderr).await;
-            }
+            let stdout = match stdout_task {
+                Some(task) => task.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let stderr = match stderr_task {
+                Some(task) => task.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
             Ok(std::process::Output { status, stdout, stderr })
         }
         _ = cancel.changed() => {
             let _ = child.kill().await;
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
             bail!("cancelled");
         }
     }
@@ -2783,5 +2803,26 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(read_regular_file_nofollow(&link).is_err());
         assert_eq!(read_regular_file_nofollow(&target).unwrap().as_deref(), Some("[]"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_output_cancellable_drains_large_stdout_and_stderr() {
+        let (_tx, rx) = watch::channel(false);
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "head -c 196608 /dev/zero; head -c 196608 /dev/zero >&2",
+        ]);
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_command_output_cancellable(cmd, rx),
+        )
+        .await
+        .expect("timed out draining large stdout/stderr pipes")
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 196_608);
+        assert_eq!(output.stderr.len(), 196_608);
     }
 }
