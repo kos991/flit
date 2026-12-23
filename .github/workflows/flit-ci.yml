@@ -105,8 +105,8 @@ jobs:
       # Unit tests only: they parse/render/format and use temp directories.
       # They do not require privileged capabilities, BPF loading, a real NIC
       # or the 192.168.x lab.
-      # --no-default-features drops flit-core's `bpf-qdisc` (Linux 7.x qdisc)
-      # feature, which cannot be exercised on a stock GitHub runner kernel.
+      # Both `cargo clippy` and `cargo test` run with default features (including
+      # flit-core's `bpf-qdisc`), using the vendored vmlinux.h selected above.
       #
       # Deliberately excluded (cannot run on a GitHub-hosted container):
       #  * flit/tests/guest/upgrade.sh: QEMU Debian guest, real systemd/APT/

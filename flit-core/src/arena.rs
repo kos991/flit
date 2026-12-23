@@ -22,7 +22,6 @@ pub const CORE7_FEAT_QUIC_REJECT: u32 = 1 << 0;
 pub const CORE7_FEAT_PKT_QOS: u32 = 1 << 1;
 pub const CORE7_FEAT_SOCKMAP: u32 = 1 << 2;
 pub const CORE7_FEAT_URING_RELAY: u32 = 1 << 3;
-#[allow(dead_code)]
 pub const CORE7_FEAT_ICMP_GATE: u32 = 1 << 4;
 
 pub const CORE7_ATTACHED_TCX_INGRESS: u32 = 1 << 0;

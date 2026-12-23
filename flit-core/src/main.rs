@@ -955,6 +955,16 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                     initial_features &= !arena::CORE7_FEAT_PKT_QOS;
                 }
             }
+            let topology_path = cfg_path
+                .parent()
+                .map(|p| p.join("topology.json"))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from("/run/flit/runtime/topology.json"));
+            if let Ok(text) = std::fs::read_to_string(&topology_path)
+                && topology_icmp_gate_enabled(&text)
+            {
+                initial_features |= arena::CORE7_FEAT_ICMP_GATE;
+            }
             if outbound::sockmap_enabled() {
                 bpf.attach_sockmap()?;
                 initial_features |= arena::CORE7_FEAT_SOCKMAP;
@@ -1414,6 +1424,14 @@ impl GatewayCliArgs {
     fn is_dual_interface(&self) -> bool {
         self.egress_if != self.ingress_if || self.egress_ip != self.ingress_ip
     }
+}
+
+fn topology_icmp_gate_enabled(raw: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    val.get("mode").and_then(|v| v.as_str()) == Some("transit_pbr")
+        && val.get("icmp_gate_on_unhealthy").and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn parse_gateway_cli_args(args: &[String]) -> Result<GatewayCliArgs> {
@@ -1986,5 +2004,27 @@ mod gateway_cli_tests {
                 "expected error for args {bad:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod topology_icmp_gate_tests {
+    use super::topology_icmp_gate_enabled;
+
+    #[test]
+    fn enables_icmp_gate_only_for_transit_pbr_with_explicit_true() {
+        assert!(!topology_icmp_gate_enabled(""));
+        assert!(!topology_icmp_gate_enabled("{malformed"));
+        assert!(!topology_icmp_gate_enabled("{}"));
+        assert!(!topology_icmp_gate_enabled(
+            r#"{"mode":"single_arm","icmp_gate_on_unhealthy":true}"#
+        ));
+        assert!(!topology_icmp_gate_enabled(r#"{"mode":"transit_pbr"}"#));
+        assert!(!topology_icmp_gate_enabled(
+            r#"{"mode":"transit_pbr","icmp_gate_on_unhealthy":false}"#
+        ));
+        assert!(topology_icmp_gate_enabled(
+            r#"{"mode":"transit_pbr","icmp_gate_on_unhealthy":true}"#
+        ));
     }
 }

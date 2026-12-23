@@ -661,7 +661,7 @@ fn run_shard_thread(
         }
 
         // Submit as many queued commands as we have free slab slots & SQEs.
-        while !shutting_down {
+        if !shutting_down { loop {
             let Some(&slot) = free_slots.front() else {
                 break;
             };
@@ -788,7 +788,7 @@ fn run_shard_thread(
                 }
                 _ => {}
             }
-        }
+        } }
 
         if shutting_down && ops.is_empty() && metrics.active_pinned_slots.load(Ordering::Relaxed) == 0
         {

@@ -1859,6 +1859,7 @@ impl ControlPlane {
                 struct FeatureToggle {
                     quic_reject: Option<bool>,
                     pkt_qos: Option<bool>,
+                    icmp_gate: Option<bool>,
                 }
                 match serde_json::from_str::<FeatureToggle>(body) {
                     Ok(req) => {
@@ -1868,6 +1869,9 @@ impl ControlPlane {
                         if let Some(enabled) = req.pkt_qos {
                             self.arena.set_feature_bit(crate::arena::CORE7_FEAT_PKT_QOS, enabled);
                         }
+                        if let Some(enabled) = req.icmp_gate {
+                            self.arena.set_feature_bit(crate::arena::CORE7_FEAT_ICMP_GATE, enabled);
+                        }
                         let h = self.arena.header();
                         (
                             200,
@@ -1876,11 +1880,16 @@ impl ControlPlane {
                                 "feature_flags": h.feature_flags,
                                 "ebpf_datapath_flags": h.ebpf_datapath_flags,
                                 "quic_reject": (h.feature_flags & crate::arena::CORE7_FEAT_QUIC_REJECT) != 0,
-                                "pkt_qos": (h.feature_flags & crate::arena::CORE7_FEAT_PKT_QOS) != 0
+                                "pkt_qos": (h.feature_flags & crate::arena::CORE7_FEAT_PKT_QOS) != 0,
+                                "icmp_gate": (h.feature_flags & crate::arena::CORE7_FEAT_ICMP_GATE) != 0
                             }),
                         )
                     }
-                    Err(_) => api_error(400, "invalid_features", "expected {quic_reject?, pkt_qos?}".into()),
+                    Err(_) => api_error(
+                        400,
+                        "invalid_features",
+                        "expected {quic_reject?, pkt_qos?, icmp_gate?}".into(),
+                    ),
                 }
             }
             ("GET", "/api/v1/nodes") => (200, self.build_nodes_json()),

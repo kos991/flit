@@ -431,6 +431,7 @@ fn core_binding_changed(a: &control::TopologyConfig, b: &control::TopologyConfig
         || a.ingress_ip != b.ingress_ip
         || a.egress_if != b.egress_if
         || a.egress_ip != b.egress_ip
+        || a.icmp_gate_on_unhealthy != b.icmp_gate_on_unhealthy
 }
 
 async fn apply_topology_networking_checked(
