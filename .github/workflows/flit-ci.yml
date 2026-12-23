@@ -124,8 +124,23 @@ jobs:
           set -euo pipefail
           for project in crates/flit-auth crates/flit-config flit flit-core; do
             echo "::group::cargo test ($project)"
-            cargo test --locked \
-              --manifest-path "$project/Cargo.toml"
+            if [ "$project" = "flit-core" ]; then
+              # GitHub-hosted Docker lacks CAP_BPF and seccomp blocks io_uring_setup;
+              # run these 9 privileged live-kernel tests on Linux 7.x host (192.168.0.128).
+              cargo test --locked --manifest-path "$project/Cargo.toml" -- \
+                --skip bpf_ffi::tests::tcx_egress_qos_priority_7_classification \
+                --skip bpf_ffi::tests::tcx_quic_icmp_reply_and_routing_mode_matrix \
+                --skip datapath::uring_relay::tests::uring_concurrent_streams_and_midflight_cancel_drain_safely \
+                --skip datapath::uring_relay::tests::uring_small_packets_use_regular_send \
+                --skip datapath::uring_relay::tests::uring_zc_bulk_16mib_sha256_integrity \
+                --skip outbound::tests::copy_bidirectional_uring_matches_sha256_and_propagates_half_close \
+                --skip outbound::tests::sockmap_direct_relay_preserves_sha256_on_pipelined_and_half_close \
+                --skip outbound::tests::sockmap_direct_relay_simultaneous_bidirectional_4mib_is_lossless \
+                --skip outbound::tests::sockmap_direct_relay_slow_reader_backpressure_is_lossless
+            else
+              cargo test --locked \
+                --manifest-path "$project/Cargo.toml"
+            fi
             echo "::endgroup::"
           done
 
