@@ -142,14 +142,15 @@ pub(super) fn is_supervisor_conflict(msg: &str) -> bool {
     msg.contains("already running")
 }
 
-pub(super) async fn supervisor_call_at(
+pub(super) async fn supervisor_call_at_with_timeout(
     sock: &Path,
     method: &'static str,
     params: Value,
+    timeout: Duration,
 ) -> Result<Value, (StatusCode, String)> {
     let sock_buf = sock.to_path_buf();
     match tokio::task::spawn_blocking(move || {
-        flit_config::supervisor::call(&sock_buf, method, params)
+        flit_config::supervisor::call_with_timeout(&sock_buf, method, params, timeout)
     })
     .await
     {
@@ -165,6 +166,14 @@ pub(super) async fn supervisor_call_at(
         }
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
+}
+
+pub(super) async fn supervisor_call_at(
+    sock: &Path,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, (StatusCode, String)> {
+    supervisor_call_at_with_timeout(sock, method, params, Duration::from_secs(30)).await
 }
 
 pub(super) async fn supervisor_call(
@@ -188,10 +197,14 @@ pub(super) async fn submit_and_wait_job_at(
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<Value, (StatusCode, &'static str, String)> {
-    let submitted = supervisor_call_at(
+    let submit_timeout = timeout
+        .max(Duration::from_millis(200))
+        .min(Duration::from_secs(30));
+    let submitted = supervisor_call_at_with_timeout(
         sock,
         "job.submit",
         json!({ "kind": kind, "payload": payload }),
+        submit_timeout,
     )
     .await
     .map_err(|(st, msg)| {
@@ -214,16 +227,48 @@ pub(super) async fn submit_and_wait_job_at(
         ));
     };
 
+    const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 3;
     let deadline = tokio::time::Instant::now() + timeout;
     let mut since_event_id: i64 = 0;
+    let mut consecutive_errors: u32 = 0;
     loop {
-        let resp = supervisor_call_at(
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "job_timeout",
+                format!("后台任务 {job_id} 执行超时，请稍后刷新查看结果"),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let rpc_timeout = remaining
+            .max(Duration::from_millis(200))
+            .min(Duration::from_secs(30));
+        let resp = match supervisor_call_at_with_timeout(
             sock,
             "job.get",
             json!({ "job_id": job_id, "since_event_id": since_event_id }),
+            rpc_timeout,
         )
         .await
-        .map_err(|(st, msg)| (st, "job_poll_failed", msg))?;
+        {
+            Ok(val) => {
+                consecutive_errors = 0;
+                val
+            }
+            Err((st, msg)) => {
+                consecutive_errors += 1;
+                let now_after = tokio::time::Instant::now();
+                if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS || now_after >= deadline {
+                    return Err((st, "job_poll_failed", msg));
+                }
+                let sleep_for = poll_interval.min(deadline.saturating_duration_since(now_after));
+                if !sleep_for.is_zero() {
+                    tokio::time::sleep(sleep_for).await;
+                }
+                continue;
+            }
+        };
         if let Some(events) = resp["events"].as_array()
             && let Some(last_id) = events.last().and_then(|e| e["id"].as_i64())
         {
@@ -249,14 +294,18 @@ pub(super) async fn submit_and_wait_job_at(
             }
             _ => {}
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now_after = tokio::time::Instant::now();
+        if now_after >= deadline {
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 "job_timeout",
                 format!("后台任务 {job_id} 执行超时，请稍后刷新查看结果"),
             ));
         }
-        tokio::time::sleep(poll_interval).await;
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now_after));
+        if !sleep_for.is_zero() {
+            tokio::time::sleep(sleep_for).await;
+        }
     }
 }
 
@@ -316,6 +365,7 @@ fn job_fingerprint(job: &Value) -> (String, u8, String) {
 async fn poll_jobs_sse_step(
     sock: &Path,
     filter_job_id: Option<&str>,
+    initial_cursor: i64,
     limit: usize,
     cursors: &mut HashMap<String, i64>,
     last_states: &mut HashMap<String, (String, u8, String)>,
@@ -326,7 +376,7 @@ async fn poll_jobs_sse_step(
     }
 
     if let Some(job_id) = filter_job_id {
-        let cursor = cursors.get(job_id).copied().unwrap_or(0);
+        let cursor = cursors.get(job_id).copied().unwrap_or(initial_cursor);
         let resp = match supervisor_call_at(
             sock,
             "job.get",
@@ -344,21 +394,23 @@ async fn poll_jobs_sse_step(
         };
         let job = &resp["job"];
         let fp = job_fingerprint(job);
-        if last_states.get(job_id) != Some(&fp) {
-            if tx
+        let state_changed = last_states.get(job_id) != Some(&fp);
+        if state_changed
+            && tx
                 .send(Ok(format_sse_frame(None, "job", job)))
                 .await
                 .is_err()
-            {
-                return false;
-            }
-            last_states.insert(job_id.to_owned(), fp);
+        {
+            return false;
         }
+        let mut next_cursor = cursor;
         if let Some(events) = resp["events"].as_array() {
-            let mut next_cursor = cursor;
             for ev in events {
                 let ev_id = ev["id"].as_i64();
                 if let Some(id) = ev_id {
+                    if id <= cursor {
+                        continue;
+                    }
                     next_cursor = next_cursor.max(id);
                 }
                 if tx
@@ -369,7 +421,10 @@ async fn poll_jobs_sse_step(
                     return false;
                 }
             }
-            cursors.insert(job_id.to_owned(), next_cursor);
+        }
+        cursors.insert(job_id.to_owned(), next_cursor);
+        if state_changed {
+            last_states.insert(job_id.to_owned(), fp);
         }
         return true;
     }
@@ -395,46 +450,52 @@ async fn poll_jobs_sse_step(
         let fp = job_fingerprint(job);
         let state_changed = last_states.get(id) != Some(&fp);
         let is_active = matches!(fp.0.as_str(), "queued" | "running");
-        if state_changed {
-            if tx
+        if !(state_changed || is_active) {
+            continue;
+        }
+        if tx.is_closed() {
+            return false;
+        }
+        let cursor = cursors.get(id).copied().unwrap_or(initial_cursor);
+        let Ok(detail) = supervisor_call_at(
+            sock,
+            "job.get",
+            json!({ "job_id": id, "since_event_id": cursor }),
+        )
+        .await
+        else {
+            // Keep prior last_states/cursors intact so the next tick retries and delivers missed events.
+            continue;
+        };
+        if state_changed
+            && tx
                 .send(Ok(format_sse_frame(None, "job", job)))
                 .await
                 .is_err()
-            {
-                return false;
-            }
-            last_states.insert(id.to_owned(), fp);
+        {
+            return false;
         }
-        if state_changed || is_active {
-            if tx.is_closed() {
-                return false;
-            }
-            let cursor = cursors.get(id).copied().unwrap_or(0);
-            if let Ok(detail) = supervisor_call_at(
-                sock,
-                "job.get",
-                json!({ "job_id": id, "since_event_id": cursor }),
-            )
-            .await
-                && let Some(events) = detail["events"].as_array()
-            {
-                let mut next_cursor = cursor;
-                for ev in events {
-                    let ev_id = ev["id"].as_i64();
-                    if let Some(eid) = ev_id {
-                        next_cursor = next_cursor.max(eid);
+        let mut next_cursor = cursor;
+        if let Some(events) = detail["events"].as_array() {
+            for ev in events {
+                let ev_id = ev["id"].as_i64();
+                if let Some(eid) = ev_id {
+                    if eid <= cursor {
+                        continue;
                     }
-                    if tx
-                        .send(Ok(format_sse_frame(ev_id, "job_event", ev)))
-                        .await
-                        .is_err()
-                    {
-                        return false;
-                    }
+                    next_cursor = next_cursor.max(eid);
                 }
-                cursors.insert(id.to_owned(), next_cursor);
+                if tx
+                    .send(Ok(format_sse_frame(ev_id, "job_event", ev)))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
             }
         }
+        cursors.insert(id.to_owned(), next_cursor);
+        last_states.insert(id.to_owned(), fp);
     }
     cursors.retain(|k, _| seen_ids.contains(k));
     last_states.retain(|k, _| seen_ids.contains(k));
@@ -477,15 +538,11 @@ pub(super) async fn jobs_stream(
     tokio::spawn(async move {
         let mut cursors = HashMap::new();
         let mut last_states = HashMap::new();
-        if let Some(ref id) = filter_job_id
-            && initial_cursor > 0
-        {
-            cursors.insert(id.clone(), initial_cursor);
-        }
         loop {
             if !poll_jobs_sse_step(
                 &sock,
                 filter_job_id.as_deref(),
+                initial_cursor,
                 limit,
                 &mut cursors,
                 &mut last_states,
@@ -5167,11 +5224,11 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
         let mut last_states = std::collections::HashMap::new();
 
         // Poll 1: running job + event 1.
-        assert!(super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+        assert!(super::poll_jobs_sse_step(&sock, None, 0, 20, &mut cursors, &mut last_states, &tx).await);
         // Poll 2: transitioned to succeeded + event 2.
-        assert!(super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+        assert!(super::poll_jobs_sse_step(&sock, None, 0, 20, &mut cursors, &mut last_states, &tx).await);
         // Poll 3: unchanged succeeded -> only job.list, zero extra job.get.
-        assert!(super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+        assert!(super::poll_jobs_sse_step(&sock, None, 0, 20, &mut cursors, &mut last_states, &tx).await);
 
         let mut frames = Vec::new();
         while let Ok(Ok(chunk)) = rx.try_recv() {
@@ -5186,7 +5243,213 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
 
         // Disconnecting receiver stops polling cleanly without hitting supervisor.sock.
         drop(rx);
-        assert!(!super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+        assert!(!super::poll_jobs_sse_step(&sock, None, 0, 20, &mut cursors, &mut last_states, &tx).await);
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jobs_sse_poller_list_mode_honors_initial_cursor() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen_since = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let seen_since_srv = Arc::clone(&seen_since);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "job.list" => serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "jobs": [{ "id": "j-hist", "kind": "dns.update_cn_ip", "state": "succeeded", "progress": 100, "updated_at": "t1" }]
+                        }
+                    }),
+                    "job.get" => {
+                        let since = req["params"]["since_event_id"].as_i64().unwrap();
+                        seen_since_srv.lock().unwrap().push(since);
+                        serde_json::json!({
+                            "ok": true,
+                            "result": {
+                                "job": { "id": "j-hist", "state": "succeeded", "progress": 100, "updated_at": "t1" },
+                                "events": [
+                                    { "id": 4, "message": "old-4", "progress": 40 },
+                                    { "id": 5, "message": "old-5", "progress": 50 },
+                                    { "id": 6, "message": "new-6", "progress": 100 }
+                                ]
+                            }
+                        })
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected" }),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                w.write_all(&out).await.unwrap();
+            }
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut cursors = std::collections::HashMap::new();
+        let mut last_states = std::collections::HashMap::new();
+        assert!(super::poll_jobs_sse_step(&sock, None, 5, 20, &mut cursors, &mut last_states, &tx).await);
+
+        let mut frames = Vec::new();
+        while let Ok(Ok(chunk)) = rx.try_recv() {
+            frames.push(String::from_utf8(chunk.to_vec()).unwrap());
+        }
+        assert_eq!(*seen_since.lock().unwrap(), vec![5]);
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].starts_with("event: job\n"));
+        assert!(frames[1].starts_with("id: 6\nevent: job_event\n"));
+        assert_eq!(cursors.get("j-hist").copied(), Some(6));
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_and_wait_job_retries_transient_poll_error_and_succeeds() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut get_n = 0usize;
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "job.submit" => serde_json::json!({
+                        "ok": true,
+                        "result": { "id": "j-retry", "kind": "dns.update_cn_ip", "state": "queued", "progress": 0 }
+                    }),
+                    "job.get" => {
+                        get_n += 1;
+                        if get_n == 1 {
+                            serde_json::json!({ "ok": false, "error": "transient supervisor hiccup" })
+                        } else {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "job": { "id": "j-retry", "state": "succeeded", "progress": 100, "result": { "ok": true } },
+                                    "events": []
+                                }
+                            })
+                        }
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected" }),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                w.write_all(&out).await.unwrap();
+            }
+        });
+
+        let ok = super::submit_and_wait_job_at(
+            &sock,
+            "dns.update_cn_ip",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["id"], "j-retry");
+        assert_eq!(ok["result"]["ok"], true);
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jobs_sse_poller_does_not_drop_events_when_job_get_fails() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let get_calls = Arc::new(Mutex::new(0usize));
+        let get_calls_srv = Arc::clone(&get_calls);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "job.list" => serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "jobs": [{ "id": "j-term", "kind": "dns.refresh_adblock", "state": "succeeded", "progress": 100, "updated_at": "t9" }]
+                        }
+                    }),
+                    "job.get" => {
+                        let mut n = get_calls_srv.lock().unwrap();
+                        *n += 1;
+                        if *n == 1 {
+                            serde_json::json!({ "ok": false, "error": "transient get error" })
+                        } else {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "job": { "id": "j-term", "state": "succeeded", "progress": 100, "updated_at": "t9" },
+                                    "events": [{ "id": 10, "message": "completed", "progress": 100 }]
+                                }
+                            })
+                        }
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected" }),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                w.write_all(&out).await.unwrap();
+            }
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut cursors = std::collections::HashMap::new();
+        let mut last_states = std::collections::HashMap::new();
+
+        // Tick 1: job.get fails -> no frames emitted and state/cursor untouched.
+        assert!(super::poll_jobs_sse_step(&sock, None, 0, 20, &mut cursors, &mut last_states, &tx).await);
+        assert!(rx.try_recv().is_err());
+        assert!(!last_states.contains_key("j-term"));
+        assert!(!cursors.contains_key("j-term"));
+
+        // Tick 2: retries job.get -> delivers job + terminal event 10.
+        assert!(super::poll_jobs_sse_step(&sock, None, 0, 20, &mut cursors, &mut last_states, &tx).await);
+        let mut frames = Vec::new();
+        while let Ok(Ok(chunk)) = rx.try_recv() {
+            frames.push(String::from_utf8(chunk.to_vec()).unwrap());
+        }
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].starts_with("event: job\n"));
+        assert!(frames[1].starts_with("id: 10\nevent: job_event\n"));
+        assert_eq!(cursors.get("j-term").copied(), Some(10));
+
+        // Tick 3: state unchanged and already delivered -> zero extra job.get.
+        assert!(super::poll_jobs_sse_step(&sock, None, 0, 20, &mut cursors, &mut last_states, &tx).await);
+        assert_eq!(*get_calls.lock().unwrap(), 2);
 
         srv.await.unwrap();
     }

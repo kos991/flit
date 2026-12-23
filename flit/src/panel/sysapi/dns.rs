@@ -932,6 +932,44 @@ pub(in crate::panel) async fn save_adblock_subscriptions(
     )
 }
 
+fn ensure_adblock_subs_seeded_at(path: &Path, base_url: Option<&str>) -> std::io::Result<bool> {
+    if path.try_exists()? {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let defaults = default_adblock_subs(base_url);
+    let raw = serde_json::to_string_pretty(&defaults)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    stage_dns_rule(path, raw.as_bytes()).map(|_| true)
+}
+
+fn normalize_adblock_refresh_response(raw: &Value) -> Value {
+    let mut out = raw.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.entry("ok").or_insert(json!(true));
+        obj.entry("subscriptions").or_insert_with(|| json!([]));
+        let replace_msg = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .is_none_or(|m| m.trim().is_empty() || m == "no adblock subscriptions configured");
+        if replace_msg {
+            obj.insert(
+                "message".to_owned(),
+                json!("OxiDNS 已完成规则拉取与热重载"),
+            );
+        }
+        out
+    } else {
+        json!({
+            "ok": true,
+            "subscriptions": [],
+            "message": "OxiDNS 已完成规则拉取与热重载",
+        })
+    }
+}
+
 pub(in crate::panel) async fn refresh_adblock_subscriptions(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -940,25 +978,26 @@ pub(in crate::panel) async fn refresh_adblock_subscriptions(
         return resp;
     }
     let _guard = panel.sys.dns_rules_lock.lock().await;
+    let configured = super::read_configured_manifest_url().await;
+    let effective = if configured.trim().is_empty() {
+        crate::setup::DEFAULT_MANIFEST_URL
+    } else {
+        configured.as_str()
+    };
+    let base = super::manifest_base_url(effective);
+    if let Err(e) =
+        ensure_adblock_subs_seeded_at(Path::new(ADBLOCK_SUBS_STATE_PATH), base.as_deref())
+    {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "adblock_subscriptions_seed_failed",
+            &e.to_string(),
+        );
+    }
     match super::submit_and_wait_job("dns.refresh_adblock", json!({}), Duration::from_secs(110))
         .await
     {
-        Ok(job) => {
-            let mut out = job["result"].clone();
-            if let Some(obj) = out.as_object_mut() {
-                obj.entry("ok").or_insert(json!(true));
-                obj.entry("subscriptions").or_insert_with(|| json!([]));
-                obj.entry("message")
-                    .or_insert_with(|| json!("OxiDNS 已完成规则拉取与热重载"));
-            } else {
-                out = json!({
-                    "ok": true,
-                    "subscriptions": [],
-                    "message": "OxiDNS 已完成规则拉取与热重载",
-                });
-            }
-            json_resp(StatusCode::OK, out)
-        }
+        Ok(job) => json_resp(StatusCode::OK, normalize_adblock_refresh_response(&job["result"])),
         Err((st, _, msg)) => err_resp(st, "adblock_subscriptions_refresh_failed", &msg),
     }
 }
@@ -1213,5 +1252,48 @@ mod tests {
         );
         std::fs::write(&path, "[]").unwrap();
         assert!(load_adblock_subs_from(&path, Some("https://resh.jinfei.org:9998")).is_empty());
+    }
+
+    #[test]
+    fn ensure_adblock_subs_seeded_preserves_existing_and_normalizes_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adblock-subs.json");
+        assert!(
+            ensure_adblock_subs_seeded_at(&path, Some("https://resh.jinfei.org:9998")).unwrap()
+        );
+        let seeded: Vec<AdblockSub> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(seeded.len(), 2);
+        assert_eq!(
+            seeded[0].url,
+            "https://resh.jinfei.org:9998/rules/awavenue_ads.txt"
+        );
+        assert!(
+            !ensure_adblock_subs_seeded_at(&path, Some("https://resh.jinfei.org:9998")).unwrap()
+        );
+
+        std::fs::write(&path, "[]").unwrap();
+        assert!(
+            !ensure_adblock_subs_seeded_at(&path, Some("https://resh.jinfei.org:9998")).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+
+        let normalized = normalize_adblock_refresh_response(&json!({
+            "ok": true,
+            "subscriptions": [],
+            "message": "no adblock subscriptions configured"
+        }));
+        assert_eq!(normalized["ok"], true);
+        assert_eq!(normalized["subscriptions"], json!([]));
+        assert_eq!(normalized["message"], "OxiDNS 已完成规则拉取与热重载");
+
+        let kept = normalize_adblock_refresh_response(&json!({
+            "ok": true,
+            "subscriptions": [{ "id": "a" }],
+            "rule_bytes": 42
+        }));
+        assert_eq!(kept["rule_bytes"], 42);
+        assert_eq!(kept["subscriptions"].as_array().unwrap().len(), 1);
+        assert_eq!(kept["message"], "OxiDNS 已完成规则拉取与热重载");
     }
 }
