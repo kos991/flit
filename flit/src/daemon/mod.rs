@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+pub mod control;
 pub mod migrate_legacy;
 pub mod mountns;
 pub mod netwatch;
