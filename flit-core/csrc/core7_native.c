@@ -1212,7 +1212,7 @@ int core7_uring_tcp_bench(uint32_t total_mb,
 }
 
 /* =========================================================================
- * Milestone 3: Linux 7.x BPF Qdisc (SEC(".struct_ops.link") core7_prio)
+ * Milestone 3 / v0.2: Linux 7.x BPF Qdisc (SEC(".struct_ops.link") core7_prio)
  * ========================================================================= */
 struct core7_qdisc_handle {
     struct bpf_object *obj;
@@ -1220,20 +1220,40 @@ struct core7_qdisc_handle {
     int state_map_fd;
 };
 
-struct core7_qdisc_state_abi {
-    uint32_t hi_head;
-    uint32_t hi_tail;
-    uint32_t hi_len;
-    uint32_t lo_head;
-    uint32_t lo_tail;
-    uint32_t lo_len;
-    uint64_t hi_enqueued;
-    uint64_t lo_enqueued;
-    uint64_t hi_dropped;
-    uint64_t lo_dropped;
-    uint64_t rate_ns_per_byte;
-    uint64_t next_tx_ns;
-};
+static int build_qdisc_pin_paths(const char *pin_dir,
+                                 char *clean_dir, size_t clean_sz,
+                                 char *link_path, size_t link_sz,
+                                 char *state_path, size_t state_sz)
+{
+    if (!pin_dir || !pin_dir[0])
+        return -EINVAL;
+    size_t len = strlen(pin_dir);
+    if (len >= clean_sz)
+        return -ENAMETOOLONG;
+    memcpy(clean_dir, pin_dir, len + 1);
+    while (len > 1 && clean_dir[len - 1] == '/') {
+        clean_dir[--len] = '\0';
+    }
+    int n1 = snprintf(link_path, link_sz, "%s/core7_prio_link", clean_dir);
+    int n2 = snprintf(state_path, state_sz, "%s/core7_q_state_map", clean_dir);
+    if (n1 < 0 || (size_t)n1 >= link_sz || n2 < 0 || (size_t)n2 >= state_sz)
+        return -ENAMETOOLONG;
+    return 0;
+}
+
+static void fill_qdisc_stats(const struct core7_q_state *st,
+                             uint64_t *hi_enq, uint64_t *med_enq, uint64_t *lo_enq,
+                             uint64_t *hi_drop, uint64_t *med_drop, uint64_t *lo_drop,
+                             uint64_t *rate_ns)
+{
+    if (hi_enq)   *hi_enq   = st->hi_enqueued;
+    if (med_enq)  *med_enq  = st->med_enqueued;
+    if (lo_enq)   *lo_enq   = st->lo_enqueued;
+    if (hi_drop)  *hi_drop  = st->hi_dropped;
+    if (med_drop) *med_drop = st->med_dropped;
+    if (lo_drop)  *lo_drop  = st->lo_dropped;
+    if (rate_ns)  *rate_ns  = st->rate_ns_per_byte;
+}
 
 struct core7_qdisc_handle *core7_qdisc_load(const void *obj_buf, size_t obj_len, int verbose)
 {
@@ -1287,20 +1307,18 @@ struct core7_qdisc_handle *core7_qdisc_load(const void *obj_buf, size_t obj_len,
 }
 
 int core7_qdisc_stats(struct core7_qdisc_handle *qh,
-                      uint64_t *hi_enq, uint64_t *lo_enq,
-                      uint64_t *hi_drop, uint64_t *lo_drop)
+                      uint64_t *hi_enq, uint64_t *med_enq, uint64_t *lo_enq,
+                      uint64_t *hi_drop, uint64_t *med_drop, uint64_t *lo_drop,
+                      uint64_t *rate_ns)
 {
     if (!qh || qh->state_map_fd < 0)
         return -EINVAL;
     uint32_t k0 = 0;
-    struct core7_qdisc_state_abi st;
+    struct core7_q_state st;
     memset(&st, 0, sizeof(st));
     if (bpf_map_lookup_elem(qh->state_map_fd, &k0, &st) != 0)
         return -errno;
-    if (hi_enq)  *hi_enq  = st.hi_enqueued;
-    if (lo_enq)  *lo_enq  = st.lo_enqueued;
-    if (hi_drop) *hi_drop = st.hi_dropped;
-    if (lo_drop) *lo_drop = st.lo_dropped;
+    fill_qdisc_stats(&st, hi_enq, med_enq, lo_enq, hi_drop, med_drop, lo_drop, rate_ns);
     return 0;
 }
 
@@ -1313,6 +1331,158 @@ void core7_qdisc_close(struct core7_qdisc_handle *qh)
     if (qh->obj)
         bpf_object__close(qh->obj);
     free(qh);
+}
+
+int core7_qdisc_register_pinned(const void *obj_buf, size_t obj_len,
+                                const char *pin_dir, uint64_t rate_ns, int verbose)
+{
+    if (!obj_buf || obj_len == 0)
+        return -EINVAL;
+    char clean_dir[256], link_path[320], state_path[320];
+    int path_err = build_qdisc_pin_paths(pin_dir, clean_dir, sizeof(clean_dir),
+                                         link_path, sizeof(link_path),
+                                         state_path, sizeof(state_path));
+    if (path_err != 0)
+        return path_err;
+
+    if (mkdir(clean_dir, 0700) != 0 && errno != EEXIST)
+        return -errno;
+    struct statfs sfs;
+    if (statfs(clean_dir, &sfs) != 0)
+        return -errno;
+    if ((unsigned long)sfs.f_type != BPF_FS_MAGIC) {
+        fprintf(stderr, "core7_qdisc: %s is not bpffs (magic=%#lx)\n",
+                clean_dir, (unsigned long)sfs.f_type);
+        return -ENOTSUP;
+    }
+
+    if (!verbose)
+        libbpf_set_print(libbpf_quiet_print);
+
+    LIBBPF_OPTS(bpf_object_open_opts, open_opts);
+    struct bpf_object *obj = bpf_object__open_mem(obj_buf, obj_len, &open_opts);
+    if (!obj || libbpf_get_error(obj)) {
+        long err = obj ? libbpf_get_error(obj) : -ENOMEM;
+        fprintf(stderr, "core7_qdisc: open_mem failed: %ld\n", err);
+        return (int)err;
+    }
+
+    int err = bpf_object__load(obj);
+    if (err) {
+        fprintf(stderr, "core7_qdisc: bpf_object__load failed: %d (%s)\n", err, strerror(-err));
+        bpf_object__close(obj);
+        return err;
+    }
+
+    struct bpf_map *ops_map = bpf_object__find_map_by_name(obj, "core7_prio");
+    struct bpf_map *st_map = bpf_object__find_map_by_name(obj, "core7_q_state_map");
+    if (!ops_map || !st_map) {
+        fprintf(stderr, "core7_qdisc: required map missing (core7_prio/core7_q_state_map)\n");
+        bpf_object__close(obj);
+        return -ENOENT;
+    }
+
+    struct bpf_link *link = bpf_map__attach_struct_ops(ops_map);
+    if (!link || libbpf_get_error(link)) {
+        long lerr = link ? libbpf_get_error(link) : -ENOMEM;
+        fprintf(stderr, "core7_qdisc: attach_struct_ops failed: %ld\n", lerr);
+        bpf_object__close(obj);
+        return (int)lerr;
+    }
+
+    uint32_t k0 = 0;
+    struct core7_q_state st;
+    memset(&st, 0, sizeof(st));
+    st.rate_ns_per_byte = rate_ns;
+    if (bpf_map_update_elem(bpf_map__fd(st_map), &k0, &st, BPF_ANY) != 0) {
+        err = -errno;
+        bpf_link__destroy(link);
+        bpf_object__close(obj);
+        return err;
+    }
+
+    /* Replace pin files only after load + struct_ops attach succeeded. */
+    if (unlink(link_path) != 0 && errno != ENOENT) {
+        err = -errno;
+        bpf_link__destroy(link);
+        bpf_object__close(obj);
+        return err;
+    }
+    if (unlink(state_path) != 0 && errno != ENOENT) {
+        err = -errno;
+        bpf_link__destroy(link);
+        bpf_object__close(obj);
+        return err;
+    }
+
+    err = bpf_link__pin(link, link_path);
+    if (err) {
+        fprintf(stderr, "core7_qdisc: bpf_link__pin(%s) failed: %d (%s)\n",
+                link_path, err, strerror(-err));
+        bpf_link__destroy(link);
+        bpf_object__close(obj);
+        return err;
+    }
+    err = bpf_map__pin(st_map, state_path);
+    if (err) {
+        fprintf(stderr, "core7_qdisc: bpf_map__pin(%s) failed: %d (%s)\n",
+                state_path, err, strerror(-err));
+        unlink(link_path);
+        bpf_link__destroy(link);
+        bpf_object__close(obj);
+        return err;
+    }
+
+    /* Closing process FDs leaves the pinned struct_ops link and state map live in bpffs. */
+    bpf_link__destroy(link);
+    bpf_object__close(obj);
+    return 0;
+}
+
+int core7_qdisc_unregister_pinned(const char *pin_dir)
+{
+    char clean_dir[256], link_path[320], state_path[320];
+    int path_err = build_qdisc_pin_paths(pin_dir, clean_dir, sizeof(clean_dir),
+                                         link_path, sizeof(link_path),
+                                         state_path, sizeof(state_path));
+    if (path_err != 0)
+        return path_err;
+
+    int first_err = 0;
+    if (unlink(link_path) != 0 && errno != ENOENT)
+        first_err = -errno;
+    if (unlink(state_path) != 0 && errno != ENOENT && first_err == 0)
+        first_err = -errno;
+    if (rmdir(clean_dir) != 0 && errno != ENOENT && errno != ENOTEMPTY && errno != EBUSY && first_err == 0)
+        first_err = -errno;
+    return first_err;
+}
+
+int core7_qdisc_stats_pinned(const char *pin_dir,
+                             uint64_t *hi_enq, uint64_t *med_enq, uint64_t *lo_enq,
+                             uint64_t *hi_drop, uint64_t *med_drop, uint64_t *lo_drop,
+                             uint64_t *rate_ns)
+{
+    char clean_dir[256], link_path[320], state_path[320];
+    int path_err = build_qdisc_pin_paths(pin_dir, clean_dir, sizeof(clean_dir),
+                                         link_path, sizeof(link_path),
+                                         state_path, sizeof(state_path));
+    if (path_err != 0)
+        return path_err;
+
+    int fd = bpf_obj_get(state_path);
+    if (fd < 0)
+        return -errno;
+    uint32_t k0 = 0;
+    struct core7_q_state st;
+    memset(&st, 0, sizeof(st));
+    int rc = bpf_map_lookup_elem(fd, &k0, &st);
+    int saved_errno = errno;
+    close(fd);
+    if (rc != 0)
+        return -saved_errno;
+    fill_qdisc_stats(&st, hi_enq, med_enq, lo_enq, hi_drop, med_drop, lo_drop, rate_ns);
+    return 0;
 }
 
 /* =========================================================================

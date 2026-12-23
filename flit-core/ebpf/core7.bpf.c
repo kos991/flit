@@ -1120,6 +1120,9 @@ int core7_egress_qos(struct __sk_buff *skb)
     __u8 proto = 0;
     __u32 l3_len = 0;
     __u32 l4_off = 0;
+    unsigned int dev_tier = 0U;
+    unsigned char src_mac[6];
+    __builtin_memcpy(src_mac, eth->h_source, sizeof(src_mac));
     if (h_proto == ETH_P_IP) {
         struct iphdr ip_buf;
         struct iphdr *iph = bpf_dynptr_slice(&dptr, off, &ip_buf, sizeof(ip_buf));
@@ -1127,7 +1130,19 @@ int core7_egress_qos(struct __sk_buff *skb)
             return TCX_NEXT;
         proto = iph->protocol;
         l3_len = bpf_ntohs(iph->tot_len);
+        if (l3_len == 0U)
+            l3_len = skb->len;
         l4_off = off + (__u32)iph->ihl * 4U;
+        /* Q1-A: read qos_tier for direct-forwarded LAN src IP/MAC only (no proxied-socket SO_MARK). */
+        __u32 src_ip = iph->saddr;
+        __u32 src_first = bpf_ntohl(src_ip) >> 24;
+        if (src_ip != a->hdr.gw_ip4_be && src_first != 0U && src_first != 127U &&
+            src_first < 224U && is_private_or_special_ip4(src_ip)) {
+            struct flit_lan_metadata *meta = bpf_map_lookup_elem(&flit_src_l2, &src_ip);
+            if (meta)
+                __builtin_memcpy(src_mac, meta->mac, sizeof(src_mac));
+            dev_tier = core7_device_qos_tier(a, src_ip, src_mac);
+        }
     } else if (h_proto == ETH_P_IPV6) {
         struct ipv6hdr ip6_buf;
         struct ipv6hdr *ip6 = bpf_dynptr_slice(&dptr, off, &ip6_buf, sizeof(ip6_buf));
@@ -1136,20 +1151,30 @@ int core7_egress_qos(struct __sk_buff *skb)
         proto = ip6->nexthdr;
         l3_len = 40U + bpf_ntohs(ip6->payload_len);
         l4_off = off + sizeof(struct ipv6hdr);
+        struct in6_addr src6 = ip6->saddr;
+        struct flit_lan_metadata *meta = bpf_map_lookup_elem(&flit_src_l2_v6, &src6);
+        if (meta) {
+            __builtin_memcpy(src_mac, meta->mac, sizeof(src_mac));
+            dev_tier = core7_device_qos_tier_v6(a, src_mac);
+        }
     } else {
         return TCX_NEXT;
     }
 
     int high = 0;
-    if (proto == IPPROTO_ICMP_VAL || proto == IPPROTO_ICMPV6_VAL) {
+    if (proto == IPPROTO_ICMP_VAL || proto == IPPROTO_ICMPV6_VAL || (l3_len > 0U && l3_len <= 128U)) {
         high = 1;
     } else if (proto == IPPROTO_UDP_VAL) {
-        __be16 ports[2];
-        if (bpf_dynptr_read(ports, sizeof(ports), &dptr, l4_off, 0) == 0) {
-            __u16 sport = bpf_ntohs(ports[0]);
-            __u16 dport = bpf_ntohs(ports[1]);
-            if (sport == 53 || dport == 53)
-                high = 1;
+        if (l3_len > 0U && l3_len <= 256U) {
+            high = 1;
+        } else {
+            __be16 ports[2];
+            if (bpf_dynptr_read(ports, sizeof(ports), &dptr, l4_off, 0) == 0) {
+                __u16 sport = bpf_ntohs(ports[0]);
+                __u16 dport = bpf_ntohs(ports[1]);
+                if (sport == 53 || dport == 53)
+                    high = 1;
+            }
         }
     } else if (proto == IPPROTO_TCP_VAL) {
         struct tcphdr tcp_buf;
@@ -1157,7 +1182,7 @@ int core7_egress_qos(struct __sk_buff *skb)
         if (tcph && tcph->doff >= 5) {
             __u16 sport = bpf_ntohs(tcph->source);
             __u16 dport = bpf_ntohs(tcph->dest);
-            if (sport == 53 || dport == 53 || tcph->syn || tcph->fin || tcph->rst || l3_len <= 128U) {
+            if (sport == 53 || dport == 53 || tcph->syn || tcph->fin || tcph->rst) {
                 high = 1;
             } else if (l3_len <= 512U) {
                 if (sport == 443 || dport == 443) {
@@ -1172,10 +1197,16 @@ int core7_egress_qos(struct __sk_buff *skb)
         }
     }
 
-    if (high) {
-        skb->priority = 7U;
-        __sync_fetch_and_add(&a->hdr.egress_qos_hi_pkts, 1);
+    __u32 prio = 5U; /* Band 1: normal/default (qos_tier == 0|2) */
+    if (high || dev_tier == 1U) {
+        prio = 7U;   /* Band 0: interactive/control (qos_tier == 1 or control headers) */
+    } else if (dev_tier == 3U) {
+        prio = 3U;   /* Band 2: bulk (qos_tier == 3) */
     }
+
+    skb->priority = prio;
+    if (prio == 7U)
+        __sync_fetch_and_add(&a->hdr.egress_qos_hi_pkts, 1);
     return TCX_NEXT;
 }
 

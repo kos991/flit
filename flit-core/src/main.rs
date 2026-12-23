@@ -586,6 +586,26 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             println!("Flit qdisc registered successfully");
             Ok(())
         }
+        "qdisc" => {
+            match parse_qdisc_cli_args(&args[2..])? {
+                QdiscCliCmd::Register { pin_dir, rate_ns } => {
+                    Core7Qdisc::register_pinned(&pin_dir, rate_ns, true)?;
+                    println!(
+                        "Flit qdisc registered and pinned to {} (rate_ns_per_byte={rate_ns})",
+                        pin_dir.display()
+                    );
+                }
+                QdiscCliCmd::Unregister { pin_dir } => {
+                    Core7Qdisc::unregister_pinned(&pin_dir)?;
+                    println!("Flit qdisc unpinned from {}", pin_dir.display());
+                }
+                QdiscCliCmd::Stats { pin_dir } => {
+                    let stats = Core7Qdisc::stats_pinned(&pin_dir)?;
+                    println!("{}", serde_json::to_string(&stats)?);
+                }
+            }
+            Ok(())
+        }
         "selftest" => run_selftest(),
         "serve" => {
             let listen: SocketAddr = args
@@ -709,9 +729,11 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
 
             // Also smoke-verify Linux 7.x bpf_qdisc struct_ops registration
             let qdisc = Core7Qdisc::load(true)?;
-            let (hi, lo, hd, ld) = qdisc.stats()?;
+            let qs = qdisc.stats()?;
             println!(
-                "[M3-Q]  Linux 7.x bpf_qdisc (core7_prio struct_ops) register: OK (hi={hi}, lo={lo}, drop={hd}/{ld})"
+                "[M3-Q]  Linux 7.x bpf_qdisc (core7_prio struct_ops) register: OK (hi={}, med={}, lo={}, drop={}/{}/{})",
+                qs.hi_enqueued, qs.med_enqueued, qs.lo_enqueued,
+                qs.hi_dropped, qs.med_dropped, qs.lo_dropped
             );
             drop(qdisc);
             drop(bpf);
@@ -836,17 +858,19 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                         )
                         .await;
                         let h = stats_arena.header();
-                        let (hi, lo, hd, ld) = stats_qdisc.stats().unwrap_or((0, 0, 0, 0));
+                        let qs = stats_qdisc.stats().unwrap_or_default();
                         let body = format!(
-                            "{{\"netkit_dns_l1_replies\":{},\"dns_l1_hits\":{},\"sk_lookup_assigns\":{},\"netkit_tx_pkts\":{},\"qdisc_hi_enq\":{},\"qdisc_lo_enq\":{},\"qdisc_hi_drop\":{},\"qdisc_lo_drop\":{}}}\n",
+                            "{{\"netkit_dns_l1_replies\":{},\"dns_l1_hits\":{},\"sk_lookup_assigns\":{},\"netkit_tx_pkts\":{},\"qdisc_hi_enq\":{},\"qdisc_med_enq\":{},\"qdisc_lo_enq\":{},\"qdisc_hi_drop\":{},\"qdisc_med_drop\":{},\"qdisc_lo_drop\":{}}}\n",
                             h.netkit_dns_l1_replies,
                             h.dns_l1_hits,
                             h.sk_lookup_assigns,
                             h.netkit_tx_pkts,
-                            hi,
-                            lo,
-                            hd,
-                            ld
+                            qs.hi_enqueued,
+                            qs.med_enqueued,
+                            qs.lo_enqueued,
+                            qs.hi_dropped,
+                            qs.med_dropped,
+                            qs.lo_dropped
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1335,10 +1359,72 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
         }
         other => {
             eprintln!(
-                "Usage: flit-core probe | selftest | check-gateway-load | check-qdisc-load | check-config [config.dae] | gateway <lan-if> <gateway-ipv4> [config.dae] [node] | serve [addr] [snapshot] | proxy-socks [addr] [config.dae] [node]"
+                "Usage: flit-core probe | selftest | check-gateway-load | check-qdisc-load | qdisc <register|unregister|stats> --pin-dir <dir> [--rate-ns <u64>] | check-config [config.dae] | gateway <lan-if> <gateway-ipv4> [config.dae] [node] | serve [addr] [snapshot] | proxy-socks [addr] [config.dae] [node]"
             );
             bail!("unknown subcommand: {other}");
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QdiscCliCmd {
+    Register { pin_dir: PathBuf, rate_ns: u64 },
+    Unregister { pin_dir: PathBuf },
+    Stats { pin_dir: PathBuf },
+}
+
+fn parse_qdisc_cli_args(args: &[String]) -> Result<QdiscCliCmd> {
+    let sub = args
+        .first()
+        .map(String::as_str)
+        .context("qdisc requires subcommand: register | unregister | stats")?;
+    if !matches!(sub, "register" | "unregister" | "stats") {
+        bail!("unknown qdisc subcommand: {sub}");
+    }
+
+    let mut pin_dir: Option<PathBuf> = None;
+    let mut rate_ns: Option<u64> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pin-dir" => {
+                if pin_dir.is_some() {
+                    bail!("duplicate --pin-dir flag");
+                }
+                let val = args.get(i + 1).context("--pin-dir requires a path")?;
+                if val.is_empty() {
+                    bail!("--pin-dir must not be empty");
+                }
+                pin_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--rate-ns" => {
+                if sub != "register" {
+                    bail!("--rate-ns is only valid for qdisc register");
+                }
+                if rate_ns.is_some() {
+                    bail!("duplicate --rate-ns flag");
+                }
+                let val = args.get(i + 1).context("--rate-ns requires a u64 value")?;
+                rate_ns = Some(
+                    val.parse::<u64>()
+                        .with_context(|| format!("invalid --rate-ns value: {val}"))?,
+                );
+                i += 2;
+            }
+            other => bail!("unexpected qdisc argument: {other}"),
+        }
+    }
+
+    let pin_dir = pin_dir.context("qdisc command requires --pin-dir <dir>")?;
+    match sub {
+        "register" => Ok(QdiscCliCmd::Register {
+            pin_dir,
+            rate_ns: rate_ns.unwrap_or(0),
+        }),
+        "unregister" => Ok(QdiscCliCmd::Unregister { pin_dir }),
+        "stats" => Ok(QdiscCliCmd::Stats { pin_dir }),
+        _ => unreachable!(),
     }
 }
 
@@ -1490,5 +1576,96 @@ mod sd_notify_tests {
             dir.path().join("missing.sock").as_os_str(),
             "READY=1"
         ));
+    }
+}
+
+#[cfg(test)]
+mod qdisc_cli_tests {
+    use super::{QdiscCliCmd, parse_qdisc_cli_args};
+    use std::path::PathBuf;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn qdisc_cli_parses_register_unregister_and_stats() {
+        assert_eq!(
+            parse_qdisc_cli_args(&args(&[
+                "register",
+                "--pin-dir",
+                "/sys/fs/bpf/flit_qdisc",
+                "--rate-ns",
+                "80",
+            ]))
+            .unwrap(),
+            QdiscCliCmd::Register {
+                pin_dir: PathBuf::from("/sys/fs/bpf/flit_qdisc"),
+                rate_ns: 80,
+            }
+        );
+        assert_eq!(
+            parse_qdisc_cli_args(&args(&["register", "--pin-dir", "/sys/fs/bpf/flit_qdisc"]))
+                .unwrap(),
+            QdiscCliCmd::Register {
+                pin_dir: PathBuf::from("/sys/fs/bpf/flit_qdisc"),
+                rate_ns: 0,
+            }
+        );
+        assert_eq!(
+            parse_qdisc_cli_args(&args(&[
+                "register",
+                "--rate-ns",
+                "120",
+                "--pin-dir",
+                "/sys/fs/bpf/flit_qdisc",
+            ]))
+            .unwrap(),
+            QdiscCliCmd::Register {
+                pin_dir: PathBuf::from("/sys/fs/bpf/flit_qdisc"),
+                rate_ns: 120,
+            }
+        );
+        assert_eq!(
+            parse_qdisc_cli_args(&args(&["unregister", "--pin-dir", "/sys/fs/bpf/flit_qdisc"]))
+                .unwrap(),
+            QdiscCliCmd::Unregister {
+                pin_dir: PathBuf::from("/sys/fs/bpf/flit_qdisc"),
+            }
+        );
+        assert_eq!(
+            parse_qdisc_cli_args(&args(&["stats", "--pin-dir", "/sys/fs/bpf/flit_qdisc"]))
+                .unwrap(),
+            QdiscCliCmd::Stats {
+                pin_dir: PathBuf::from("/sys/fs/bpf/flit_qdisc"),
+            }
+        );
+    }
+
+    #[test]
+    fn qdisc_cli_rejects_invalid_flags_and_missing_pin_dir() {
+        for bad in [
+            &[][..],
+            &["bogus"],
+            &["register"],
+            &["register", "--rate-ns", "80"],
+            &["register", "--pin-dir"],
+            &["register", "--pin-dir", ""],
+            &["register", "--pin-dir", "/sys/fs/bpf/q", "--rate-ns"],
+            &["register", "--pin-dir", "/sys/fs/bpf/q", "--rate-ns", "abc"],
+            &["register", "--pin-dir", "/sys/fs/bpf/q", "--unknown", "1"],
+            &["register", "--pin-dir", "/a", "--pin-dir", "/b"],
+            &["register", "--pin-dir", "/a", "--rate-ns", "1", "--rate-ns", "2"],
+            &["unregister"],
+            &["unregister", "--pin-dir", "/sys/fs/bpf/q", "--rate-ns", "1"],
+            &["stats"],
+            &["stats", "--pin-dir", "/sys/fs/bpf/q", "--rate-ns", "1"],
+            &["stats", "--pin-dir", "/sys/fs/bpf/q", "extra"],
+        ] {
+            assert!(
+                parse_qdisc_cli_args(&args(bad)).is_err(),
+                "expected error for args {bad:?}"
+            );
+        }
     }
 }

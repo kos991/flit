@@ -153,4 +153,56 @@ int main(void)
     unsigned char f = core7_eval_carrier_rtt_degraded(40000, 460000, 2, 1400, 2, 0);
     assert(f == CARRIER_DEG_RTT_COLLAPSE);
     assert(core7_eval_carrier_rtt_degraded(40000, 90000, 10, 1400, 0, f) == 0);
+
+    /* Per-device qos_tier lookup skips zero-tier routing rules and honors policy_seq. */
+    a.policy_seq = 2;
+    a.device_count = 3;
+    a.devices[0].network = inet_addr("192.168.1.0");
+    a.devices[0].mask = inet_addr("255.255.255.0");
+    a.devices[0].has_mac = 0;
+    a.devices[0].action = DEVICE_PROXY;
+    a.devices[0].qos_tier = 0;
+    a.devices[1].network = inet_addr("192.168.1.8");
+    a.devices[1].mask = inet_addr("255.255.255.255");
+    a.devices[1].has_mac = 1;
+    memcpy(a.devices[1].mac, mac, sizeof(mac));
+    a.devices[1].action = 0;
+    a.devices[1].qos_tier = 1;
+    a.devices[2].network = inet_addr("192.168.1.0");
+    a.devices[2].mask = inet_addr("255.255.255.0");
+    a.devices[2].has_mac = 0;
+    a.devices[2].action = 0;
+    a.devices[2].qos_tier = 3;
+    assert(core7_device_qos_tier(&a, ip, mac) == 1U);
+    assert(core7_device_qos_tier(&a, inet_addr("192.168.1.9"), mac) == 3U);
+    assert(core7_device_qos_tier(&a, ip, NULL) == 3U);
+    assert(core7_device_qos_tier(&a, other, mac) == 0U);
+    assert(core7_device_qos_tier_v6(&a, mac) == 1U);
+    assert(core7_device_qos_tier_v6(&a, NULL) == 0U);
+    a.policy_seq = 3;
+    assert(core7_device_qos_tier(&a, ip, mac) == 0U);
+    assert(core7_device_qos_tier_v6(&a, mac) == 0U);
+
+    /* 3-band qdisc priority mapping + DRR fairness + Band 0 burst cap + jumbo packet. */
+    assert(core7_qdisc_prio_to_band(7U) == 0);
+    assert(core7_qdisc_prio_to_band(5U) == 1);
+    assert(core7_qdisc_prio_to_band(3U) == 2);
+    assert(core7_qdisc_prio_to_band(0U) == 1);
+    unsigned int hi_burst = 0, turn = 0;
+    int mdef = 0, ldef = 0, med_cnt = 0, lo_cnt = 0;
+    for (int i = 0; i < 50; i++) {
+        int b = core7_qdisc_pick_band(0, 50, 50, 1500, 1500, &hi_burst, &turn, &mdef, &ldef);
+        if (b == 1) med_cnt++; else if (b == 2) lo_cnt++; else assert(0);
+    }
+    assert(med_cnt == 40 && lo_cnt == 10);
+    /* Single-band drain clears stale DRR deficits so next dual-band burst starts fresh. */
+    assert(core7_qdisc_pick_band(0, 10, 0, 1500, 0, &hi_burst, &turn, &mdef, &ldef) == 1);
+    assert(turn == 0U && mdef == 0 && ldef == 0);
+    /* 9000B jumbo packet in Band 2 is served after 6 rounds (36000B med = 4:1 byte ratio). */
+    med_cnt = 0; lo_cnt = 0;
+    for (int i = 0; i < 25; i++) {
+        int b = core7_qdisc_pick_band(0, 50, 1, 1500, 9000, &hi_burst, &turn, &mdef, &ldef);
+        if (b == 1) med_cnt++; else if (b == 2) lo_cnt++; else assert(0);
+    }
+    assert(med_cnt == 24 && lo_cnt == 1);
 }

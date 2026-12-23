@@ -486,6 +486,205 @@ static inline __attribute__((always_inline)) int device_action(struct core7_aren
     return sequence(&a->policy_seq) == seq ? action : DEVICE_USER;
 }
 
+/* Per-device QoS tier lookup using policy_seq seqlock (0=default, 1=hi, 2=med, 3=lo).
+ * Zero-tier entries are skipped so routing-only rules do not mask tier rules. */
+static inline __attribute__((always_inline)) unsigned int
+core7_device_qos_tier(struct core7_arena_layout __arena *a,
+                      unsigned int src, const unsigned char *mac)
+{
+    unsigned int seq = sequence(&a->policy_seq);
+    unsigned int count = a->device_count;
+    if ((seq & 1) || count > CORE7_DEVICE_MAX)
+        return 0U;
+    unsigned int tier = 0U;
+#ifdef __clang__
+    #pragma clang loop unroll(disable)
+#endif
+    for (int i = 0; i < CORE7_DEVICE_MAX; i++) {
+        if (i >= count)
+            break;
+        struct core7_device __arena *d = &a->devices[i];
+        unsigned int entry_tier = d->qos_tier;
+        if (!entry_tier || entry_tier > 3U)
+            continue;
+        if ((src & d->mask) != d->network)
+            continue;
+        if (d->has_mac) {
+            if (!mac || !core7_mac_matches(d, mac))
+                continue;
+        }
+        tier = entry_tier;
+        break;
+    }
+    return sequence(&a->policy_seq) == seq ? tier : 0U;
+}
+
+/* MAC-only QoS tier lookup for IPv6 LAN clients (ignores CIDR-only IPv4 rules). */
+static inline __attribute__((always_inline)) unsigned int
+core7_device_qos_tier_v6(struct core7_arena_layout __arena *a,
+                         const unsigned char *mac)
+{
+    if (!mac)
+        return 0U;
+    unsigned int seq = sequence(&a->policy_seq);
+    unsigned int count = a->device_count;
+    if ((seq & 1) || count > CORE7_DEVICE_MAX)
+        return 0U;
+    unsigned int tier = 0U;
+#ifdef __clang__
+    #pragma clang loop unroll(disable)
+#endif
+    for (int i = 0; i < CORE7_DEVICE_MAX; i++) {
+        if (i >= count)
+            break;
+        struct core7_device __arena *d = &a->devices[i];
+        unsigned int entry_tier = d->qos_tier;
+        if (!entry_tier || entry_tier > 3U || !d->has_mac)
+            continue;
+        if (!core7_mac_matches(d, mac))
+            continue;
+        tier = entry_tier;
+        break;
+    }
+    return sequence(&a->policy_seq) == seq ? tier : 0U;
+}
+
+/* 3-band bounded strict-priority + DRR core7_qdisc constants and shared state ABI. */
+#define CORE7_Q_HI_RING_SIZE     512U
+#define CORE7_Q_HI_RING_MASK     (CORE7_Q_HI_RING_SIZE - 1U)
+#define CORE7_Q_MED_RING_SIZE    1024U
+#define CORE7_Q_MED_RING_MASK    (CORE7_Q_MED_RING_SIZE - 1U)
+#define CORE7_Q_LO_RING_SIZE     1024U
+#define CORE7_Q_LO_RING_MASK     (CORE7_Q_LO_RING_SIZE - 1U)
+#define CORE7_Q_HI_BURST_CAP     8U
+#define CORE7_Q_DRR_MED_QUANTUM  6000U /* 4 * 1500B MTU */
+#define CORE7_Q_DRR_LO_QUANTUM   1500U /* 1 * 1500B MTU */
+#define CORE7_Q_DRR_MAX_STEPS    96
+
+struct core7_q_state {
+    unsigned int hi_head;
+    unsigned int hi_tail;
+    unsigned int hi_len;
+    unsigned int med_head;
+    unsigned int med_tail;
+    unsigned int med_len;
+    unsigned int lo_head;
+    unsigned int lo_tail;
+    unsigned int lo_len;
+    unsigned int hi_burst_run;
+    unsigned int drr_turn;           /* 0=med refill, 1=med active, 2=lo refill, 3=lo active */
+    unsigned int drr_pad;
+    int med_deficit;
+    int lo_deficit;
+    unsigned long long hi_enqueued;
+    unsigned long long med_enqueued;
+    unsigned long long lo_enqueued;
+    unsigned long long hi_dropped;
+    unsigned long long med_dropped;
+    unsigned long long lo_dropped;
+    unsigned long long rate_ns_per_byte;
+    unsigned long long next_tx_ns;
+};
+_Static_assert(sizeof(struct core7_q_state) == 120U, "core7_q_state ABI size");
+
+/* Map Linux tc skb->priority (0:7 -> Band 0, 0:5 -> Band 1, 0:3 -> Band 2). */
+static inline __attribute__((always_inline)) int
+core7_qdisc_prio_to_band(unsigned int priority)
+{
+    if (priority == 7U)
+        return 0;
+    if (priority == 3U)
+        return 2;
+    return 1;
+}
+
+/* Pure 3-band bounded strict-priority + 4:1 DRR dequeue scheduler.
+ * Returns 0 (hi), 1 (med), 2 (lo), or -1 (all bands empty). */
+static inline __attribute__((always_inline)) int
+core7_qdisc_pick_band(unsigned int hi_len, unsigned int med_len, unsigned int lo_len,
+                      unsigned int med_head_len, unsigned int lo_head_len,
+                      unsigned int *hi_burst_run, unsigned int *drr_turn,
+                      int *med_deficit, int *lo_deficit)
+{
+    if (!hi_len && !med_len && !lo_len) {
+        *hi_burst_run = 0U;
+        *drr_turn = 0U;
+        *med_deficit = 0;
+        *lo_deficit = 0;
+        return -1;
+    }
+
+    int lower_pending = (med_len > 0U || lo_len > 0U);
+    if (hi_len > 0U && (!lower_pending || *hi_burst_run < CORE7_Q_HI_BURST_CAP)) {
+        *hi_burst_run = lower_pending ? (*hi_burst_run + 1U) : 0U;
+        return 0;
+    }
+
+    *hi_burst_run = 0U;
+
+    if (med_len > 0U && !lo_len) {
+        *med_deficit = 0;
+        *lo_deficit = 0;
+        *drr_turn = 0U;
+        return 1;
+    }
+    if (lo_len > 0U && !med_len) {
+        *med_deficit = 0;
+        *lo_deficit = 0;
+        *drr_turn = 2U;
+        return 2;
+    }
+
+    int mlen = (int)(med_head_len ? med_head_len : 1U);
+    int llen = (int)(lo_head_len ? lo_head_len : 1U);
+    if (mlen > 65535)
+        mlen = 65535;
+    if (llen > 65535)
+        llen = 65535;
+
+    int mdef = *med_deficit;
+    int ldef = *lo_deficit;
+    unsigned int turn = *drr_turn & 3U;
+
+#ifdef __clang__
+    #pragma clang loop unroll(disable)
+#endif
+    for (int step = 0; step < CORE7_Q_DRR_MAX_STEPS; step++) {
+        if (turn < 2U) {
+            if (turn == 0U) {
+                mdef += (int)CORE7_Q_DRR_MED_QUANTUM;
+                turn = 1U;
+            }
+            if (mdef >= mlen) {
+                mdef -= mlen;
+                *med_deficit = mdef;
+                *lo_deficit = ldef;
+                *drr_turn = 1U;
+                return 1;
+            }
+            turn = 2U;
+        } else {
+            if (turn == 2U) {
+                ldef += (int)CORE7_Q_DRR_LO_QUANTUM;
+                turn = 3U;
+            }
+            if (ldef >= llen) {
+                ldef -= llen;
+                *med_deficit = mdef;
+                *lo_deficit = ldef;
+                *drr_turn = 3U;
+                return 2;
+            }
+            turn = 0U;
+        }
+    }
+
+    *med_deficit = mdef;
+    *lo_deficit = ldef;
+    *drr_turn = turn;
+    return (turn < 2U) ? 1 : 2;
+}
+
 #ifdef CORE7_NATIVE_ARENA
 #undef __arena
 #undef CORE7_NATIVE_ARENA

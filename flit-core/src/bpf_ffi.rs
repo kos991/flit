@@ -184,9 +184,30 @@ unsafe extern "C" {
     fn core7_qdisc_stats(
         qh: *mut Core7QdiscHandle,
         hi_enq: *mut u64,
+        med_enq: *mut u64,
         lo_enq: *mut u64,
         hi_drop: *mut u64,
+        med_drop: *mut u64,
         lo_drop: *mut u64,
+        rate_ns: *mut u64,
+    ) -> i32;
+    fn core7_qdisc_register_pinned(
+        obj_buf: *const c_void,
+        obj_len: usize,
+        pin_dir: *const std::ffi::c_char,
+        rate_ns: u64,
+        verbose: i32,
+    ) -> i32;
+    fn core7_qdisc_unregister_pinned(pin_dir: *const std::ffi::c_char) -> i32;
+    fn core7_qdisc_stats_pinned(
+        pin_dir: *const std::ffi::c_char,
+        hi_enq: *mut u64,
+        med_enq: *mut u64,
+        lo_enq: *mut u64,
+        hi_drop: *mut u64,
+        med_drop: *mut u64,
+        lo_drop: *mut u64,
+        rate_ns: *mut u64,
     ) -> i32;
     fn core7_qdisc_close(qh: *mut Core7QdiscHandle);
 }
@@ -784,6 +805,17 @@ pub struct RelayBenchResult {
     pub cpu_pct: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct QdiscStats {
+    pub hi_enqueued: u64,
+    pub med_enqueued: u64,
+    pub lo_enqueued: u64,
+    pub hi_dropped: u64,
+    pub med_dropped: u64,
+    pub lo_dropped: u64,
+    pub rate_ns_per_byte: u64,
+}
+
 pub struct Core7Qdisc {
     #[cfg(target_os = "linux")]
     raw: *mut Core7QdiscHandle,
@@ -813,19 +845,99 @@ impl Core7Qdisc {
         bail!("Flit was built without the optional BPF qdisc object")
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn stats(&self) -> Result<(u64, u64, u64, u64)> {
-        let mut hi_enq = 0u64;
-        let mut lo_enq = 0u64;
-        let mut hi_drop = 0u64;
-        let mut lo_drop = 0u64;
+    #[cfg(all(target_os = "linux", feature = "bpf-qdisc"))]
+    pub fn register_pinned(pin_dir: &std::path::Path, rate_ns: u64, verbose: bool) -> Result<()> {
+        let c_pin = std::ffi::CString::new(pin_dir.as_os_str().to_string_lossy().as_bytes())?;
         let err = unsafe {
-            core7_qdisc_stats(self.raw, &mut hi_enq, &mut lo_enq, &mut hi_drop, &mut lo_drop)
+            core7_qdisc_register_pinned(
+                EMBEDDED_QDISC_OBJ.as_ptr() as *const c_void,
+                EMBEDDED_QDISC_OBJ.len(),
+                c_pin.as_ptr(),
+                rate_ns,
+                i32::from(verbose),
+            )
+        };
+        if err != 0 {
+            bail!(
+                "core7_qdisc_register_pinned(pin_dir={}, rate_ns={rate_ns}) failed: {err}",
+                pin_dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "linux", feature = "bpf-qdisc")))]
+    pub fn register_pinned(_pin_dir: &std::path::Path, _rate_ns: u64, _verbose: bool) -> Result<()> {
+        bail!("Flit was built without the optional BPF qdisc object")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn unregister_pinned(pin_dir: &std::path::Path) -> Result<()> {
+        let c_pin = std::ffi::CString::new(pin_dir.as_os_str().to_string_lossy().as_bytes())?;
+        let err = unsafe { core7_qdisc_unregister_pinned(c_pin.as_ptr()) };
+        if err != 0 {
+            bail!(
+                "core7_qdisc_unregister_pinned(pin_dir={}) failed: {err}",
+                pin_dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn unregister_pinned(_pin_dir: &std::path::Path) -> Result<()> {
+        bail!("core7_qdisc requires Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn stats_pinned(pin_dir: &std::path::Path) -> Result<QdiscStats> {
+        let c_pin = std::ffi::CString::new(pin_dir.as_os_str().to_string_lossy().as_bytes())?;
+        let mut st = QdiscStats::default();
+        let err = unsafe {
+            core7_qdisc_stats_pinned(
+                c_pin.as_ptr(),
+                &mut st.hi_enqueued,
+                &mut st.med_enqueued,
+                &mut st.lo_enqueued,
+                &mut st.hi_dropped,
+                &mut st.med_dropped,
+                &mut st.lo_dropped,
+                &mut st.rate_ns_per_byte,
+            )
+        };
+        if err != 0 {
+            bail!(
+                "core7_qdisc_stats_pinned(pin_dir={}) failed: {err}",
+                pin_dir.display()
+            );
+        }
+        Ok(st)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn stats_pinned(_pin_dir: &std::path::Path) -> Result<QdiscStats> {
+        bail!("core7_qdisc requires Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn stats(&self) -> Result<QdiscStats> {
+        let mut st = QdiscStats::default();
+        let err = unsafe {
+            core7_qdisc_stats(
+                self.raw,
+                &mut st.hi_enqueued,
+                &mut st.med_enqueued,
+                &mut st.lo_enqueued,
+                &mut st.hi_dropped,
+                &mut st.med_dropped,
+                &mut st.lo_dropped,
+                &mut st.rate_ns_per_byte,
+            )
         };
         if err != 0 {
             bail!("core7_qdisc_stats failed: {err}");
         }
-        Ok((hi_enq, lo_enq, hi_drop, lo_drop))
+        Ok(st)
     }
 }
 
@@ -976,14 +1088,46 @@ mod tests {
         let tls_pkt = build_tcp_pkt(src, dst, 54321, 8443, 0x18, &tls);
         assert_eq!(bpf.test_egress_qos(&tls_pkt).unwrap().0, 7);
 
-        // Bulk TCP 1400B ACK -> priority 0
+        // Small UDP <= 256B -> priority 7 (Band 0)
+        let small_udp = build_udp_pkt(src, dst, 50000, 3074, &[0u8; 100]);
+        assert_eq!(bpf.test_egress_qos(&small_udp).unwrap().0, 7);
+
+        // Large UDP > 256B -> priority 5 (Band 1 default)
+        let large_udp = build_udp_pkt(src, dst, 50000, 443, &[0x42u8; 1200]);
+        assert_eq!(bpf.test_egress_qos(&large_udp).unwrap().0, 5);
+
+        // Bulk TCP 1400B ACK (default qos_tier=0) -> priority 5 (Band 1)
         let bulk_pkt = build_tcp_pkt(src, dst, 54321, 8080, 0x10, &[0x41u8; 1360]);
-        assert_eq!(bpf.test_egress_qos(&bulk_pkt).unwrap().0, 0);
+        assert_eq!(bpf.test_egress_qos(&bulk_pkt).unwrap().0, 5);
+
+        // Per-device qos_tier rules for direct-forwarded LAN src IP/MAC (Q1-A)
+        let set_tier = |tier: u8| {
+            let plan = crate::contracts::FastPathPlan {
+                policy_generation: u64::from(tier) + 1,
+                global_cn_lpm_enabled: true,
+                per_device_overrides: vec![crate::contracts::DeviceFastPathRule {
+                    device_key: "ip:192.168.0.50/32".to_string(),
+                    cidr: Some("192.168.0.50/32".to_string()),
+                    decision: None,
+                    reason: "test qos tier".to_string(),
+                    qos_tier: tier,
+                }],
+            };
+            bpf.arena.apply_fast_path_plan(&plan).unwrap();
+        };
+        set_tier(1);
+        assert_eq!(bpf.test_egress_qos(&bulk_pkt).unwrap().0, 7);
+        set_tier(2);
+        assert_eq!(bpf.test_egress_qos(&bulk_pkt).unwrap().0, 5);
+        set_tier(3);
+        assert_eq!(bpf.test_egress_qos(&bulk_pkt).unwrap().0, 3);
+        assert_eq!(bpf.test_egress_qos(&icmp_pkt).unwrap().0, 7);
+        assert_eq!(bpf.test_egress_qos(&syn_pkt).unwrap().0, 7);
 
         // Feature flag disabled -> priority 0 even for DNS
         bpf.arena.set_feature_flags(0);
         assert_eq!(bpf.test_egress_qos(&dns_pkt).unwrap().0, 0);
-        assert!(bpf.arena.header().egress_qos_hi_pkts >= 5);
+        assert!(bpf.arena.header().egress_qos_hi_pkts >= 9);
     }
 
     #[test]
@@ -1053,5 +1197,109 @@ mod tests {
         let dir_out = bpf.test_netkit_peer(ifidx, &pkt).expect("direct mode");
         assert_eq!(dir_out.retval, (-1i32) as u32);
         assert_eq!(bpf.arena.header().quic_icmp_rejects, 2);
+    }
+
+    #[test]
+    fn qdisc_priority_mapping_and_drr_fairness() {
+        let src = r#"
+#include <assert.h>
+#include <stddef.h>
+#include "ebpf/core7_shared.h"
+
+_Static_assert(CORE7_Q_HI_RING_SIZE == 512U, "hi ring 512");
+_Static_assert(CORE7_Q_MED_RING_SIZE == 1024U, "med ring 1024");
+_Static_assert(CORE7_Q_LO_RING_SIZE == 1024U, "lo ring 1024");
+_Static_assert(sizeof(struct core7_q_state) == 120U, "qdisc state ABI");
+
+int main(void) {
+    /* 0:7 -> Band 0, 0:5 -> Band 1, 0:3 -> Band 2, unset(0) -> Band 1 */
+    assert(core7_qdisc_prio_to_band(7U) == 0);
+    assert(core7_qdisc_prio_to_band(5U) == 1);
+    assert(core7_qdisc_prio_to_band(3U) == 2);
+    assert(core7_qdisc_prio_to_band(0U) == 1);
+
+    /* Continuous Band 1 + Band 2 load (1500B pkts): exact 4:1 DRR ratio, Band 2 never starves */
+    unsigned int hi_burst = 0, turn = 0;
+    int mdef = 0, ldef = 0;
+    int med_cnt = 0, lo_cnt = 0;
+    for (int i = 0; i < 50; i++) {
+        int b = core7_qdisc_pick_band(0, 100, 100, 1500, 1500, &hi_burst, &turn, &mdef, &ldef);
+        assert(b == 1 || b == 2);
+        if (b == 1) med_cnt++; else lo_cnt++;
+    }
+    assert(med_cnt == 40);
+    assert(lo_cnt == 10);
+
+    /* Continuous Band 0 + Band 1 + Band 2 load: Band 0 burst cap prevents starvation of Band 1 & 2 */
+    hi_burst = 0; turn = 0; mdef = 0; ldef = 0;
+    int hi_cnt = 0; med_cnt = 0; lo_cnt = 0;
+    int consec_hi = 0, max_consec_hi = 0;
+    for (int i = 0; i < 90; i++) {
+        int b = core7_qdisc_pick_band(100, 100, 100, 1500, 1500, &hi_burst, &turn, &mdef, &ldef);
+        assert(b >= 0 && b <= 2);
+        if (b == 0) {
+            hi_cnt++;
+            consec_hi++;
+            if (consec_hi > max_consec_hi) max_consec_hi = consec_hi;
+        } else {
+            consec_hi = 0;
+            if (b == 1) med_cnt++; else lo_cnt++;
+        }
+    }
+    assert(max_consec_hi <= (int)CORE7_Q_HI_BURST_CAP);
+    assert(hi_cnt == 80);
+    assert(med_cnt == 8);
+    assert(lo_cnt == 2);
+
+    /* Empty queue resets state and returns -1 */
+    assert(core7_qdisc_pick_band(0, 0, 0, 0, 0, &hi_burst, &turn, &mdef, &ldef) == -1);
+    assert(hi_burst == 0 && turn == 0 && mdef == 0 && ldef == 0);
+    return 0;
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let c_path = dir.path().join("qdisc_sched_test.c");
+        let exe_path = dir.path().join("qdisc_sched_test");
+        std::fs::write(&c_path, src).unwrap();
+        let compile = std::process::Command::new("cc")
+            .args(["-O2", "-Wall", "-Werror", "-I."])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .status()
+            .expect("invoke cc");
+        assert!(compile.success(), "failed to compile qdisc helper test");
+        assert!(
+            std::process::Command::new(&exe_path)
+                .status()
+                .expect("run qdisc helper test")
+                .success()
+        );
+    }
+
+    #[test]
+    fn qdisc_stats_serializes_expected_json_fields() {
+        let stats = QdiscStats {
+            hi_enqueued: 11,
+            med_enqueued: 22,
+            lo_enqueued: 33,
+            hi_dropped: 1,
+            med_dropped: 2,
+            lo_dropped: 3,
+            rate_ns_per_byte: 80,
+        };
+        let v = serde_json::to_value(stats).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "hi_enqueued": 11,
+                "med_enqueued": 22,
+                "lo_enqueued": 33,
+                "hi_dropped": 1,
+                "med_dropped": 2,
+                "lo_dropped": 3,
+                "rate_ns_per_byte": 80
+            })
+        );
     }
 }
