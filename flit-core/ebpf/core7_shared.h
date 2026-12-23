@@ -433,6 +433,9 @@ core7_device_action_raw(struct core7_arena_layout __arena *a,
         if (i >= count)
             break;
         struct core7_device __arena *d = &a->devices[i];
+        int entry_action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
+        if (!entry_action)
+            continue;
         if ((src & d->mask) != d->network)
             continue;
         if (d->has_mac) {
@@ -443,9 +446,7 @@ core7_device_action_raw(struct core7_arena_layout __arena *a,
                 d->mac[4] != mac[4] || d->mac[5] != mac[5])
                 continue;
         }
-        if ((d->action & ~DEVICE_FLAG_FAIL_CLOSED) == 0)
-            continue;
-        action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
+        action = entry_action;
         break;
     }
     return sequence(&a->policy_seq) == seq ? action : DEVICE_USER;
@@ -466,6 +467,9 @@ static inline __attribute__((always_inline)) int device_action(struct core7_aren
         if (i >= count)
             break;
         struct core7_device __arena *d = &a->devices[i];
+        int entry_action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
+        if (!entry_action)
+            continue;
         if ((src & d->mask) != d->network)
             continue;
         if (d->has_mac) {
@@ -476,9 +480,7 @@ static inline __attribute__((always_inline)) int device_action(struct core7_aren
                 d->mac[4] != mac[4] || d->mac[5] != mac[5])
                 continue;
         }
-        if ((d->action & ~DEVICE_FLAG_FAIL_CLOSED) == 0)
-            continue;
-        action = d->action & ~DEVICE_FLAG_FAIL_CLOSED;
+        action = entry_action;
         break;
     }
     return sequence(&a->policy_seq) == seq ? action : DEVICE_USER;

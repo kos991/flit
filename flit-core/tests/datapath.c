@@ -135,6 +135,17 @@ int main(void)
     a.devices[1].has_mac = 0;
     assert(device_action(&a, ip, mac) == DEVICE_PROXY);
     assert(core7_device_action_raw(&a, ip, mac) == DEVICE_PROXY);
+    /* MAC-scoped qos_tier-only entry (action == 0) must not return DEVICE_USER when mac == NULL. */
+    a.devices[0].has_mac = 1;
+    a.devices[0].network = 0;
+    a.devices[0].mask = 0;
+    a.devices[0].action = 0;
+    a.devices[0].qos_tier = 1;
+    assert(device_action(&a, ip, NULL) == DEVICE_PROXY);
+    assert(core7_device_action_raw(&a, ip, NULL) == DEVICE_PROXY);
+    a.devices[1].action = DEVICE_DIRECT;
+    assert(device_action(&a, ip, NULL) == DEVICE_DIRECT);
+    assert(core7_device_action_raw(&a, ip, NULL) == DEVICE_DIRECT);
     /* Carrier degradation threshold helpers. */
     assert(core7_eval_carrier_retrans_degraded(3, 2, 100000, 0) == 0);
     assert(core7_eval_carrier_retrans_degraded(4, 3, 100000, 0) == CARRIER_DEG_RETRANS_BURST);
