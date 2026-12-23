@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -89,11 +89,19 @@ enum JobOutcome {
     },
 }
 
+struct CancelEntry {
+    tx: watch::Sender<bool>,
+    /// True once `firmware.upgrade` has committed to launching detached `flit-upgrade-worker`.
+    committing: bool,
+}
+
+type CancelMap = Arc<Mutex<HashMap<String, CancelEntry>>>;
+
 #[derive(Clone)]
 pub struct JobManager {
     store: Arc<ControlStore>,
     runtime_dir: PathBuf,
-    cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    cancels: CancelMap,
     #[cfg(test)]
     test_runner: Option<TestJobRunner>,
 }
@@ -268,21 +276,39 @@ impl JobManager {
             bail!("unsupported job kind: {kind}");
         }
 
-        let mut normalized = payload;
+        let mut raw_payload = payload;
         if kind == "firmware.upgrade"
-            && let Some(obj) = normalized.as_object_mut()
+            && let Some(obj) = raw_payload.as_object_mut()
             && !obj.contains_key("deb_sha256")
             && let Some(sha) = obj.get("sha256").cloned()
         {
             obj.insert("deb_sha256".to_owned(), sha);
         }
 
-        let job = self.store.create_job(kind, &normalized)?;
+        let secret_to_redact = if kind == "netbird.connect" {
+            raw_payload
+                .get("setup_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let persisted_payload = sanitize_payload_for_storage(kind, &raw_payload);
+
+        let job = self.store.create_job(kind, &persisted_payload)?;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.cancels
             .lock()
             .expect("job cancels mutex poisoned")
-            .insert(job.id.clone(), cancel_tx);
+            .insert(
+                job.id.clone(),
+                CancelEntry {
+                    tx: cancel_tx,
+                    committing: false,
+                },
+            );
 
         let store = Arc::clone(&self.store);
         let runtime_dir = self.runtime_dir.clone();
@@ -293,72 +319,83 @@ impl JobManager {
         let test_runner = self.test_runner.clone();
 
         tokio::spawn(async move {
-            if *cancel_rx.borrow() || is_job_cancelled(&store, &job_id) {
-                cancels
-                    .lock()
-                    .expect("job cancels mutex poisoned")
-                    .remove(&job_id);
-                return;
-            }
-            let _ = store.update_job(&job_id, JobState::Running, 5, None, None);
-            let _ = store.append_job_event(&job_id, &format!("started {job_kind}"), 5);
+            let store_inner = Arc::clone(&store);
+            let cancels_inner = Arc::clone(&cancels);
+            let job_id_inner = job_id.clone();
+            let job_kind_inner = job_kind.clone();
+            let cancel_rx_inner = cancel_rx.clone();
 
-            let outcome = {
+            let runner_handle = tokio::spawn(async move {
+                if *cancel_rx_inner.borrow() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                let _ = store_inner.update_job(&job_id_inner, JobState::Running, 5, None, None);
+                let _ = store_inner.append_job_event(
+                    &job_id_inner,
+                    &format!("started {job_kind_inner}"),
+                    5,
+                );
+
                 #[cfg(test)]
                 if let Some(runner) = test_runner {
-                    runner(
-                        Arc::clone(&store),
-                        job_id.clone(),
-                        job_kind.clone(),
-                        normalized,
-                        cancel_rx.clone(),
+                    return runner(
+                        store_inner,
+                        job_id_inner,
+                        job_kind_inner,
+                        raw_payload,
+                        cancel_rx_inner,
                     )
                     .await
-                    .map(JobOutcome::Finished)
-                } else {
-                    execute_job(
-                        Arc::clone(&store),
-                        runtime_dir,
-                        job_id.clone(),
-                        job_kind.clone(),
-                        normalized,
-                        cancel_rx.clone(),
-                    )
-                    .await
+                    .map(JobOutcome::Finished);
                 }
-                #[cfg(not(test))]
-                {
-                    execute_job(
-                        Arc::clone(&store),
-                        runtime_dir,
-                        job_id.clone(),
-                        job_kind.clone(),
-                        normalized,
-                        cancel_rx.clone(),
-                    )
-                    .await
-                }
-            };
+
+                execute_job(
+                    store_inner,
+                    runtime_dir,
+                    cancels_inner,
+                    job_id_inner,
+                    job_kind_inner,
+                    raw_payload,
+                    cancel_rx_inner,
+                )
+                .await
+            });
+
+            let joined = runner_handle.await;
 
             cancels
                 .lock()
                 .expect("job cancels mutex poisoned")
                 .remove(&job_id);
 
-            if *cancel_rx.borrow() || is_job_cancelled(&store, &job_id) {
-                return;
-            }
-
-            match outcome {
-                Ok(JobOutcome::Finished(result)) => {
-                    let _ = store.update_job(&job_id, JobState::Succeeded, 100, Some(&result), None);
-                    let _ = store.append_job_event(&job_id, "completed", 100);
+            let cancel_requested = *cancel_rx.borrow();
+            match joined {
+                Ok(Ok(JobOutcome::Finished(result))) => {
+                    if cancel_requested {
+                        let _ = store.update_job(
+                            &job_id,
+                            JobState::Cancelled,
+                            100,
+                            None,
+                            Some("cancelled"),
+                        );
+                        let _ = store.append_job_event(&job_id, "cancelled", 100);
+                    } else {
+                        let _ = store.update_job(
+                            &job_id,
+                            JobState::Succeeded,
+                            100,
+                            Some(&result),
+                            None,
+                        );
+                        let _ = store.append_job_event(&job_id, "completed", 100);
+                    }
                 }
-                Ok(JobOutcome::Detached {
+                Ok(Ok(JobOutcome::Detached {
                     result,
                     progress,
                     message,
-                }) => {
+                })) => {
                     let _ = store.update_job(
                         &job_id,
                         JobState::Running,
@@ -368,8 +405,35 @@ impl JobManager {
                     );
                     let _ = store.append_job_event(&job_id, &message, progress);
                 }
-                Err(err) => {
-                    let msg = format!("{err:#}");
+                Ok(Err(err)) => {
+                    if cancel_requested {
+                        let prev_progress = store
+                            .get_job(&job_id, 0)
+                            .ok()
+                            .flatten()
+                            .map(|(j, _)| j.progress)
+                            .unwrap_or(0);
+                        let _ = store.update_job(
+                            &job_id,
+                            JobState::Cancelled,
+                            prev_progress,
+                            None,
+                            Some("cancelled"),
+                        );
+                        let _ = store.append_job_event(&job_id, "cancelled", prev_progress);
+                    } else {
+                        let msg = redact_secret(&format!("{err:#}"), secret_to_redact.as_deref());
+                        let _ =
+                            store.update_job(&job_id, JobState::Failed, 100, None, Some(&msg));
+                        let _ = store.append_job_event(&job_id, &format!("failed: {msg}"), 100);
+                    }
+                }
+                Err(join_err) => {
+                    let msg = if join_err.is_panic() {
+                        "job task panicked".to_owned()
+                    } else {
+                        format!("job task aborted: {join_err}")
+                    };
                     let _ = store.update_job(&job_id, JobState::Failed, 100, None, Some(&msg));
                     let _ = store.append_job_event(&job_id, &format!("failed: {msg}"), 100);
                 }
@@ -394,25 +458,24 @@ impl JobManager {
         if !matches!(job.state, JobState::Queued | JobState::Running) {
             return Ok(false);
         }
-        if let Some(tx) = self
-            .cancels
-            .lock()
-            .expect("job cancels mutex poisoned")
-            .remove(job_id)
-        {
-            let _ = tx.send(true);
+        let signaled = {
+            let guard = self.cancels.lock().expect("job cancels mutex poisoned");
+            let Some(entry) = guard.get(job_id) else {
+                return Ok(false);
+            };
+            if entry.committing {
+                return Ok(false);
+            }
+            let _ = entry.tx.send(true);
+            true
+        };
+        if signaled {
+            // Keep state in Queued/Running so single-flight stays held until the worker exits.
+            let _ = self
+                .store
+                .append_job_event(job_id, "cancellation requested", job.progress);
         }
-        self.store.update_job(
-            job_id,
-            JobState::Cancelled,
-            job.progress,
-            job.result.as_ref(),
-            Some("cancelled"),
-        )?;
-        let _ = self
-            .store
-            .append_job_event(job_id, "cancelled by request", job.progress);
-        Ok(true)
+        Ok(signaled)
     }
 }
 
@@ -461,12 +524,42 @@ pub(crate) fn read_extras_with_defaults(runtime_dir: &Path) -> Value {
     extras
 }
 
-fn is_job_cancelled(store: &ControlStore, job_id: &str) -> bool {
-    store
-        .get_job(job_id, 0)
-        .ok()
-        .flatten()
-        .is_some_and(|(job, _)| job.state == JobState::Cancelled)
+fn sanitize_payload_for_storage(kind: &str, payload: &Value) -> Value {
+    let mut sanitized = payload.clone();
+    if kind == "netbird.connect"
+        && let Some(obj) = sanitized.as_object_mut()
+    {
+        let had_key = obj
+            .remove("setup_key")
+            .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
+            .unwrap_or(false);
+        if had_key {
+            obj.insert("setup_key_configured".to_owned(), Value::Bool(true));
+        }
+    }
+    sanitized
+}
+
+fn try_enter_commit(cancels: &CancelMap, job_id: &str, cancel: &watch::Receiver<bool>) -> bool {
+    let mut guard = cancels.lock().expect("job cancels mutex poisoned");
+    if *cancel.borrow() {
+        return false;
+    }
+    let Some(entry) = guard.get_mut(job_id) else {
+        return false;
+    };
+    if *cancel.borrow() {
+        return false;
+    }
+    entry.committing = true;
+    true
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(s) if !s.is_empty() => text.replace(s, "[REDACTED]"),
+        _ => text.to_owned(),
+    }
 }
 
 fn check_cancelled(cancel: &watch::Receiver<bool>) -> Result<()> {
@@ -496,12 +589,117 @@ fn configured_manifest_url(runtime_dir: &Path, override_url: Option<&str>) -> St
         .to_owned()
 }
 
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+}
+
+fn validate_redirect_url(url: &reqwest::Url) -> Result<()> {
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "URL credentials forbidden"
+    );
+    let scheme = url.scheme();
+    ensure!(
+        matches!(scheme, "http" | "https"),
+        "URL scheme must be http or https"
+    );
+    let Some(raw_host) = url.host_str() else {
+        bail!("URL missing host");
+    };
+    let host_unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if let Ok(ip) = host_unbracketed.parse::<Ipv4Addr>() {
+        ensure!(!is_forbidden_ipv4(ip), "forbidden target IPv4 address: {ip}");
+        if scheme == "http" {
+            ensure!(
+                ip.is_private(),
+                "HTTP is allowed only for private RFC1918 IPv4 hosts"
+            );
+        }
+    } else if let Ok(ip) = host_unbracketed.parse::<Ipv6Addr>() {
+        if let Some(mapped) = ip.to_ipv4_mapped() {
+            ensure!(
+                !is_forbidden_ipv4(mapped),
+                "forbidden mapped target IPv4 address: {mapped}"
+            );
+            if scheme == "http" {
+                ensure!(
+                    mapped.is_private(),
+                    "HTTP is allowed only for private RFC1918 IPv4 hosts"
+                );
+            }
+        } else {
+            let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+            ensure!(
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !is_link_local,
+                "forbidden target IPv6 address: {ip}"
+            );
+            ensure!(
+                scheme == "https",
+                "HTTP is allowed only for private RFC1918 IPv4 hosts"
+            );
+        }
+    } else {
+        let lower = host_unbracketed.to_ascii_lowercase();
+        ensure!(
+            lower != "localhost" && !lower.ends_with(".localhost"),
+            "localhost target forbidden"
+        );
+        ensure!(
+            scheme == "https",
+            "public or hostname HTTP URLs are forbidden; use https://"
+        );
+    }
+    Ok(())
+}
+
+fn validate_external_url(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 512
+            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "invalid URL length or characters"
+    );
+    let parsed = reqwest::Url::parse(trimmed).context("invalid URL")?;
+    validate_redirect_url(&parsed)?;
+    Ok(parsed)
+}
+
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        match validate_redirect_url(attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(err) => attempt.error(err),
+        }
+    });
     reqwest::Client::builder()
         .no_proxy()
+        .redirect(policy)
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .context("build http client")
+}
+
+fn build_local_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .context("build local http client")
 }
 
 async fn fetch_manifest_json(
@@ -513,8 +711,9 @@ async fn fetch_manifest_json(
     ensure!(!raw.is_empty(), "manifest_url is not configured");
     let valid = crate::panel::sysapi::validate_manifest_url(&raw)
         .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let parsed = validate_external_url(&valid)?;
     let resp = client
-        .get(&valid)
+        .get(parsed.clone())
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -531,13 +730,16 @@ async fn fetch_manifest_json(
 async fn execute_job(
     store: Arc<ControlStore>,
     runtime_dir: PathBuf,
+    cancels: CancelMap,
     job_id: String,
     kind: String,
     payload: Value,
     cancel: watch::Receiver<bool>,
 ) -> Result<JobOutcome> {
     match kind.as_str() {
-        "firmware.upgrade" => run_firmware_upgrade(store, runtime_dir, job_id, payload, cancel).await,
+        "firmware.upgrade" => {
+            run_firmware_upgrade(store, runtime_dir, cancels, job_id, payload, cancel).await
+        }
         "kernel.upgrade" => run_kernel_upgrade(store, runtime_dir, job_id, payload, cancel).await,
         "netbird.install" => run_netbird_install(store, runtime_dir, job_id, payload, cancel).await,
         "netbird.connect" => run_netbird_connect(store, job_id, payload, cancel).await,
@@ -553,6 +755,7 @@ async fn execute_job(
 async fn run_firmware_upgrade(
     store: Arc<ControlStore>,
     runtime_dir: PathBuf,
+    cancels: CancelMap,
     job_id: String,
     payload: Value,
     cancel: watch::Receiver<bool>,
@@ -644,7 +847,7 @@ async fn run_firmware_upgrade(
         let upload_dir = Path::new(crate::upgrade::UPLOAD_DIR);
         fs::create_dir_all(upload_dir)?;
         let dest = upload_dir.join(format!("{}.deb", uuid::Uuid::new_v4()));
-        download_verified_deb(&client, deb_url, &manifest_sha, &dest, true).await?;
+        download_verified_deb(&client, deb_url, &manifest_sha, &dest, true, cancel.clone()).await?;
         check_cancelled(&cancel)?;
         dest
     };
@@ -655,14 +858,16 @@ async fn run_firmware_upgrade(
         "target_version": target_version,
         "deb_sha256": sha,
     });
-    // Persist target_version + deb_sha256 strictly before launching detached worker.
+    // Persist target_version + deb_sha256 strictly before committing to detached worker.
     store.update_job(&job_id, JobState::Running, 75, Some(&meta), None)?;
     let _ = store.append_job_event(
         &job_id,
         "launching detached flit-upgrade-worker",
         75,
     );
-    check_cancelled(&cancel)?;
+    if !try_enter_commit(&cancels, &job_id, &cancel) {
+        bail!("cancelled");
+    }
 
     let deb_for_worker = deb_path.clone();
     let sha_for_worker = sha.clone();
@@ -769,6 +974,13 @@ async fn run_kernel_upgrade(
         }
     }
 
+    let mut target_kernel = payload
+        .get("target_kernel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     check_cancelled(&cancel)?;
     if !deb_url.is_empty() && !deb_sha256.is_empty() {
         let _ = store.update_job(&job_id, JobState::Running, 30, None, None);
@@ -776,37 +988,61 @@ async fn run_kernel_upgrade(
         let client = build_http_client(300)?;
         let dir = tempfile::Builder::new().prefix("flit-kernel-").tempdir()?;
         let deb_path = dir.path().join("kernel.deb");
-        download_verified_deb(&client, &deb_url, &deb_sha256, &deb_path, false).await?;
+        download_verified_deb(&client, &deb_url, &deb_sha256, &deb_path, false, cancel.clone())
+            .await?;
         check_cancelled(&cancel)?;
+
+        if target_kernel.is_none() {
+            let p_clone = deb_path.clone();
+            target_kernel = tokio::task::spawn_blocking(move || probe_deb_kernel_release(&p_clone))
+                .await
+                .ok()
+                .flatten();
+        }
 
         let _ = store.update_job(&job_id, JobState::Running, 70, None, None);
         let _ = store.append_job_event(&job_id, &format!("installing {package}"), 70);
-        tokio::task::spawn_blocking(move || {
-            let _keep_dir = dir;
-            let mut apt = Command::new("/usr/bin/apt-get");
-            apt.env("DEBIAN_FRONTEND", "noninteractive")
-                .args(["install", "-y", "--no-install-recommends", "--no-remove"])
-                .arg(&deb_path);
-            checked_output(&mut apt, None).context("install kernel deb failed")
-        })
-        .await??;
+        let mut apt = tokio::process::Command::new("/usr/bin/apt-get");
+        apt.env("DEBIAN_FRONTEND", "noninteractive")
+            .args(["install", "-y", "--no-install-recommends", "--no-remove"])
+            .arg(&deb_path);
+        run_command_cancellable(apt, cancel.clone(), None)
+            .await
+            .context("install kernel deb failed")?;
+        drop(dir);
     } else if flavor == "xanmod" {
         let _ = store.update_job(&job_id, JobState::Running, 30, None, None);
         let _ = store.append_job_event(&job_id, "configuring XanMod APT repository", 30);
-        let pkg_clone = package.clone();
-        tokio::task::spawn_blocking(move || {
-            ensure_xanmod_repo(&pkg_clone)?;
-            apt_install(&pkg_clone, false)
-        })
-        .await??;
+        ensure_xanmod_repo(&package, cancel.clone()).await?;
+        apt_install_cancellable(&package, false, cancel.clone()).await?;
     } else {
         let _ = store.update_job(&job_id, JobState::Running, 40, None, None);
         let _ = store.append_job_event(&job_id, &format!("installing {package}"), 40);
-        let pkg_clone = package.clone();
-        tokio::task::spawn_blocking(move || apt_install(&pkg_clone, true)).await??;
+        apt_install_cancellable(&package, true, cancel.clone()).await?;
     }
 
+    if target_kernel.is_none() {
+        let pkg_clone = package.clone();
+        target_kernel =
+            tokio::task::spawn_blocking(move || probe_installed_kernel_release_for_pkg(&pkg_clone))
+                .await
+                .ok()
+                .flatten();
+    }
+
+    let meta = json!({
+        "package": package,
+        "flavor": flavor,
+        "branch": branch,
+        "level": level,
+        "reboot": reboot,
+        "target_kernel": target_kernel,
+    });
+    // Persist resolved target_kernel strictly before scheduling reboot.
+    store.update_job(&job_id, JobState::Running, 90, Some(&meta), None)?;
+
     if reboot {
+        check_cancelled(&cancel)?;
         let _ = store.append_job_event(&job_id, "scheduling host reboot", 95);
         tokio::task::spawn_blocking(|| {
             checked_output(
@@ -815,15 +1051,14 @@ async fn run_kernel_upgrade(
             )
         })
         .await??;
+        return Ok(JobOutcome::Detached {
+            result: meta,
+            progress: 95,
+            message: "reboot scheduled; awaiting boot reconciliation".to_owned(),
+        });
     }
 
-    Ok(JobOutcome::Finished(json!({
-        "package": package,
-        "flavor": flavor,
-        "branch": branch,
-        "level": level,
-        "reboot": reboot,
-    })))
+    Ok(JobOutcome::Finished(meta))
 }
 
 async fn run_netbird_install(
@@ -878,28 +1113,25 @@ async fn run_netbird_install(
         let client = build_http_client(300)?;
         let dir = tempfile::Builder::new().prefix("flit-netbird-").tempdir()?;
         let deb_path = dir.path().join("netbird.deb");
-        download_verified_deb(&client, &deb_url, &deb_sha256, &deb_path, false).await?;
+        download_verified_deb(&client, &deb_url, &deb_sha256, &deb_path, false, cancel.clone())
+            .await?;
         check_cancelled(&cancel)?;
 
         let _ = store.update_job(&job_id, JobState::Running, 70, None, None);
         let _ = store.append_job_event(&job_id, "installing NetBird deb", 70);
-        tokio::task::spawn_blocking(move || {
-            let _keep_dir = dir;
-            let mut apt = Command::new("/usr/bin/apt-get");
-            apt.env("DEBIAN_FRONTEND", "noninteractive")
-                .args(["install", "-y", "--no-install-recommends", "--no-remove"])
-                .arg(&deb_path);
-            checked_output(&mut apt, None).context("install netbird deb failed")
-        })
-        .await??;
+        let mut apt = tokio::process::Command::new("/usr/bin/apt-get");
+        apt.env("DEBIAN_FRONTEND", "noninteractive")
+            .args(["install", "-y", "--no-install-recommends", "--no-remove"])
+            .arg(&deb_path);
+        run_command_cancellable(apt, cancel.clone(), None)
+            .await
+            .context("install netbird deb failed")?;
+        drop(dir);
     } else {
         let _ = store.update_job(&job_id, JobState::Running, 35, None, None);
         let _ = store.append_job_event(&job_id, "configuring NetBird APT repository", 35);
-        tokio::task::spawn_blocking(|| {
-            ensure_netbird_repo()?;
-            apt_install("netbird", false)
-        })
-        .await??;
+        ensure_netbird_repo(cancel.clone()).await?;
+        apt_install_cancellable("netbird", false, cancel.clone()).await?;
     }
 
     tokio::task::spawn_blocking(|| {
@@ -941,8 +1173,9 @@ async fn run_netbird_connect(
     match action.as_str() {
         "down" => {
             let _ = store.append_job_event(&job_id, "disconnecting NetBird", 50);
-            tokio::task::spawn_blocking(move || checked_output(Command::new(bin).arg("down"), None))
-                .await??;
+            let mut cmd = tokio::process::Command::new(bin);
+            cmd.arg("down");
+            run_command_cancellable(cmd, cancel, None).await?;
             Ok(JobOutcome::Finished(json!({
                 "action": "down",
                 "connected": false,
@@ -979,48 +1212,48 @@ async fn run_netbird_connect(
                 .unwrap_or(true);
 
             let _ = store.append_job_event(&job_id, "connecting NetBird", 50);
-            tokio::task::spawn_blocking(move || {
-                let _ = Command::new("/usr/bin/systemctl")
-                    .args(["start", "netbird.service"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                let mut cmd = Command::new(bin);
-                cmd.arg("up");
-                for (flag, url) in [
-                    ("--management-url", mgmt_url),
-                    ("--admin-url", admin_url),
-                ] {
-                    if url.is_empty() {
-                        continue;
-                    }
-                    let parsed =
-                        reqwest::Url::parse(&url).map_err(|_| anyhow::anyhow!("invalid URL"))?;
-                    ensure!(
-                        parsed.scheme() == "https"
-                            && parsed.host().is_some()
-                            && parsed.username().is_empty()
-                            && parsed.password().is_none(),
-                        "expected HTTPS endpoint without credentials"
-                    );
-                    cmd.args([flag, parsed.as_str()]);
+            let _ = tokio::process::Command::new("/usr/bin/systemctl")
+                .args(["start", "netbird.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            let mut cmd = tokio::process::Command::new(bin);
+            cmd.arg("up");
+            for (flag, url) in [
+                ("--management-url", mgmt_url),
+                ("--admin-url", admin_url),
+            ] {
+                if url.is_empty() {
+                    continue;
                 }
-                if !hostname.is_empty() {
-                    cmd.args(["--hostname", &hostname]);
-                }
-                if disable_dns {
-                    cmd.arg("--disable-dns");
-                }
-                if !setup_key.is_empty() {
-                    cmd.env("NB_SETUP_KEY", &setup_key);
-                }
-                checked_output(
-                    &mut cmd,
-                    (!setup_key.is_empty()).then_some(setup_key.as_str()),
-                )
-            })
-            .await??;
+                let parsed =
+                    reqwest::Url::parse(&url).map_err(|_| anyhow::anyhow!("invalid URL"))?;
+                ensure!(
+                    parsed.scheme() == "https"
+                        && parsed.host().is_some()
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none(),
+                    "expected HTTPS endpoint without credentials"
+                );
+                cmd.args([flag, parsed.as_str()]);
+            }
+            if !hostname.is_empty() {
+                cmd.args(["--hostname", &hostname]);
+            }
+            if disable_dns {
+                cmd.arg("--disable-dns");
+            }
+            if !setup_key.is_empty() {
+                cmd.env("NB_SETUP_KEY", &setup_key);
+            }
+            run_command_cancellable(
+                cmd,
+                cancel,
+                (!setup_key.is_empty()).then_some(setup_key.as_str()),
+            )
+            .await?;
 
             Ok(JobOutcome::Finished(json!({
                 "action": "up",
@@ -1050,20 +1283,17 @@ async fn run_dns_refresh_adblock(
     cancel: watch::Receiver<bool>,
 ) -> Result<JobOutcome> {
     let subs_path = Path::new(ADBLOCK_SUBS_STATE_PATH);
-    let raw = match fs::read_to_string(subs_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(JobOutcome::Finished(json!({
-                "ok": true,
-                "subscriptions": [],
-                "message": "no adblock subscriptions configured",
-            })));
-        }
-        Err(e) => return Err(e).context("read adblock subscriptions state"),
+    let Some(raw) = read_regular_file_nofollow(subs_path)? else {
+        return Ok(JobOutcome::Finished(json!({
+            "ok": true,
+            "subscriptions": [],
+            "message": "no adblock subscriptions configured",
+        })));
     };
     let mut subs: Vec<AdblockSub> =
         serde_json::from_str(&raw).context("parse adblock subscriptions state")?;
     let client = build_http_client(45)?;
+    let local_client = build_local_http_client(10)?;
     let mut combined = String::new();
     let total = subs.iter().filter(|s| s.enabled).count().max(1);
     let mut done = 0usize;
@@ -1081,7 +1311,7 @@ async fn run_dns_refresh_adblock(
             &format!("fetching subscription {}", if sub.name.is_empty() { &sub.id } else { &sub.name }),
             pct,
         );
-        let bytes = download_bytes(&client, &valid_url, MAX_ADBLOCK_BYTES).await?;
+        let bytes = download_bytes(&client, &valid_url, MAX_ADBLOCK_BYTES, cancel.clone()).await?;
         let text = std::str::from_utf8(&bytes).context("adblock subscription is not valid UTF-8")?;
         let cleaned = sanitize_adblock_rules(text);
         ensure!(!cleaned.trim().is_empty(), "subscription contains no valid rules");
@@ -1111,10 +1341,10 @@ async fn run_dns_refresh_adblock(
 
     let _ = store.update_job(&job_id, JobState::Running, 85, None, None);
     let _ = store.append_job_event(&job_id, "reloading oxidns", 85);
-    if let Err(err) = reload_oxidns(&client).await {
+    if let Err(err) = reload_oxidns(&local_client).await {
         restore_file(&target, prev_rules.as_deref());
         restore_file(subs_path, prev_subs.as_deref());
-        let _ = reload_oxidns(&client).await;
+        let _ = reload_oxidns(&local_client).await;
         return Err(err).context("oxidns reload failed; rolled back adblock rules");
     }
 
@@ -1161,10 +1391,12 @@ async fn run_dns_update_cn_ip(
     for (url, sha_url) in candidates {
         check_cancelled(&cancel)?;
         let _ = store.append_job_event(&job_id, &format!("trying {url}"), 25);
-        let (Ok(bytes), Ok(checksum)) = tokio::join!(
-            download_bytes(&client, &url, MAX_CNIP_BYTES),
-            download_bytes(&client, &sha_url, MAX_CHECKSUM_BYTES)
-        ) else {
+        let (res_bytes, res_checksum) = tokio::join!(
+            download_bytes(&client, &url, MAX_CNIP_BYTES, cancel.clone()),
+            download_bytes(&client, &sha_url, MAX_CHECKSUM_BYTES, cancel.clone())
+        );
+        check_cancelled(&cancel)?;
+        let (Ok(bytes), Ok(checksum)) = (res_bytes, res_checksum) else {
             continue;
         };
         if let Some((count, digest)) = validate_cn_ip(&bytes, &checksum) {
@@ -1186,13 +1418,14 @@ async fn run_dns_update_cn_ip(
     let current = fs::read(&target).unwrap_or_default();
     let changed = current != bytes;
     if changed {
+        let local_client = build_local_http_client(10)?;
         let _ = store.update_job(&job_id, JobState::Running, 80, None, None);
         let _ = store.append_job_event(&job_id, "writing cn_ip.txt and reloading oxidns", 80);
         let prev = (!current.is_empty()).then_some(current);
         write_file_atomic(&target, &bytes, Some(0o644))?;
-        if let Err(err) = reload_oxidns(&client).await {
+        if let Err(err) = reload_oxidns(&local_client).await {
             restore_file(&target, prev.as_deref());
-            let _ = reload_oxidns(&client).await;
+            let _ = reload_oxidns(&local_client).await;
             return Err(err).context("oxidns reload failed; rolled back cn_ip.txt");
         }
         maybe_seal_runtime(&runtime_dir);
@@ -1217,7 +1450,7 @@ async fn run_nodes_sync_dualcore(
 ) -> Result<JobOutcome> {
     check_cancelled(&cancel)?;
     let _ = store.append_job_event(&job_id, "triggering flit-core reload", 40);
-    let client = build_http_client(15)?;
+    let client = build_local_http_client(15)?;
     let mut req = client
         .post("http://127.0.0.1:9527/api/v1/operations/reload")
         .json(&json!({}));
@@ -1252,13 +1485,7 @@ fn validate_sha256_hex(raw: &str) -> Result<()> {
 }
 
 fn validate_http_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let parsed = reqwest::Url::parse(trimmed).context("invalid subscription URL")?;
-    ensure!(
-        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
-        "subscription URL must use http:// or https://"
-    );
-    Ok(parsed.to_string())
+    Ok(validate_external_url(raw)?.to_string())
 }
 
 fn validate_nb_hostname(raw: &str) -> Result<String> {
@@ -1349,8 +1576,85 @@ fn read_deb_version(path: &Path) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
-fn apt_install(package: &str, backports: bool) -> Result<()> {
-    let mut apt = Command::new("/usr/bin/apt-get");
+fn extract_kernel_release_from_paths(listing: &str) -> Option<String> {
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        for prefix in ["/lib/modules/", "/usr/lib/modules/"] {
+            if let Some(pos) = trimmed.find(prefix) {
+                let rest = &trimmed[pos + prefix.len()..];
+                if let Some(rel) = rest.split('/').next()
+                    && !rel.is_empty()
+                {
+                    return Some(rel.to_owned());
+                }
+            }
+        }
+        if let Some(pos) = trimmed.find("/boot/vmlinuz-") {
+            let rel = trimmed[pos + "/boot/vmlinuz-".len()..].trim();
+            if !rel.is_empty() {
+                return Some(rel.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_image_dep_from_depends(depends: &str) -> Option<String> {
+    for part in depends.split([',', '|']) {
+        let pkg = part.split_whitespace().next().unwrap_or("");
+        if pkg.starts_with("linux-image-") {
+            return Some(pkg.to_owned());
+        }
+    }
+    None
+}
+
+fn probe_deb_kernel_release(path: &Path) -> Option<String> {
+    let out = Command::new("dpkg-deb")
+        .arg("--contents")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    extract_kernel_release_from_paths(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn probe_installed_kernel_release_for_pkg(package: &str) -> Option<String> {
+    let query_files = |pkg: &str| -> Option<String> {
+        let out = Command::new("dpkg")
+            .args(["-L", pkg])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        extract_kernel_release_from_paths(&String::from_utf8_lossy(&out.stdout))
+    };
+    if let Some(rel) = query_files(package) {
+        return Some(rel);
+    }
+    let deps_out = Command::new("dpkg-query")
+        .args(["-W", "-f=${Depends}", package])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !deps_out.status.success() {
+        return None;
+    }
+    let img_pkg = extract_image_dep_from_depends(&String::from_utf8_lossy(&deps_out.stdout))?;
+    query_files(&img_pkg)
+}
+
+async fn apt_install_cancellable(
+    package: &str,
+    backports: bool,
+    cancel: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut apt = tokio::process::Command::new("/usr/bin/apt-get");
     apt.env("DEBIAN_FRONTEND", "noninteractive").args([
         "install",
         "-y",
@@ -1360,7 +1664,9 @@ fn apt_install(package: &str, backports: bool) -> Result<()> {
     if backports {
         apt.args(["-t", "trixie-backports"]);
     }
-    checked_output(apt.arg(package), None)
+    apt.arg(package);
+    run_command_cancellable(apt, cancel, None)
+        .await
         .context("check configured APT sources and package indexes")
 }
 
@@ -1381,13 +1687,14 @@ fn detect_debian_codename() -> String {
     "trixie".to_owned()
 }
 
-fn ensure_xanmod_repo(package: &str) -> Result<()> {
-    if Command::new("/usr/bin/apt-cache")
+async fn ensure_xanmod_repo(package: &str, cancel: watch::Receiver<bool>) -> Result<()> {
+    if tokio::process::Command::new("/usr/bin/apt-cache")
         .args(["show", package])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
+        .await
         .is_ok_and(|s| s.success())
     {
         return Ok(());
@@ -1397,10 +1704,18 @@ fn ensure_xanmod_repo(package: &str) -> Result<()> {
         "https://gitlab.com/afrd.gpg",
         "https://dl.xanmod.org/archive.key",
     ] {
-        if let Ok(out) = Command::new("/usr/bin/curl")
-            .args(["-fsSL", "--max-time", "10", key_url])
-            .stdin(Stdio::null())
-            .output()
+        check_cancelled(&cancel)?;
+        let mut cmd = tokio::process::Command::new("/usr/bin/curl");
+        cmd.args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "10",
+            key_url,
+        ]);
+        if let Ok(out) = run_command_output_cancellable(cmd, cancel.clone()).await
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -1425,24 +1740,27 @@ fn ensure_xanmod_repo(package: &str) -> Result<()> {
         "https://mirrors.tuna.tsinghua.edu.cn/xanmod",
         "https://deb.xanmod.org",
     ];
-    let selected = mirrors
-        .iter()
-        .copied()
-        .find(|mirror| {
-            Command::new("/usr/bin/curl")
-                .args([
-                    "-fsSI",
-                    "--max-time",
-                    "5",
-                    &format!("{mirror}/dists/{codename}/Release"),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-        .unwrap_or(mirrors[0]);
+    let mut selected = mirrors[0];
+    for mirror in mirrors {
+        check_cancelled(&cancel)?;
+        let mut cmd = tokio::process::Command::new("/usr/bin/curl");
+        cmd.args([
+            "-fsSI",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "5",
+            &format!("{mirror}/dists/{codename}/Release"),
+        ]);
+        if run_command_output_cancellable(cmd, cancel.clone())
+            .await
+            .is_ok_and(|o| o.status.success())
+        {
+            selected = mirror;
+            break;
+        }
+    }
     let list_line = format!(
         "deb [signed-by=/usr/share/keyrings/xanmod-archive-keyring.asc] {selected} {codename} main\n"
     );
@@ -1451,31 +1769,37 @@ fn ensure_xanmod_repo(package: &str) -> Result<()> {
         list_line.as_bytes(),
         Some(0o644),
     )?;
-    let mut update = Command::new("/usr/bin/apt-get");
+    let mut update = tokio::process::Command::new("/usr/bin/apt-get");
     update.env("DEBIAN_FRONTEND", "noninteractive").arg("update");
-    checked_output(&mut update, None).context("apt-get update for XanMod repo failed")
+    run_command_cancellable(update, cancel, None)
+        .await
+        .context("apt-get update for XanMod repo failed")
 }
 
-fn ensure_netbird_repo() -> Result<()> {
-    if Command::new("/usr/bin/apt-cache")
+async fn ensure_netbird_repo(cancel: watch::Receiver<bool>) -> Result<()> {
+    if tokio::process::Command::new("/usr/bin/apt-cache")
         .args(["show", "netbird"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
+        .await
         .is_ok_and(|s| s.success())
     {
         return Ok(());
     }
-    let key_out = Command::new("/usr/bin/curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "20",
-            "https://pkgs.netbird.io/debian/public.key",
-        ])
-        .stdin(Stdio::null())
-        .output()
+    let mut key_cmd = tokio::process::Command::new("/usr/bin/curl");
+    key_cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        "20",
+        "https://pkgs.netbird.io/debian/public.key",
+    ]);
+    let key_out = run_command_output_cancellable(key_cmd, cancel.clone())
+        .await
         .context("failed to download NetBird APT signing key")?;
     ensure!(
         key_out.status.success(),
@@ -1500,9 +1824,11 @@ fn ensure_netbird_repo() -> Result<()> {
         list_line.as_bytes(),
         Some(0o644),
     )?;
-    let mut update = Command::new("/usr/bin/apt-get");
+    let mut update = tokio::process::Command::new("/usr/bin/apt-get");
     update.env("DEBIAN_FRONTEND", "noninteractive").arg("update");
-    checked_output(&mut update, None).context("apt-get update for NetBird repo failed")
+    run_command_cancellable(update, cancel, None)
+        .await
+        .context("apt-get update for NetBird repo failed")
 }
 
 async fn download_verified_deb(
@@ -1511,14 +1837,18 @@ async fn download_verified_deb(
     expected_sha256: &str,
     dest: &Path,
     check_ar_magic: bool,
+    mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
     crate::panel::sysapi::validate_manifest_url(url).map_err(|msg| anyhow::anyhow!("{msg}"))?;
-    let mut resp = client
-        .get(url)
+    let parsed = validate_external_url(url)?;
+    let send_fut = client
+        .get(parsed)
         .timeout(Duration::from_secs(300))
-        .send()
-        .await
-        .with_context(|| format!("download {url}"))?;
+        .send();
+    let mut resp = tokio::select! {
+        r = send_fut => r.with_context(|| format!("download {url}"))?,
+        _ = cancel.changed() => bail!("cancelled"),
+    };
     ensure!(resp.status().is_success(), "download HTTP {}", resp.status());
     ensure!(
         resp.content_length()
@@ -1530,7 +1860,14 @@ async fn download_verified_deb(
     let mut total = 0u64;
     let mut head = Vec::with_capacity(8);
     loop {
-        match resp.chunk().await {
+        let next = tokio::select! {
+            c = resp.chunk() => c,
+            _ = cancel.changed() => {
+                let _ = fs::remove_file(dest);
+                bail!("cancelled");
+            }
+        };
+        match next {
             Ok(Some(chunk)) => {
                 total += chunk.len() as u64;
                 if total > MAX_DEB_BYTES {
@@ -1570,16 +1907,31 @@ async fn download_verified_deb(
     Ok(())
 }
 
-async fn download_bytes(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut resp = client
-        .get(url)
+async fn download_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<Vec<u8>> {
+    let parsed = validate_external_url(url)?;
+    let send_fut = client
+        .get(parsed)
         .timeout(Duration::from_secs(45))
-        .send()
-        .await
-        .with_context(|| format!("download {url}"))?;
+        .send();
+    let mut resp = tokio::select! {
+        r = send_fut => r.with_context(|| format!("download {url}"))?,
+        _ = cancel.changed() => bail!("cancelled"),
+    };
     ensure!(resp.status().is_success(), "HTTP {}", resp.status());
     let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    loop {
+        let next = tokio::select! {
+            c = resp.chunk() => c?,
+            _ = cancel.changed() => bail!("cancelled"),
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         ensure!(out.len() + chunk.len() <= limit, "download exceeds size limit");
         out.extend_from_slice(&chunk);
     }
@@ -1711,34 +2063,120 @@ fn maybe_seal_runtime(runtime_dir: &Path) {
     }
 }
 
-fn checked_output(cmd: &mut Command, redact: Option<&str>) -> Result<()> {
-    let output = cmd.stdin(Stdio::null()).output()?;
-    if output.status.success() {
-        return Ok(());
+fn read_regular_file_nofollow(path: &Path) -> Result<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    };
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "refusing non-regular or symlink file: {}",
+        path.display()
+    );
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("open {} (symlinks forbidden)", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "opened path is not a regular file: {}",
+        path.display()
+    );
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(Some(buf))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_command_failure(prog: &str, output: &std::process::Output, redact: Option<&str>) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut detail = stderr
+    let raw_last = stderr
         .lines()
         .chain(stdout.lines())
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .last()
-        .unwrap_or("")
-        .to_owned();
-    if let Some(secret) = redact
-        && !secret.is_empty()
-    {
-        detail = detail.replace(secret, "[REDACTED]");
+        .unwrap_or("");
+    let redacted = redact_secret(raw_last, redact);
+    let detail = truncate_utf8(&redacted, 240);
+    if detail.is_empty() {
+        format!("{prog} failed ({})", output.status)
+    } else {
+        format!("{prog} failed ({}): {detail}", output.status)
     }
-    if detail.len() > 240 {
-        detail.truncate(240);
+}
+
+async fn run_command_output_cancellable(
+    mut cmd: tokio::process::Command,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<std::process::Output> {
+    if *cancel.borrow() {
+        bail!("cancelled");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    tokio::select! {
+        status = child.wait() => {
+            let status = status?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut stdout).await;
+            }
+            if let Some(mut err) = child.stderr.take() {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut stderr).await;
+            }
+            Ok(std::process::Output { status, stdout, stderr })
+        }
+        _ = cancel.changed() => {
+            let _ = child.kill().await;
+            bail!("cancelled");
+        }
+    }
+}
+
+async fn run_command_cancellable(
+    cmd: tokio::process::Command,
+    cancel: watch::Receiver<bool>,
+    redact: Option<&str>,
+) -> Result<()> {
+    let prog = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let output = run_command_output_cancellable(cmd, cancel).await?;
+    if output.status.success() {
+        return Ok(());
+    }
+    bail!("{}", format_command_failure(&prog, &output, redact));
+}
+
+fn checked_output(cmd: &mut Command, redact: Option<&str>) -> Result<()> {
+    let output = cmd.stdin(Stdio::null()).output()?;
+    if output.status.success() {
+        return Ok(());
     }
     let prog = cmd.get_program().to_string_lossy();
-    if detail.is_empty() {
-        bail!("{prog} failed ({})", output.status);
-    }
-    bail!("{prog} failed ({}): {detail}", output.status);
+    bail!("{}", format_command_failure(&prog, &output, redact));
 }
 
 fn iso_now() -> String {
@@ -2022,19 +2460,328 @@ mod tests {
 
         let sock_get2 = sock.clone();
         let job_id_get2 = job_id.clone();
-        let got2 = tokio::task::spawn_blocking(move || {
-            flit_config::supervisor::call(
-                &sock_get2,
-                "job.get",
-                json!({"job_id": job_id_get2, "since_event_id": 0}),
-            )
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let mut got2 = json!({});
+        for _ in 0..40 {
+            let sg = sock_get2.clone();
+            let jg = job_id_get2.clone();
+            got2 = tokio::task::spawn_blocking(move || {
+                flit_config::supervisor::call(
+                    &sg,
+                    "job.get",
+                    json!({"job_id": jg, "since_event_id": 0}),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            if got2["job"]["state"] == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert_eq!(got2["job"]["state"], "cancelled");
 
         let _ = shutdown_tx.send(true);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn netbird_setup_key_never_persisted_or_echoed() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("control.db");
+        let store = Arc::new(ControlStore::open(&db_path).unwrap());
+        let seen_secret = Arc::new(Mutex::new(None::<String>));
+        let seen_bg = Arc::clone(&seen_secret);
+        let secret = "super-secret-nb-key-12345";
+
+        let manager = JobManager::with_test_runner(
+            Arc::clone(&store),
+            dir.path().to_path_buf(),
+            Arc::new(move |_store, _id, _kind, payload, _cancel| {
+                let seen = Arc::clone(&seen_bg);
+                Box::pin(async move {
+                    *seen.lock().unwrap() = payload["setup_key"].as_str().map(str::to_owned);
+                    Ok(json!({"action": "up", "connected": true}))
+                })
+            }),
+        );
+
+        let submitted = manager
+            .submit(
+                "netbird.connect",
+                json!({
+                    "action": "up",
+                    "management_url": "https://nb.example.com",
+                    "setup_key": secret,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let sub_json = serde_json::to_string(&submitted).unwrap();
+        assert!(!sub_json.contains(secret));
+        assert!(submitted.payload.get("setup_key").is_none());
+        assert_eq!(submitted.payload["setup_key_configured"], true);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen_secret.lock().unwrap().as_deref(), Some(secret));
+
+        let (fetched, events) = manager.get(&submitted.id, 0).unwrap().unwrap();
+        assert!(!serde_json::to_string(&fetched).unwrap().contains(secret));
+        assert!(!serde_json::to_string(&events).unwrap().contains(secret));
+        assert!(
+            !serde_json::to_string(&manager.list(10).unwrap())
+                .unwrap()
+                .contains(secret)
+        );
+
+        drop(manager);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{}{suffix}", db_path.display());
+            if let Ok(bytes) = std::fs::read(&p) {
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "secret leaked into {p}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_holds_single_flight_until_worker_stops() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let cancel_observed = Arc::new(Notify::new());
+        let release_worker = Arc::new(Notify::new());
+        let obs_bg = Arc::clone(&cancel_observed);
+        let rel_bg = Arc::clone(&release_worker);
+
+        let manager = JobManager::with_test_runner(
+            Arc::clone(&store),
+            dir.path().to_path_buf(),
+            Arc::new(move |_store, _id, _kind, _payload, mut cancel| {
+                let obs = Arc::clone(&obs_bg);
+                let rel = Arc::clone(&rel_bg);
+                Box::pin(async move {
+                    let _ = cancel.changed().await;
+                    obs.notify_waiters();
+                    rel.notified().await;
+                    anyhow::bail!("cancelled")
+                })
+            }),
+        );
+
+        let j1 = manager
+            .submit("dns.refresh_adblock", json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert!(manager.cancel(&j1.id).unwrap());
+        cancel_observed.notified().await;
+
+        // Worker is still alive: state must remain Running and single-flight must stay held.
+        let (mid, _) = manager.get(&j1.id, 0).unwrap().unwrap();
+        assert_eq!(mid.state, JobState::Running);
+        let conflict = manager
+            .submit("dns.refresh_adblock", json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            conflict.to_string().contains("already running"),
+            "unexpected conflict: {conflict:#}"
+        );
+
+        // Release worker and confirm transition to Cancelled + lock release.
+        release_worker.notify_waiters();
+        let mut final_state = JobState::Running;
+        for _ in 0..40 {
+            final_state = manager.get(&j1.id, 0).unwrap().unwrap().0.state;
+            if final_state == JobState::Cancelled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(final_state, JobState::Cancelled);
+
+        let j2 = manager
+            .submit("dns.refresh_adblock", json!({}))
+            .await
+            .unwrap();
+        assert_ne!(j2.id, j1.id);
+        let _ = manager.cancel(&j2.id);
+    }
+
+    #[tokio::test]
+    async fn firmware_commit_gate_prevents_cancel_after_commit() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let manager = JobManager::new(Arc::clone(&store), dir.path().to_path_buf());
+
+        let j1 = store.create_job("firmware.upgrade", &json!({})).unwrap();
+        let (tx1, rx1) = watch::channel(false);
+        manager.cancels.lock().unwrap().insert(
+            j1.id.clone(),
+            CancelEntry {
+                tx: tx1,
+                committing: false,
+            },
+        );
+        assert!(try_enter_commit(&manager.cancels, &j1.id, &rx1));
+        assert!(!manager.cancel(&j1.id).unwrap());
+        assert!(!*rx1.borrow());
+
+        let j2 = store.create_job("kernel.upgrade", &json!({})).unwrap();
+        let (tx2, rx2) = watch::channel(false);
+        manager.cancels.lock().unwrap().insert(
+            j2.id.clone(),
+            CancelEntry {
+                tx: tx2,
+                committing: false,
+            },
+        );
+        assert!(manager.cancel(&j2.id).unwrap());
+        assert!(*rx2.borrow());
+        assert!(!try_enter_commit(&manager.cancels, &j2.id, &rx2));
+    }
+
+    #[test]
+    fn truncate_utf8_handles_multibyte_boundary_at_240() {
+        // 239 ASCII bytes + 3-byte UTF-8 char '中' -> byte 240 sits inside '中'.
+        let mut s = "a".repeat(239);
+        s.push('中');
+        s.push_str("tail");
+        let out = truncate_utf8(&s, 240);
+        assert_eq!(out.len(), 239);
+        assert!(out.is_ascii());
+        assert_eq!(truncate_utf8("short", 240), "short");
+    }
+
+    #[tokio::test]
+    async fn panicking_job_runner_transitions_to_failed_and_releases_single_flight() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let manager = JobManager::with_test_runner(
+            Arc::clone(&store),
+            dir.path().to_path_buf(),
+            Arc::new(|_store, _id, _kind, _payload, _cancel| {
+                Box::pin(async move {
+                    panic!("simulated runner panic");
+                })
+            }),
+        );
+
+        let j1 = manager.submit("nodes.sync_dualcore", json!({})).await.unwrap();
+        let mut state = JobState::Queued;
+        let mut err = None;
+        for _ in 0..40 {
+            let (rec, _) = manager.get(&j1.id, 0).unwrap().unwrap();
+            state = rec.state;
+            err = rec.error;
+            if state == JobState::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state, JobState::Failed);
+        assert!(err.unwrap_or_default().contains("panicked"));
+
+        let j2 = manager.submit("nodes.sync_dualcore", json!({})).await.unwrap();
+        assert_ne!(j2.id, j1.id);
+    }
+
+    #[test]
+    fn extract_kernel_release_and_reconcile_from_result_json() {
+        let deb_listing = "drwxr-xr-x root/root 0 ./lib/modules/\n\
+            drwxr-xr-x root/root 0 ./lib/modules/7.3.10-x64v3-xanmod1/\n\
+            -rw-r--r-- root/root 10 ./usr/lib/modules/7.3.10-x64v3-xanmod1/modules.builtin\n";
+        assert_eq!(
+            extract_kernel_release_from_paths(deb_listing).as_deref(),
+            Some("7.3.10-x64v3-xanmod1")
+        );
+        assert_eq!(
+            extract_kernel_release_from_paths("/boot/vmlinuz-6.12.117+deb13-amd64\n").as_deref(),
+            Some("6.12.117+deb13-amd64")
+        );
+        assert_eq!(
+            extract_image_dep_from_depends(
+                "linux-image-7.3.10-x64v3-xanmod1 (= 7.3.10-0), linux-headers-7.3.10-x64v3-xanmod1"
+            )
+            .as_deref(),
+            Some("linux-image-7.3.10-x64v3-xanmod1")
+        );
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let kern = store.create_job("kernel.upgrade", &json!({"yes": true})).unwrap();
+        store
+            .update_job(
+                &kern.id,
+                JobState::Running,
+                95,
+                Some(&json!({"target_kernel": "7.3.10-x64v3-xanmod1", "reboot": true})),
+                None,
+            )
+            .unwrap();
+        let manager = JobManager::new(Arc::clone(&store), dir.path().to_path_buf());
+        let count = manager
+            .reconcile_interrupted_on_boot(|| None, || Some("7.3.10-x64v3-xanmod1".to_owned()))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            store.get_job(&kern.id, 0).unwrap().unwrap().0.state,
+            JobState::Succeeded
+        );
+    }
+
+    #[test]
+    fn validate_redirect_url_blocks_ssrf_and_public_http() {
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:9527/api/v1/status",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://0.0.0.0/",
+            "https://169.254.169.254/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://localhost/",
+            "http://evil.example/file",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/",
+        ] {
+            let parsed = reqwest::Url::parse(blocked).unwrap();
+            assert!(
+                validate_redirect_url(&parsed).is_err(),
+                "expected SSRF block for {blocked}"
+            );
+        }
+        for allowed in [
+            "https://resh.jinfei.org:9998/release.json",
+            "https://raw.githubusercontent.com/jacyl4/chnroute/main/IPchnroute",
+            "http://192.168.0.10:8080/release.json",
+        ] {
+            let parsed = reqwest::Url::parse(allowed).unwrap();
+            assert!(
+                validate_redirect_url(&parsed).is_ok(),
+                "expected allow for {allowed}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_file_nofollow_rejects_symlink() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("real.json");
+        let link = dir.path().join("link.json");
+        std::fs::write(&target, "[]").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_regular_file_nofollow(&link).is_err());
+        assert_eq!(read_regular_file_nofollow(&target).unwrap().as_deref(), Some("[]"));
     }
 }
