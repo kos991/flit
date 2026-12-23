@@ -4,6 +4,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore, useDataStore } from './store'
 import { theme, toggleTheme, consoleTitle, setConsoleTitle } from './theme'
 import { fetchUiMeta } from './api/updater'
+import {
+  upgradeState,
+  resumeUpgradeTracking,
+  dismissUpgradeBanner,
+  stopUpgradeTracking,
+} from './upgradeTracker'
 import BrandPlaneLogo from './components/BrandPlaneLogo.vue'
 
 const auth = useAuthStore()
@@ -123,6 +129,7 @@ function startPolling() {
   stopPolling()
   data.refreshAll()
   data.startEventStream()
+  resumeUpgradeTracking()
   scheduleLightTimer()
   historyTimer = setInterval(() => data.refreshHistory(), 10000)
 }
@@ -133,6 +140,12 @@ function stopPolling() {
   lightTimer = null
   historyTimer = null
   data.stopEventStream()
+  stopUpgradeTracking()
+}
+
+function reloadForNewVersion() {
+  dismissUpgradeBanner()
+  if (typeof window !== 'undefined') window.location.reload()
 }
 
 watch(
@@ -209,6 +222,38 @@ onUnmounted(() => {
       aria-label="关闭提示"
       @click="clearNetConfirmBanner"
     >×</button>
+  </div>
+
+  <div
+    v-if="auth.authed && !isLogin && upgradeState.visible"
+    class="global-upgrade-capsule"
+    :class="[upgradeState.status, { stacked: !!data.networkConfirmToast }]"
+    role="status"
+    aria-live="polite"
+    :title="upgradeState.detail"
+  >
+    <span class="guc-dot" :class="{ pulse: upgradeState.status === 'running' || upgradeState.status === 'recovering' }"></span>
+    <span class="guc-title">{{ upgradeState.title }}</span>
+    <div class="guc-track" aria-hidden="true">
+      <div
+        class="guc-fill"
+        :class="{ indet: upgradeState.status === 'recovering' }"
+        :style="upgradeState.status === 'recovering' ? undefined : { width: `${upgradeState.progress}%` }"
+      ></div>
+    </div>
+    <span class="guc-pct mono">{{ upgradeState.pctLabel }}</span>
+    <button
+      v-if="upgradeState.status === 'done'"
+      type="button"
+      class="guc-btn primary"
+      @click="reloadForNewVersion"
+    >刷新页面</button>
+    <button
+      v-else-if="upgradeState.status === 'error'"
+      type="button"
+      class="guc-btn"
+      @click="dismissUpgradeBanner"
+    >关闭</button>
   </div>
 
   <div v-if="isLogin" class="login-shell">
@@ -978,5 +1023,141 @@ html[data-theme="light"] .icon-btn.danger-btn:hover:not(:disabled) {
   text-align: center;
   font-size: var(--fs-xs);
   color: var(--ink-3);
+}
+
+/* Style C: global top-center floating upgrade progress capsule */
+.global-upgrade-capsule {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 950;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(600px, calc(100vw - 24px));
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--panel-solid);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--ink);
+  font-size: var(--fs-xs);
+  box-shadow: var(--shadow-elevated);
+}
+
+.global-upgrade-capsule.stacked {
+  top: 64px;
+}
+
+.global-upgrade-capsule.recovering {
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
+}
+
+.global-upgrade-capsule.done {
+  border-color: color-mix(in srgb, var(--ok) 60%, var(--line));
+}
+
+.global-upgrade-capsule.error {
+  border-color: color-mix(in srgb, var(--bad) 60%, var(--line));
+}
+
+.guc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--accent);
+}
+
+.guc-dot.pulse {
+  animation: guc-pulse 1.15s ease-in-out infinite;
+}
+
+.global-upgrade-capsule.recovering .guc-dot { background: var(--warn); }
+.global-upgrade-capsule.done .guc-dot { background: var(--ok); }
+.global-upgrade-capsule.error .guc-dot { background: var(--bad); }
+
+.guc-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.guc-track {
+  width: 112px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.guc-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+
+.global-upgrade-capsule.recovering .guc-fill { background: var(--warn); }
+.global-upgrade-capsule.done .guc-fill { background: var(--ok); }
+.global-upgrade-capsule.error .guc-fill { background: var(--bad); }
+
+.guc-fill.indet {
+  width: 42%;
+  animation: guc-shimmer 1.25s ease-in-out infinite;
+}
+
+.guc-pct {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--accent);
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.global-upgrade-capsule.recovering .guc-pct { color: var(--warn); }
+.global-upgrade-capsule.done .guc-pct { color: var(--ok); }
+.global-upgrade-capsule.error .guc-pct { color: var(--bad); }
+
+.guc-btn {
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.guc-btn.primary {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: #fff;
+}
+
+@keyframes guc-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+
+@keyframes guc-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
+@media (max-width: 640px) {
+  .global-upgrade-capsule {
+    padding: 7px 11px;
+    gap: 8px;
+  }
+  .guc-track {
+    display: none;
+  }
 }
 </style>

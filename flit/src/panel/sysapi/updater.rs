@@ -352,33 +352,36 @@ pub(in crate::panel) async fn updater_upload(
     let Some((deb_path, sha256)) = saved else {
         return err_resp(StatusCode::BAD_REQUEST, "missing_package", "未找到 package 文件字段");
     };
-    let sock = flit_config::supervisor::socket_path();
     let deb_str = deb_path.to_string_lossy().to_string();
     let sha_send = sha256.clone();
-    match tokio::task::spawn_blocking(move || {
-        flit_config::supervisor::call(
-            &sock,
-            "system.upgrade_apply",
-            json!({ "deb_path": deb_str, "sha256": sha_send }),
-        )
-    })
+    match supervisor_call(
+        "job.submit",
+        json!({
+            "kind": "firmware.upgrade",
+            "payload": { "deb_path": deb_str, "deb_sha256": sha_send },
+        }),
+    )
     .await
     {
-        Ok(Ok(res)) => json_resp(
+        Ok(job) => json_resp(
             StatusCode::ACCEPTED,
             json!({
                 "status": "queued",
+                "job_id": job["id"],
                 "sha256": sha256,
-                "unit": res["unit"].as_str().unwrap_or("flit-upgrade-worker"),
+                "unit": "flit-upgrade-worker",
             }),
         ),
-        Ok(Err(e)) => {
+        Err((st, msg)) => {
             let _ = std::fs::remove_file(&deb_path);
-            err_resp(StatusCode::BAD_GATEWAY, "upgrade_queue_failed", &format!("{e:#}"))
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&deb_path);
-            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "join_error", &e.to_string())
+            let code = if st == StatusCode::CONFLICT {
+                "upgrade_busy"
+            } else if st == StatusCode::SERVICE_UNAVAILABLE {
+                "supervisor_unavailable"
+            } else {
+                "upgrade_queue_failed"
+            };
+            err_resp(st, code, &msg)
         }
     }
 }

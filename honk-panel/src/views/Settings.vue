@@ -13,6 +13,7 @@ import {
   importFlitBackup,
   factoryReset,
 } from '../api/updater'
+import { upgradeState, isUpgrading, startUpgradeTracking } from '../upgradeTracker'
 import {
   buildAutonomousFeatureRows,
   confirmOperation,
@@ -601,11 +602,16 @@ async function onSaveManifestUrl() {
 }
 
 async function onUpgradeFromManifest() {
-  if (busyKey.value) return
+  if (busyKey.value || isUpgrading.value) return
   busyKey.value = 'core_upgrade'
   try {
-    await upgradeCore()
-    notify('已提交后台升级任务（30 秒健康门控，失败将自动回滚）')
+    const res = await upgradeCore()
+    startUpgradeTracking({
+      jobId: res?.job_id || '',
+      source: 'online',
+      beforeVersion: updateInfo.value?.current || '',
+      targetVersion: res?.version || updateInfo.value?.latest || '',
+    })
   } catch (e) {
     notify('在线升级失败：' + (e.message || '未知错误'), 'bad', 0)
   } finally {
@@ -616,17 +622,31 @@ async function onUpgradeFromManifest() {
 async function onUploadDeb(ev) {
   const file = ev.target?.files?.[0]
   if (ev.target) ev.target.value = ''
-  if (!file || busyKey.value) return
+  if (!file || busyKey.value || isUpgrading.value) return
   busyKey.value = 'deb_upload'
   try {
     const res = await uploadDebPackage(file)
-    notify(`离线包已校验 (${(res?.sha256 || '').slice(0, 12)}…)，后台升级已启动`)
+    startUpgradeTracking({
+      jobId: res?.job_id || '',
+      source: 'upload',
+      beforeVersion: updateInfo.value?.current || '',
+      targetVersion: res?.version || '',
+    })
   } catch (e) {
     notify('离线升级失败：' + (e.message || '未知错误'), 'bad', 0)
   } finally {
     busyKey.value = ''
   }
 }
+
+watch(
+  () => upgradeState.status,
+  (st) => {
+    if (st === 'done') {
+      loadUpdateStatus({ silent: true })
+    }
+  }
+)
 
 async function onExportFlitbak() {
   if (busyKey.value) return
@@ -1829,13 +1849,15 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="st-ops-acts">
-              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadUpdateStatus()">
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey || isUpgrading" @click="loadUpdateStatus()">
                 {{ busyKey === 'update_check' ? '检查中…' : '检查更新' }}
               </button>
-              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || !manifestUrlDraft.trim()" @click="onUpgradeFromManifest">在线升级</button>
-              <label class="st-btn-sm" style="cursor: pointer;">
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || isUpgrading || !manifestUrlDraft.trim()" @click="onUpgradeFromManifest">
+                {{ isUpgrading ? '升级中…' : '在线升级' }}
+              </button>
+              <label class="st-btn-sm" :style="busyKey || isUpgrading ? 'opacity:0.55;pointer-events:none;' : 'cursor: pointer;'">
                 <span>上传 .deb</span>
-                <input type="file" accept=".deb" style="display: none;" :disabled="!!busyKey" @change="onUploadDeb" />
+                <input type="file" accept=".deb" style="display: none;" :disabled="!!busyKey || isUpgrading" @change="onUploadDeb" />
               </label>
               <button
                 type="button"

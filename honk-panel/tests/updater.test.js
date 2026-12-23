@@ -4,7 +4,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { parseSemver, compareSemver, checkCoreUpdate } from '../src/api/updater.js'
+import {
+  parseSemver,
+  compareSemver,
+  checkCoreUpdate,
+  parseSseChunk,
+  streamUpgradeJob,
+  mapUpgradeStage,
+} from '../src/api/updater.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -65,4 +72,93 @@ test('checkCoreUpdate parses Flit release manifest check response without GitHub
     globalThis.fetch = prevFetch
     globalThis.localStorage = prevLocalStorage
   }
+})
+
+test('parseSseChunk handles CRLF, split chunks, comments, and multiline data', () => {
+  const frames = []
+  let buf = ': keepalive\r\n\r\nid: 7\r\nevent: job_event\r\ndata: {"id":7,"message":"ok"}\r\n\r\nid: 8\nevent: job\ndata: {"id":"j1"'
+  buf = parseSseChunk(buf, (f) => frames.push(f))
+  assert.equal(frames.length, 1)
+  assert.deepEqual(frames[0], {
+    id: 7,
+    event: 'job_event',
+    data: '{"id":7,"message":"ok"}',
+  })
+  assert.equal(buf, 'id: 8\nevent: job\ndata: {"id":"j1"')
+  buf = parseSseChunk(buf + ',"state":"running"}\n\n', (f) => frames.push(f))
+  assert.equal(frames.length, 2)
+  assert.equal(frames[1].event, 'job')
+  assert.equal(JSON.parse(frames[1].data).state, 'running')
+  assert.equal(buf, '')
+})
+
+test('streamUpgradeJob sends Bearer auth + Last-Event-ID and dispatches job & job_event', async () => {
+  const prevFetch = globalThis.fetch
+  const prevLocalStorage = globalThis.localStorage
+  const store = new Map([
+    ['honk.origin', 'http://127.0.0.1:9528'],
+    ['honk.token', 'sse-token'],
+  ])
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  }
+  const seen = { url: '', headers: null, jobs: [], events: [] }
+  const enc = new TextEncoder()
+  const chunks = [
+    enc.encode('event: job\ndata: {"id":"job-1","state":"running","progress":15}\n\n'),
+    enc.encode('id: 3\nevent: job_event\ndata: {"id":3,"progress":30,"message":"downloading firmware package"}\n\n'),
+  ]
+  let idx = 0
+  globalThis.fetch = async (url, init) => {
+    seen.url = String(url)
+    seen.headers = init.headers
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: async () => (idx < chunks.length ? { value: chunks[idx++], done: false } : { value: undefined, done: true }),
+          cancel: async () => {},
+        }),
+      },
+    }
+  }
+  try {
+    await streamUpgradeJob({
+      jobId: 'job-1',
+      sinceEventId: 2,
+      onJob: (j) => seen.jobs.push(j),
+      onEvent: (e, id) => seen.events.push({ e, id }),
+    })
+    assert.match(seen.url, /\/sys\/jobs\/stream\?job_id=job-1&since_event_id=2$/)
+    assert.equal(seen.headers.Authorization, 'Bearer sse-token')
+    assert.equal(seen.headers['Last-Event-ID'], '2')
+    assert.equal(seen.jobs.length, 1)
+    assert.equal(seen.jobs[0].progress, 15)
+    assert.equal(seen.events.length, 1)
+    assert.equal(seen.events[0].id, 3)
+  } finally {
+    globalThis.fetch = prevFetch
+    globalThis.localStorage = prevLocalStorage
+  }
+})
+
+test('mapUpgradeStage maps all firmware upgrade phases into Chinese Style C states', () => {
+  assert.equal(mapUpgradeStage({ state: 'running', progress: 15, message: 'fetching release manifest' }).pct, 15)
+  assert.match(mapUpgradeStage({ state: 'running', progress: 30, message: 'downloading firmware package', targetVersion: '0.2.0~alpha.1-2' }).title, /下载/)
+  assert.match(mapUpgradeStage({ state: 'running', progress: 85, message: 'flit-upgrade-worker launched' }).title, /安装并重启/)
+  const rec = mapUpgradeStage({ recovering: true, recoverAttempt: 3, recoverElapsedSec: 6 })
+  assert.equal(rec.status, 'recovering')
+  assert.equal(rec.pctLabel, '恢复中')
+  assert.match(rec.detail, /第 3 次/)
+  const done = mapUpgradeStage({ state: 'succeeded', progress: 100, installedVersion: '0.2.0~alpha.1-2' })
+  assert.equal(done.status, 'done')
+  assert.equal(done.pct, 100)
+  assert.match(done.title, /0\.2\.0~alpha\.1-2/)
+  const err = mapUpgradeStage({ state: 'failed', error: 'health check timed out' })
+  assert.equal(err.status, 'error')
+  assert.equal(err.pctLabel, '已回滚')
+  assert.match(err.detail, /health check timed out/)
 })

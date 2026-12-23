@@ -833,11 +833,7 @@ async fn run_firmware_upgrade(
             .map_err(|msg| anyhow::anyhow!("{msg}"))?;
         validate_sha256_hex(&manifest_sha)?;
         if target_version.is_none() {
-            target_version = entry["version"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            target_version = extract_manifest_target_version(&manifest, entry);
         }
         deb_sha256 = Some(manifest_sha.clone());
 
@@ -849,6 +845,13 @@ async fn run_firmware_upgrade(
         let dest = upload_dir.join(format!("{}.deb", uuid::Uuid::new_v4()));
         download_verified_deb(&client, deb_url, &manifest_sha, &dest, true, cancel.clone()).await?;
         check_cancelled(&cancel)?;
+        if target_version.is_none() {
+            let p_clone = dest.clone();
+            target_version = tokio::task::spawn_blocking(move || read_deb_version(&p_clone))
+                .await
+                .ok()
+                .flatten();
+        }
         dest
     };
 
@@ -1589,6 +1592,24 @@ fn find_netbird_bin() -> Option<&'static str> {
     ["/usr/bin/netbird", "/usr/local/bin/netbird"]
         .into_iter()
         .find(|p| Path::new(p).is_file())
+}
+
+fn extract_manifest_target_version(manifest: &Value, arch_entry: &Value) -> Option<String> {
+    manifest
+        .get("version")
+        .or_else(|| arch_entry.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            arch_entry
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 fn read_deb_version(path: &Path) -> Option<String> {
@@ -2910,5 +2931,32 @@ mod tests {
         // Second invocation is idempotent.
         let again = maybe_bind_adblock_yaml(&yaml_path, &subs_path).unwrap();
         assert!(again.is_none());
+    }
+
+    #[test]
+    fn extract_manifest_target_version_prefers_top_level_version() {
+        let top = json!({
+            "version": "0.2.0~alpha.1-2",
+            "arch": { "amd64": { "version": "0.1.9-fallback" } }
+        });
+        assert_eq!(
+            extract_manifest_target_version(&top, &top["arch"]["amd64"]).as_deref(),
+            Some("0.2.0~alpha.1-2")
+        );
+
+        let arch_only = json!({
+            "version": "   ",
+            "arch": { "amd64": { "version": "0.2.0~alpha.1-3" } }
+        });
+        assert_eq!(
+            extract_manifest_target_version(&arch_only, &arch_only["arch"]["amd64"]).as_deref(),
+            Some("0.2.0~alpha.1-3")
+        );
+
+        let missing = json!({ "arch": { "amd64": {} } });
+        assert_eq!(
+            extract_manifest_target_version(&missing, &missing["arch"]["amd64"]),
+            None
+        );
     }
 }
