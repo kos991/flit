@@ -898,24 +898,27 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
         "cleanup-gateway-route" => gateway_route::GatewayRoute::cleanup_service(),
         "gateway" => {
             // Production Linux 7.x transparent gateway takeover:
-            //   core7 gateway [lan_ifname] [gw_ip] [config.dae] [preferred_node]
+            //   flit-core gateway <ingress_if> <ingress_ip> <config.dae> [preferred_node] [--egress-if <if>] [--egress-ip <ip>]
             let t_boot = Instant::now();
-            let lan_if = args.get(2).context("gateway requires a LAN interface")?.as_str();
-            let interface = CString::new(lan_if)?;
-            let ifidx = unsafe { libc::if_nametoindex(interface.as_ptr()) as i32 };
-            anyhow::ensure!(ifidx > 0, "LAN interface {lan_if} does not exist");
-            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            let gw_ip: Ipv4Addr = args
-                .get(3)
-                .map(String::as_str)
-                .context("gateway requires the local gateway IPv4 address")?
-                .parse()?;
-            let cfg_path = PathBuf::from(
-                args.get(4)
-                    .map(String::as_str)
-                    .unwrap_or("/etc/flit/config.dae"),
+            let gw = parse_gateway_cli_args(&args[2..])?;
+            let ingress_c = CString::new(gw.ingress_if.as_str())?;
+            let ingress_ifidx = unsafe { libc::if_nametoindex(ingress_c.as_ptr()) as i32 };
+            anyhow::ensure!(
+                ingress_ifidx > 0,
+                "ingress interface {} does not exist",
+                gw.ingress_if
             );
-            let preferred_node = args.get(5).map(String::as_str);
+            let egress_ifidx = if gw.egress_if == gw.ingress_if {
+                ingress_ifidx
+            } else {
+                let egress_c = CString::new(gw.egress_if.as_str())?;
+                let idx = unsafe { libc::if_nametoindex(egress_c.as_ptr()) as i32 };
+                anyhow::ensure!(idx > 0, "egress interface {} does not exist", gw.egress_if);
+                idx
+            };
+            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let cfg_path = gw.config_path.clone();
+            let preferred_node = gw.preferred_node.as_deref();
             eprintln!("Flit runtime workers: {workers} (cpus={cpus}, mem_mb={mem_mb:?})");
             activate_link_profile(&cfg_path)?;
 
@@ -925,8 +928,17 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             let bpf_ms = t_bpf.elapsed().as_secs_f64() * 1000.0;
             // 1. Arm 0.118ms SIGKILL bypass failsafe BEFORE touching any hook!
             bpf.arena.arm_exit_guard(std::process::id());
-            bpf.arena.set_gw_ip4(gw_ip);
+            bpf.arena.set_gw_ip4(gw.ingress_ip);
+            bpf.arena.set_topology_mode(if gw.is_dual_interface() {
+                arena::CORE7_TOPOLOGY_TRANSIT_PBR
+            } else {
+                arena::CORE7_TOPOLOGY_SINGLE_ARM
+            });
             bpf.arena.set_tproxy_port_host(12345);
+            bpf.add_bypass_ip4(gw.ingress_ip)?;
+            if gw.egress_ip != gw.ingress_ip {
+                bpf.add_bypass_ip4(gw.egress_ip)?;
+            }
             let mut initial_features = arena::CORE7_FEAT_QUIC_REJECT | arena::CORE7_FEAT_PKT_QOS;
             let extras_path = cfg_path
                 .parent()
@@ -1317,13 +1329,13 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 Err(err) => eprintln!("flit-core: scoped sk_lookup unavailable; TCX will assign LAN sockets: {err:#}"),
             }
 
-            // TCX assigns sockets only on LAN ingress. Host cgroup hooks are separate.
+            // TCX ingress attaches on ingress_if; TCX egress QoS attaches on egress_if.
             let tcx_pin_path = std::env::var_os("FLIT_BPF_TCX_PIN_PATH")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(contracts::BPF_TCX_PIN_DEFAULT_PATH));
-            let tcx_pinned = bpf.attach_netkit_peer_pinned(ifidx, &tcx_pin_path)?;
-            bpf.attach_egress_qos(ifidx)?;
+            let tcx_pinned = bpf.attach_netkit_peer_pinned(ingress_ifidx, &tcx_pin_path)?;
+            bpf.attach_egress_qos(egress_ifidx)?;
             if let Err(err) = bpf.attach_nf_quic_guard() {
                 eprintln!("flit-core: warn: attach_nf_quic_guard skipped/failed: {err:#}");
             }
@@ -1334,10 +1346,16 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
 
             let (_, aname, aproto) = ob.active_node();
             println!(
-                "flit-core GATEWAY ACTIVE in {:.1} ms (bpf={:.1}ms, geo={:.1}ms) | if={lan_if}(idx={ifidx}) gw={gw_ip} | node={} ({:?}, warm={}) | geoip_cn={} CIDRs geosite_cn={} | hydrated={} | :9526=ON :9527=ON | LAN TCX=TCP+UDP(pinned={tcx_pinned}) | exit_guard=ARMED",
+                "flit-core GATEWAY ACTIVE in {:.1} ms (bpf={:.1}ms, geo={:.1}ms) | if={}(idx={}) gw={} egress={}(idx={}) egress_ip={} | node={} ({:?}, warm={}) | geoip_cn={} CIDRs geosite_cn={} | hydrated={} | :9526=ON :9527=ON | LAN TCX=TCP+UDP(pinned={tcx_pinned}) | exit_guard=ARMED",
                 t_boot.elapsed().as_secs_f64() * 1000.0,
                 bpf_ms,
                 geo_ms,
+                gw.ingress_if,
+                ingress_ifidx,
+                gw.ingress_ip,
+                gw.egress_if,
+                egress_ifidx,
+                gw.egress_ip,
                 aname,
                 aproto,
                 ob.mux_warm_carriers,
@@ -1364,11 +1382,107 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
         }
         other => {
             eprintln!(
-                "Usage: flit-core probe | selftest | check-gateway-load | check-qdisc-load | qdisc <register|unregister|stats> --pin-dir <dir> [--rate-ns <u64>] | check-config [config.dae] | gateway <lan-if> <gateway-ipv4> [config.dae] [node] | serve [addr] [snapshot] | proxy-socks [addr] [config.dae] [node]"
+                "Usage: flit-core probe | selftest | check-gateway-load | check-qdisc-load | qdisc <register|unregister|stats> --pin-dir <dir> [--rate-ns <u64>] | check-config [config.dae] | gateway <ingress-if> <ingress-ipv4> [config.dae] [node] [--egress-if <if>] [--egress-ip <ip>] | serve [addr] [snapshot] | proxy-socks [addr] [config.dae] [node]"
             );
             bail!("unknown subcommand: {other}");
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GatewayCliArgs {
+    ingress_if: String,
+    ingress_ip: Ipv4Addr,
+    config_path: PathBuf,
+    preferred_node: Option<String>,
+    egress_if: String,
+    egress_ip: Ipv4Addr,
+}
+
+impl GatewayCliArgs {
+    fn is_dual_interface(&self) -> bool {
+        self.egress_if != self.ingress_if || self.egress_ip != self.ingress_ip
+    }
+}
+
+fn parse_gateway_cli_args(args: &[String]) -> Result<GatewayCliArgs> {
+    let ingress_if = args
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .context("gateway requires an ingress interface")?
+        .to_string();
+    let ingress_ip: Ipv4Addr = args
+        .get(1)
+        .map(String::as_str)
+        .context("gateway requires the ingress gateway IPv4 address")?
+        .parse()
+        .context("invalid ingress gateway IPv4 address")?;
+
+    let mut config_path: Option<PathBuf> = None;
+    let mut preferred_node: Option<String> = None;
+    let mut egress_if: Option<String> = None;
+    let mut egress_ip: Option<Ipv4Addr> = None;
+
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--egress-if" => {
+                if egress_if.is_some() {
+                    bail!("duplicate --egress-if flag");
+                }
+                let val = args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .context("--egress-if requires an interface name")?;
+                egress_if = Some(val.to_string());
+                i += 2;
+            }
+            "--egress-ip" => {
+                if egress_ip.is_some() {
+                    bail!("duplicate --egress-ip flag");
+                }
+                let val = args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .context("--egress-ip requires an IPv4 address")?;
+                let ip: Ipv4Addr = val
+                    .parse()
+                    .with_context(|| format!("invalid --egress-ip value: {val}"))?;
+                egress_ip = Some(ip);
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                bail!("unknown gateway flag: {flag}");
+            }
+            pos => {
+                if config_path.is_none() {
+                    if pos.is_empty() {
+                        bail!("gateway config path must not be empty");
+                    }
+                    config_path = Some(PathBuf::from(pos));
+                } else if preferred_node.is_none() {
+                    if !pos.is_empty() {
+                        preferred_node = Some(pos.to_string());
+                    }
+                } else {
+                    bail!("unexpected gateway argument: {pos}");
+                }
+                i += 1;
+            }
+        }
+    }
+
+    Ok(GatewayCliArgs {
+        egress_if: egress_if.unwrap_or_else(|| ingress_if.clone()),
+        egress_ip: egress_ip.unwrap_or(ingress_ip),
+        ingress_if,
+        ingress_ip,
+        config_path: config_path.unwrap_or_else(|| PathBuf::from("/etc/flit/config.dae")),
+        preferred_node,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1683,6 +1797,181 @@ mod qdisc_cli_tests {
         ] {
             assert!(
                 parse_qdisc_cli_args(&args(bad)).is_err(),
+                "expected error for args {bad:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod gateway_cli_tests {
+    use super::{GatewayCliArgs, parse_gateway_cli_args};
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn gateway_cli_parses_legacy_and_dual_interface_forms() {
+        assert_eq!(
+            parse_gateway_cli_args(&args(&["eth0", "192.168.0.128", "/etc/flit/config.dae"]))
+                .unwrap(),
+            GatewayCliArgs {
+                ingress_if: "eth0".to_string(),
+                ingress_ip: Ipv4Addr::new(192, 168, 0, 128),
+                config_path: PathBuf::from("/etc/flit/config.dae"),
+                preferred_node: None,
+                egress_if: "eth0".to_string(),
+                egress_ip: Ipv4Addr::new(192, 168, 0, 128),
+            }
+        );
+
+        assert_eq!(
+            parse_gateway_cli_args(&args(&["eth0", "192.168.0.128"])).unwrap(),
+            GatewayCliArgs {
+                ingress_if: "eth0".to_string(),
+                ingress_ip: Ipv4Addr::new(192, 168, 0, 128),
+                config_path: PathBuf::from("/etc/flit/config.dae"),
+                preferred_node: None,
+                egress_if: "eth0".to_string(),
+                egress_ip: Ipv4Addr::new(192, 168, 0, 128),
+            }
+        );
+
+        assert_eq!(
+            parse_gateway_cli_args(&args(&[
+                "eth0",
+                "192.168.0.128",
+                "/run/flit/runtime/config.dae",
+                "hk-edge",
+            ]))
+            .unwrap(),
+            GatewayCliArgs {
+                ingress_if: "eth0".to_string(),
+                ingress_ip: Ipv4Addr::new(192, 168, 0, 128),
+                config_path: PathBuf::from("/run/flit/runtime/config.dae"),
+                preferred_node: Some("hk-edge".to_string()),
+                egress_if: "eth0".to_string(),
+                egress_ip: Ipv4Addr::new(192, 168, 0, 128),
+            }
+        );
+
+        assert_eq!(
+            parse_gateway_cli_args(&args(&[
+                "eth0",
+                "192.168.0.128",
+                "/run/flit/runtime/config.dae",
+                "--egress-if",
+                "eth1",
+                "--egress-ip",
+                "10.10.0.2",
+            ]))
+            .unwrap(),
+            GatewayCliArgs {
+                ingress_if: "eth0".to_string(),
+                ingress_ip: Ipv4Addr::new(192, 168, 0, 128),
+                config_path: PathBuf::from("/run/flit/runtime/config.dae"),
+                preferred_node: None,
+                egress_if: "eth1".to_string(),
+                egress_ip: Ipv4Addr::new(10, 10, 0, 2),
+            }
+        );
+
+        assert_eq!(
+            parse_gateway_cli_args(&args(&[
+                "eth0",
+                "192.168.0.128",
+                "/etc/flit/config.dae",
+                "--egress-if",
+                "eth1",
+            ]))
+            .unwrap(),
+            GatewayCliArgs {
+                ingress_if: "eth0".to_string(),
+                ingress_ip: Ipv4Addr::new(192, 168, 0, 128),
+                config_path: PathBuf::from("/etc/flit/config.dae"),
+                preferred_node: None,
+                egress_if: "eth1".to_string(),
+                egress_ip: Ipv4Addr::new(192, 168, 0, 128),
+            }
+        );
+
+        assert_eq!(
+            parse_gateway_cli_args(&args(&[
+                "eth0",
+                "192.168.0.128",
+                "/etc/flit/config.dae",
+                "--egress-ip",
+                "10.10.0.2",
+            ]))
+            .unwrap(),
+            GatewayCliArgs {
+                ingress_if: "eth0".to_string(),
+                ingress_ip: Ipv4Addr::new(192, 168, 0, 128),
+                config_path: PathBuf::from("/etc/flit/config.dae"),
+                preferred_node: None,
+                egress_if: "eth0".to_string(),
+                egress_ip: Ipv4Addr::new(10, 10, 0, 2),
+            }
+        );
+    }
+
+    #[test]
+    fn gateway_cli_rejects_missing_or_invalid_args() {
+        for bad in [
+            &[][..],
+            &["eth0"],
+            &["", "192.168.0.128"],
+            &["eth0", "not-an-ip"],
+            &["eth0", "192.168.0.128", "/etc/flit/config.dae", "--egress-if"],
+            &["eth0", "192.168.0.128", "/etc/flit/config.dae", "--egress-if", ""],
+            &[
+                "eth0",
+                "192.168.0.128",
+                "/etc/flit/config.dae",
+                "--egress-if",
+                "--egress-ip",
+                "10.10.0.2",
+            ],
+            &["eth0", "192.168.0.128", "/etc/flit/config.dae", "--egress-ip"],
+            &[
+                "eth0",
+                "192.168.0.128",
+                "/etc/flit/config.dae",
+                "--egress-ip",
+                "999.0.0.1",
+            ],
+            &[
+                "eth0",
+                "192.168.0.128",
+                "/etc/flit/config.dae",
+                "--egress-if",
+                "eth1",
+                "--egress-if",
+                "eth2",
+            ],
+            &[
+                "eth0",
+                "192.168.0.128",
+                "/etc/flit/config.dae",
+                "--egress-ip",
+                "10.10.0.2",
+                "--egress-ip",
+                "10.10.0.3",
+            ],
+            &["eth0", "192.168.0.128", "/etc/flit/config.dae", "--unknown", "x"],
+            &[
+                "eth0",
+                "192.168.0.128",
+                "/etc/flit/config.dae",
+                "hk-edge",
+                "extra",
+            ],
+        ] {
+            assert!(
+                parse_gateway_cli_args(&args(bad)).is_err(),
                 "expected error for args {bad:?}"
             );
         }

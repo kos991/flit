@@ -1270,14 +1270,58 @@ int core7_nf_quic_guard(struct bpf_nf_ctx *ctx)
     return NF_ACCEPT_VAL;
 }
 
+/* Optional upstream health gate: when CORE7_FEAT_ICMP_GATE is armed and the
+ * gateway is unhealthy, drop IPv4 ICMP Echo Requests targeting ingress_ip so
+ * upstream dpinger fails over cleanly. */
+static __noinline int should_drop_icmp_gate(struct __sk_buff *skb,
+                                            struct core7_arena_layout __arena *a)
+{
+    if (!(a->hdr.feature_flags & CORE7_FEAT_ICMP_GATE) || a->hdr.gw_ip4_be == 0)
+        return 0;
+
+    struct ethhdr eth;
+    if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) < 0)
+        return 0;
+    __u32 off = sizeof(eth);
+    __u16 type = bpf_ntohs(eth.h_proto);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 2; i++) {
+        if (type != 0x8100 && type != 0x88a8)
+            break;
+        __be16 tag[2];
+        if (bpf_skb_load_bytes(skb, off, tag, sizeof(tag)) < 0)
+            return 0;
+        type = bpf_ntohs(tag[1]);
+        off += sizeof(tag);
+    }
+    if (type != ETH_P_IP)
+        return 0;
+
+    struct iphdr ip;
+    if (bpf_skb_load_bytes(skb, off, &ip, sizeof(ip)) < 0 || ip.version != 4 || ip.ihl < 5)
+        return 0;
+    if (ip.protocol != IPPROTO_ICMP_VAL || ip.daddr != a->hdr.gw_ip4_be)
+        return 0;
+    if (bpf_ntohs(ip.frag_off) & 0x3fff)
+        return 0;
+
+    struct icmphdr icmp;
+    if (bpf_skb_load_bytes(skb, off + (__u32)ip.ihl * 4U, &icmp, sizeof(icmp)) < 0)
+        return 0;
+    return icmp.type == 8 && icmp.code == 0;
+}
+
 SEC("tcx/ingress")
 int core7_netkit_peer(struct __sk_buff *skb)
 {
     struct core7_arena_layout __arena *a = get_arena();
     if (!a)
         return TCX_NEXT;
-    if (core7_is_unhealthy(&a->hdr, bpf_ktime_get_ns()))
+    if (core7_is_unhealthy(&a->hdr, bpf_ktime_get_ns())) {
+        if (should_drop_icmp_gate(skb, a))
+            return TC_ACT_SHOT;
         return a->hdr.fail_closed_count ? degraded_lan(skb, a) : TCX_NEXT;
+    }
 
     __sync_fetch_and_add(&a->hdr.netkit_tx_pkts, 1);
     __sync_fetch_and_add(&a->hdr.netkit_tx_bytes, skb->len);

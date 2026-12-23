@@ -106,6 +106,7 @@ struct core7_arena_header {
 #define CORE7_FEAT_PKT_QOS      (1U << 1)
 #define CORE7_FEAT_SOCKMAP      (1U << 2)
 #define CORE7_FEAT_URING_RELAY  (1U << 3)
+#define CORE7_FEAT_ICMP_GATE    (1U << 4)
 
 #define CORE7_ATTACHED_TCX_INGRESS (1U << 0)
 #define CORE7_ATTACHED_TCX_EGRESS  (1U << 1)

@@ -22,6 +22,8 @@ pub const CORE7_FEAT_QUIC_REJECT: u32 = 1 << 0;
 pub const CORE7_FEAT_PKT_QOS: u32 = 1 << 1;
 pub const CORE7_FEAT_SOCKMAP: u32 = 1 << 2;
 pub const CORE7_FEAT_URING_RELAY: u32 = 1 << 3;
+#[allow(dead_code)]
+pub const CORE7_FEAT_ICMP_GATE: u32 = 1 << 4;
 
 pub const CORE7_ATTACHED_TCX_INGRESS: u32 = 1 << 0;
 pub const CORE7_ATTACHED_TCX_EGRESS: u32 = 1 << 1;
@@ -33,6 +35,9 @@ pub const CORE7_ACTIVE_URING: u32 = 1 << 5;
 pub const CORE7_ROUTE_MODE_RULE: u32 = 0;
 pub const CORE7_ROUTE_MODE_DIRECT: u32 = 1;
 pub const CORE7_ROUTE_MODE_GLOBAL: u32 = 2;
+
+pub const CORE7_TOPOLOGY_SINGLE_ARM: u32 = 0;
+pub const CORE7_TOPOLOGY_TRANSIT_PBR: u32 = 1;
 
 pub const CORE7_CARRIER_SLOTS: usize = 1024;
 pub const CORE7_CARRIER_MASK: usize = CORE7_CARRIER_SLOTS - 1;
@@ -436,6 +441,14 @@ impl ArenaView {
         let _guard = ACCESS.lock().unwrap();
         unsafe {
             std::ptr::write_volatile(&mut (*self.ptr).hdr.routing_mode, mode);
+        }
+        fence(Ordering::Release);
+    }
+
+    pub fn set_topology_mode(&self, mode: u32) {
+        let _guard = ACCESS.lock().unwrap();
+        unsafe {
+            std::ptr::write_volatile(&mut (*self.ptr).hdr.topology_mode, mode);
         }
         fence(Ordering::Release);
     }
@@ -1448,6 +1461,27 @@ mod tests {
         assert_eq!(
             view.udp_fastpath_hint(src_ip, dst_ip),
             Some(FastPathDecision::Direct)
+        );
+    }
+
+    #[test]
+    fn icmp_gate_feature_flag_is_distinct_bit_4() {
+        assert_eq!(CORE7_FEAT_ICMP_GATE, 1 << 4);
+        let existing = CORE7_FEAT_QUIC_REJECT
+            | CORE7_FEAT_PKT_QOS
+            | CORE7_FEAT_SOCKMAP
+            | CORE7_FEAT_URING_RELAY;
+        assert_eq!(CORE7_FEAT_ICMP_GATE & existing, 0);
+
+        let (_layout, view) = fixture();
+        view.set_feature_flags(CORE7_FEAT_QUIC_REJECT | CORE7_FEAT_PKT_QOS);
+        assert_eq!(view.header().feature_flags & CORE7_FEAT_ICMP_GATE, 0);
+        view.set_feature_bit(CORE7_FEAT_ICMP_GATE, true);
+        assert_ne!(view.header().feature_flags & CORE7_FEAT_ICMP_GATE, 0);
+        view.set_feature_bit(CORE7_FEAT_ICMP_GATE, false);
+        assert_eq!(
+            view.header().feature_flags,
+            CORE7_FEAT_QUIC_REJECT | CORE7_FEAT_PKT_QOS
         );
     }
 }
