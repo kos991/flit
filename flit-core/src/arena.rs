@@ -580,22 +580,16 @@ impl ArenaView {
     /// Returns `Some` only when `userspace_policy == 0 && routing_mode == CORE7_ROUTE_MODE_RULE`
     /// and an exact `devices[]` or `proj[]` slot produces a definitive decision.
     pub fn udp_fastpath_hint(&self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr) -> Option<FastPathDecision> {
-        fence(Ordering::Acquire);
-        let (userspace_policy, routing_mode) = unsafe {
-            (
-                std::ptr::read_volatile(&(*self.ptr).hdr.userspace_policy),
-                std::ptr::read_volatile(&(*self.ptr).hdr.routing_mode),
-            )
-        };
-        if userspace_policy != 0 || routing_mode != CORE7_ROUTE_MODE_RULE {
-            return None;
-        }
-
         let src_be = u32::from_ne_bytes(src_ip.octets());
         let mut dev_decision: Option<FastPathDecision> = None;
         unsafe {
             let seq = (*self.ptr).policy_seq.load(Ordering::Acquire);
             if (seq & 1) != 0 {
+                return None;
+            }
+            let userspace_policy = std::ptr::read_volatile(&(*self.ptr).hdr.userspace_policy);
+            let routing_mode = std::ptr::read_volatile(&(*self.ptr).hdr.routing_mode);
+            if userspace_policy != 0 || routing_mode != CORE7_ROUTE_MODE_RULE {
                 return None;
             }
             let count = std::ptr::read_volatile(&(*self.ptr).device_count) as usize;
@@ -623,7 +617,8 @@ impl ArenaView {
                 };
                 break;
             }
-            if (*self.ptr).policy_seq.load(Ordering::Acquire) != seq {
+            fence(Ordering::Acquire);
+            if (*self.ptr).policy_seq.load(Ordering::Relaxed) != seq {
                 return None;
             }
         }
@@ -640,7 +635,13 @@ impl ArenaView {
                 return None;
             }
             let e = std::ptr::read_volatile(&(*self.ptr).proj[slot]);
-            if (*self.ptr).proj_seq[slot].load(Ordering::Acquire) != seq {
+            let userspace_policy = std::ptr::read_volatile(&(*self.ptr).hdr.userspace_policy);
+            let routing_mode = std::ptr::read_volatile(&(*self.ptr).hdr.routing_mode);
+            fence(Ordering::Acquire);
+            if (*self.ptr).proj_seq[slot].load(Ordering::Relaxed) != seq
+                || userspace_policy != 0
+                || routing_mode != CORE7_ROUTE_MODE_RULE
+            {
                 return None;
             }
             e
@@ -1400,5 +1401,53 @@ mod tests {
         };
         view.apply_fast_path_plan(&mac_plan).unwrap();
         assert_eq!(view.udp_fastpath_hint(src_ip, dst_ip), None);
+
+        // qos_tier-only rule (action == 0) is skipped and falls through to proj[].
+        let qos_only_plan = FastPathPlan {
+            policy_generation: 3,
+            global_cn_lpm_enabled: true,
+            per_device_overrides: vec![DeviceFastPathRule {
+                device_key: "ip:192.168.0.100/32".into(),
+                cidr: Some("192.168.0.100/32".into()),
+                decision: None,
+                reason: "interactive_only".into(),
+                qos_tier: 1,
+            }],
+        };
+        view.apply_fast_path_plan(&qos_only_plan).unwrap();
+        assert_eq!(
+            view.udp_fastpath_hint(src_ip, dst_ip),
+            Some(FastPathDecision::Direct)
+        );
+
+        // CORE7_OUT_BLOCK projection returns Some(Block).
+        let block_dst = Ipv4Addr::new(198, 51, 100, 99);
+        view.upsert_projection(block_dst, "blocked.example", CORE7_OUT_BLOCK, 0, 0);
+        assert_eq!(
+            view.udp_fastpath_hint(src_ip, block_dst),
+            Some(FastPathDecision::Block)
+        );
+
+        // Expired proj[] entry (expires_ns != 0 && now_ns >= expires_ns) returns None.
+        let expired_dst = Ipv4Addr::new(198, 51, 100, 100);
+        view.upsert_projection(expired_dst, "stale.example", CORE7_OUT_DIRECT, 0, 1);
+        assert_eq!(view.udp_fastpath_hint(src_ip, expired_dst), None);
+
+        // Odd policy_seq or proj_seq bails safely to None.
+        let prev_policy_seq = layout.policy_seq.load(Ordering::Acquire);
+        layout.policy_seq.store(prev_policy_seq | 1, Ordering::Release);
+        assert_eq!(view.udp_fastpath_hint(src_ip, dst_ip), None);
+        layout.policy_seq.store(prev_policy_seq, Ordering::Release);
+
+        let proj_slot =
+            (hash_ipv4(u32::from_ne_bytes(dst_ip.octets())) as usize) & CORE7_PROJ_MASK;
+        let prev_proj_seq = layout.proj_seq[proj_slot].load(Ordering::Acquire);
+        layout.proj_seq[proj_slot].store(prev_proj_seq | 1, Ordering::Release);
+        assert_eq!(view.udp_fastpath_hint(src_ip, dst_ip), None);
+        layout.proj_seq[proj_slot].store(prev_proj_seq, Ordering::Release);
+        assert_eq!(
+            view.udp_fastpath_hint(src_ip, dst_ip),
+            Some(FastPathDecision::Direct)
+        );
     }
 }
