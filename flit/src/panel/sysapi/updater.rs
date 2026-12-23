@@ -111,7 +111,7 @@ fn parse_simple_semver(raw: &str) -> Option<(u64, u64, u64, String, u64)> {
     Some((major, minor, patch, pre, rev))
 }
 
-pub(super) fn is_newer_version(latest: &str, current: &str) -> bool {
+pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
     let (Some((la, lb, lc, lp, lrev)), Some((ca, cb, cc, cp, crev))) =
         (parse_simple_semver(latest), parse_simple_semver(current))
     else {
@@ -374,14 +374,17 @@ pub(in crate::panel) async fn updater_upload(
         ),
         Err((st, msg)) => {
             let _ = std::fs::remove_file(&deb_path);
-            let code = if st == StatusCode::CONFLICT {
-                "upgrade_busy"
+            let (code, err_msg) = if st == StatusCode::CONFLICT {
+                (
+                    "upgrade_busy",
+                    "已有固件升级任务正在进行，请等待当前升级完成后再上传",
+                )
             } else if st == StatusCode::SERVICE_UNAVAILABLE {
-                "supervisor_unavailable"
+                ("supervisor_unavailable", msg.as_str())
             } else {
-                "upgrade_queue_failed"
+                ("upgrade_queue_failed", msg.as_str())
             };
-            err_resp(st, code, &msg)
+            err_resp(st, code, err_msg)
         }
     }
 }
@@ -429,10 +432,39 @@ pub(in crate::panel) async fn updater_upgrade(State(panel): State<Panel>, header
     .await
     {
         Ok(v) => v,
+        Err((StatusCode::CONFLICT, _)) => {
+            if let Ok(fresh) = supervisor_call("control.state", json!({})).await
+                && let Some(active) = fresh["active_jobs"].as_array().and_then(|jobs| {
+                    jobs.iter().find(|j| {
+                        j["kind"].as_str() == Some("firmware.upgrade")
+                            && matches!(j["state"].as_str(), Some("queued" | "running"))
+                    })
+                })
+            {
+                let version = active["result"]["target_version"]
+                    .as_str()
+                    .or_else(|| active["payload"]["target_version"].as_str())
+                    .filter(|s| !s.is_empty());
+                return json_resp(
+                    StatusCode::ACCEPTED,
+                    json!({
+                        "status": "running",
+                        "attached": true,
+                        "job_id": active["id"],
+                        "version": version,
+                        "sha256": active["result"]["deb_sha256"].as_str().unwrap_or(""),
+                        "unit": "flit-upgrade-worker",
+                    }),
+                );
+            }
+            return err_resp(
+                StatusCode::CONFLICT,
+                "upgrade_busy",
+                "已有固件升级任务正在进行，请稍后刷新查看进度",
+            );
+        }
         Err((st, msg)) => {
-            let code = if st == StatusCode::CONFLICT {
-                "upgrade_busy"
-            } else if st == StatusCode::SERVICE_UNAVAILABLE {
+            let code = if st == StatusCode::SERVICE_UNAVAILABLE {
                 "supervisor_unavailable"
             } else {
                 "upgrade_queue_failed"

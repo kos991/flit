@@ -162,3 +162,13 @@ test('mapUpgradeStage maps all firmware upgrade phases into Chinese Style C stat
   assert.equal(err.pctLabel, '已回滚')
   assert.match(err.detail, /health check timed out/)
 })
+
+test('Settings.vue imports watch from vue and omits qdisc/topology maintenance UI', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/views/Settings.vue'), 'utf8')
+  const vueImportLine = src.split(/\r?\n/).find((l) => /from\s+['"]vue['"]/.test(l)) || ''
+  assert.match(vueImportLine, /\bwatch\b/)
+  assert.equal(src.includes('出口队列调度'), false)
+  assert.equal(src.includes('转发拓扑模式'), false)
+  assert.equal(src.includes('st-qdisc-grid'), false)
+  assert.equal(src.includes('st-topo-grid'), false)
+})

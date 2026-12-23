@@ -30,7 +30,7 @@ pub(super) use network::{network_apply, network_confirm, network_rollback, netwo
 pub(super) use trace_devices::{
     save_device_alias, trace_devices, trace_geo, trace_healthz, trace_wan,
 };
-pub(crate) use updater::{manifest_base_url, validate_manifest_url};
+pub(crate) use updater::{is_newer_version, manifest_base_url, validate_manifest_url};
 pub(super) use updater::{
     backup_export, backup_import, factory_reset, read_configured_manifest_url,
     read_configured_manifest_url_sync, updater_check, updater_healthz, updater_save_manifest,

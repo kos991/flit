@@ -297,6 +297,9 @@ impl JobManager {
         };
         let persisted_payload = sanitize_payload_for_storage(kind, &raw_payload);
 
+        if kind == "firmware.upgrade" {
+            let _ = self.reconcile_stale_detached_firmware();
+        }
         let job = self.store.create_job(kind, &persisted_payload)?;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.cancels
@@ -443,8 +446,105 @@ impl JobManager {
         Ok(job)
     }
 
+    pub fn reconcile_stale_detached_firmware_with<F, G>(
+        &self,
+        min_age_secs: i64,
+        is_worker_active: F,
+        probe_dpkg: G,
+    ) -> Result<usize>
+    where
+        F: Fn() -> bool,
+        G: Fn() -> Option<String>,
+    {
+        let running = self.store.list_running_jobs()?;
+        let mut reconciled = 0usize;
+        for job in running {
+            if job.kind != "firmware.upgrade" || job.progress < 75 {
+                continue;
+            }
+            let in_process = self
+                .cancels
+                .lock()
+                .expect("job cancels mutex poisoned")
+                .contains_key(&job.id);
+            if in_process {
+                continue;
+            }
+            let age_secs = self.store.job_age_secs(&job.id)?.unwrap_or(0);
+            if age_secs < min_age_secs {
+                continue;
+            }
+            if is_worker_active() {
+                continue;
+            }
+            let target = job
+                .result
+                .as_ref()
+                .and_then(|r| r.get("target_version"))
+                .or_else(|| job.payload.get("target_version"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let installed = probe_dpkg().map(|s| s.trim().to_owned());
+            match (target, installed.as_deref()) {
+                (Some(expected), Some(actual)) if actual == expected => {
+                    let res = json!({
+                        "target_version": expected,
+                        "installed_version": actual,
+                        "reconciled_after_worker_exit": true,
+                    });
+                    self.store.update_job(
+                        &job.id,
+                        JobState::Succeeded,
+                        100,
+                        Some(&res),
+                        None,
+                    )?;
+                    let _ = self.store.append_job_event(
+                        &job.id,
+                        &format!("reconciled after worker exit: flit-gateway {actual} installed"),
+                        100,
+                    );
+                }
+                _ => {
+                    let err = read_last_upgrade_failure_reason()
+                        .unwrap_or_else(|| {
+                            "flit-upgrade-worker exited without restarting flitd".to_owned()
+                        });
+                    self.store.update_job(
+                        &job.id,
+                        JobState::Failed,
+                        job.progress,
+                        job.result.as_ref(),
+                        Some(&err),
+                    )?;
+                    let _ = self.store.append_job_event(&job.id, &err, job.progress);
+                }
+            }
+            reconciled += 1;
+        }
+        Ok(reconciled)
+    }
+
+    pub fn reconcile_stale_detached_firmware(&self) -> Result<usize> {
+        self.reconcile_stale_detached_firmware_with(
+            5,
+            is_upgrade_worker_active,
+            probe_installed_firmware_version,
+        )
+    }
+
     pub fn get(&self, job_id: &str, since_event_id: i64) -> Result<Option<(JobRecord, Vec<JobEvent>)>> {
-        self.store.get_job(job_id, since_event_id)
+        let fetched = self.store.get_job(job_id, since_event_id)?;
+        if let Some((ref job, _)) = fetched
+            && job.kind == "firmware.upgrade"
+            && matches!(job.state, JobState::Running)
+            && job.progress >= 75
+            && self.reconcile_stale_detached_firmware().unwrap_or(0) > 0
+        {
+            return self.store.get_job(job_id, since_event_id);
+        }
+        Ok(fetched)
     }
 
     pub fn list(&self, limit: usize) -> Result<Vec<JobRecord>> {
@@ -856,6 +956,16 @@ async fn run_firmware_upgrade(
     };
 
     let sha = deb_sha256.context("missing deb_sha256")?;
+    let target_check = target_version.clone();
+    tokio::task::spawn_blocking(move || {
+        let current = probe_installed_firmware_version();
+        ensure_target_version_newer_with(
+            target_check.as_deref(),
+            current.as_deref(),
+            dpkg_version_is_newer,
+        )
+    })
+    .await??;
     let meta = json!({
         "unit": "flit-upgrade-worker",
         "target_version": target_version,
@@ -1625,6 +1735,69 @@ fn read_deb_version(path: &Path) -> Option<String> {
     }
     let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!v.is_empty()).then_some(v)
+}
+
+fn ensure_target_version_newer_with<F>(
+    target: Option<&str>,
+    current: Option<&str>,
+    compare_gt: F,
+) -> Result<()>
+where
+    F: FnOnce(&str, &str) -> bool,
+{
+    let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(c) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if !compare_gt(t, c) {
+        bail!("固件版本 {t} 不高于当前已安装版本 {c}，无需重复升级");
+    }
+    Ok(())
+}
+
+fn dpkg_version_is_newer(target: &str, current: &str) -> bool {
+    match Command::new("dpkg")
+        .args(["--compare-versions", target, "gt", current])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(_) => crate::panel::sysapi::is_newer_version(target, current),
+    }
+}
+
+fn is_upgrade_worker_active() -> bool {
+    let Ok(out) = Command::new("systemctl")
+        .args(["show", "-p", "ActiveState", "--value", "flit-upgrade-worker.service"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    matches!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "active" | "activating" | "reloading"
+    )
+}
+
+fn read_last_upgrade_failure_reason() -> Option<String> {
+    let raw = fs::read_to_string(crate::upgrade::LAST_RESULT).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if val["status"].as_str() != Some("rolled_back") {
+        return None;
+    }
+    val["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn extract_kernel_release_from_paths(listing: &str) -> Option<String> {
@@ -2957,6 +3130,93 @@ mod tests {
         assert_eq!(
             extract_manifest_target_version(&missing, &missing["arch"]["amd64"]),
             None
+        );
+    }
+
+    #[test]
+    fn ensure_target_version_newer_rejects_same_and_older() {
+        let cmp = |t: &str, c: &str| crate::panel::sysapi::is_newer_version(t, c);
+        assert!(
+            ensure_target_version_newer_with(Some("0.2.0~alpha.1-4"), Some("0.2.0~alpha.1-4"), cmp)
+                .is_err()
+        );
+        assert!(
+            ensure_target_version_newer_with(Some("0.2.0~alpha.1-3"), Some("0.2.0~alpha.1-4"), cmp)
+                .is_err()
+        );
+        assert!(
+            ensure_target_version_newer_with(Some("0.2.0~alpha.1-4"), Some("0.2.0~alpha.1-3"), cmp)
+                .is_ok()
+        );
+        assert!(ensure_target_version_newer_with(None, Some("0.2.0~alpha.1-3"), cmp).is_ok());
+        assert!(ensure_target_version_newer_with(Some("0.2.0~alpha.1-4"), None, cmp).is_ok());
+    }
+
+    #[test]
+    fn reconcile_stale_detached_firmware_unlocks_and_handles_active_or_installed() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let manager = JobManager::new(Arc::clone(&store), dir.path().to_path_buf());
+
+        let job = store
+            .create_job("firmware.upgrade", &json!({"manifest_url": "https://example/r.json"}))
+            .unwrap();
+        store
+            .update_job(
+                &job.id,
+                JobState::Running,
+                85,
+                Some(&json!({"target_version": "0.2.0~alpha.1-4", "unit": "flit-upgrade-worker"})),
+                None,
+            )
+            .unwrap();
+
+        // Still active worker -> untouched.
+        assert_eq!(
+            manager
+                .reconcile_stale_detached_firmware_with(0, || true, || Some("0.2.0~alpha.1-3".to_owned()))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store.get_job(&job.id, 0).unwrap().unwrap().0.state,
+            JobState::Running
+        );
+
+        // Worker exited without installing target -> Failed and lock released.
+        assert_eq!(
+            manager
+                .reconcile_stale_detached_firmware_with(0, || false, || Some("0.2.0~alpha.1-3".to_owned()))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.get_job(&job.id, 0).unwrap().unwrap().0.state,
+            JobState::Failed
+        );
+
+        // Single-flight lock is now released: create a second detached job and reconcile as Succeeded.
+        let job2 = store
+            .create_job("firmware.upgrade", &json!({"manifest_url": "https://example/r.json"}))
+            .unwrap();
+        store
+            .update_job(
+                &job2.id,
+                JobState::Running,
+                85,
+                Some(&json!({"target_version": "0.2.0~alpha.1-4", "unit": "flit-upgrade-worker"})),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            manager
+                .reconcile_stale_detached_firmware_with(0, || false, || Some("0.2.0~alpha.1-4".to_owned()))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.get_job(&job2.id, 0).unwrap().unwrap().0.state,
+            JobState::Succeeded
         );
     }
 }

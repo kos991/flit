@@ -347,6 +347,21 @@ impl ControlStore {
         Ok(Some((job, events)))
     }
 
+    pub fn job_age_secs(&self, id: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().expect("control store mutex poisoned");
+        let age: Option<i64> = conn
+            .query_row(
+                "SELECT CAST((julianday('now') - julianday(updated_at)) * 86400.0 AS INTEGER)
+                 FROM jobs
+                 WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .with_context(|| format!("query age for job {id}"))?;
+        Ok(age)
+    }
+
     pub fn list_jobs(&self, limit: usize) -> Result<Vec<JobRecord>> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock().expect("control store mutex poisoned");
