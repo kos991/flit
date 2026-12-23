@@ -2413,6 +2413,13 @@ mod tests {
             crate::daemon::control::LiveQdiscBackend::new(),
             PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
         ));
+        let topology = Arc::new(crate::daemon::control::TopologyManager::new(
+            Arc::clone(&store),
+            runtime.clone(),
+            std::time::Duration::from_secs(120),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -2423,6 +2430,7 @@ mod tests {
             jobs: Arc::clone(&jobs),
             reconciler,
             qdisc,
+            topology,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 

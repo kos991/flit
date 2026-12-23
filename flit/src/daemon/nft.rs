@@ -148,6 +148,40 @@ pub fn render_ruleset(
     Ok(rendered)
 }
 
+pub fn render_transit_nat_ruleset(
+    cfg: &super::control::topology::TopologyConfig,
+) -> Result<Option<String>> {
+    use super::control::topology::{TopologyMode, validate_topology};
+
+    if cfg.mode != TopologyMode::TransitPbr {
+        return Ok(None);
+    }
+    validate_topology(cfg)?;
+    if !cfg.egress_snat_direct {
+        return Ok(None);
+    }
+    validate_lan_if(&cfg.egress_if)?;
+
+    let mut rules = String::from(
+        "table inet flit_nat {\n    chain postrouting {\n        type nat hook postrouting priority srcnat; policy accept;\n",
+    );
+    for cidr in &cfg.lan_subnets {
+        if !is_valid_ipv4_cidr(cidr) {
+            bail!("invalid lan_subnet CIDR: {cidr}");
+        }
+        rules.push_str(&format!(
+            "        oifname \"{}\" ip saddr {cidr} masquerade\n",
+            cfg.egress_if
+        ));
+    }
+    rules.push_str("    }\n}\n");
+
+    if rules.contains("flush ruleset") {
+        bail!("rendered transit nat ruleset contains forbidden 'flush ruleset'");
+    }
+    Ok(Some(rules))
+}
+
 pub fn wrap_atomic_replace(table: NftTable, rules: &str) -> String {
     let tname = table.name();
     format!("add table inet {tname}\ndelete table inet {tname}\n{rules}")
@@ -266,5 +300,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn transit_pbr_nft_disables_ingress_masquerade_respects_egress_snat_direct() {
+        use super::super::control::topology::{TopologyConfig, TopologyMode};
+
+        let mut cfg = TopologyConfig {
+            mode: TopologyMode::TransitPbr,
+            ingress_if: "eth0".to_owned(),
+            ingress_ip: "10.254.0.2".to_owned(),
+            egress_if: "eth1".to_owned(),
+            egress_ip: "192.168.100.2".to_owned(),
+            upstream_router_ip: "10.254.0.1".to_owned(),
+            lan_subnets: vec!["192.168.0.0/24".to_owned(), "10.20.0.0/16".to_owned()],
+            egress_snat_direct: true,
+            probe_bind: None,
+            icmp_gate_on_unhealthy: false,
+        };
+
+        let rules = render_transit_nat_ruleset(&cfg).unwrap().expect("expected ruleset when egress_snat_direct=true");
+        assert!(rules.contains("table inet flit_nat"));
+        assert!(rules.contains("oifname \"eth1\""));
+        assert!(rules.contains("192.168.0.0/24"));
+        assert!(rules.contains("10.20.0.0/16"));
+        assert!(rules.contains("masquerade"));
+        assert!(!rules.contains("eth0"), "must have zero NAT on ingress_if");
+        assert!(!rules.contains("flush ruleset"));
+
+        cfg.egress_snat_direct = false;
+        assert_eq!(render_transit_nat_ruleset(&cfg).unwrap(), None);
+
+        let single = TopologyConfig::default();
+        assert_eq!(render_transit_nat_ruleset(&single).unwrap(), None);
     }
 }

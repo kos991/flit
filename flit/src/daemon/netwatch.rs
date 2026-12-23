@@ -1,11 +1,14 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
+
+use super::control::HealthzState;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProbeResult {
@@ -16,6 +19,35 @@ pub struct ProbeResult {
     pub core_stats_json: String,
     pub default_route_ok: bool,
     pub children_ok: bool,
+}
+
+fn parse_core_stats_health(raw: &str) -> (bool, bool) {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .map(|v| {
+            let ready = match v.get("datapath_ready") {
+                Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+                Some(serde_json::Value::Bool(b)) => *b,
+                _ => false,
+            };
+            let node_ok = v
+                .get("active_node")
+                .and_then(|n| n.as_str())
+                .is_some_and(|s| !s.is_empty());
+            (ready, node_ok)
+        })
+        .unwrap_or((false, false))
+}
+
+pub fn update_healthz_from_probe(state: &HealthzState, res: &ProbeResult) {
+    let (datapath_ready, has_active_node) = parse_core_stats_health(&res.core_stats_json);
+    state.datapath_ready.store(datapath_ready, Ordering::Release);
+    state
+        .active_node_l7_healthy
+        .store(has_active_node && res.proxy_ok, Ordering::Release);
+    state
+        .dns_ok
+        .store(res.dns_cn_ok && res.dns_gl_ok, Ordering::Release);
 }
 
 pub fn evaluate_health(res: &ProbeResult) -> Vec<&'static str> {
@@ -32,22 +64,8 @@ pub fn evaluate_health(res: &ProbeResult) -> Vec<&'static str> {
     if !res.proxy_ok {
         issues.push("proxy");
     }
-    let core_ok = serde_json::from_str::<serde_json::Value>(&res.core_stats_json)
-        .ok()
-        .map(|v| {
-            let ready = match v.get("datapath_ready") {
-                Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
-                Some(serde_json::Value::Bool(b)) => *b,
-                _ => false,
-            };
-            let node_ok = v
-                .get("active_node")
-                .and_then(|n| n.as_str())
-                .is_some_and(|s| !s.is_empty());
-            ready && node_ok
-        })
-        .unwrap_or(false);
-    if !core_ok {
+    let (ready, node_ok) = parse_core_stats_health(&res.core_stats_json);
+    if !(ready && node_ok) {
         issues.push("core_stats");
     }
     if !res.default_route_ok {
@@ -183,6 +201,7 @@ pub async fn run_loop(
     stats_url: String,
     log_dir: PathBuf,
     children_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    healthz: Arc<HealthzState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _ = std::fs::create_dir_all(&log_dir);
@@ -247,6 +266,7 @@ pub async fn run_loop(
                     default_route_ok: route,
                     children_ok: children_check(),
                 };
+                update_healthz_from_probe(&healthz, &res);
                 let issues = evaluate_health(&res);
 
                 if last_heartbeat.elapsed() >= Duration::from_secs(60) {
@@ -337,5 +357,42 @@ mod tests {
             ..ok
         };
         assert!(evaluate_health(&empty_node).contains(&"core_stats"));
+    }
+
+    #[test]
+    fn update_healthz_from_probe_reflects_datapath_l7_and_dns() {
+        let state = HealthzState::default();
+        let healthy = ProbeResult {
+            dns_cn_ok: true,
+            dns_gl_ok: true,
+            captive_ok: true,
+            proxy_ok: true,
+            core_stats_json: r#"{"datapath_ready":1,"active_node":"sg-1"}"#.to_owned(),
+            default_route_ok: true,
+            children_ok: true,
+        };
+        update_healthz_from_probe(&state, &healthy);
+        assert_eq!(state.snapshot(), (true, true, true));
+
+        let bad_dns = ProbeResult {
+            dns_gl_ok: false,
+            ..healthy.clone()
+        };
+        update_healthz_from_probe(&state, &bad_dns);
+        assert_eq!(state.snapshot(), (true, true, false));
+
+        let bad_l7 = ProbeResult {
+            proxy_ok: false,
+            ..healthy.clone()
+        };
+        update_healthz_from_probe(&state, &bad_l7);
+        assert_eq!(state.snapshot(), (true, false, true));
+
+        let bad_dp = ProbeResult {
+            core_stats_json: r#"{"datapath_ready":0,"active_node":"sg-1"}"#.to_owned(),
+            ..healthy
+        };
+        update_healthz_from_probe(&state, &bad_dp);
+        assert_eq!(state.snapshot(), (false, true, true));
     }
 }

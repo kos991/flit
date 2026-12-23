@@ -147,15 +147,19 @@ fn collect_dir_rec(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>)
 fn spawn_component(component: Component, runtime_dir: &Path) -> Result<ManagedChild> {
     let mut cmd = match component {
         Component::Core => {
+            let topo = control::topology::load_topology(runtime_dir);
             let env_raw = fs::read_to_string(runtime_dir.join("gateway.env")).unwrap_or_default();
-            let (iface, gw_ip) = parse_gateway_env(&env_raw);
+            let (env_iface, env_gw_ip) = parse_gateway_env(&env_raw);
+            let (iface, gw_ip, extra_args) =
+                control::core_gateway_args(&topo, &env_iface, &env_gw_ip);
             let mut c = Command::new(CORE_BIN);
             c.args([
                 "gateway",
                 &iface,
                 &gw_ip,
                 &runtime_dir.join("config.dae").to_string_lossy(),
-            ])
+            ]);
+            c.args(&extra_args)
             .env("DAE_LOCATION_ASSET", "/var/lib/flit")
             .env("MALLOC_ARENA_MAX", "2")
             .env("MALLOC_MMAP_THRESHOLD_", "131072")
@@ -329,6 +333,7 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 fn cleanup_sync() {
+    control::topology::cleanup_table_main_return_routes_sync();
     let _ = Command::new(CORE_BIN)
         .arg("cleanup-gateway-route")
         .status();
@@ -367,8 +372,172 @@ fn ensure_boot_extras_defaults(runtime_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct HealthzSupervisor {
+    active: Arc<Mutex<Option<(std::net::SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>)>>>,
+}
+
+impl HealthzSupervisor {
+    async fn reconcile(&self, topo: &control::TopologyConfig, state: Arc<control::HealthzState>) {
+        let desired = if topo.mode == control::TopologyMode::TransitPbr
+            && control::validate_topology(topo).is_ok()
+        {
+            topo.effective_probe_bind()
+                .and_then(|raw| raw.parse::<std::net::SocketAddr>().ok())
+        } else {
+            None
+        };
+
+        let old = {
+            let mut guard = self.active.lock().expect("healthz supervisor mutex poisoned");
+            if guard.as_ref().map(|(addr, _, _)| *addr) == desired {
+                return;
+            }
+            guard.take()
+        };
+        if let Some((_, tx, handle)) = old {
+            let _ = tx.send(true);
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(addr) = desired {
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                if let Err(err) = control::serve_healthz(addr, state, rx).await {
+                    eprintln!("flitd: /healthz probe on {addr} exited: {err:#}");
+                }
+            });
+            *self.active.lock().expect("healthz supervisor mutex poisoned") =
+                Some((addr, tx, handle));
+        }
+    }
+
+    async fn stop(&self) {
+        let old = self
+            .active
+            .lock()
+            .expect("healthz supervisor mutex poisoned")
+            .take();
+        if let Some((_, tx, handle)) = old {
+            let _ = tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+    }
+}
+
+fn core_binding_changed(a: &control::TopologyConfig, b: &control::TopologyConfig) -> bool {
+    a.mode != b.mode
+        || a.ingress_if != b.ingress_if
+        || a.ingress_ip != b.ingress_ip
+        || a.egress_if != b.egress_if
+        || a.egress_ip != b.egress_ip
+}
+
+async fn apply_topology_networking_checked(
+    runtime_dir: &Path,
+    topo: &control::TopologyConfig,
+) -> Result<()> {
+    if topo.mode == control::TopologyMode::TransitPbr {
+        control::validate_topology(topo)?;
+        let _ = nft::delete_table(nft::NftTable::Nat).await;
+        control::topology::apply_return_routes(topo).await?;
+        if let Some(rules) = nft::render_transit_nat_ruleset(topo)? {
+            nft::apply_stdin(nft::NftTable::Nat, &rules).await?;
+        }
+        return Ok(());
+    }
+
+    let extras: serde_json::Value = fs::read_to_string(runtime_dir.join("extras.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if extras["single_arm_nat"] != false {
+        let custom_nat = fs::read_to_string(runtime_dir.join("single-arm-nat.nft")).ok();
+        if let Some(rules) = custom_nat {
+            nft::apply_stdin(nft::NftTable::Nat, &rules).await?;
+        } else {
+            let env_raw = fs::read_to_string(runtime_dir.join("gateway.env")).unwrap_or_default();
+            let (lan_if, gw_ip) = parse_gateway_env(&env_raw);
+            let subnet_cidr = fs::read_to_string(runtime_dir.join("single-arm-nat.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v["subnet_cidr"].as_str().map(str::to_owned))
+                .or_else(|| {
+                    let ip: std::net::Ipv4Addr = gw_ip.parse().ok()?;
+                    let [a, b, c, _] = ip.octets();
+                    Some(format!("{a}.{b}.{c}.0/24"))
+                });
+            if let Some(cidr) = subnet_cidr {
+                let rules = nft::render_ruleset(
+                    nft::NftTable::Nat,
+                    &[],
+                    Some(&cidr),
+                    Some(&lan_if),
+                    Some(&gw_ip),
+                )?;
+                nft::apply_stdin(nft::NftTable::Nat, &rules).await?;
+            }
+        }
+    } else {
+        let _ = nft::delete_table(nft::NftTable::Nat).await;
+    }
+    Ok(())
+}
+
+async fn apply_qdisc_for_topology(
+    runtime_dir: &Path,
+    topo: &control::TopologyConfig,
+    qdisc: &control::QdiscController<control::LiveQdiscBackend>,
+) {
+    let extras: serde_json::Value = fs::read_to_string(runtime_dir.join("extras.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if extras["cake"] != true {
+        return;
+    }
+    let Ok(qos_yaml) = fs::read_to_string(runtime_dir.join("qos.yaml")) else {
+        return;
+    };
+    match crate::qos::parse_yaml_str(&qos_yaml) {
+        Ok(cfg) => {
+            let mode = if extras["qdisc_mode"].as_str() == Some("core7_qdisc") {
+                control::QdiscMode::Core7Qdisc
+            } else {
+                control::QdiscMode::Cake
+            };
+            let shape_iface = if topo.mode == control::TopologyMode::TransitPbr
+                && control::validate_topology(topo).is_ok()
+            {
+                topo.egress_if.as_str()
+            } else {
+                cfg.interface.as_str()
+            };
+            if mode == control::QdiscMode::Cake
+                && (cfg.upload_kbit == 0 || cfg.download_kbit == 0)
+            {
+                eprintln!("flitd: ignoring qos.yaml with non-positive CAKE rates");
+            } else {
+                match qdisc
+                    .apply(mode, shape_iface, cfg.upload_kbit, cfg.download_kbit)
+                    .await
+                {
+                    Ok(status) => {
+                        if let Some(err) = status.fallback_error {
+                            eprintln!("flitd: qdisc fell back to cake: {err}");
+                        }
+                    }
+                    Err(err) => eprintln!("flitd: failed to apply qdisc at startup: {err:#}"),
+                }
+            }
+        }
+        Err(err) => eprintln!("flitd: invalid qos.yaml: {err:#}"),
+    }
+}
+
 async fn apply_extras_startup(
     runtime_dir: &Path,
+    topo: &control::TopologyConfig,
     qdisc: &control::QdiscController<control::LiveQdiscBackend>,
 ) -> route_tune::RouteTuneState {
     let mut rt_state = route_tune::RouteTuneState::default();
@@ -386,69 +555,13 @@ async fn apply_extras_startup(
             .stderr(Stdio::null())
             .status();
     }
-    if extras["single_arm_nat"] != false {
-        let custom_nat = fs::read_to_string(runtime_dir.join("single-arm-nat.nft")).ok();
-        if let Some(rules) = custom_nat {
-            let _ = nft::apply_stdin(nft::NftTable::Nat, &rules).await;
-        } else {
-            let env_raw = fs::read_to_string(runtime_dir.join("gateway.env")).unwrap_or_default();
-            let (lan_if, gw_ip) = parse_gateway_env(&env_raw);
-            let subnet_cidr = fs::read_to_string(runtime_dir.join("single-arm-nat.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v["subnet_cidr"].as_str().map(str::to_owned))
-                .or_else(|| {
-                    let ip: std::net::Ipv4Addr = gw_ip.parse().ok()?;
-                    let [a, b, c, _] = ip.octets();
-                    Some(format!("{a}.{b}.{c}.0/24"))
-                });
-            if let Some(cidr) = subnet_cidr
-                && let Ok(rules) = nft::render_ruleset(
-                    nft::NftTable::Nat,
-                    &[],
-                    Some(&cidr),
-                    Some(&lan_if),
-                    Some(&gw_ip),
-                )
-            {
-                let _ = nft::apply_stdin(nft::NftTable::Nat, &rules).await;
-            }
-        }
+    if let Err(err) = apply_topology_networking_checked(runtime_dir, topo).await {
+        eprintln!("flitd: failed to apply topology networking at startup: {err:#}");
     }
     if extras["route_tune"] == true {
         let _ = route_tune::apply(&mut rt_state).await;
     }
-    if extras["cake"] == true
-        && let Ok(qos_yaml) = fs::read_to_string(runtime_dir.join("qos.yaml"))
-    {
-        match crate::qos::parse_yaml_str(&qos_yaml) {
-            Ok(cfg) => {
-                let mode = if extras["qdisc_mode"].as_str() == Some("core7_qdisc") {
-                    control::QdiscMode::Core7Qdisc
-                } else {
-                    control::QdiscMode::Cake
-                };
-                if mode == control::QdiscMode::Cake
-                    && (cfg.upload_kbit == 0 || cfg.download_kbit == 0)
-                {
-                    eprintln!("flitd: ignoring qos.yaml with non-positive CAKE rates");
-                } else {
-                    match qdisc
-                        .apply(mode, &cfg.interface, cfg.upload_kbit, cfg.download_kbit)
-                        .await
-                    {
-                        Ok(status) => {
-                            if let Some(err) = status.fallback_error {
-                                eprintln!("flitd: qdisc fell back to cake: {err}");
-                            }
-                        }
-                        Err(err) => eprintln!("flitd: failed to apply qdisc at startup: {err:#}"),
-                    }
-                }
-            }
-            Err(err) => eprintln!("flitd: invalid qos.yaml: {err:#}"),
-        }
-    }
+    apply_qdisc_for_topology(runtime_dir, topo, qdisc).await;
     rt_state
 }
 
@@ -461,12 +574,101 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
         )
         .with_store(Arc::clone(&control_store)),
     );
-    let rt_state = apply_extras_startup(&runtime_dir, &qdisc).await;
+    let healthz_state = Arc::new(control::HealthzState::default());
+    let healthz_sup = HealthzSupervisor::default();
 
     let children: ChildMap = Arc::new(Mutex::new(BTreeMap::new()));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (seal_tx, mut seal_rx) = mpsc::channel::<()>(16);
     let (restart_tx, mut restart_rx) = mpsc::channel::<Component>(16);
+
+    let apply_runtime = runtime_dir.clone();
+    let apply_qdisc = Arc::clone(&qdisc);
+    let apply_hz_sup = healthz_sup.clone();
+    let apply_hz_state = Arc::clone(&healthz_state);
+    let apply_children = Arc::clone(&children);
+    let apply_restart_tx = restart_tx.clone();
+    let revert_runtime = runtime_dir.clone();
+    let revert_qdisc = Arc::clone(&qdisc);
+    let revert_hz_sup = healthz_sup.clone();
+    let revert_hz_state = Arc::clone(&healthz_state);
+    let revert_children = Arc::clone(&children);
+    let revert_restart_tx = restart_tx.clone();
+    let revert_seal_tx = seal_tx.clone();
+
+    let topology = Arc::new(control::TopologyManager::new(
+        Arc::clone(&control_store),
+        runtime_dir.clone(),
+        control::DEFAULT_TOPOLOGY_CONFIRM_TIMEOUT,
+        Arc::new(move |prev, target| {
+            let runtime = apply_runtime.clone();
+            let qdisc = Arc::clone(&apply_qdisc);
+            let hz_sup = apply_hz_sup.clone();
+            let hz_state = Arc::clone(&apply_hz_state);
+            let children = Arc::clone(&apply_children);
+            let restart_tx = apply_restart_tx.clone();
+            Box::pin(async move {
+                apply_topology_networking_checked(&runtime, &target).await?;
+                if prev.mode == control::TopologyMode::TransitPbr {
+                    let stale = control::TopologyConfig {
+                        lan_subnets: prev
+                            .lan_subnets
+                            .iter()
+                            .filter(|c| {
+                                target.mode != control::TopologyMode::TransitPbr
+                                    || !target.lan_subnets.contains(*c)
+                            })
+                            .cloned()
+                            .collect(),
+                        ..prev.clone()
+                    };
+                    if !stale.lan_subnets.is_empty() {
+                        control::topology::delete_return_routes(&stale).await;
+                    }
+                }
+                apply_qdisc_for_topology(&runtime, &target, &qdisc).await;
+                hz_sup.reconcile(&target, hz_state).await;
+                if core_binding_changed(&prev, &target)
+                    && children.lock().unwrap().contains_key(&Component::Core)
+                {
+                    let _ = restart_tx.try_send(Component::Core);
+                }
+                Ok(())
+            })
+        }),
+        Arc::new(move |failed, prev| {
+            let runtime = revert_runtime.clone();
+            let qdisc = Arc::clone(&revert_qdisc);
+            let hz_sup = revert_hz_sup.clone();
+            let hz_state = Arc::clone(&revert_hz_state);
+            let children = Arc::clone(&revert_children);
+            let restart_tx = revert_restart_tx.clone();
+            let seal_tx = revert_seal_tx.clone();
+            Box::pin(async move {
+                control::topology::delete_return_routes(&failed).await;
+                if let Err(err) = apply_topology_networking_checked(&runtime, &prev).await {
+                    eprintln!("flitd: failed to restore topology networking: {err:#}");
+                }
+                apply_qdisc_for_topology(&runtime, &prev, &qdisc).await;
+                hz_sup.reconcile(&prev, hz_state).await;
+                if core_binding_changed(&failed, &prev)
+                    && children.lock().unwrap().contains_key(&Component::Core)
+                {
+                    let _ = restart_tx.try_send(Component::Core);
+                }
+                let _ = seal_tx.try_send(());
+                Ok(())
+            })
+        }),
+    ));
+    if let Err(err) = topology.recover_on_boot().await {
+        eprintln!("flitd: failed to recover pending topology switch on boot: {err:#}");
+    }
+    let active_topo = control::topology::load_topology(&runtime_dir);
+    let rt_state = apply_extras_startup(&runtime_dir, &active_topo, &qdisc).await;
+    healthz_sup
+        .reconcile(&active_topo, Arc::clone(&healthz_state))
+        .await;
 
     let sock_path = PathBuf::from(flit_config::supervisor::SUPERVISOR_SOCK_PATH);
     let jobs = Arc::new(control::JobManager::new(
@@ -502,6 +704,7 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
         jobs,
         reconciler,
         qdisc: Arc::clone(&qdisc),
+        topology: Arc::clone(&topology),
     };
     tokio::spawn(rpc::serve(rpc_listener, rpc_ctx, shutdown_rx.clone()));
 
@@ -541,6 +744,7 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
         "http://127.0.0.1:19529/stats".to_owned(),
         PathBuf::from("/var/log/flit-netwatch"),
         children_ok,
+        Arc::clone(&healthz_state),
         shutdown_rx.clone(),
     ));
     tokio::spawn(scheduler::run_adblock_loop(shutdown_rx.clone()));
@@ -600,6 +804,8 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
 
     let _ = shutdown_tx.send(true);
     sd_notify("STOPPING=1");
+    topology.cancel_timer();
+    healthz_sup.stop().await;
     let to_stop: Vec<_> = {
         let mut guard = children.lock().unwrap();
         std::mem::take(&mut *guard).into_values().collect()
@@ -607,6 +813,8 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
     for mc in to_stop {
         let _ = proc_guard::safe_terminate(&mc.identity, Path::new("/proc"), Duration::from_secs(5));
     }
+    let active_topo = control::topology::load_topology(&runtime_dir);
+    control::topology::delete_return_routes(&active_topo).await;
     qdisc.shutdown().await;
     let _ = route_tune::restore(&rt_state).await;
     let _ = nft::delete_flit_tables().await;

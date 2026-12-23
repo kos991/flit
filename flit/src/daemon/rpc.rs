@@ -14,7 +14,8 @@ use super::{
     control::{
         ApplyRequest, ControlStore, JobManager, LiveQdiscBackend, LiveReconcileBackend,
         NetworkConfirmStore, PendingNetworkConfirm, QdiscController, QdiscMode, Reconciler,
-        apply_default_extras, network::now_epoch,
+        TopologyConfig, TopologyManager, TopologyMode, apply_default_extras, network::now_epoch,
+        topology,
     },
 };
 use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
@@ -30,6 +31,7 @@ const ALLOWED_TOP_FILES: &[&str] = &[
     "extras.json",
     "single-arm-nat.json",
     "single-arm-nat.nft",
+    "topology.json",
 ];
 
 pub fn is_allowed_vault_path(rel: &str) -> bool {
@@ -84,6 +86,7 @@ pub struct RpcContext {
     pub jobs: Arc<JobManager>,
     pub reconciler: Arc<Reconciler<LiveReconcileBackend>>,
     pub qdisc: Arc<QdiscController<LiveQdiscBackend>>,
+    pub topology: Arc<TopologyManager>,
 }
 
 pub fn seal_runtime_to_vault(runtime_dir: &Path) -> Result<u64> {
@@ -349,12 +352,17 @@ fn parse_qdisc_apply_params(params: &Value, runtime_dir: &Path) -> Result<(Qdisc
     let qos_defaults = fs::read_to_string(runtime_dir.join("qos.yaml"))
         .ok()
         .and_then(|raw| crate::qos::parse_yaml_str(&raw).ok());
+    let topo = topology::load_topology(runtime_dir);
+    let topo_egress_if = (topo.mode == TopologyMode::TransitPbr
+        && topology::validate_topology(&topo).is_ok())
+    .then_some(topo.egress_if);
     let iface = params
         .get("iface")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+        .or(topo_egress_if)
         .or_else(|| qos_defaults.as_ref().map(|c| c.interface.clone()))
         .context("missing iface")?;
     ensure!(
@@ -881,6 +889,41 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
                 .await?;
             Ok(serde_json::to_value(status)?)
         }
+        "topology.get" => {
+            let current = ctx.topology.current();
+            let pending = ctx.topology.pending()?.map(|p| {
+                json!({
+                    "id": p.id,
+                    "deadline_epoch": p.deadline_epoch,
+                    "target": p.target,
+                })
+            });
+            Ok(json!({
+                "topology": current,
+                "pending": pending,
+            }))
+        }
+        "topology.apply" => {
+            let cfg_val = req
+                .params
+                .get("topology")
+                .cloned()
+                .unwrap_or_else(|| req.params.clone());
+            let cfg: TopologyConfig =
+                serde_json::from_value(cfg_val).context("invalid topology config")?;
+            let outcome = ctx.topology.begin_apply(cfg).await?;
+            Ok(serde_json::to_value(outcome)?)
+        }
+        "topology.confirm" => {
+            let id = req.params["id"].as_str().context("missing id")?;
+            let nonce = req.params["nonce"].as_str().context("missing nonce")?;
+            let token = req.params["token"].as_str().context("missing token")?;
+            let confirmed = ctx.topology.confirm(id, nonce, token).await?;
+            if confirmed {
+                let _ = ctx.seal_tx.send(()).await;
+            }
+            Ok(json!({ "confirmed": confirmed }))
+        }
         other => bail!("unknown supervisor method: {other}"),
     }
 }
@@ -944,6 +987,7 @@ mod tests {
         assert!(is_allowed_vault_path("oxidns/learned_cn.txt"));
         assert!(is_allowed_vault_path("oxidns/adguard_subs.txt"));
         assert!(is_allowed_vault_path("extras.json"));
+        assert!(is_allowed_vault_path("topology.json"));
 
         assert!(!is_allowed_vault_path("../etc/passwd"));
         assert!(!is_allowed_vault_path("/etc/passwd"));
@@ -981,6 +1025,13 @@ mod tests {
             LiveQdiscBackend::new(),
             PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
         ));
+        let topology_mgr = Arc::new(TopologyManager::new(
+            Arc::clone(&control_store),
+            runtime.clone(),
+            std::time::Duration::from_secs(120),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -991,6 +1042,7 @@ mod tests {
             jobs,
             reconciler,
             qdisc,
+            topology: topology_mgr,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 
@@ -1083,6 +1135,13 @@ mod tests {
             LiveQdiscBackend::new(),
             PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
         ));
+        let topology_mgr = Arc::new(TopologyManager::new(
+            Arc::clone(&control_store),
+            runtime.clone(),
+            std::time::Duration::from_secs(120),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -1093,6 +1152,7 @@ mod tests {
             jobs,
             reconciler,
             qdisc,
+            topology: topology_mgr,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 
@@ -1221,6 +1281,70 @@ mod tests {
         assert_eq!(diff_summary, "flit-core.edit_node");
         assert_eq!(detail, "added node");
 
+        let sock_tg = sock.clone();
+        let tg = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(&sock_tg, "topology.get", json!({}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tg["topology"]["mode"], "single_arm");
+        assert_eq!(tg["topology"]["egress_snat_direct"], true);
+        assert!(tg["pending"].is_null());
+
+        let sock_ta = sock.clone();
+        let ta = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_ta,
+                "topology.apply",
+                json!({
+                    "mode": "transit_pbr",
+                    "ingress_if": "eth0",
+                    "ingress_ip": "10.254.0.2",
+                    "egress_if": "eth1",
+                    "egress_ip": "192.168.100.2",
+                    "upstream_router_ip": "10.254.0.1",
+                    "lan_subnets": ["192.168.0.0/24"],
+                }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ta["pending"], true);
+        let topo_id = ta["id"].as_str().unwrap().to_owned();
+        let topo_nonce = ta["nonce"].as_str().unwrap().to_owned();
+        let topo_token = ta["token"].as_str().unwrap().to_owned();
+
+        let sock_tg2 = sock.clone();
+        let tg2 = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(&sock_tg2, "topology.get", json!({}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tg2["pending"]["id"], topo_id);
+        assert!(tg2["pending"].get("nonce").is_none());
+        assert!(tg2["pending"].get("token").is_none());
+
+        let sock_tc = sock.clone();
+        let tc = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_tc,
+                "topology.confirm",
+                json!({
+                    "id": topo_id,
+                    "nonce": topo_nonce,
+                    "token": topo_token,
+                }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tc["confirmed"], true);
+        assert!(seal_rx.try_recv().is_ok());
+
         let _ = shutdown_tx.send(true);
         let _ = srv.await;
     }
@@ -1256,6 +1380,13 @@ mod tests {
             LiveQdiscBackend::new(),
             PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
         ));
+        let topology_mgr = Arc::new(TopologyManager::new(
+            Arc::clone(&control_store),
+            runtime.clone(),
+            std::time::Duration::from_secs(120),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime,
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -1266,6 +1397,7 @@ mod tests {
             jobs,
             reconciler: Arc::clone(&reconciler),
             qdisc,
+            topology: topology_mgr,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 
