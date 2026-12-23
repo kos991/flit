@@ -1225,7 +1225,7 @@ static int build_qdisc_pin_paths(const char *pin_dir,
                                  char *link_path, size_t link_sz,
                                  char *state_path, size_t state_sz)
 {
-    if (!pin_dir || !pin_dir[0])
+    if (!pin_dir || pin_dir[0] != '/')
         return -EINVAL;
     size_t len = strlen(pin_dir);
     if (len >= clean_sz)
@@ -1233,6 +1233,17 @@ static int build_qdisc_pin_paths(const char *pin_dir,
     memcpy(clean_dir, pin_dir, len + 1);
     while (len > 1 && clean_dir[len - 1] == '/') {
         clean_dir[--len] = '\0';
+    }
+    if (strcmp(clean_dir, "/") == 0)
+        return -EINVAL;
+    for (const char *p = clean_dir; *p != '\0'; ) {
+        while (*p == '/')
+            p++;
+        const char *start = p;
+        while (*p != '\0' && *p != '/')
+            p++;
+        if ((p - start) == 2 && start[0] == '.' && start[1] == '.')
+            return -EINVAL;
     }
     int n1 = snprintf(link_path, link_sz, "%s/core7_prio_link", clean_dir);
     int n2 = snprintf(state_path, state_sz, "%s/core7_q_state_map", clean_dir);
@@ -1382,6 +1393,17 @@ int core7_qdisc_register_pinned(const void *obj_buf, size_t obj_len,
         return -ENOENT;
     }
 
+    /* Reject directory collisions before attaching or modifying any pin path. */
+    struct stat pst;
+    if (lstat(link_path, &pst) == 0 && S_ISDIR(pst.st_mode)) {
+        bpf_object__close(obj);
+        return -EISDIR;
+    }
+    if (lstat(state_path, &pst) == 0 && S_ISDIR(pst.st_mode)) {
+        bpf_object__close(obj);
+        return -EISDIR;
+    }
+
     struct bpf_link *link = bpf_map__attach_struct_ops(ops_map);
     if (!link || libbpf_get_error(link)) {
         long lerr = link ? libbpf_get_error(link) : -ENOMEM;
@@ -1401,21 +1423,21 @@ int core7_qdisc_register_pinned(const void *obj_buf, size_t obj_len,
         return err;
     }
 
-    /* Replace pin files only after load + struct_ops attach succeeded. */
-    if (unlink(link_path) != 0 && errno != ENOENT) {
-        err = -errno;
-        bpf_link__destroy(link);
-        bpf_object__close(obj);
-        return err;
-    }
-    if (unlink(state_path) != 0 && errno != ENOENT) {
-        err = -errno;
-        bpf_link__destroy(link);
-        bpf_object__close(obj);
-        return err;
-    }
-
+    /* Replaces stale/unattached pin files only: Linux register_qdisc returns -EEXIST
+     * above if another core7_prio struct_ops instance is already live. Try pinning
+     * directly first and unlink a conflicting stale file only on -EEXIST. */
     err = bpf_link__pin(link, link_path);
+    if (err == -EEXIST) {
+        if (unlink(link_path) != 0) {
+            err = -errno;
+            fprintf(stderr, "core7_qdisc: unlink stale link pin %s failed: %s\n",
+                    link_path, strerror(errno));
+            bpf_link__destroy(link);
+            bpf_object__close(obj);
+            return err;
+        }
+        err = bpf_link__pin(link, link_path);
+    }
     if (err) {
         fprintf(stderr, "core7_qdisc: bpf_link__pin(%s) failed: %d (%s)\n",
                 link_path, err, strerror(-err));
@@ -1424,6 +1446,18 @@ int core7_qdisc_register_pinned(const void *obj_buf, size_t obj_len,
         return err;
     }
     err = bpf_map__pin(st_map, state_path);
+    if (err == -EEXIST) {
+        if (unlink(state_path) != 0) {
+            err = -errno;
+            fprintf(stderr, "core7_qdisc: unlink stale state pin %s failed: %s\n",
+                    state_path, strerror(errno));
+            unlink(link_path);
+            bpf_link__destroy(link);
+            bpf_object__close(obj);
+            return err;
+        }
+        err = bpf_map__pin(st_map, state_path);
+    }
     if (err) {
         fprintf(stderr, "core7_qdisc: bpf_map__pin(%s) failed: %d (%s)\n",
                 state_path, err, strerror(-err));
@@ -1447,6 +1481,18 @@ int core7_qdisc_unregister_pinned(const char *pin_dir)
                                          state_path, sizeof(state_path));
     if (path_err != 0)
         return path_err;
+
+    struct statfs sfs;
+    if (statfs(clean_dir, &sfs) != 0) {
+        if (errno == ENOENT)
+            return 0;
+        return -errno;
+    }
+    if ((unsigned long)sfs.f_type != BPF_FS_MAGIC) {
+        fprintf(stderr, "core7_qdisc: %s is not bpffs (magic=%#lx)\n",
+                clean_dir, (unsigned long)sfs.f_type);
+        return -ENOTSUP;
+    }
 
     int first_err = 0;
     if (unlink(link_path) != 0 && errno != ENOENT)

@@ -1392,8 +1392,15 @@ fn parse_qdisc_cli_args(args: &[String]) -> Result<QdiscCliCmd> {
                     bail!("duplicate --pin-dir flag");
                 }
                 let val = args.get(i + 1).context("--pin-dir requires a path")?;
-                if val.is_empty() {
-                    bail!("--pin-dir must not be empty");
+                if !val.starts_with('/') {
+                    bail!("--pin-dir must be an absolute path");
+                }
+                let trimmed = val.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    bail!("--pin-dir must not be /");
+                }
+                if trimmed.split('/').any(|comp| comp == "..") {
+                    bail!("--pin-dir must not contain '..' traversal segments");
                 }
                 pin_dir = Some(PathBuf::from(val));
                 i += 2;
@@ -1651,6 +1658,13 @@ mod qdisc_cli_tests {
             &["register", "--rate-ns", "80"],
             &["register", "--pin-dir"],
             &["register", "--pin-dir", ""],
+            &["register", "--pin-dir", "flit_qdisc"],
+            &["register", "--pin-dir", "sys/fs/bpf/flit_qdisc"],
+            &["register", "--pin-dir", "/"],
+            &["register", "--pin-dir", "///"],
+            &["register", "--pin-dir", "/sys/fs/bpf/../tmp"],
+            &["unregister", "--pin-dir", "/sys/fs/bpf/.."],
+            &["stats", "--pin-dir", "/sys/fs/bpf/../../tmp/x"],
             &["register", "--pin-dir", "/sys/fs/bpf/q", "--rate-ns"],
             &["register", "--pin-dir", "/sys/fs/bpf/q", "--rate-ns", "abc"],
             &["register", "--pin-dir", "/sys/fs/bpf/q", "--unknown", "1"],
