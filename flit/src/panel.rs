@@ -1162,6 +1162,7 @@ fn router(panel: Panel) -> Router {
         .route("/sys/kernel", get(sysapi::kernel::get_status))
         .route("/sys/kernel/upgrade", post(sysapi::kernel::post_upgrade))
         .route("/sys/kernel/upgrade/status", get(sysapi::kernel::get_upgrade_status))
+        .route("/sys/jobs/stream", get(sysapi::jobs_stream))
         .route("/sys/tune", get(sysapi::tune::get_status))
         .route("/sys/tune/probe", post(sysapi::tune::post_probe))
         .route("/sys/tune/apply", post(sysapi::tune::post_apply))
@@ -1372,6 +1373,7 @@ mod router_tests {
             "/sys/interfaces",
             "/sys/kernel",
             "/sys/kernel/upgrade/status",
+            "/sys/jobs/stream",
             "/sys/tune",
             "/sys/dns-engine",
             "/sys/dns-engine/rules",

@@ -16,22 +16,26 @@ pub(super) use explain::explain_route;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Json,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Path as AxumPath, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use futures_core::Stream;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 use std::io::{self, Write};
 
@@ -65,7 +69,6 @@ pub(super) struct SysState {
     dns_rules_lock: Arc<tokio::sync::Mutex<()>>,
     adblock_enabled: Arc<Mutex<bool>>,
     ip_selector_enabled: Arc<Mutex<bool>>,
-    kernel_job: Arc<Mutex<kernel::KernelUpgradeJobStatus>>,
     trace_slots: Arc<tokio::sync::Semaphore>,
     route_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
     pending_network_confirm: Arc<Mutex<Option<PendingNetworkConfirm>>>,
@@ -109,7 +112,6 @@ impl SysState {
             dns_rules_lock: Arc::default(),
             adblock_enabled: Arc::new(Mutex::new(prefs.adblock_enabled)),
             ip_selector_enabled: Arc::new(Mutex::new(prefs.ip_selector_enabled)),
-            kernel_job: Arc::default(),
             trace_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             route_cache: Arc::default(),
             pending_network_confirm: Arc::default(),
@@ -134,6 +136,391 @@ fn err_resp(status: StatusCode, code: &str, message: &str) -> Response {
         status,
         json!({ "error": { "code": code, "message": message } }),
     )
+}
+
+pub(super) fn is_supervisor_conflict(msg: &str) -> bool {
+    msg.contains("already running")
+}
+
+pub(super) async fn supervisor_call_at(
+    sock: &Path,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, (StatusCode, String)> {
+    let sock_buf = sock.to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        flit_config::supervisor::call(&sock_buf, method, params)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(e)) => {
+            let msg = format!("{e:#}");
+            let status = if is_supervisor_conflict(&msg) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            Err((status, msg))
+        }
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+pub(super) async fn supervisor_call(
+    method: &'static str,
+    params: Value,
+) -> Result<Value, (StatusCode, String)> {
+    if !flit_config::supervisor::is_available() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "守护进程控制通道不可用".to_owned(),
+        ));
+    }
+    let sock = flit_config::supervisor::socket_path();
+    supervisor_call_at(&sock, method, params).await
+}
+
+pub(super) async fn submit_and_wait_job_at(
+    sock: &Path,
+    kind: &'static str,
+    payload: Value,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    let submitted = supervisor_call_at(
+        sock,
+        "job.submit",
+        json!({ "kind": kind, "payload": payload }),
+    )
+    .await
+    .map_err(|(st, msg)| {
+        let code = if st == StatusCode::CONFLICT {
+            "job_conflict"
+        } else {
+            "job_submit_failed"
+        };
+        (st, code, msg)
+    })?;
+    let Some(job_id) = submitted["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "job_submit_failed",
+            "守护进程未返回任务 ID".to_owned(),
+        ));
+    };
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut since_event_id: i64 = 0;
+    loop {
+        let resp = supervisor_call_at(
+            sock,
+            "job.get",
+            json!({ "job_id": job_id, "since_event_id": since_event_id }),
+        )
+        .await
+        .map_err(|(st, msg)| (st, "job_poll_failed", msg))?;
+        if let Some(events) = resp["events"].as_array()
+            && let Some(last_id) = events.last().and_then(|e| e["id"].as_i64())
+        {
+            since_event_id = since_event_id.max(last_id);
+        }
+        let job = &resp["job"];
+        match job["state"].as_str().unwrap_or("") {
+            "succeeded" => return Ok(job.clone()),
+            "failed" => {
+                let err = job["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("后台任务执行失败")
+                    .to_owned();
+                return Err((StatusCode::BAD_GATEWAY, "job_failed", err));
+            }
+            "cancelled" => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "job_cancelled",
+                    "后台任务已取消".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "job_timeout",
+                format!("后台任务 {job_id} 执行超时，请稍后刷新查看结果"),
+            ));
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+pub(super) async fn submit_and_wait_job(
+    kind: &'static str,
+    payload: Value,
+    timeout: Duration,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    if !flit_config::supervisor::is_available() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "supervisor_unavailable",
+            "守护进程控制通道不可用".to_owned(),
+        ));
+    }
+    let sock = flit_config::supervisor::socket_path();
+    submit_and_wait_job_at(&sock, kind, payload, timeout, Duration::from_millis(200)).await
+}
+
+struct JobSseStream {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl Stream for JobSseStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn format_sse_frame(id: Option<i64>, event: &str, data: &Value) -> Bytes {
+    let mut out = String::new();
+    if let Some(id) = id {
+        out.push_str(&format!("id: {id}\n"));
+    }
+    out.push_str(&format!("event: {event}\ndata: {data}\n\n"));
+    Bytes::from(out)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct JobsStreamQuery {
+    job_id: Option<String>,
+    since_event_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+fn job_fingerprint(job: &Value) -> (String, u8, String) {
+    (
+        job["state"].as_str().unwrap_or("").to_owned(),
+        job["progress"].as_u64().unwrap_or(0).min(100) as u8,
+        job["updated_at"].as_str().unwrap_or("").to_owned(),
+    )
+}
+
+async fn poll_jobs_sse_step(
+    sock: &Path,
+    filter_job_id: Option<&str>,
+    limit: usize,
+    cursors: &mut HashMap<String, i64>,
+    last_states: &mut HashMap<String, (String, u8, String)>,
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> bool {
+    if tx.is_closed() {
+        return false;
+    }
+
+    if let Some(job_id) = filter_job_id {
+        let cursor = cursors.get(job_id).copied().unwrap_or(0);
+        let resp = match supervisor_call_at(
+            sock,
+            "job.get",
+            json!({ "job_id": job_id, "since_event_id": cursor }),
+        )
+        .await
+        {
+            Ok(val) => val,
+            Err((_, msg)) => {
+                return tx
+                    .send(Ok(format_sse_frame(None, "error", &json!({ "error": msg }))))
+                    .await
+                    .is_ok();
+            }
+        };
+        let job = &resp["job"];
+        let fp = job_fingerprint(job);
+        if last_states.get(job_id) != Some(&fp) {
+            if tx
+                .send(Ok(format_sse_frame(None, "job", job)))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            last_states.insert(job_id.to_owned(), fp);
+        }
+        if let Some(events) = resp["events"].as_array() {
+            let mut next_cursor = cursor;
+            for ev in events {
+                let ev_id = ev["id"].as_i64();
+                if let Some(id) = ev_id {
+                    next_cursor = next_cursor.max(id);
+                }
+                if tx
+                    .send(Ok(format_sse_frame(ev_id, "job_event", ev)))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            cursors.insert(job_id.to_owned(), next_cursor);
+        }
+        return true;
+    }
+
+    let list_resp = match supervisor_call_at(sock, "job.list", json!({ "limit": limit })).await {
+        Ok(val) => val,
+        Err((_, msg)) => {
+            return tx
+                .send(Ok(format_sse_frame(None, "error", &json!({ "error": msg }))))
+                .await
+                .is_ok();
+        }
+    };
+    let Some(jobs) = list_resp["jobs"].as_array() else {
+        return true;
+    };
+    let mut seen_ids = HashSet::with_capacity(jobs.len());
+    for job in jobs {
+        let Some(id) = job["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        seen_ids.insert(id.to_owned());
+        let fp = job_fingerprint(job);
+        let state_changed = last_states.get(id) != Some(&fp);
+        let is_active = matches!(fp.0.as_str(), "queued" | "running");
+        if state_changed {
+            if tx
+                .send(Ok(format_sse_frame(None, "job", job)))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            last_states.insert(id.to_owned(), fp);
+        }
+        if state_changed || is_active {
+            if tx.is_closed() {
+                return false;
+            }
+            let cursor = cursors.get(id).copied().unwrap_or(0);
+            if let Ok(detail) = supervisor_call_at(
+                sock,
+                "job.get",
+                json!({ "job_id": id, "since_event_id": cursor }),
+            )
+            .await
+                && let Some(events) = detail["events"].as_array()
+            {
+                let mut next_cursor = cursor;
+                for ev in events {
+                    let ev_id = ev["id"].as_i64();
+                    if let Some(eid) = ev_id {
+                        next_cursor = next_cursor.max(eid);
+                    }
+                    if tx
+                        .send(Ok(format_sse_frame(ev_id, "job_event", ev)))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                cursors.insert(id.to_owned(), next_cursor);
+            }
+        }
+    }
+    cursors.retain(|k, _| seen_ids.contains(k));
+    last_states.retain(|k, _| seen_ids.contains(k));
+    true
+}
+
+pub(super) async fn jobs_stream(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Query(query): Query<JobsStreamQuery>,
+) -> Response {
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
+    }
+    if !flit_config::supervisor::is_available() {
+        return err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "supervisor_unavailable",
+            "守护进程控制通道不可用",
+        );
+    }
+    let filter_job_id = query
+        .job_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let initial_cursor = query
+        .since_event_id
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        })
+        .unwrap_or(0)
+        .max(0);
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let sock = flit_config::supervisor::socket_path();
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        let mut cursors = HashMap::new();
+        let mut last_states = HashMap::new();
+        if let Some(ref id) = filter_job_id
+            && initial_cursor > 0
+        {
+            cursors.insert(id.clone(), initial_cursor);
+        }
+        loop {
+            if !poll_jobs_sse_step(
+                &sock,
+                filter_job_id.as_deref(),
+                limit,
+                &mut cursors,
+                &mut last_states,
+                &tx,
+            )
+            .await
+            {
+                break;
+            }
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    });
+
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    out_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    out_headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    (
+        StatusCode::OK,
+        out_headers,
+        Body::from_stream(JobSseStream { rx }),
+    )
+        .into_response()
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
@@ -742,141 +1129,66 @@ pub(super) async fn updater_upgrade(State(panel): State<Panel>, headers: HeaderM
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let manifest_url = read_configured_manifest_url().await;
-    if manifest_url.is_empty() {
+    let state = match supervisor_call("control.state", json!({})).await {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            let code = if st == StatusCode::SERVICE_UNAVAILABLE {
+                "supervisor_unavailable"
+            } else {
+                "upgrade_state_failed"
+            };
+            return err_resp(st, code, &msg);
+        }
+    };
+    let raw_manifest = state["defaults"]["manifest_url"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    if raw_manifest.is_empty() {
         return err_resp(
             StatusCode::BAD_REQUEST,
             "manifest_not_configured",
             "尚未配置更新源 URL，请先配置 release.json 地址或上传本地 .deb 安装包",
         );
     }
-    let Ok(manifest_url) = validate_manifest_url(&manifest_url) else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_manifest_url", "配置的更新源 URL 无效");
+    let Ok(manifest_url) = validate_manifest_url(raw_manifest) else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_manifest_url",
+            "配置的更新源 URL 无效",
+        );
     };
-    let arch = current_deb_arch();
-    let manifest: Value = match panel
-        .client
-        .get(&manifest_url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => match r.json().await {
-            Ok(v) => v,
-            Err(_) => {
-                return err_resp(StatusCode::BAD_GATEWAY, "invalid_manifest", "更新清单 JSON 解析失败");
-            }
-        },
-        _ => return err_resp(StatusCode::BAD_GATEWAY, "manifest_unreachable", "无法读取更新清单"),
-    };
-    let Some(deb_url) = manifest["arch"][arch]["deb_url"].as_str() else {
-        return err_resp(StatusCode::BAD_GATEWAY, "missing_arch_deb", "更新清单缺少当前架构的 deb_url");
-    };
-    let Some(deb_sha) = manifest["arch"][arch]["deb_sha256"].as_str() else {
-        return err_resp(StatusCode::BAD_GATEWAY, "missing_arch_sha", "更新清单缺少当前架构的 deb_sha256");
-    };
-    if validate_manifest_url(deb_url).is_err() {
-        return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb_url", "清单中的 deb_url 不安全");
-    }
-    let mut resp = match panel
-        .client
-        .get(deb_url)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return err_resp(StatusCode::BAD_GATEWAY, "deb_download_failed", "下载安装包失败"),
-    };
-    if resp
-        .content_length()
-        .is_some_and(|len| len > 128 * 1024 * 1024)
-    {
-        return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb", "安装包超过 128MB 限制");
-    }
-    let upload_dir = Path::new(crate::upgrade::UPLOAD_DIR);
-    if let Err(e) = std::fs::create_dir_all(upload_dir) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_dir_error", &e.to_string());
-    }
-    let dest = upload_dir.join(format!("{}.deb", Uuid::new_v4()));
-    let mut file = match std::fs::File::create(&dest) {
-        Ok(f) => f,
-        Err(e) => {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_write_failed", &e.to_string());
-        }
-    };
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    let mut head = Vec::with_capacity(8);
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                total += chunk.len() as u64;
-                if total > 128 * 1024 * 1024 {
-                    let _ = std::fs::remove_file(&dest);
-                    return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb", "安装包超过 128MB 限制");
-                }
-                if head.len() < 8 {
-                    let need = 8 - head.len();
-                    head.extend_from_slice(&chunk[..chunk.len().min(need)]);
-                }
-                hasher.update(&chunk);
-                if let Err(e) = file.write_all(&chunk) {
-                    let _ = std::fs::remove_file(&dest);
-                    return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_write_failed", &e.to_string());
-                }
-            }
-            Ok(None) => break,
-            Err(_) => {
-                let _ = std::fs::remove_file(&dest);
-                return err_resp(StatusCode::BAD_GATEWAY, "deb_download_failed", "下载安装包失败");
-            }
-        }
-    }
-    if let Err(e) = file.flush().and_then(|()| file.sync_all()) {
-        let _ = std::fs::remove_file(&dest);
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "upload_sync_failed", &e.to_string());
-    }
-    if head.as_slice() != b"!<arch>\n" {
-        let _ = std::fs::remove_file(&dest);
-        return err_resp(StatusCode::BAD_GATEWAY, "invalid_deb", "下载的安装包格式异常");
-    }
-    let actual_sha = format!("{:x}", hasher.finalize());
-    if !actual_sha.eq_ignore_ascii_case(deb_sha) {
-        let _ = std::fs::remove_file(&dest);
-        return err_resp(StatusCode::BAD_GATEWAY, "sha256_mismatch", "安装包 SHA-256 校验失败");
-    }
-    let sock = flit_config::supervisor::socket_path();
-    let deb_str = dest.to_string_lossy().to_string();
-    let sha_send = actual_sha.clone();
-    match tokio::task::spawn_blocking(move || {
-        flit_config::supervisor::call(
-            &sock,
-            "system.upgrade_apply",
-            json!({ "deb_path": deb_str, "sha256": sha_send }),
-        )
-    })
+    let job = match supervisor_call(
+        "job.submit",
+        json!({
+            "kind": "firmware.upgrade",
+            "payload": { "manifest_url": manifest_url },
+        }),
+    )
     .await
     {
-        Ok(Ok(_)) => json_resp(
-            StatusCode::ACCEPTED,
-            json!({
-                "status": "queued",
-                "version": manifest["version"],
-                "sha256": actual_sha,
-                "unit": "flit-upgrade-worker",
-            }),
-        ),
-        Ok(Err(e)) => {
-            let _ = std::fs::remove_file(&dest);
-            err_resp(StatusCode::BAD_GATEWAY, "upgrade_queue_failed", &format!("{e:#}"))
+        Ok(v) => v,
+        Err((st, msg)) => {
+            let code = if st == StatusCode::CONFLICT {
+                "upgrade_busy"
+            } else if st == StatusCode::SERVICE_UNAVAILABLE {
+                "supervisor_unavailable"
+            } else {
+                "upgrade_queue_failed"
+            };
+            return err_resp(st, code, &msg);
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(&dest);
-            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "join_error", &e.to_string())
-        }
-    }
+    };
+    json_resp(
+        StatusCode::ACCEPTED,
+        json!({
+            "status": "queued",
+            "job_id": job["id"],
+            "version": job["result"]["target_version"],
+            "sha256": job["result"]["deb_sha256"].as_str().unwrap_or(""),
+            "unit": "flit-upgrade-worker",
+        }),
+    )
 }
 
 async fn current_installed_version() -> String {
@@ -1847,25 +2159,20 @@ pub(super) async fn repair_component(
 }
 
 pub(super) async fn sync_dualcore_nodes(State(panel): State<Panel>, headers: HeaderMap) -> Response {
-    let token = match require_auth(&panel, &headers).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(st) = panel
-        .request(
-            Method::POST,
-            "/api/v1/operations/reload",
-            Some(&token),
-            Some(json!({})),
-        )
-        .await
-    {
-        return err_resp(st, "sync_failed", "同步双核节点配置失败");
+    if let Err(resp) = require_auth(&panel, &headers).await {
+        return resp;
     }
-    json_resp(
-        StatusCode::OK,
-        json!({ "ok": true, "summary": "已同步双核节点配置" }),
-    )
+    match submit_and_wait_job("nodes.sync_dualcore", json!({}), Duration::from_secs(20)).await {
+        Ok(job) => {
+            let body = if job["result"].is_object() {
+                job["result"].clone()
+            } else {
+                json!({ "ok": true, "summary": "已同步双核节点配置" })
+            };
+            json_resp(StatusCode::OK, body)
+        }
+        Err((st, _, msg)) => err_resp(st, "sync_failed", &format!("同步双核节点配置失败: {msg}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4669,5 +4976,218 @@ server_latency_sum_ms{plugin_tag="udp_main",protocol="udp"} 47637
             0,
         );
         assert_eq!(inc["records"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn submit_and_wait_job_polls_cursor_and_maps_terminal_states() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen_cursors = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let seen_cursors_srv = Arc::clone(&seen_cursors);
+
+        let srv = tokio::spawn(async move {
+            let mut poll = 0usize;
+            for _ in 0..6 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "job.submit" => {
+                        let kind = req["params"]["kind"].as_str().unwrap();
+                        if kind == "conflict.test" {
+                            serde_json::json!({ "ok": false, "error": "job already running for kind" })
+                        } else {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": { "id": "j-1", "kind": kind, "state": "queued", "progress": 0 }
+                            })
+                        }
+                    }
+                    "job.get" => {
+                        poll += 1;
+                        let since = req["params"]["since_event_id"].as_i64().unwrap();
+                        seen_cursors_srv.lock().unwrap().push(since);
+                        if poll == 1 {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "job": { "id": "j-1", "state": "running", "progress": 50 },
+                                    "events": [{ "id": 1, "message": "working", "progress": 50 }]
+                                }
+                            })
+                        } else if poll == 2 {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "job": { "id": "j-1", "state": "succeeded", "progress": 100, "result": { "ok": true, "entry_count": 123 } },
+                                    "events": [{ "id": 2, "message": "done", "progress": 100 }]
+                                }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "job": { "id": "j-1", "state": "failed", "progress": 100, "error": "boom" },
+                                    "events": []
+                                }
+                            })
+                        }
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected" }),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                w.write_all(&out).await.unwrap();
+            }
+        });
+
+        let ok = super::submit_and_wait_job_at(
+            &sock,
+            "dns.update_cn_ip",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["result"]["entry_count"], 123);
+        assert_eq!(*seen_cursors.lock().unwrap(), vec![0, 1]);
+
+        let (st, code, msg) = super::submit_and_wait_job_at(
+            &sock,
+            "dns.update_cn_ip",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(st, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(code, "job_failed");
+        assert_eq!(msg, "boom");
+
+        let (st, code, _) = super::submit_and_wait_job_at(
+            &sock,
+            "conflict.test",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(st, axum::http::StatusCode::CONFLICT);
+        assert_eq!(code, "job_conflict");
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jobs_sse_poller_streams_cursor_deltas_and_stops_on_disconnect() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let get_calls = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let get_calls_srv = Arc::clone(&get_calls);
+
+        let srv = tokio::spawn(async move {
+            let mut list_n = 0usize;
+            for _ in 0..5 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "job.list" => {
+                        list_n += 1;
+                        if list_n == 1 {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "jobs": [{ "id": "j-1", "kind": "dns.update_cn_ip", "state": "running", "progress": 20, "updated_at": "t1" }]
+                                }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "jobs": [{ "id": "j-1", "kind": "dns.update_cn_ip", "state": "succeeded", "progress": 100, "updated_at": "t2" }]
+                                }
+                            })
+                        }
+                    }
+                    "job.get" => {
+                        let since = req["params"]["since_event_id"].as_i64().unwrap();
+                        get_calls_srv.lock().unwrap().push(since);
+                        if since == 0 {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "job": { "id": "j-1", "state": "running", "progress": 20, "updated_at": "t1" },
+                                    "events": [{ "id": 1, "message": "started", "progress": 20 }]
+                                }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "job": { "id": "j-1", "state": "succeeded", "progress": 100, "updated_at": "t2" },
+                                    "events": [{ "id": 2, "message": "completed", "progress": 100 }]
+                                }
+                            })
+                        }
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": "unexpected" }),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                w.write_all(&out).await.unwrap();
+            }
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut cursors = std::collections::HashMap::new();
+        let mut last_states = std::collections::HashMap::new();
+
+        // Poll 1: running job + event 1.
+        assert!(super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+        // Poll 2: transitioned to succeeded + event 2.
+        assert!(super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+        // Poll 3: unchanged succeeded -> only job.list, zero extra job.get.
+        assert!(super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+
+        let mut frames = Vec::new();
+        while let Ok(Ok(chunk)) = rx.try_recv() {
+            frames.push(String::from_utf8(chunk.to_vec()).unwrap());
+        }
+        assert_eq!(frames.len(), 4);
+        assert!(frames[0].starts_with("event: job\n"));
+        assert!(frames[1].starts_with("id: 1\nevent: job_event\n"));
+        assert!(frames[2].starts_with("event: job\n"));
+        assert!(frames[3].starts_with("id: 2\nevent: job_event\n"));
+        assert_eq!(*get_calls.lock().unwrap(), vec![0, 1]);
+
+        // Disconnecting receiver stops polling cleanly without hitting supervisor.sock.
+        drop(rx);
+        assert!(!super::poll_jobs_sse_step(&sock, None, 20, &mut cursors, &mut last_states, &tx).await);
+
+        srv.await.unwrap();
     }
 }

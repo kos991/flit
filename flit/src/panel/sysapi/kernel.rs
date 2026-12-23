@@ -8,9 +8,9 @@ use axum::{
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Panel, doctor, err_resp, iso_now, json_resp, require_auth};
+use super::{Panel, doctor, err_resp, json_resp, require_auth};
 
 const XANMOD_KEYRING_PATH: &str = "/etc/apt/keyrings/xanmod-archive-keyring.gpg";
 const XANMOD_LIST_PATH: &str = "/etc/apt/sources.list.d/xanmod-release.list";
@@ -35,7 +35,8 @@ pub(super) struct KernelStatus {
     pub recommended_package: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct PlanStep {
     pub action: String,
     pub description: String,
@@ -395,6 +396,121 @@ pub(in crate::panel) async fn get_status(
     )
 }
 
+pub(super) fn map_job_to_kernel_status(job: &Value) -> KernelUpgradeJobStatus {
+    let state = job["state"].as_str().unwrap_or("idle");
+    if state == "idle" {
+        return KernelUpgradeJobStatus::default();
+    }
+    let id = job["id"].as_str().unwrap_or("").to_owned();
+    let payload = &job["payload"];
+    let result = &job["result"];
+    let package = result["package"]
+        .as_str()
+        .or_else(|| payload["package"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let steps: Vec<PlanStep> = payload
+        .get("steps")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let total_steps = payload["total_steps"]
+        .as_u64()
+        .map(|n| n as usize)
+        .unwrap_or_else(|| if steps.is_empty() { 1 } else { steps.len() });
+    let percent = job["progress"].as_u64().unwrap_or(0).min(100) as u8;
+    let started_at = job["created_at"].as_str().unwrap_or("").to_owned();
+    let updated_at = job["updated_at"].as_str().unwrap_or("").to_owned();
+    let raw_error = job["error"].as_str().unwrap_or("").to_owned();
+
+    let (running, status, step_action, step_label, step_index, finished_at, error) = match state {
+        "queued" => (
+            true,
+            "running",
+            "queued",
+            "排队等待执行内核升级",
+            0,
+            String::new(),
+            String::new(),
+        ),
+        "running" => {
+            let idx = if total_steps > 0 {
+                ((percent as usize * total_steps) / 100).min(total_steps.saturating_sub(1))
+            } else {
+                0
+            };
+            (
+                true,
+                "running",
+                "running",
+                "正在执行内核升级",
+                idx,
+                String::new(),
+                String::new(),
+            )
+        }
+        "succeeded" => (
+            false,
+            "succeeded",
+            "done",
+            "内核升级完成",
+            total_steps,
+            updated_at,
+            String::new(),
+        ),
+        "cancelled" => (
+            false,
+            "failed",
+            "cancelled",
+            "内核升级已取消",
+            0,
+            updated_at,
+            if raw_error.is_empty() {
+                "cancelled".to_owned()
+            } else {
+                raw_error
+            },
+        ),
+        "failed" => (
+            false,
+            "failed",
+            "failed",
+            "内核升级失败",
+            0,
+            updated_at,
+            raw_error,
+        ),
+        _ => return KernelUpgradeJobStatus::default(),
+    };
+
+    KernelUpgradeJobStatus {
+        id,
+        running,
+        status: status.to_owned(),
+        package,
+        step_index,
+        total_steps,
+        step_action: step_action.to_owned(),
+        step_label: step_label.to_owned(),
+        percent: if status == "succeeded" { 100 } else { percent },
+        steps,
+        logs: Vec::new(),
+        started_at,
+        finished_at,
+        error,
+    }
+}
+
+fn apply_job_events(status: &mut KernelUpgradeJobStatus, events: &[Value]) {
+    for ev in events {
+        if let Some(msg) = ev["message"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            status.logs.push(msg.to_owned());
+            if status.running {
+                status.step_label = msg.to_owned();
+            }
+        }
+    }
+}
+
 pub(in crate::panel) async fn get_upgrade_status(
     State(panel): State<Panel>,
     headers: HeaderMap,
@@ -402,10 +518,54 @@ pub(in crate::panel) async fn get_upgrade_status(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let job = panel.sys.kernel_job.lock().unwrap().clone();
+    let list_val = match super::supervisor_call("job.list", json!({ "limit": 50 })).await {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            let code = if st == StatusCode::SERVICE_UNAVAILABLE {
+                "supervisor_unavailable"
+            } else {
+                "kernel_upgrade_status_failed"
+            };
+            return err_resp(st, code, &msg);
+        }
+    };
+    let latest_id = list_val["jobs"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|j| j["kind"].as_str() == Some("kernel.upgrade"))
+        })
+        .and_then(|j| j["id"].as_str())
+        .map(str::to_owned);
+    let Some(job_id) = latest_id else {
+        return json_resp(
+            StatusCode::OK,
+            serde_json::to_value(KernelUpgradeJobStatus::default()).unwrap_or_default(),
+        );
+    };
+    let detail = match super::supervisor_call(
+        "job.get",
+        json!({ "job_id": job_id, "since_event_id": 0 }),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err((st, msg)) => {
+            let code = if st == StatusCode::SERVICE_UNAVAILABLE {
+                "supervisor_unavailable"
+            } else {
+                "kernel_upgrade_status_failed"
+            };
+            return err_resp(st, code, &msg);
+        }
+    };
+    let mut mapped = map_job_to_kernel_status(&detail["job"]);
+    if let Some(events) = detail["events"].as_array() {
+        apply_job_events(&mut mapped, events);
+    }
     json_resp(
         StatusCode::OK,
-        serde_json::to_value(job).unwrap_or_default(),
+        serde_json::to_value(mapped).unwrap_or_default(),
     )
 }
 
@@ -414,10 +574,9 @@ pub(in crate::panel) async fn post_upgrade(
     headers: HeaderMap,
     Json(req): Json<KernelUpgradeReq>,
 ) -> Response {
-    let token = match require_auth(&panel, &headers).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
     if !req.dry_run && !req.yes {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -436,27 +595,20 @@ pub(in crate::panel) async fn post_upgrade(
             );
         }
     };
-    let addon_key = format!("{}-{}-{}", plan.flavor, plan.branch, plan.level);
-    let (deb_url, deb_sha256) = if let Some((manifest_url, manifest)) =
-        super::fetch_manifest_json(&panel.client).await
-    {
-        let entry = &manifest["addons"]["kernel"][&status.arch][&addon_key];
-        let u = entry["deb_url"].as_str().unwrap_or("").trim().to_owned();
-        let s = entry["deb_sha256"].as_str().unwrap_or("").trim().to_owned();
-        if !u.is_empty() && !s.is_empty() && super::validate_manifest_url(&u).is_ok() {
-            let pkg_name = entry["package"].as_str().unwrap_or(&plan.package);
-            plan.message = format!("已生成内核升级方案：{pkg_name}（镜像源 {manifest_url}）");
-            if let Some(first) = plan.steps.first_mut() {
-                first.description = format!("从镜像源下载并校验安装 {pkg_name}");
-            }
-            (u, s)
-        } else {
-            (String::new(), String::new())
-        }
-    } else {
-        (String::new(), String::new())
-    };
     if req.dry_run {
+        let addon_key = format!("{}-{}-{}", plan.flavor, plan.branch, plan.level);
+        if let Some((manifest_url, manifest)) = super::fetch_manifest_json(&panel.client).await {
+            let entry = &manifest["addons"]["kernel"][&status.arch][&addon_key];
+            let u = entry["deb_url"].as_str().unwrap_or("").trim();
+            let s = entry["deb_sha256"].as_str().unwrap_or("").trim();
+            if !u.is_empty() && !s.is_empty() && super::validate_manifest_url(u).is_ok() {
+                let pkg_name = entry["package"].as_str().unwrap_or(&plan.package);
+                plan.message = format!("已生成内核升级方案：{pkg_name}（镜像源 {manifest_url}）");
+                if let Some(first) = plan.steps.first_mut() {
+                    first.description = format!("从镜像源下载并校验安装 {pkg_name}");
+                }
+            }
+        }
         return json_resp(
             StatusCode::OK,
             json!({
@@ -471,73 +623,42 @@ pub(in crate::panel) async fn post_upgrade(
         );
     }
 
+    let job = match super::supervisor_call(
+        "job.submit",
+        json!({
+            "kind": "kernel.upgrade",
+            "payload": {
+                "flavor": plan.flavor,
+                "branch": plan.branch,
+                "level": plan.level,
+                "yes": req.yes,
+                "reboot": req.reboot,
+                "package": plan.package,
+                "total_steps": plan.steps.len(),
+                "steps": plan.steps,
+            },
+        }),
+    )
+    .await
     {
-        let mut job = panel.sys.kernel_job.lock().unwrap();
-        if job.running {
+        Ok(v) => v,
+        Err((StatusCode::CONFLICT, _)) => {
             return err_resp(
                 StatusCode::CONFLICT,
                 "kernel_upgrade_busy",
                 "another kernel upgrade is already in progress",
             );
         }
-        *job = KernelUpgradeJobStatus {
-            id: format!("ku-{}", uuid::Uuid::new_v4().simple()),
-            running: true,
-            status: "running".to_string(),
-            package: plan.package.clone(),
-            step_index: 0,
-            total_steps: plan.steps.len(),
-            step_action: "init".to_string(),
-            step_label: "准备执行内核升级".to_string(),
-            percent: 5,
-            steps: plan.steps.clone(),
-            logs: vec![format!("开始安装内核包：{}", plan.package)],
-            started_at: iso_now(),
-            finished_at: String::new(),
-            error: String::new(),
-        };
-    }
-
-    let snap = panel.sys.kernel_job.lock().unwrap().clone();
-    let panel_bg = panel.clone();
-    let plan_bg = plan.clone();
-    tokio::spawn(async move {
-        let res = super::admin::request(
-            &panel_bg,
-            &token,
-            json!({
-                "action": "kernel",
-                "flavor": plan_bg.flavor,
-                "branch": plan_bg.branch,
-                "level": plan_bg.level,
-                "yes": req.yes,
-                "reboot": req.reboot,
-                "deb_url": deb_url,
-                "deb_sha256": deb_sha256,
-            }),
-        )
-        .await
-        .map(|_| ());
-        let mut job = panel_bg.sys.kernel_job.lock().unwrap();
-        job.running = false;
-        job.finished_at = iso_now();
-        match res {
-            Ok(()) => {
-                job.status = "succeeded".to_string();
-                job.percent = 100;
-                job.step_index = job.total_steps;
-                job.step_action = "done".to_string();
-                job.step_label = "内核升级完成".to_string();
-                job.logs.push(format!("完成安装：{}", plan_bg.package));
-            }
-            Err(err) => {
-                job.status = "failed".to_string();
-                job.error = err.clone();
-                job.step_label = "内核升级失败".to_string();
-                job.logs.push(format!("ERROR: {err}"));
-            }
+        Err((st, msg)) => {
+            let code = if st == StatusCode::SERVICE_UNAVAILABLE {
+                "supervisor_unavailable"
+            } else {
+                "kernel_upgrade_submit_failed"
+            };
+            return err_resp(st, code, &msg);
         }
-    });
+    };
+    let snap = map_job_to_kernel_status(&job);
 
     if req.async_job {
         json_resp(
@@ -613,5 +734,122 @@ mod tests {
         let plan = build_plan(&req, &status).unwrap();
         assert_eq!(plan.package, "linux-xanmod-lts-x64v3");
         assert_eq!(plan.steps.len(), 1);
+    }
+
+    #[test]
+    fn maps_job_record_states_to_legacy_kernel_status() {
+        let queued = json!({
+            "id": "job-1",
+            "kind": "kernel.upgrade",
+            "state": "queued",
+            "progress": 0,
+            "payload": {
+                "package": "linux-xanmod-x64v3",
+                "total_steps": 2,
+                "steps": [{
+                    "action": "exec",
+                    "description": "install",
+                    "command": "apt-get",
+                    "args": ["install", "-y", "linux-xanmod-x64v3"]
+                }]
+            },
+            "result": null,
+            "error": null,
+            "created_at": "2026-12-23T01:00:00Z",
+            "updated_at": "2026-12-23T01:00:00Z"
+        });
+        let q = serde_json::to_value(map_job_to_kernel_status(&queued)).unwrap();
+        assert_eq!(q["id"], "job-1");
+        assert_eq!(q["running"], true);
+        assert_eq!(q["status"], "running");
+        assert_eq!(q["package"], "linux-xanmod-x64v3");
+        assert_eq!(q["step_index"], 0);
+        assert_eq!(q["total_steps"], 2);
+        assert_eq!(q["step_action"], "queued");
+        assert_eq!(q["percent"], 0);
+        assert_eq!(q["started_at"], "2026-12-23T01:00:00Z");
+        assert!(q.get("finished_at").is_none());
+        assert!(q.get("error").is_none());
+        assert_eq!(q["steps"].as_array().unwrap().len(), 1);
+
+        let running = json!({
+            "id": "job-1",
+            "kind": "kernel.upgrade",
+            "state": "running",
+            "progress": 70,
+            "payload": { "package": "linux-xanmod-x64v3", "total_steps": 2 },
+            "result": null,
+            "error": null,
+            "created_at": "2026-12-23T01:00:00Z",
+            "updated_at": "2026-12-23T01:00:10Z"
+        });
+        let r = serde_json::to_value(map_job_to_kernel_status(&running)).unwrap();
+        assert_eq!(r["running"], true);
+        assert_eq!(r["status"], "running");
+        assert_eq!(r["step_index"], 1);
+        assert_eq!(r["total_steps"], 2);
+        assert_eq!(r["percent"], 70);
+        assert_eq!(r["step_action"], "running");
+        assert!(r.get("finished_at").is_none());
+
+        let succeeded = json!({
+            "id": "job-1",
+            "kind": "kernel.upgrade",
+            "state": "succeeded",
+            "progress": 100,
+            "payload": { "total_steps": 2 },
+            "result": { "package": "linux-xanmod-lts-x64v3" },
+            "error": null,
+            "created_at": "2026-12-23T01:00:00Z",
+            "updated_at": "2026-12-23T01:01:00Z"
+        });
+        let s = serde_json::to_value(map_job_to_kernel_status(&succeeded)).unwrap();
+        assert_eq!(s["running"], false);
+        assert_eq!(s["status"], "succeeded");
+        assert_eq!(s["package"], "linux-xanmod-lts-x64v3");
+        assert_eq!(s["step_index"], 2);
+        assert_eq!(s["total_steps"], 2);
+        assert_eq!(s["step_action"], "done");
+        assert_eq!(s["percent"], 100);
+        assert_eq!(s["finished_at"], "2026-12-23T01:01:00Z");
+        assert!(s.get("error").is_none());
+
+        let failed = json!({
+            "id": "job-1",
+            "kind": "kernel.upgrade",
+            "state": "failed",
+            "progress": 40,
+            "payload": { "package": "linux-xanmod-x64v3", "total_steps": 2 },
+            "result": null,
+            "error": "apt-get failed",
+            "created_at": "2026-12-23T01:00:00Z",
+            "updated_at": "2026-12-23T01:00:20Z"
+        });
+        let f = serde_json::to_value(map_job_to_kernel_status(&failed)).unwrap();
+        assert_eq!(f["running"], false);
+        assert_eq!(f["status"], "failed");
+        assert_eq!(f["percent"], 40);
+        assert_eq!(f["error"], "apt-get failed");
+        assert_eq!(f["finished_at"], "2026-12-23T01:00:20Z");
+        assert_eq!(f["step_action"], "failed");
+        assert_eq!(f["step_index"], 0);
+
+        let cancelled = json!({
+            "id": "job-1",
+            "kind": "kernel.upgrade",
+            "state": "cancelled",
+            "progress": 30,
+            "payload": { "package": "linux-xanmod-x64v3", "total_steps": 2 },
+            "result": null,
+            "error": null,
+            "created_at": "2026-12-23T01:00:00Z",
+            "updated_at": "2026-12-23T01:00:15Z"
+        });
+        let c = serde_json::to_value(map_job_to_kernel_status(&cancelled)).unwrap();
+        assert_eq!(c["running"], false);
+        assert_eq!(c["status"], "failed");
+        assert_eq!(c["step_action"], "cancelled");
+        assert_eq!(c["error"], "cancelled");
+        assert_eq!(c["finished_at"], "2026-12-23T01:00:15Z");
     }
 }

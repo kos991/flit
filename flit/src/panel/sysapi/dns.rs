@@ -663,74 +663,18 @@ pub(in crate::panel) async fn update_cn_ip(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    if let Some((_, manifest)) = super::fetch_manifest_json(&panel.client).await
-        && let Some(url) = manifest["rules"]["cn_ip"]["url"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        && super::validate_manifest_url(url).is_ok()
-    {
-        let sha_url = manifest["rules"]["cn_ip"]["sha256_url"]
-            .as_str()
-            .filter(|s| !s.is_empty() && super::validate_manifest_url(s).is_ok())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{url}.sha256sum"));
-        candidates.push((url.to_owned(), sha_url));
-    }
-    for url in [
-        "https://gcore.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute",
-        "https://cdn.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute",
-        "https://fastly.jsdelivr.net/gh/jacyl4/chnroute@main/IPchnroute",
-        "https://raw.githubusercontent.com/jacyl4/chnroute/main/IPchnroute",
-    ] {
-        candidates.push((url.to_owned(), format!("{url}.sha256sum")));
-    }
-
-    let mut fetched: Option<(String, Vec<u8>, usize, String)> = None;
-    let mut saw_invalid = false;
-    for (url, checksum) in candidates {
-        let (Ok(bytes), Ok(hash)) = tokio::join!(
-            download(&panel.client, &url, 16 << 20),
-            download(&panel.client, &checksum, 65536)
-        ) else {
-            continue;
-        };
-        if let Some((count, digest)) = validate_cn(&bytes, &hash) {
-            fetched = Some((url, bytes, count, digest));
-            break;
-        }
-        saw_invalid = true;
-    }
-    let Some((url, bytes, count, digest)) = fetched else {
-        return if saw_invalid {
-            err_resp(
-                StatusCode::BAD_GATEWAY,
-                "cnip_invalid",
-                "校验失败，保留原规则",
-            )
-        } else {
-            err_resp(
-                StatusCode::BAD_GATEWAY,
-                "cnip_fetch_failed",
-                "下载失败，保留原规则",
-            )
-        };
-    };
     let _guard = panel.sys.dns_rules_lock.lock().await;
-    let path = PathBuf::from(super::CN_IP_PATH);
-    let current = if flit_config::supervisor::is_available() {
-        super::read_dns_text(super::CN_IP_PATH).into_bytes()
-    } else {
-        std::fs::read(cn_ip_file_path()).unwrap_or_default()
-    };
-    let changed = current != bytes;
-    if changed && let Err(resp) = apply_rules(&panel, &[path], &bytes).await {
-        return resp;
+    match super::submit_and_wait_job("dns.update_cn_ip", json!({}), Duration::from_secs(40)).await {
+        Ok(job) => json_resp(StatusCode::OK, job["result"].clone()),
+        Err((st, _, msg)) => {
+            let code = if msg.contains("checksum or CIDR validation failed") {
+                "cnip_invalid"
+            } else {
+                "cnip_fetch_failed"
+            };
+            err_resp(st, code, &msg)
+        }
     }
-    json_resp(
-        StatusCode::OK,
-        json!({"ok":true,"updated":changed,"unchanged":!changed,"restarted":changed,"entry_count":count,"sha256":digest,"size_bytes":bytes.len(),"source_url":url}),
-    )
 }
 
 fn validate_cn(bytes: &[u8], checksum: &[u8]) -> Option<(usize, String)> {
@@ -996,22 +940,27 @@ pub(in crate::panel) async fn refresh_adblock_subscriptions(
         return resp;
     }
     let _guard = panel.sys.dns_rules_lock.lock().await;
-    let mut subs = load_adblock_subs();
-    if let Err(msg) = refresh_and_compile_subs(&panel, &mut subs, true).await {
-        return err_resp(
-            StatusCode::BAD_GATEWAY,
-            "adblock_subscriptions_refresh_failed",
-            &msg,
-        );
+    match super::submit_and_wait_job("dns.refresh_adblock", json!({}), Duration::from_secs(110))
+        .await
+    {
+        Ok(job) => {
+            let mut out = job["result"].clone();
+            if let Some(obj) = out.as_object_mut() {
+                obj.entry("ok").or_insert(json!(true));
+                obj.entry("subscriptions").or_insert_with(|| json!([]));
+                obj.entry("message")
+                    .or_insert_with(|| json!("OxiDNS 已完成规则拉取与热重载"));
+            } else {
+                out = json!({
+                    "ok": true,
+                    "subscriptions": [],
+                    "message": "OxiDNS 已完成规则拉取与热重载",
+                });
+            }
+            json_resp(StatusCode::OK, out)
+        }
+        Err((st, _, msg)) => err_resp(st, "adblock_subscriptions_refresh_failed", &msg),
     }
-    json_resp(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "subscriptions": subs,
-            "message": "OxiDNS 已完成规则拉取与热重载",
-        }),
-    )
 }
 
 #[derive(Default, Deserialize)]

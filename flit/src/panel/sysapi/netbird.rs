@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -175,44 +176,27 @@ pub(in crate::panel) async fn post_install(
     if let Err(resp) = require_auth(&panel, &headers).await {
         return resp;
     }
-    if find_netbird().is_some() {
-        let mut st = collect_status();
-        st.message = "NetBird 客户端已安装".to_string();
-        return json_resp(StatusCode::OK, serde_json::to_value(st).unwrap_or_default());
-    }
-    let token = super::extract_bearer(&headers).unwrap();
-    let arch = super::current_deb_arch();
-    let (deb_url, deb_sha256) = if let Some((_, manifest)) =
-        super::fetch_manifest_json(&panel.client).await
-    {
-        let entry = &manifest["addons"]["netbird"][arch];
-        let u = entry["deb_url"].as_str().unwrap_or("").trim().to_owned();
-        let s = entry["deb_sha256"].as_str().unwrap_or("").trim().to_owned();
-        if !u.is_empty() && !s.is_empty() && super::validate_manifest_url(&u).is_ok() {
-            (u, s)
-        } else {
-            (String::new(), String::new())
+    match super::submit_and_wait_job("netbird.install", json!({}), Duration::from_secs(110)).await {
+        Ok(job) => {
+            let mut st = tokio::task::spawn_blocking(collect_status)
+                .await
+                .unwrap_or_else(|_| collect_status());
+            if job["result"]["already_installed"] == true {
+                st.message = "NetBird 客户端已安装".to_string();
+            }
+            json_resp(StatusCode::OK, json!(st))
         }
-    } else {
-        (String::new(), String::new())
-    };
-    match super::admin::request(
-        &panel,
-        &token,
-        json!({
-            "action": "install_netbird",
-            "deb_url": deb_url,
-            "deb_sha256": deb_sha256,
-        }),
-    )
-    .await
-    {
-        Ok(_) => json_resp(StatusCode::OK, json!(collect_status())),
-        Err(msg) => err_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "netbird_install_failed",
-            &msg,
-        ),
+        Err((st, _, msg)) => {
+            let status = if matches!(
+                st,
+                StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+            ) {
+                st
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            err_resp(status, "netbird_install_failed", &msg)
+        }
     }
 }
 
@@ -301,17 +285,26 @@ pub(in crate::panel) async fn post_up(
     if !body.setup_key.trim().is_empty() {
         cfg.setup_key_configured = true;
     }
-    let token = super::extract_bearer(&headers).unwrap();
     let op = json!({
-        "action": "netbird_up",
+        "action": "up",
         "management_url": cfg.management_url,
         "admin_url": cfg.admin_url,
         "setup_key": body.setup_key.trim(),
         "hostname": cfg.hostname,
         "disable_dns": cfg.disable_dns,
     });
-    if let Err(msg) = super::admin::request(&panel, &token, op).await {
-        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "netbird_up_failed", &msg);
+    if let Err((st, _, msg)) =
+        super::submit_and_wait_job("netbird.connect", op, Duration::from_secs(25)).await
+    {
+        let status = if matches!(
+            st,
+            StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            st
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
+        return err_resp(status, "netbird_up_failed", &msg);
     }
     if let Err(e) = save_config(&cfg) {
         return err_resp(
@@ -320,23 +313,42 @@ pub(in crate::panel) async fn post_up(
             &e.to_string(),
         );
     }
-    json_resp(StatusCode::OK, json!(collect_status()))
+    let st = tokio::task::spawn_blocking(collect_status)
+        .await
+        .unwrap_or_else(|_| collect_status());
+    json_resp(StatusCode::OK, json!(st))
 }
 pub(in crate::panel) async fn post_down(
     State(panel): State<Panel>,
     headers: HeaderMap,
 ) -> Response {
-    let token = match require_auth(&panel, &headers).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    match super::admin::request(&panel, &token, json!({"action":"netbird_down"})).await {
-        Ok(_) => json_resp(StatusCode::OK, json!(collect_status())),
-        Err(msg) => err_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "netbird_down_failed",
-            &msg,
-        ),
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
+    match super::submit_and_wait_job(
+        "netbird.connect",
+        json!({ "action": "down" }),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(_) => {
+            let st = tokio::task::spawn_blocking(collect_status)
+                .await
+                .unwrap_or_else(|_| collect_status());
+            json_resp(StatusCode::OK, json!(st))
+        }
+        Err((st, _, msg)) => {
+            let status = if matches!(
+                st,
+                StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+            ) {
+                st
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            err_resp(status, "netbird_down_failed", &msg)
+        }
     }
 }
 
