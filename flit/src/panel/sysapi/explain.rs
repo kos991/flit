@@ -11,7 +11,8 @@ use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Panel, err_resp, host, iso_now, json_resp, require_auth, routing};
+use super::{Panel, err_resp, host, iso_now, json_resp, require_auth};
+use crate::panel::routing;
 
 const RECORDER: &str = "/api/plugins/recorder/records";
 const PROJECTION: &str = "http://127.0.0.1:9526/lookup";

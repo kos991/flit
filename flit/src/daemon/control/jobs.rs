@@ -1339,11 +1339,24 @@ async fn run_dns_refresh_adblock(
         return Err(err);
     }
 
+    let oxidns_yaml_path = runtime_dir.join("oxidns.yaml");
+    let prev_yaml = match maybe_bind_adblock_yaml(&oxidns_yaml_path, &target) {
+        Ok(prev) => prev,
+        Err(err) => {
+            restore_file(&target, prev_rules.as_deref());
+            restore_file(subs_path, prev_subs.as_deref());
+            return Err(err);
+        }
+    };
+
     let _ = store.update_job(&job_id, JobState::Running, 85, None, None);
     let _ = store.append_job_event(&job_id, "reloading oxidns", 85);
     if let Err(err) = reload_oxidns(&local_client).await {
         restore_file(&target, prev_rules.as_deref());
         restore_file(subs_path, prev_subs.as_deref());
+        if let Some(prev) = prev_yaml.as_deref() {
+            restore_file(&oxidns_yaml_path, Some(prev));
+        }
         let _ = reload_oxidns(&local_client).await;
         return Err(err).context("oxidns reload failed; rolled back adblock rules");
     }
@@ -1354,6 +1367,23 @@ async fn run_dns_refresh_adblock(
         "subscriptions": subs,
         "rule_bytes": combined.len(),
     })))
+}
+
+fn maybe_bind_adblock_yaml(oxidns_yaml_path: &Path, subs_target: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(raw_yaml) = read_regular_file_nofollow(oxidns_yaml_path)? else {
+        return Ok(None);
+    };
+    let subs_str = subs_target.to_string_lossy();
+    let Some(updated) =
+        crate::panel::sysapi::engine::bind_subscription_rules_yaml(&raw_yaml, &subs_str)
+    else {
+        return Ok(None);
+    };
+    if updated == raw_yaml {
+        return Ok(None);
+    }
+    write_file_atomic(oxidns_yaml_path, updated.as_bytes(), Some(0o644))?;
+    Ok(Some(raw_yaml.into_bytes()))
 }
 
 async fn run_dns_update_cn_ip(
@@ -2834,5 +2864,38 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), 196_608);
         assert_eq!(output.stderr.len(), 196_608);
+    }
+
+    #[test]
+    fn maybe_bind_adblock_yaml_binds_subs_and_prunes_geosite_ads() {
+        let dir = tempdir().unwrap();
+        let yaml_path = dir.path().join("oxidns.yaml");
+        let subs_path = dir.path().join("oxidns/adguard_subs.txt");
+        let initial = r#"plugins:
+- tag: geosite_ads
+  type: geosite
+  args: {file: /var/lib/flit/geosite.dat, selectors: [category-ads-all]}
+- tag: adguard_custom
+  type: adguard_rule
+  args:
+    files:
+    - /run/flit/runtime/oxidns/adguard_custom.txt
+- tag: seq_main
+  type: sequence
+  args:
+  - {matches: ["!qname $custom_allow", "qname $geosite_ads"], exec: "$block_ads"}
+  - {matches: ["!qname $custom_allow", "qname $adguard_custom"], exec: "$block_ads"}
+"#;
+        std::fs::write(&yaml_path, initial).unwrap();
+
+        let prev = maybe_bind_adblock_yaml(&yaml_path, &subs_path).unwrap();
+        assert!(prev.is_some());
+        let updated = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(updated.contains(&subs_path.to_string_lossy().to_string()));
+        assert!(!updated.contains("geosite_ads"));
+
+        // Second invocation is idempotent.
+        let again = maybe_bind_adblock_yaml(&yaml_path, &subs_path).unwrap();
+        assert!(again.is_none());
     }
 }

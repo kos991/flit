@@ -175,7 +175,7 @@ async fn execute_nexttrace(
     port: Option<u16>,
     max_hops: u8,
 ) -> Result<TraceResult, (StatusCode, &'static str, String)> {
-    let Some(bin) = super::find_nexttrace() else {
+    let Some(bin) = super::trace_devices::find_nexttrace() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "nexttrace_unavailable",

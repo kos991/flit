@@ -470,6 +470,47 @@ impl ControlStore {
             .context("clear pending network confirm")?;
         Ok(())
     }
+
+    pub fn update_pending_network_atomic<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(Option<Value>) -> Result<(Option<Option<Value>>, T)>,
+    {
+        let conn = self.conn.lock().expect("control store mutex poisoned");
+        let tx = conn
+            .unchecked_transaction()
+            .context("begin pending network transaction")?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT record_json FROM pending_network_confirm WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("load pending network confirm")?;
+        let current = raw
+            .map(|s| serde_json::from_str(&s).context("parse pending network confirm JSON"))
+            .transpose()?;
+        let (mutation, output) = f(current)?;
+        match mutation {
+            None => {}
+            Some(None) => {
+                tx.execute("DELETE FROM pending_network_confirm", [])
+                    .context("clear pending network confirm")?;
+            }
+            Some(Some(next)) => {
+                let record_json =
+                    serde_json::to_string(&next).context("serialize pending network record")?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO pending_network_confirm (id, record_json, updated_at)
+                     VALUES (1, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                    params![record_json],
+                )
+                .context("save pending network confirm")?;
+            }
+        }
+        tx.commit().context("commit pending network transaction")?;
+        Ok(output)
+    }
 }
 
 fn json_from_sql_error(col: usize, err: serde_json::Error) -> rusqlite::Error {

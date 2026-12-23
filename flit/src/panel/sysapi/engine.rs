@@ -75,6 +75,34 @@ fn switch(rule: &Value) -> Option<&'static str> {
 fn disabled(rule: &Value) -> bool {
     rule["matches"][0] == "qtype A" && rule["matches"][1] == "!qtype A"
 }
+pub(crate) fn bind_subscription_rules_yaml(text: &str, subs_path: &str) -> Option<String> {
+    let mut doc: Value = serde_yaml::from_str(text).ok()?;
+    let plugins = doc["plugins"].as_array_mut()?;
+    let mut bound = false;
+    for p in plugins.iter_mut() {
+        if p["tag"].as_str() == Some("adguard_custom") {
+            let files = p["args"]["files"].as_array_mut()?;
+            if subs_path != super::dns::ADBLOCK_COMPILED_PATH {
+                for entry in files.iter_mut() {
+                    if entry.as_str() == Some(super::dns::ADBLOCK_COMPILED_PATH) {
+                        *entry = json!(subs_path);
+                    }
+                }
+            }
+            let file = json!(subs_path);
+            if !files.contains(&file) {
+                files.push(file);
+            }
+            bound = true;
+        }
+    }
+    if !bound {
+        return None;
+    }
+    super::managed::prune_redundant_geosite_ads(plugins);
+    serde_yaml::to_string(&doc).ok()
+}
+
 fn patch(text: &str, body: &Value) -> Option<String> {
     let mut doc: Value = serde_yaml::from_str(text).ok()?;
     for k in [
@@ -222,6 +250,17 @@ pub(super) async fn update_locked(panel: &Panel, body: &Value) -> Result<(), Sta
     if original == text {
         return host::dns_action(&panel.client, true).await;
     }
+    if flit_config::supervisor::is_available() {
+        return super::supervisor_control_apply(json!({
+            "source": "panel.dns_engine",
+            "files": { "oxidns.yaml": text },
+            "reload_core": false,
+            "reload_oxidns": true,
+        }))
+        .await
+        .map(|_| ())
+        .map_err(|(st, _)| st);
+    }
     let saved = host::save_dns_config(&panel.client, version, &text).await?;
     if let Err(st) = host::dns_action(&panel.client, true).await {
         let next = saved["version"]
@@ -230,13 +269,6 @@ pub(super) async fn update_locked(panel: &Panel, body: &Value) -> Result<(), Sta
         host::save_dns_config(&panel.client, next, original).await?;
         host::dns_action(&panel.client, true).await?;
         return Err(st);
-    }
-    if flit_config::supervisor::is_available() {
-        let sock = flit_config::supervisor::socket_path();
-        let _ = tokio::task::spawn_blocking(move || {
-            flit_config::supervisor::call(&sock, "vault.seal", serde_json::json!({}))
-        })
-        .await;
     }
     Ok(())
 }

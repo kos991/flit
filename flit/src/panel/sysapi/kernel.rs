@@ -597,7 +597,7 @@ pub(in crate::panel) async fn post_upgrade(
     };
     if req.dry_run {
         let addon_key = format!("{}-{}-{}", plan.flavor, plan.branch, plan.level);
-        if let Some((manifest_url, manifest)) = super::fetch_manifest_json(&panel.client).await {
+        if let Some((manifest_url, manifest)) = super::updater::fetch_manifest_json(&panel.client).await {
             let entry = &manifest["addons"]["kernel"][&status.arch][&addon_key];
             let u = entry["deb_url"].as_str().unwrap_or("").trim();
             let s = entry["deb_sha256"].as_str().unwrap_or("").trim();

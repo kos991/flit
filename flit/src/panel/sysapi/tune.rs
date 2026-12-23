@@ -570,21 +570,15 @@ pub(in crate::panel) async fn post_extras(
     if let Some(nat_enabled) = req.single_arm_nat
         && flit_config::supervisor::is_available()
     {
-        let sock = flit_config::supervisor::socket_path();
-        let res = tokio::task::spawn_blocking(move || {
-            flit_config::supervisor::call(
-                &sock,
-                "host.extras",
-                json!({ "single_arm_nat": nat_enabled }),
-            )
-        })
-        .await;
-        if !matches!(res, Ok(Ok(_))) {
-            return err_resp(
-                StatusCode::BAD_GATEWAY,
-                "single_arm_nat_failed",
-                "保存单臂 NAT 开关失败",
-            );
+        if let Err((st, msg)) = super::supervisor_control_apply(json!({
+            "source": "panel.tune_extras",
+            "extras_patch": { "single_arm_nat": nat_enabled },
+            "reload_core": false,
+            "reload_oxidns": false,
+        }))
+        .await
+        {
+            return err_resp(st, "single_arm_nat_failed", &msg);
         }
     }
     let status = collect_stack_extras(read_sysctl("net.ipv4.ip_forward").as_deref() == Some("1"));

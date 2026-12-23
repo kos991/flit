@@ -534,9 +534,12 @@ fn set_unit(unit: &str, enabled: bool, active: bool) -> Result<()> {
     Ok(())
 }
 
-fn extras(settings: [Option<bool>; 4]) -> Result<()> {
+fn extras(
+    settings: [Option<bool>; 4],
+    apply_extras: Option<&(dyn Fn(&Value) -> Result<Value> + Sync)>,
+) -> Result<()> {
     ensure!(settings.iter().any(Option::is_some), "no settings");
-    if flit_config::supervisor::is_available() {
+    if apply_extras.is_some() || flit_config::supervisor::is_available() {
         let mut patch = serde_json::Map::new();
         for (key, val) in ["cake", "route_tune", "pkt_qos", "quic_reject"]
             .into_iter()
@@ -546,8 +549,13 @@ fn extras(settings: [Option<bool>; 4]) -> Result<()> {
                 patch.insert(key.to_owned(), json!(on));
             }
         }
-        let sock = flit_config::supervisor::socket_path();
-        flit_config::supervisor::call(&sock, "host.extras", Value::Object(patch))?;
+        let body = Value::Object(patch);
+        if let Some(cb) = apply_extras {
+            cb(&body)?;
+        } else {
+            let sock = flit_config::supervisor::socket_path();
+            flit_config::supervisor::call(&sock, "host.extras", body)?;
+        }
         return Ok(());
     }
     let mut changes = vec![];
@@ -577,8 +585,17 @@ fn extras(settings: [Option<bool>; 4]) -> Result<()> {
 pub(crate) fn run() -> Result<()> {
     let mut bytes = vec![];
     std::io::stdin().take(8193).read_to_end(&mut bytes)?;
+    let out = execute_with_extras(&bytes, None)?;
+    println!("{out}");
+    Ok(())
+}
+
+pub(crate) fn execute_with_extras(
+    bytes: &[u8],
+    apply_extras: Option<&(dyn Fn(&Value) -> Result<Value> + Sync)>,
+) -> Result<Value> {
     ensure!(bytes.len() <= 8192, "operation too large");
-    let op = serde_json::from_slice::<Operation>(&bytes)
+    let op = serde_json::from_slice::<Operation>(bytes)
         .map_err(|_| anyhow::anyhow!("invalid admin operation"))?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -609,12 +626,16 @@ pub(crate) fn run() -> Result<()> {
         }
         Operation::Rollback {} => apply(None)?,
         Operation::KernelNet { enabled } => {
-            if flit_config::supervisor::is_available() {
-                let sock = flit_config::supervisor::socket_path();
-                let current = flit_config::supervisor::call(&sock, "host.extras", json!({}))?;
+            if apply_extras.is_some() || flit_config::supervisor::is_available() {
+                let current = if let Some(cb) = apply_extras {
+                    cb(&json!({}))?
+                } else {
+                    let sock = flit_config::supervisor::socket_path();
+                    flit_config::supervisor::call(&sock, "host.extras", json!({}))?
+                };
                 let was_enabled = current["cake"].as_bool().unwrap_or(false);
                 if was_enabled != enabled {
-                    extras([Some(enabled), None, None, None])?;
+                    extras([Some(enabled), None, None, None], apply_extras)?;
                     let target = if enabled {
                         let (params, text, _, _) = render_sysctl_profile("auto", 0, 0, "bbr", "cake")
                             .map_err(anyhow::Error::msg)?;
@@ -623,14 +644,14 @@ pub(crate) fn run() -> Result<()> {
                         None
                     };
                     if let Err(err) = apply(target) {
-                        let _ = extras([Some(was_enabled), None, None, None]);
+                        let _ = extras([Some(was_enabled), None, None, None], apply_extras);
                         return Err(err);
                     }
                 }
             } else {
                 let (enabled_before, active_before) = unit_state(EXTRA_UNITS[0])?;
                 if (enabled_before, active_before) != (enabled, enabled) {
-                    extras([Some(enabled), None, None, None])?;
+                    extras([Some(enabled), None, None, None], None)?;
                     let target = if enabled {
                         let (params, text, _, _) = render_sysctl_profile("auto", 0, 0, "bbr", "cake")
                             .map_err(anyhow::Error::msg)?;
@@ -650,7 +671,7 @@ pub(crate) fn run() -> Result<()> {
             route_tune,
             pkt_qos,
             quic_reject,
-        } => extras([cake, route_tune, pkt_qos, quic_reject])?,
+        } => extras([cake, route_tune, pkt_qos, quic_reject], apply_extras)?,
         Operation::Kernel {
             flavor,
             branch,
@@ -752,8 +773,7 @@ pub(crate) fn run() -> Result<()> {
             )?;
         }
     }
-    println!("{}", json!({"ok":true}));
-    Ok(())
+    Ok(json!({"ok":true}))
 }
 
 #[cfg(test)]

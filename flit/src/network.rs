@@ -32,13 +32,13 @@ struct Change {
     deadline: u64,
 }
 
-pub fn run(args: &[String]) -> Result<()> {
+pub fn execute(args: &[String]) -> Result<Value> {
     ensure!(
         cfg!(target_os = "linux"),
         "network management requires Debian Linux"
     );
-    let result = match args {
-        [action] if action == "status" => status()?,
+    match args {
+        [action] if action == "status" => status(),
         [action, interface, address, gateway] if action == "preview" => {
             let (cidr, gateway) = validate(interface, address, gateway)?;
             ensure!(
@@ -46,24 +46,28 @@ pub fn run(args: &[String]) -> Result<()> {
                 "network writes require an active Debian ifupdown backend"
             );
             let old = fs::read_to_string(INTERFACES)?;
-            json!({ "before": old, "after": render(&old, interface, &cidr, gateway)? })
+            Ok(json!({ "before": old, "after": render(&old, interface, &cidr, gateway)? }))
         }
         [action, interface, address, gateway] if action == "apply" => {
-            apply(interface, address, gateway)?
+            apply(interface, address, gateway)
         }
-        [action, id] if action == "confirm" => finish(id.parse()?, false, false)?,
-        [action, id] if action == "rollback" => finish(id.parse()?, true, false)?,
+        [action, id] if action == "confirm" => finish(id.parse()?, false, false),
+        [action, id] if action == "rollback" => finish(id.parse()?, true, false),
         [action] if action == "recover" => {
             let _lock = lock()?;
             match read_pending()? {
-                Some(change) => finish_locked(change, true, true)?,
-                None => json!({"state":"idle"}),
+                Some(change) => finish_locked(change, true, true),
+                None => Ok(json!({"state":"idle"})),
             }
         }
         _ => bail!(
             "network status | preview/apply <interface> <IPv4/CIDR> <gateway> | confirm/rollback <id>"
         ),
-    };
+    }
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let result = execute(args)?;
     println!("{result}");
     Ok(())
 }

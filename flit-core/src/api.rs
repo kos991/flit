@@ -1034,6 +1034,39 @@ impl ControlPlane {
         }
     }
 
+    fn send_supervisor_seal_at(sock: &Path, source: &str, detail: &str) -> Result<()> {
+        let params = json!({
+            "source": source,
+            "detail": detail,
+            "subsystems": "core",
+        });
+        flit_config::supervisor::call_with_timeout(
+            sock,
+            "vault.seal",
+            params,
+            Duration::from_secs(5),
+        )?;
+        Ok(())
+    }
+
+    fn notify_supervisor_seal(source: &str, detail: &str) {
+        let Some(sock_os) = std::env::var_os("FLIT_SUPERVISOR_SOCK") else {
+            return;
+        };
+        if sock_os.is_empty() {
+            return;
+        }
+        let sock = std::path::PathBuf::from(sock_os);
+        if !sock.exists() {
+            return;
+        }
+        let source = source.to_owned();
+        let detail = detail.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _ = Self::send_supervisor_seal_at(&sock, &source, &detail);
+        });
+    }
+
     async fn hot_reload_config(&self) -> (u16, Value) {
         let _update = self.config_updates.lock().await;
         let loaded = match self.config_files.load() {
@@ -1041,12 +1074,16 @@ impl ControlPlane {
             Err(err) => return api_error(422, "invalid_config", format!("{err:#}")),
         };
         match Core7Outbound::prepare_gateway(loaded).await {
-            Ok(prepared) => (200, json!({
-                "state": "reloaded",
-                "rule_count": self.apply_prepared(prepared),
-                "ok": true,
-                "engine": "flit-core"
-            })),
+            Ok(prepared) => {
+                let rule_count = self.apply_prepared(prepared);
+                Self::notify_supervisor_seal("flit-core.reload", "hot reload committed");
+                (200, json!({
+                    "state": "reloaded",
+                    "rule_count": rule_count,
+                    "ok": true,
+                    "engine": "flit-core"
+                }))
+            }
             Err(err) => api_error(422, "reload_failed", format!("{err:#}")),
         }
     }
@@ -1089,13 +1126,22 @@ impl ControlPlane {
         match self.config_files.write_checked(&edit.path, &edit.revision, &edit.content, revision.as_deref()) {
             Ok(source) => {
                 if let Some(prepared) = prepared {
+                    let rule_count = self.apply_prepared(prepared);
+                    Self::notify_supervisor_seal(
+                        "flit-core.save_config",
+                        &format!("saved and reloaded {}", source.path),
+                    );
                     return (200, json!({
                         "path": source.path,
                         "revision": source.revision,
                         "state": "reloaded",
-                        "rule_count": self.apply_prepared(prepared),
+                        "rule_count": rule_count,
                     }));
                 }
+                Self::notify_supervisor_seal(
+                    "flit-core.save_config",
+                    &format!("saved {}", source.path),
+                );
                 (
                     200,
                     json!({
@@ -1188,26 +1234,37 @@ impl ControlPlane {
             return config_error(err);
         }
         match prepared {
-            Some(prepared) => (200, json!({
-                "state": "reloaded",
-                "rule_count": self.apply_prepared(prepared),
-                "ok": true,
-                "engine": "flit-core"
-            })),
-            None => (200, json!({"state": "saved_pending_restart"})),
+            Some(prepared) => {
+                let rule_count = self.apply_prepared(prepared);
+                Self::notify_supervisor_seal("flit-core.restore_config", "restored and reloaded config");
+                (200, json!({
+                    "state": "reloaded",
+                    "rule_count": rule_count,
+                    "ok": true,
+                    "engine": "flit-core"
+                }))
+            }
+            None => {
+                Self::notify_supervisor_seal("flit-core.restore_config", "restored config");
+                (200, json!({"state": "saved_pending_restart"}))
+            }
         }
     }
 
     async fn edit_node(&self, request: Option<NewNode>, id: Option<Uuid>) -> (u16, Value) {
         let _update = self.config_updates.lock().await;
         let files = Arc::clone(&self.config_files);
+        let action = if request.is_some() { "added node" } else { "removed node" };
         let result = tokio::task::spawn_blocking(move || match (request, id) {
             (Some(node), None) => files.add_node(node.name.trim(), node.link.trim()),
             (None, Some(id)) => files.remove_node(id),
             _ => Err(EditError::UnknownSource),
         }).await;
         match result {
-            Ok(Ok(source)) => (200, json!({"path": source.path, "revision": source.revision, "state": "saved_pending_restart"})),
+            Ok(Ok(source)) => {
+                Self::notify_supervisor_seal("flit-core.edit_node", action);
+                (200, json!({"path": source.path, "revision": source.revision, "state": "saved_pending_restart"}))
+            }
             Ok(Err(err)) => config_error(err),
             Err(_) => api_error(503, "config_unavailable", "could not edit the node configuration".into()),
         }
@@ -1221,7 +1278,10 @@ impl ControlPlane {
             let _update = self.config_updates.lock().await;
             let files = Arc::clone(&self.config_files);
             return match tokio::task::spawn_blocking(move || files.add_subscription(provider.name.trim(), provider.url.trim())).await {
-                Ok(Ok(source)) => (200, json!({"path":source.path, "revision":source.revision, "state":"saved_pending_restart"})),
+                Ok(Ok(source)) => {
+                    Self::notify_supervisor_seal("flit-core.provider", "added subscription");
+                    (200, json!({"path":source.path, "revision":source.revision, "state":"saved_pending_restart"}))
+                }
                 Ok(Err(err)) => config_error(err),
                 Err(_) => api_error(503, "config_unavailable", "could not edit subscriptions".into()),
             };
@@ -1243,7 +1303,10 @@ impl ControlPlane {
             let _update = self.config_updates.lock().await;
             let files = Arc::clone(&self.config_files);
             return match tokio::task::spawn_blocking(move || files.remove_subscription(&provider)).await {
-                Ok(Ok(source)) => (200, json!({"path":source.path, "revision":source.revision, "state":"saved_pending_restart"})),
+                Ok(Ok(source)) => {
+                    Self::notify_supervisor_seal("flit-core.provider", "removed subscription");
+                    (200, json!({"path":source.path, "revision":source.revision, "state":"saved_pending_restart"}))
+                }
                 Ok(Err(err)) => config_error(err),
                 Err(_) => api_error(503, "config_unavailable", "could not remove subscription".into()),
             };
@@ -1257,10 +1320,15 @@ impl ControlPlane {
             Err(_) => return api_error(503, "config_unavailable", "could not read Flit configuration".into()),
         };
         match crate::providers::refresh(provider, config).await {
-            Ok(nodes) => (200, json!({
-                "state": if cached { "saved_pending_restart" } else { "validated_without_cache" },
-                "node_count": nodes.len(),
-            })),
+            Ok(nodes) => {
+                if cached {
+                    Self::notify_supervisor_seal("flit-core.provider_refresh", "refreshed cached subscription");
+                }
+                (200, json!({
+                    "state": if cached { "saved_pending_restart" } else { "validated_without_cache" },
+                    "node_count": nodes.len(),
+                }))
+            }
             Err(_) => api_error(502, "provider_fetch_failed", "could not refresh the subscription through its configured route".into()),
         }
     }
@@ -3452,5 +3520,37 @@ mod auto_selector_tests {
         assert!(dp.get("quic_icmp_rejects").is_some());
         assert!(dp.get("egress_qos_hi_pkts").is_some());
         assert!(dp.get("uring_zc_tx_bytes").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_supervisor_seal_at_emits_vault_seal_with_audit_fields() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let resp = json!({ "ok": true, "result": { "sealed": true, "revision": 7 } });
+            let mut out = serde_json::to_vec(&resp).unwrap();
+            out.push(b'\n');
+            stream.write_all(&out).unwrap();
+            req
+        });
+
+        ControlPlane::send_supervisor_seal_at(&sock, "flit-core.edit_node", "added node")
+            .unwrap();
+        let req = srv.join().unwrap();
+        assert_eq!(req["method"], "vault.seal");
+        assert_eq!(req["params"]["source"], "flit-core.edit_node");
+        assert_eq!(req["params"]["detail"], "added node");
+        assert_eq!(req["params"]["subsystems"], "core");
     }
 }

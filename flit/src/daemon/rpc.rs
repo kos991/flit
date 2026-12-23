@@ -12,8 +12,8 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use super::{
     ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, collect_runtime_files,
     control::{
-        ApplyRequest, ControlStore, JobManager, LiveReconcileBackend, Reconciler,
-        apply_default_extras,
+        ApplyRequest, ControlStore, JobManager, LiveReconcileBackend, NetworkConfirmStore,
+        PendingNetworkConfirm, Reconciler, apply_default_extras, network::now_epoch,
     },
 };
 use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
@@ -219,23 +219,182 @@ fn resolve_log_target(source: Option<&str>, unit: Option<&str>) -> (&'static str
     }
 }
 
+fn collect_components_health(ctx: &RpcContext) -> Value {
+    let mut map = serde_json::Map::new();
+    let mut guard = ctx.children.lock().unwrap();
+    for comp in [Component::Core, Component::Oxidns, Component::Panel] {
+        let active = guard
+            .get_mut(&comp)
+            .is_some_and(|mc| mc.child.try_wait().ok().flatten().is_none());
+        let pid = guard.get(&comp).map(|mc| mc.identity.pid);
+        map.insert(
+            comp.as_str().to_owned(),
+            json!({ "active": active, "pid": pid }),
+        );
+    }
+    Value::Object(map)
+}
+
+async fn apply_host_extras(ctx: &RpcContext, params: &Value) -> Result<Value> {
+    let (state, changed) = {
+        // Lock order: write_lock -> extras_lock; release both before seal_tx.send().await.
+        let _write_guard = ctx.reconciler.lock_write().await;
+        let _g = ctx.extras_lock.lock().unwrap();
+        let extras_path = ctx.runtime_dir.join("extras.json");
+        let mut state: Value = fs::read_to_string(&extras_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        let mut changed = false;
+        if let Some(obj) = params.as_object() {
+            if let Some(state_obj) = state.as_object_mut() {
+                for (k, v) in obj {
+                    if matches!(
+                        k.as_str(),
+                        "cake" | "route_tune" | "pkt_qos" | "quic_reject" | "single_arm_nat" | "manifest_url"
+                    ) {
+                        state_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if !obj.is_empty() {
+                fs::write(&extras_path, serde_json::to_vec_pretty(&state)?)?;
+                changed = true;
+            }
+        }
+        (state, changed)
+    };
+    if changed {
+        if state.get("quic_reject").is_some() || state.get("pkt_qos").is_some() {
+            let payload = json!({
+                "quic_reject": state.get("quic_reject").and_then(Value::as_bool),
+                "pkt_qos": state.get("pkt_qos").and_then(Value::as_bool),
+            });
+            tokio::spawn(async move {
+                let Ok(token) = fs::read_to_string("/var/lib/flit/state/guardian.token") else {
+                    return;
+                };
+                let token = token.trim().to_owned();
+                if token.is_empty() {
+                    return;
+                }
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(500))
+                    .build();
+                if let Ok(client) = client {
+                    let _ = client
+                        .post("http://127.0.0.1:9527/api/v1/datapath/features")
+                        .bearer_auth(token)
+                        .json(&payload)
+                        .send()
+                        .await;
+                }
+            });
+        }
+        let _ = ctx.seal_tx.send(()).await;
+    }
+    Ok(state)
+}
+
+fn completed_network_id(args: &[String], val: &Value) -> Option<String> {
+    let state = val.get("state").and_then(Value::as_str)?;
+    if !matches!(state, "confirmed" | "rolled_back" | "idle") {
+        return None;
+    }
+    match args {
+        [action, id] if matches!(action.as_str(), "confirm" | "rollback") => Some(id.clone()),
+        _ => None,
+    }
+}
+
+fn map_topology_mode(stats: Option<&Value>, runtime_dir: &Path) -> &'static str {
+    if let Some(v) = stats.and_then(|s| s.get("topology_mode")) {
+        if v.as_u64() == Some(1) || v.as_str() == Some("transit_pbr") {
+            return "transit_pbr";
+        }
+        if v.as_u64() == Some(0) || v.as_str() == Some("single_arm") {
+            return "single_arm";
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(runtime_dir.join("topology.json"))
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && v.get("mode").and_then(Value::as_str) == Some("transit_pbr")
+    {
+        return "transit_pbr";
+    }
+    "single_arm"
+}
+
+fn map_qdisc_mode(stats: Option<&Value>) -> &'static str {
+    if let Some(v) = stats.and_then(|s| s.get("qdisc_mode")) {
+        if v.as_u64() == Some(1) || v.as_str() == Some("core7_qdisc") {
+            return "core7_qdisc";
+        }
+        if v.as_u64() == Some(0) || v.as_str() == Some("cake") {
+            return "cake";
+        }
+    }
+    "cake"
+}
+
+async fn build_telemetry_snapshot(ctx: &RpcContext) -> Result<Value> {
+    let stats_fut = async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .ok()?;
+        let resp = client
+            .get("http://127.0.0.1:19529/stats")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    };
+    let dns_addr: std::net::SocketAddr = "127.0.0.1:53".parse().unwrap();
+    let dns_fut = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        super::netwatch::dns_probe(dns_addr, "www.baidu.com"),
+    );
+    let (stats_opt, dns_res) = tokio::join!(stats_fut, dns_fut);
+    let dns_ok = matches!(dns_res, Ok(true));
+    let stats = stats_opt.as_ref();
+    let last_good_generation = ctx.control_store.last_good_generation()?;
+    let control_generation = stats
+        .and_then(|s| s.get("control_generation").and_then(Value::as_u64))
+        .or(last_good_generation);
+    let datapath_ready = stats
+        .and_then(|s| s.get("datapath_ready"))
+        .is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true));
+    let topology_mode = map_topology_mode(stats, &ctx.runtime_dir);
+    let qdisc_mode = map_qdisc_mode(stats);
+    let components = collect_components_health(ctx);
+    let qdisc = json!({
+        "available": stats.is_some_and(|s| s.get("qdisc_hi_pkts").is_some() || s.get("egress_qos_hi_pkts").is_some()),
+        "hi_pkts": stats.and_then(|s| s.get("qdisc_hi_pkts").and_then(Value::as_u64)).unwrap_or(0),
+        "med_pkts": stats.and_then(|s| s.get("qdisc_med_pkts").and_then(Value::as_u64)).unwrap_or(0),
+        "lo_pkts": stats.and_then(|s| s.get("qdisc_lo_pkts").and_then(Value::as_u64)).unwrap_or(0),
+        "drops": stats.and_then(|s| s.get("qdisc_drops").and_then(Value::as_u64)).unwrap_or(0),
+        "egress_qos_hi_pkts": stats.and_then(|s| s.get("egress_qos_hi_pkts").and_then(Value::as_u64)).unwrap_or(0),
+    });
+    Ok(json!({
+        "control_generation": control_generation,
+        "last_good_generation": last_good_generation,
+        "topology_mode": topology_mode,
+        "qdisc_mode": qdisc_mode,
+        "components": components,
+        "datapath_ready": datapath_ready,
+        "dns_ok": dns_ok,
+        "qdisc": qdisc,
+    }))
+}
+
 async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
     match req.method.as_str() {
-        "service.status" => {
-            let mut map = serde_json::Map::new();
-            let mut guard = ctx.children.lock().unwrap();
-            for comp in [Component::Core, Component::Oxidns, Component::Panel] {
-                let active = guard
-                    .get_mut(&comp)
-                    .is_some_and(|mc| mc.child.try_wait().ok().flatten().is_none());
-                let pid = guard.get(&comp).map(|mc| mc.identity.pid);
-                map.insert(
-                    comp.as_str().to_owned(),
-                    json!({ "active": active, "pid": pid }),
-                );
-            }
-            Ok(Value::Object(map))
-        }
+        "service.status" => Ok(collect_components_health(ctx)),
         "service.restart" => {
             let name = req.params["component"]
                 .as_str()
@@ -331,6 +490,28 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
                 let _ = ctx.seal_tx.send(()).await;
                 0
             };
+            if let Some(source) = req
+                .params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let detail = req
+                    .params
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("post-commit seal");
+                let subsystems = req
+                    .params
+                    .get("subsystems")
+                    .and_then(Value::as_str)
+                    .unwrap_or("core");
+                let generation = ctx.control_store.last_good_generation()?.unwrap_or(0);
+                let _ = ctx
+                    .control_store
+                    .record_audit(generation, source, subsystems, 0, true, detail);
+            }
             Ok(json!({ "sealed": true, "revision": rev }))
         }
         "host.network" => {
@@ -342,106 +523,69 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
                         .collect()
                 })
                 .unwrap_or_else(|| vec!["status".to_owned()]);
-            let exe = std::env::current_exe()?;
-            let out = tokio::process::Command::new(exe)
-                .arg("network")
-                .args(&args)
-                .output()
-                .await?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            let val: Value = serde_json::from_slice(&out.stdout)
-                .context("invalid network command output")?;
+            let args_run = args.clone();
+            let val = tokio::task::spawn_blocking(move || crate::network::execute(&args_run))
+                .await
+                .context("join host.network task")??;
+            if let Some(id) = completed_network_id(&args, &val) {
+                let _ = NetworkConfirmStore::new(Arc::clone(&ctx.control_store)).clear_if_id(&id);
+            }
             Ok(val)
         }
         "host.admin_op" => {
             let body = serde_json::to_vec(&req.params)?;
-            let exe = std::env::current_exe()?;
-            let mut child = tokio::process::Command::new(exe)
-                .arg("admin-operation")
-                .env_clear()
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(&body).await?;
-                drop(stdin);
-            }
-            let out = child.wait_with_output().await?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            let val: Value = serde_json::from_slice(&out.stdout)?;
+            let rt = tokio::runtime::Handle::current();
+            let ctx_cb = ctx.clone();
+            let val = tokio::task::spawn_blocking(move || {
+                let extras_cb = |patch: &Value| rt.block_on(apply_host_extras(&ctx_cb, patch));
+                crate::panel::sysapi::admin::execute_with_extras(&body, Some(&extras_cb))
+            })
+            .await
+            .context("join host.admin_op task")??;
             Ok(val)
         }
-        "host.extras" => {
-            let (state, changed) = {
-                // Lock order: write_lock -> extras_lock; release both before seal_tx.send().await.
-                let _write_guard = ctx.reconciler.lock_write().await;
-                let _g = ctx.extras_lock.lock().unwrap();
-                let extras_path = ctx.runtime_dir.join("extras.json");
-                let mut state: Value = fs::read_to_string(&extras_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({}));
-                let mut changed = false;
-                if let Some(obj) = req.params.as_object() {
-                    if let Some(state_obj) = state.as_object_mut() {
-                        for (k, v) in obj {
-                            if matches!(
-                                k.as_str(),
-                                "cake" | "route_tune" | "pkt_qos" | "quic_reject" | "single_arm_nat" | "manifest_url"
-                            ) {
-                                state_obj.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                    if !obj.is_empty() {
-                        fs::write(&extras_path, serde_json::to_vec_pretty(&state)?)?;
-                        changed = true;
-                    }
-                }
-                (state, changed)
+        "network.confirm_save" => {
+            let rec = PendingNetworkConfirm {
+                id: req.params["id"]
+                    .as_str()
+                    .context("missing id")?
+                    .to_owned(),
+                nonce: req.params["nonce"]
+                    .as_str()
+                    .context("missing nonce")?
+                    .to_owned(),
+                token: req.params["token"]
+                    .as_str()
+                    .context("missing token")?
+                    .to_owned(),
+                deadline_epoch: req.params["deadline_epoch"]
+                    .as_u64()
+                    .context("missing deadline_epoch")?,
             };
-            if changed {
-                if state.get("quic_reject").is_some() || state.get("pkt_qos").is_some() {
-                    let payload = json!({
-                        "quic_reject": state.get("quic_reject").and_then(Value::as_bool),
-                        "pkt_qos": state.get("pkt_qos").and_then(Value::as_bool),
-                    });
-                    tokio::spawn(async move {
-                        let Ok(token) = fs::read_to_string("/var/lib/flit/state/guardian.token") else {
-                            return;
-                        };
-                        let token = token.trim().to_owned();
-                        if token.is_empty() {
-                            return;
-                        }
-                        let client = reqwest::Client::builder()
-                            .timeout(std::time::Duration::from_millis(500))
-                            .build();
-                        if let Ok(client) = client {
-                            let _ = client
-                                .post("http://127.0.0.1:9527/api/v1/datapath/features")
-                                .bearer_auth(token)
-                                .json(&payload)
-                                .send()
-                                .await;
-                        }
-                    });
-                }
-                let _ = ctx.seal_tx.send(()).await;
-            }
-            Ok(state)
+            NetworkConfirmStore::new(Arc::clone(&ctx.control_store)).save(&rec)?;
+            Ok(json!({ "saved": true }))
         }
+        "network.confirm_take" => {
+            let nonce = req.params["nonce"].as_str().context("missing nonce")?;
+            let matched = NetworkConfirmStore::new(Arc::clone(&ctx.control_store))
+                .take_confirm_by_nonce(nonce, now_epoch())?;
+            match matched {
+                Some(rec) => Ok(json!({
+                    "matched": true,
+                    "id": rec.id,
+                    "token": rec.token,
+                })),
+                None => Ok(json!({ "matched": false })),
+            }
+        }
+        "network.confirm_clear" => {
+            let id = req.params["id"].as_str().context("missing id")?;
+            let cleared =
+                NetworkConfirmStore::new(Arc::clone(&ctx.control_store)).clear_if_id(id)?;
+            Ok(json!({ "cleared": cleared }))
+        }
+        "telemetry.snapshot" => build_telemetry_snapshot(ctx).await,
+        "host.extras" => apply_host_extras(ctx, &req.params).await,
         "host.adblock_refresh" => {
             tokio::spawn(super::scheduler::trigger_adblock_refresh());
             Ok(json!({ "queued": true }))
@@ -802,6 +946,152 @@ mod tests {
         .unwrap();
         assert!(sym_err.is_err());
         assert!(!outside.join("evil.dae").exists());
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn uds_rpc_network_confirm_telemetry_and_seal_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let db_path = dir.path().join("control.db");
+        let sock = dir.path().join("supervisor.sock");
+        let listener = bind_socket(&sock).unwrap();
+
+        let (seal_tx, mut seal_rx) = mpsc::channel(4);
+        let (restart_tx, _restart_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let control_store = Arc::new(ControlStore::open(&db_path).unwrap());
+        let g1 = control_store.next_generation("test", "h1").unwrap();
+        control_store.set_generation_status(g1, "last_good", None).unwrap();
+        let jobs = Arc::new(JobManager::new(
+            Arc::clone(&control_store),
+            runtime.clone(),
+        ));
+        let extras_lock = Arc::new(Mutex::new(()));
+        let reconciler = Arc::new(
+            Reconciler::new(
+                Arc::clone(&control_store),
+                runtime.clone(),
+                LiveReconcileBackend,
+            )
+            .with_extras_lock(Arc::clone(&extras_lock)),
+        );
+        let ctx = RpcContext {
+            runtime_dir: runtime.clone(),
+            children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            seal_tx,
+            restart_tx,
+            extras_lock,
+            control_store: Arc::clone(&control_store),
+            jobs,
+            reconciler,
+        };
+        let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
+
+        let deadline = now_epoch() + 120;
+        let sock_s = sock.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_s,
+                "network.confirm_save",
+                json!({
+                    "id": "net-1",
+                    "nonce": "nonce-xyz",
+                    "token": "tok-123",
+                    "deadline_epoch": deadline,
+                }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved["saved"], true);
+
+        let sock_w = sock.clone();
+        let miss = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_w,
+                "network.confirm_take",
+                json!({ "nonce": "wrong" }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(miss["matched"], false);
+
+        let sock_t = sock.clone();
+        let hit = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_t,
+                "network.confirm_take",
+                json!({ "nonce": "nonce-xyz" }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit["matched"], true);
+        assert_eq!(hit["id"], "net-1");
+        assert_eq!(hit["token"], "tok-123");
+
+        let sock_t2 = sock.clone();
+        let replay = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_t2,
+                "network.confirm_take",
+                json!({ "nonce": "nonce-xyz" }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(replay["matched"], false);
+
+        let sock_tel = sock.clone();
+        let tel = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(&sock_tel, "telemetry.snapshot", json!({}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tel["last_good_generation"], g1);
+        assert_eq!(tel["topology_mode"], "single_arm");
+        assert_eq!(tel["qdisc_mode"], "cake");
+        assert!(tel["components"]["flit-core"].is_object());
+        assert!(tel["qdisc"].is_object());
+
+        let sock_seal = sock.clone();
+        let sealed = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_seal,
+                "vault.seal",
+                json!({
+                    "source": "flit-core.edit_node",
+                    "detail": "added node",
+                    "subsystems": "core",
+                }),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sealed["sealed"], true);
+        assert!(seal_rx.try_recv().is_ok());
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (diff_summary, detail): (String, String) = conn
+            .query_row(
+                "SELECT diff_summary, detail FROM reconcile_audit ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(diff_summary, "flit-core.edit_node");
+        assert_eq!(detail, "added node");
 
         let _ = shutdown_tx.send(true);
         let _ = srv.await;

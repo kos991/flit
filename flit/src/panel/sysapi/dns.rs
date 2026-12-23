@@ -767,6 +767,51 @@ pub(in crate::panel) async fn clear_learned(
         return resp;
     }
     let _guard = panel.sys.dns_rules_lock.lock().await;
+    if flit_config::supervisor::is_available() {
+        let sock = flit_config::supervisor::socket_path();
+        let mut files = serde_json::Map::new();
+        let mut cleared_files = Vec::new();
+        for name in [
+            "learned_cn.txt",
+            "auto_cn.txt",
+            "cn_learned.txt",
+            "learned_domain.txt",
+        ] {
+            let rel = format!("oxidns/{name}");
+            let sock_r = sock.clone();
+            let rel_r = rel.clone();
+            let exists = tokio::task::spawn_blocking(move || {
+                flit_config::supervisor::call(
+                    &sock_r,
+                    "vault.read_file",
+                    json!({ "path": rel_r }),
+                )
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some_and(|v| v["exists"] == true);
+            if exists {
+                files.insert(rel, json!(""));
+                cleared_files.push(PathBuf::from(format!("/run/flit/runtime/oxidns/{name}")));
+            }
+        }
+        if !files.is_empty()
+            && let Err((st, msg)) = super::supervisor_control_apply(json!({
+                "source": "panel.dns_clear_learned",
+                "files": Value::Object(files),
+                "reload_core": false,
+                "reload_oxidns": true,
+            }))
+            .await
+        {
+            return err_resp(st, "reload_failed", &msg);
+        }
+        return json_resp(
+            StatusCode::OK,
+            json!({"ok":true,"cleared_files":cleared_files,"reloaded":!cleared_files.is_empty()}),
+        );
+    }
     let mut files = vec![];
     for name in [
         "learned_cn.txt",
@@ -845,6 +890,43 @@ async fn refresh_and_compile_subs(
         }
     }
     if fetch_remote {
+        if flit_config::supervisor::is_available() {
+            let state = Path::new(ADBLOCK_SUBS_STATE_PATH);
+            let old = match std::fs::read(state) {
+                Ok(data) => Some(data),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            if let Err(e) = save_adblock_subs(subs) {
+                return Err(e.to_string());
+            }
+            let mut files = serde_json::Map::new();
+            files.insert("oxidns/adguard_subs.txt".to_owned(), Value::String(combined));
+            if let Ok(cfg) = host::dns_json(&panel.client, Method::GET, "/api/config", None).await
+                && let Some(orig) = cfg["content"].as_str()
+                && let Some(patched) = super::engine::bind_subscription_rules_yaml(
+                    orig,
+                    &runtime_oxidns_file("adguard_subs.txt"),
+                )
+                && patched != orig
+            {
+                files.insert("oxidns.yaml".to_owned(), Value::String(patched));
+            }
+            if let Err((st, msg)) = super::supervisor_control_apply(json!({
+                "source": "panel.adblock_subs",
+                "files": Value::Object(files),
+                "reload_core": false,
+                "reload_oxidns": true,
+            }))
+            .await
+            {
+                let restored = rollback_dns_rules(vec![(state, old)]);
+                return Err(format!(
+                    "去广告规则加载失败 (HTTP {st}: {msg}), 恢复原状态: {restored}"
+                ));
+            }
+            return Ok(());
+        }
         let target = Path::new(ADBLOCK_COMPILED_PATH);
         let prev = stage_dns_rule(target, combined.as_bytes())
             .map_err(|e| format!("写入去广告规则文件失败: {e}"))?;
