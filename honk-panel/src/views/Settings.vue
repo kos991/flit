@@ -935,10 +935,267 @@ async function loadLogs() {
   }
 }
 
+/* ---- 出口队列调度 (CAKE / core7_qdisc) ---- */
+const qdiscStatus = ref(null)
+const qdiscMode = ref('cake')
+const qdiscIface = ref('')
+const qdiscUpKbit = ref('')
+const qdiscDownKbit = ref('')
+const qdiscTouched = ref(false)
+
+const qdiscStats = computed(() => qdiscStatus.value?.stats || null)
+
+function hydrateQdisc(st, { force = false } = {}) {
+  if (!st || typeof st !== 'object') return
+  qdiscStatus.value = st
+  if (force || !qdiscTouched.value) {
+    qdiscMode.value = st.mode === 'core7_qdisc' ? 'core7_qdisc' : 'cake'
+    qdiscIface.value = String(st.iface || '')
+    qdiscUpKbit.value = st.upload_kbit != null ? String(st.upload_kbit) : ''
+    qdiscDownKbit.value = st.download_kbit != null ? String(st.download_kbit) : ''
+  }
+}
+
+async function loadQdisc({ force = false } = {}) {
+  try {
+    const st = await sysApi.getSysQdisc()
+    hydrateQdisc(st, { force })
+  } catch {
+    // ignore when daemon control channel unavailable
+  }
+}
+
+async function applyQdisc() {
+  if (busyKey.value) return
+  if (
+    qdiscMode.value === 'core7_qdisc' &&
+    !confirm('core7_qdisc 为实验性内核队列模式，将在下发后执行 5 秒丢包探测，异常时自动回退至 CAKE。确认应用？')
+  ) {
+    return
+  }
+  busyKey.value = 'qdisc_apply'
+  try {
+    const res = await sysApi.applySysQdisc({
+      mode: qdiscMode.value,
+      iface: qdiscIface.value.trim(),
+      upload_kbit: qdiscUpKbit.value === '' ? undefined : Number(qdiscUpKbit.value),
+      download_kbit: qdiscDownKbit.value === '' ? undefined : Number(qdiscDownKbit.value),
+    })
+    qdiscTouched.value = false
+    hydrateQdisc(res, { force: true })
+    if (res?.fallback_error) {
+      notify(`core7_qdisc 已自动回退至 CAKE：${res.fallback_error}`, 'warn', 6000)
+    } else {
+      notify(`队列调度已切换为 ${res?.mode === 'core7_qdisc' ? 'core7_qdisc' : 'CAKE'}`)
+    }
+  } catch (e) {
+    notify('应用队列调度失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+/* ---- 转发拓扑模式 (single_arm / transit_pbr，120s 死人开关确认) ---- */
+const TOPO_CREDS_KEY = 'flit.topology.pending'
+const topoCurrent = ref(null)
+const topoPending = ref(null)
+const topoRemainSec = ref(0)
+const topoTouched = ref(false)
+const topoConfirmCreds = ref(null)
+const topoForm = ref({
+  mode: 'single_arm',
+  ingress_if: '',
+  ingress_ip: '',
+  egress_if: '',
+  egress_ip: '',
+  upstream_router_ip: '',
+  lan_subnets: '',
+  egress_snat_direct: true,
+  icmp_gate_on_unhealthy: false,
+})
+let topoCountdown = null
+let topoRefreshTimer = null
+
+const hasTopoConfirmCreds = computed(() => {
+  const p = topoPending.value
+  const c = topoConfirmCreds.value
+  return Boolean(p && c && c.id === p.id && c.nonce && c.token)
+})
+
+function loadStoredTopoCreds() {
+  try {
+    if (typeof sessionStorage === 'undefined') return null
+    const raw = sessionStorage.getItem(TOPO_CREDS_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed && parsed.id && parsed.nonce && parsed.token) return parsed
+  } catch {
+    // ignore storage errors
+  }
+  return null
+}
+
+function saveStoredTopoCreds(creds) {
+  topoConfirmCreds.value = creds
+  try {
+    if (typeof sessionStorage === 'undefined') return
+    if (creds) sessionStorage.setItem(TOPO_CREDS_KEY, JSON.stringify(creds))
+    else sessionStorage.removeItem(TOPO_CREDS_KEY)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearTopoTimer() {
+  if (topoCountdown) {
+    clearInterval(topoCountdown)
+    topoCountdown = null
+  }
+  if (topoRefreshTimer) {
+    clearTimeout(topoRefreshTimer)
+    topoRefreshTimer = null
+  }
+}
+
+function hydrateTopology(res, { force = false } = {}) {
+  if (!res || typeof res !== 'object') return
+  const cfg = res.topology || null
+  if (cfg) {
+    topoCurrent.value = cfg
+    if (force || !topoTouched.value) {
+      topoForm.value = {
+        mode: cfg.mode === 'transit_pbr' ? 'transit_pbr' : 'single_arm',
+        ingress_if: String(cfg.ingress_if || ''),
+        ingress_ip: String(cfg.ingress_ip || ''),
+        egress_if: String(cfg.egress_if || ''),
+        egress_ip: String(cfg.egress_ip || ''),
+        upstream_router_ip: String(cfg.upstream_router_ip || ''),
+        lan_subnets: Array.isArray(cfg.lan_subnets) ? cfg.lan_subnets.join(', ') : '',
+        egress_snat_direct: cfg.egress_snat_direct !== false,
+        icmp_gate_on_unhealthy: Boolean(cfg.icmp_gate_on_unhealthy),
+      }
+    }
+  }
+  const pending = res.pending || null
+  topoPending.value = pending
+  if (pending) {
+    const stored = topoConfirmCreds.value || loadStoredTopoCreds()
+    if (stored && stored.id === pending.id) {
+      topoConfirmCreds.value = stored
+    } else if (stored) {
+      saveStoredTopoCreds(null)
+    }
+    const deadlineMs = Number(pending.deadline_epoch || 0) * 1000
+    clearTopoTimer()
+    const tick = () => {
+      topoRemainSec.value = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000))
+      if (topoRemainSec.value <= 0) {
+        clearTopoTimer()
+        saveStoredTopoCreds(null)
+        topoRefreshTimer = setTimeout(() => {
+          loadTopology({ force: true })
+        }, 1200)
+      }
+    }
+    tick()
+    topoCountdown = setInterval(tick, 1000)
+  } else {
+    clearTopoTimer()
+    topoRemainSec.value = 0
+    saveStoredTopoCreds(null)
+  }
+}
+
+async function loadTopology({ force = false } = {}) {
+  try {
+    const st = await sysApi.getSysTopology()
+    hydrateTopology(st, { force })
+    if (st?.pending) opsOpen.value = true
+  } catch {
+    // ignore when daemon control channel unavailable
+  }
+}
+
+async function applyTopology() {
+  if (busyKey.value || topoPending.value) return
+  if (
+    !confirm(
+      `确认切换转发拓扑为 ${topoForm.value.mode === 'transit_pbr' ? 'transit_pbr（双口串接 PBR）' : 'single_arm（单臂）'}？\n120 秒内未确认将自动回滚原拓扑。`
+    )
+  ) {
+    return
+  }
+  busyKey.value = 'topo_apply'
+  try {
+    const res = await sysApi.applySysTopology({
+      mode: topoForm.value.mode,
+      ingress_if: topoForm.value.ingress_if,
+      ingress_ip: topoForm.value.ingress_ip,
+      egress_if: topoForm.value.egress_if,
+      egress_ip: topoForm.value.egress_ip,
+      upstream_router_ip: topoForm.value.upstream_router_ip,
+      lan_subnets: topoForm.value.lan_subnets,
+      egress_snat_direct: topoForm.value.egress_snat_direct,
+      icmp_gate_on_unhealthy: topoForm.value.icmp_gate_on_unhealthy,
+    })
+    topoTouched.value = false
+    if (res?.id && res?.nonce && res?.token) {
+      saveStoredTopoCreds({
+        id: res.id,
+        nonce: res.nonce,
+        token: res.token,
+        deadline_epoch: res.deadline_epoch,
+      })
+    }
+    hydrateTopology(
+      {
+        topology: res?.topology || topoCurrent.value,
+        pending: res?.pending
+          ? { id: res.id, deadline_epoch: res.deadline_epoch, target: res.topology }
+          : null,
+      },
+      { force: true }
+    )
+    notify('拓扑配置已临时生效，请在 120 秒内确认保留（超时自动回滚）')
+  } catch (e) {
+    notify('应用拓扑配置失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function confirmTopology() {
+  if (busyKey.value || !hasTopoConfirmCreds.value) return
+  busyKey.value = 'topo_confirm'
+  try {
+    const c = topoConfirmCreds.value
+    const res = await sysApi.confirmSysTopology({ id: c.id, nonce: c.nonce, token: c.token })
+    if (res?.confirmed) {
+      clearTopoTimer()
+      saveStoredTopoCreds(null)
+      topoPending.value = null
+      topoRemainSec.value = 0
+      topoTouched.value = false
+      await loadTopology({ force: true })
+      notify('转发拓扑已确认生效，自动回滚已取消')
+    } else {
+      notify('确认未生效，可能已超时或令牌不匹配', 'warn', 5000)
+      await loadTopology({ force: true })
+    }
+  } catch (e) {
+    notify('确认拓扑失败：' + (e.message || '未知错误'), 'bad', 0)
+    await loadTopology()
+  } finally {
+    busyKey.value = ''
+  }
+}
+
 function toggleOpsPanel() {
   opsOpen.value = !opsOpen.value
   if (opsOpen.value) {
     loadNetwork()
+    loadQdisc()
+    loadTopology()
     if (!updateInfo.value) {
       loadUpdateStatus({ silent: true })
     }
@@ -948,10 +1205,13 @@ function toggleOpsPanel() {
 onMounted(() => {
   loadStatus()
   loadNetwork()
+  loadQdisc()
+  loadTopology()
 })
 
 onBeforeUnmount(() => {
   clearNetTimer()
+  clearTopoTimer()
   if (msgTimer) clearTimeout(msgTimer)
 })
 </script>
@@ -1396,6 +1656,163 @@ onBeforeUnmount(() => {
                 <button type="button" class="st-btn-sm danger" :disabled="!!busyKey" @click="rollbackNetwork">
                   {{ busyKey === 'net_rollback' ? '回滚中…' : '立即回滚' }}
                 </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-ops-row">
+            <div class="st-ops-lbl">
+              出口队列调度
+              <span class="st-net-chip mono">{{ qdiscStatus?.mode === 'core7_qdisc' ? 'core7_qdisc' : 'CAKE' }}</span>
+              <span v-if="qdiscStatus?.ingress_ifb_active" class="st-net-chip mono">IFB</span>
+            </div>
+            <div class="st-qdisc-grid">
+              <select
+                v-model="qdiscMode"
+                class="st-select"
+                aria-label="队列调度模式"
+                :disabled="!!busyKey"
+                @change="qdiscTouched = true"
+              >
+                <option value="cake">CAKE（默认）</option>
+                <option value="core7_qdisc">core7_qdisc（5s 异常自动回退）</option>
+              </select>
+              <input
+                v-model="qdiscIface"
+                class="mono"
+                placeholder="网卡（留空自动）"
+                :disabled="!!busyKey"
+                @input="qdiscTouched = true"
+              />
+              <input
+                v-model="qdiscUpKbit"
+                type="number"
+                min="0"
+                class="mono"
+                placeholder="上行 kbit/s"
+                :disabled="!!busyKey"
+                @input="qdiscTouched = true"
+              />
+              <input
+                v-model="qdiscDownKbit"
+                type="number"
+                min="0"
+                class="mono"
+                placeholder="下行 kbit/s"
+                :disabled="!!busyKey"
+                @input="qdiscTouched = true"
+              />
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="applyQdisc">
+                {{ busyKey === 'qdisc_apply' ? '探测中…' : '应用队列' }}
+              </button>
+              <button type="button" class="st-btn-sm" :disabled="!!busyKey" @click="loadQdisc({ force: true })">
+                刷新
+              </button>
+            </div>
+            <div v-if="qdiscStatus?.fallback_error" class="st-alert warn">
+              已自动回退 CAKE：{{ qdiscStatus.fallback_error }}
+            </div>
+            <div class="st-ops-acts">
+              <span class="st-net-chip mono">hi {{ qdiscStats ? `${qdiscStats.hi_enqueued} / drop ${qdiscStats.hi_dropped}` : '—' }}</span>
+              <span class="st-net-chip mono">med {{ qdiscStats ? `${qdiscStats.med_enqueued} / drop ${qdiscStats.med_dropped}` : '—' }}</span>
+              <span class="st-net-chip mono">lo {{ qdiscStats ? `${qdiscStats.lo_enqueued} / drop ${qdiscStats.lo_dropped}` : '—' }}</span>
+              <span class="st-net-chip mono">rate {{ qdiscStats ? `${qdiscStats.rate_ns_per_byte} ns/B` : '—' }}</span>
+            </div>
+          </div>
+
+          <div class="st-ops-row">
+            <div class="st-ops-lbl">
+              转发拓扑模式
+              <span class="st-net-chip mono">{{ topoCurrent?.mode === 'transit_pbr' ? 'transit_pbr' : 'single_arm' }}</span>
+            </div>
+            <div class="st-ops-acts">
+              <select
+                v-model="topoForm.mode"
+                class="st-select"
+                aria-label="转发拓扑模式"
+                :disabled="!!busyKey || !!topoPending"
+                @change="topoTouched = true"
+              >
+                <option value="single_arm">single_arm（单臂默认）</option>
+                <option value="transit_pbr">transit_pbr（双口串接 PBR）</option>
+              </select>
+              <label class="st-check-inline">
+                <input
+                  v-model="topoForm.egress_snat_direct"
+                  type="checkbox"
+                  :disabled="!!busyKey || !!topoPending"
+                  @change="topoTouched = true"
+                />
+                <span>直连出口 SNAT</span>
+              </label>
+              <label class="st-check-inline">
+                <input
+                  v-model="topoForm.icmp_gate_on_unhealthy"
+                  type="checkbox"
+                  :disabled="!!busyKey || !!topoPending"
+                  @change="topoTouched = true"
+                />
+                <span>异常时阻断 ICMP</span>
+              </label>
+              <button type="button" class="st-btn-sm primary" :disabled="!!busyKey || !!topoPending" @click="applyTopology">
+                {{ busyKey === 'topo_apply' ? '切换中…' : '应用拓扑' }}
+              </button>
+            </div>
+            <div v-if="topoForm.mode === 'transit_pbr'" class="st-topo-grid">
+              <input
+                v-model="topoForm.ingress_if"
+                class="mono"
+                placeholder="入口网卡 (如 eth0)"
+                :disabled="!!busyKey || !!topoPending"
+                @input="topoTouched = true"
+              />
+              <input
+                v-model="topoForm.ingress_ip"
+                class="mono"
+                placeholder="入口 IP (如 10.254.0.2)"
+                :disabled="!!busyKey || !!topoPending"
+                @input="topoTouched = true"
+              />
+              <input
+                v-model="topoForm.egress_if"
+                class="mono"
+                placeholder="出口网卡 (如 eth1)"
+                :disabled="!!busyKey || !!topoPending"
+                @input="topoTouched = true"
+              />
+              <input
+                v-model="topoForm.egress_ip"
+                class="mono"
+                placeholder="出口 IP（可选）"
+                :disabled="!!busyKey || !!topoPending"
+                @input="topoTouched = true"
+              />
+              <input
+                v-model="topoForm.upstream_router_ip"
+                class="mono"
+                placeholder="上游路由 IP (如 10.254.0.1)"
+                :disabled="!!busyKey || !!topoPending"
+                @input="topoTouched = true"
+              />
+              <input
+                v-model="topoForm.lan_subnets"
+                class="mono"
+                placeholder="LAN 网段，逗号分隔 (如 192.168.0.0/24)"
+                :disabled="!!busyKey || !!topoPending"
+                @input="topoTouched = true"
+              />
+            </div>
+            <div v-if="topoPending" class="st-alert warn">
+              <div>
+                待确认拓扑切换：目标 <span class="mono">{{ topoPending.target?.mode || '—' }}</span>，剩余确认时间 <b>{{ topoRemainSec }}s</b>（超时自动回滚）
+              </div>
+              <div v-if="hasTopoConfirmCreds" class="st-ops-acts" style="margin-top: 6px;">
+                <button type="button" class="st-btn-sm primary" :disabled="!!busyKey" @click="confirmTopology">
+                  {{ busyKey === 'topo_confirm' ? '确认中…' : '确认保留拓扑' }}
+                </button>
+              </div>
+              <div v-else class="muted" style="margin-top: 4px;">
+                当前会话无确认令牌，倒计时结束将自动回滚原拓扑。
               </div>
             </div>
           </div>
@@ -2160,6 +2577,18 @@ onBeforeUnmount(() => {
   gap: 8px;
   align-items: center;
 }
+.st-qdisc-grid {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.3fr) minmax(110px, 0.9fr) repeat(2, minmax(100px, 0.8fr)) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+.st-topo-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+}
 .st-warn-text { font-size: var(--fs-xs); color: var(--bad); }
 
 .st-diag-panel {
@@ -2250,7 +2679,9 @@ onBeforeUnmount(() => {
 @media (max-width: 820px) {
   .st-shell { padding: 14px 12px calc(80px + env(safe-area-inset-bottom)); }
   .st-rules-grid,
-  .st-net-grid { grid-template-columns: 1fr; }
+  .st-net-grid,
+  .st-qdisc-grid,
+  .st-topo-grid { grid-template-columns: 1fr; }
   .st-inline-btn { padding: 5px 11px; }
   .st-ops-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .st-toast {

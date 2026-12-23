@@ -189,9 +189,10 @@ pub(super) async fn supervisor_call_at(
     supervisor_call_at_with_timeout(sock, method, params, Duration::from_secs(30)).await
 }
 
-pub(super) async fn supervisor_call(
+pub(super) async fn supervisor_call_with_timeout(
     method: &'static str,
     params: Value,
+    timeout: Duration,
 ) -> Result<Value, (StatusCode, String)> {
     if !flit_config::supervisor::is_available() {
         return Err((
@@ -200,7 +201,14 @@ pub(super) async fn supervisor_call(
         ));
     }
     let sock = flit_config::supervisor::socket_path();
-    supervisor_call_at(&sock, method, params).await
+    supervisor_call_at_with_timeout(&sock, method, params, timeout).await
+}
+
+pub(super) async fn supervisor_call(
+    method: &'static str,
+    params: Value,
+) -> Result<Value, (StatusCode, String)> {
+    supervisor_call_with_timeout(method, params, Duration::from_secs(30)).await
 }
 
 
@@ -986,6 +994,68 @@ pub(super) async fn egress_diagnostics_evaluate(
         Some(payload),
     )
     .await
+}
+
+pub(super) async fn qdisc_get(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
+    match supervisor_call("qdisc.get", json!({})).await {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err((st, msg)) => err_resp(st, "qdisc_get_failed", &msg),
+    }
+}
+
+pub(super) async fn qdisc_apply(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
+    match supervisor_call_with_timeout("qdisc.apply", payload, Duration::from_secs(25)).await {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err((st, msg)) => err_resp(st, "qdisc_apply_failed", &msg),
+    }
+}
+
+pub(super) async fn topology_get(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
+    match supervisor_call("topology.get", json!({})).await {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err((st, msg)) => err_resp(st, "topology_get_failed", &msg),
+    }
+}
+
+pub(super) async fn topology_apply(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
+    match supervisor_call("topology.apply", payload).await {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err((st, msg)) => err_resp(st, "topology_apply_failed", &msg),
+    }
+}
+
+pub(super) async fn topology_confirm(
+    State(panel): State<Panel>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
+    match supervisor_call("topology.confirm", payload).await {
+        Ok(val) => json_resp(StatusCode::OK, val),
+        Err((st, msg)) => err_resp(st, "topology_confirm_failed", &msg),
+    }
 }
 
 #[cfg(test)]

@@ -1025,6 +1025,194 @@ test('M3 protection, DNS override/degradation, and egress hygiene API wrappers t
   }
 })
 
+test('qdisc, topology, and protection qos_tier API wrappers send Bearer auth and expected payloads', async () => {
+  const env = installMockEnv((url, init) => {
+    const u = String(url)
+    if (u.endsWith('/sys/qdisc') && init.method === 'GET') {
+      return {
+        status: 200,
+        body: {
+          mode: 'cake',
+          iface: 'eth0',
+          upload_kbit: 50000,
+          download_kbit: 200000,
+          ingress_ifb_active: true,
+          fallback_error: null,
+          stats: null,
+        },
+      }
+    }
+    if (u.endsWith('/sys/qdisc') && init.method === 'POST') {
+      return {
+        status: 200,
+        body: {
+          mode: 'core7_qdisc',
+          iface: 'eth1',
+          upload_kbit: 80000,
+          download_kbit: 300000,
+          ingress_ifb_active: true,
+          fallback_error: null,
+          stats: {
+            hi_enqueued: 120,
+            med_enqueued: 45,
+            lo_enqueued: 30,
+            hi_dropped: 0,
+            med_dropped: 1,
+            lo_dropped: 2,
+            rate_ns_per_byte: 100,
+          },
+        },
+      }
+    }
+    if (u.endsWith('/sys/topology') && init.method === 'GET') {
+      return {
+        status: 200,
+        body: {
+          topology: {
+            mode: 'single_arm',
+            ingress_if: '',
+            ingress_ip: '',
+            egress_if: '',
+            egress_ip: '',
+            upstream_router_ip: '',
+            lan_subnets: [],
+            egress_snat_direct: true,
+            probe_bind: null,
+            icmp_gate_on_unhealthy: false,
+          },
+          pending: null,
+        },
+      }
+    }
+    if (u.endsWith('/sys/topology') && init.method === 'POST') {
+      return {
+        status: 200,
+        body: {
+          pending: true,
+          id: 'topo-1',
+          nonce: 'n-1',
+          token: 't-1',
+          deadline_epoch: 1800000120,
+          topology: {
+            mode: 'transit_pbr',
+            ingress_if: 'eth0',
+            ingress_ip: '10.254.0.2',
+            egress_if: 'eth1',
+            egress_ip: '192.168.100.2',
+            upstream_router_ip: '10.254.0.1',
+            lan_subnets: ['192.168.0.0/24', '10.20.0.0/16'],
+            egress_snat_direct: false,
+            probe_bind: '10.254.0.2:9529',
+            icmp_gate_on_unhealthy: true,
+          },
+        },
+      }
+    }
+    if (u.endsWith('/sys/topology/confirm') && init.method === 'POST') {
+      return { status: 200, body: { confirmed: true } }
+    }
+    if (u.endsWith('/sys/protection') && init.method === 'PUT') {
+      return { status: 200, body: { ok: true, policy: JSON.parse(init.body) } }
+    }
+    return { status: 404, body: {} }
+  })
+
+  try {
+    const qStatus = await sys.getSysQdisc()
+    assert.equal(qStatus.mode, 'cake')
+    assert.equal(qStatus.stats, null)
+    assert.equal(env.calls[0].url, 'http://127.0.0.1:9528/sys/qdisc')
+    assert.equal(env.calls[0].init.method, 'GET')
+
+    const qApplied = await sys.applySysQdisc({
+      mode: 'core7_qdisc',
+      iface: ' eth1 ',
+      upload_kbit: 80000,
+      download_kbit: 300000,
+    })
+    assert.equal(qApplied.mode, 'core7_qdisc')
+    assert.equal(qApplied.stats.hi_enqueued, 120)
+    assert.equal(env.calls[1].url, 'http://127.0.0.1:9528/sys/qdisc')
+    assert.equal(env.calls[1].init.method, 'POST')
+    assert.deepEqual(JSON.parse(env.calls[1].init.body), {
+      mode: 'core7_qdisc',
+      iface: 'eth1',
+      upload_kbit: 80000,
+      download_kbit: 300000,
+    })
+
+    const topoGet = await sys.getSysTopology()
+    assert.equal(topoGet.topology.mode, 'single_arm')
+    assert.equal(topoGet.pending, null)
+    assert.equal(env.calls[2].url, 'http://127.0.0.1:9528/sys/topology')
+    assert.equal(env.calls[2].init.method, 'GET')
+
+    const topoApplied = await sys.applySysTopology({
+      mode: 'transit_pbr',
+      ingress_if: ' eth0 ',
+      ingress_ip: ' 10.254.0.2 ',
+      egress_if: ' eth1 ',
+      egress_ip: ' 192.168.100.2 ',
+      upstream_router_ip: ' 10.254.0.1 ',
+      lan_subnets: '192.168.0.0/24, 10.20.0.0/16',
+      egress_snat_direct: false,
+      probe_bind: ' 10.254.0.2:9529 ',
+      icmp_gate_on_unhealthy: true,
+    })
+    assert.equal(topoApplied.pending, true)
+    assert.equal(topoApplied.id, 'topo-1')
+    assert.equal(env.calls[3].url, 'http://127.0.0.1:9528/sys/topology')
+    assert.equal(env.calls[3].init.method, 'POST')
+    assert.deepEqual(JSON.parse(env.calls[3].init.body), {
+      topology: {
+        mode: 'transit_pbr',
+        ingress_if: 'eth0',
+        ingress_ip: '10.254.0.2',
+        egress_if: 'eth1',
+        egress_ip: '192.168.100.2',
+        upstream_router_ip: '10.254.0.1',
+        lan_subnets: ['192.168.0.0/24', '10.20.0.0/16'],
+        egress_snat_direct: false,
+        probe_bind: '10.254.0.2:9529',
+        icmp_gate_on_unhealthy: true,
+      },
+    })
+
+    const topoConf = await sys.confirmSysTopology({ id: ' topo-1 ', nonce: ' n-1 ', token: ' t-1 ' })
+    assert.equal(topoConf.confirmed, true)
+    assert.equal(env.calls[4].url, 'http://127.0.0.1:9528/sys/topology/confirm')
+    assert.equal(env.calls[4].init.method, 'POST')
+    assert.deepEqual(JSON.parse(env.calls[4].init.body), {
+      id: 'topo-1',
+      nonce: 'n-1',
+      token: 't-1',
+    })
+
+    await sys.saveSysProtection({
+      policy_generation: 5,
+      heartbeat_timeout_ms: 4000,
+      allow_lan_management: true,
+      devices: [
+        { device_key: 'def', cidr: '192.168.0.10/32', fail_mode: 'fail_open' },
+        { device_key: 'hi', cidr: '192.168.0.11/32', fail_mode: 'fail_closed', qos_tier: 1 },
+        { device_key: 'over', cidr: '192.168.0.12/32', fail_mode: 'fail_open', qos_tier: 9 },
+        { device_key: 'neg', cidr: '192.168.0.13/32', fail_mode: 'fail_open', qos_tier: -2 },
+      ],
+    })
+    const savedDevs = JSON.parse(env.calls[5].init.body).devices
+    assert.equal(savedDevs[0].qos_tier, 0)
+    assert.equal(savedDevs[1].qos_tier, 1)
+    assert.equal(savedDevs[2].qos_tier, 3)
+    assert.equal(savedDevs[3].qos_tier, 0)
+
+    for (const c of env.calls) {
+      assert.equal(c.init.headers.Authorization, 'Bearer sys-test-token')
+    }
+  } finally {
+    env.restore()
+  }
+})
+
 
 
 

@@ -33,6 +33,8 @@ pub struct DeviceProtectionRule {
     pub strict_dns: bool,
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub qos_tier: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +97,9 @@ pub fn validate_policy(policy: &ProtectionPolicy) -> Result<()> {
         }
         if let Some(mac) = &dev.mac {
             validate_mac(mac).with_context(|| format!("invalid mac {mac:?}"))?;
+        }
+        if dev.qos_tier > 3 {
+            bail!("device rule {:?} qos_tier must be in 0..=3", dev.device_key);
         }
     }
     Ok(())
@@ -267,6 +272,7 @@ mod tests {
                 fail_mode: FailMode::FailClosed,
                 strict_dns: true,
                 reason: "critical host".to_string(),
+                qos_tier: 0,
             }],
         };
         save_policy_at(&path, &strict).unwrap();
@@ -288,6 +294,7 @@ mod tests {
                 fail_mode: FailMode::FailClosed,
                 strict_dns: false,
                 reason: String::new(),
+                qos_tier: 0,
             }],
             ..Default::default()
         };
@@ -308,5 +315,39 @@ mod tests {
         assert!(remove_tcx_pin_at(&pin).unwrap());
         assert!(!pin.exists());
         assert!(!remove_tcx_pin_at(&pin).unwrap());
+    }
+
+    #[test]
+    fn qos_tier_defaults_roundtrips_and_rejects_out_of_range() {
+        let legacy: ProtectionPolicy = serde_json::from_str(
+            r#"{
+                "policy_generation": 1,
+                "heartbeat_timeout_ms": 5000,
+                "allow_lan_management": true,
+                "devices": [{
+                    "device_key": "legacy",
+                    "cidr": "192.168.0.20/32",
+                    "fail_mode": "fail_open",
+                    "strict_dns": false,
+                    "reason": ""
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.devices[0].qos_tier, 0);
+        assert!(validate_policy(&legacy).is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        for tier in 1..=3u8 {
+            let mut p = legacy.clone();
+            p.devices[0].qos_tier = tier;
+            save_policy_at(&path, &p).unwrap();
+            assert_eq!(load_policy_at(&path).unwrap().devices[0].qos_tier, tier);
+        }
+
+        let mut invalid = legacy;
+        invalid.devices[0].qos_tier = 4;
+        assert!(validate_policy(&invalid).is_err());
     }
 }

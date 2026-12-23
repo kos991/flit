@@ -1243,6 +1243,12 @@ fn router(panel: Panel) -> Router {
             "/sys/diagnostics/egress/evaluate",
             post(sysapi::egress_diagnostics_evaluate),
         )
+        .route("/sys/qdisc", get(sysapi::qdisc_get).post(sysapi::qdisc_apply))
+        .route(
+            "/sys/topology",
+            get(sysapi::topology_get).post(sysapi::topology_apply),
+        )
+        .route("/sys/topology/confirm", post(sysapi::topology_confirm))
         .route_layer(axum::middleware::from_fn_with_state(
             panel.clone(),
             sysapi::require_auth_middleware,
@@ -1386,6 +1392,8 @@ mod router_tests {
             "/sys/dns/overrides",
             "/sys/dns/degradations",
             "/sys/diagnostics/egress",
+            "/sys/qdisc",
+            "/sys/topology",
         ];
         for path in get_routes {
             let resp = client.get(format!("{base}{path}")).send().await.unwrap();
@@ -1424,6 +1432,9 @@ mod router_tests {
             "/sys/protection/disarm",
             "/sys/dns/overrides",
             "/sys/diagnostics/egress/evaluate",
+            "/sys/qdisc",
+            "/sys/topology",
+            "/sys/topology/confirm",
         ];
         for path in post_routes {
             let resp = client.post(format!("{base}{path}")).json(&json!({})).send().await.unwrap();

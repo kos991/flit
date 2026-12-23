@@ -24,8 +24,27 @@ const newRule = ref({
   mac: '',
   fail_mode: 'fail_closed',
   strict_dns: true,
+  qos_tier: 0,
   reason: '',
 })
+
+const QOS_TIER_OPTIONS = [
+  { value: 0, label: '0 默认' },
+  { value: 1, label: '1 高优' },
+  { value: 2, label: '2 常规' },
+  { value: 3, label: '3 批量' },
+]
+
+function normalizeQosTier(v) {
+  const n = Number(v ?? 0)
+  if (!Number.isFinite(n)) return 0
+  return Math.min(3, Math.max(0, Math.trunc(n)))
+}
+
+function qosTierLabel(v) {
+  const tier = normalizeQosTier(v)
+  return QOS_TIER_OPTIONS.find((opt) => opt.value === tier)?.label || '0 默认'
+}
 
 // DNS overrides & degradations
 const overrides = ref([])
@@ -95,7 +114,7 @@ async function refreshAll() {
           heartbeat_timeout_ms: Number(protRes.value.policy.heartbeat_timeout_ms ?? 5000),
           allow_lan_management: protRes.value.policy.allow_lan_management !== false,
           devices: Array.isArray(protRes.value.policy.devices)
-            ? protRes.value.policy.devices.map((d) => ({ ...d }))
+            ? protRes.value.policy.devices.map((d) => ({ ...d, qos_tier: normalizeQosTier(d?.qos_tier) }))
             : [],
         }
       }
@@ -133,6 +152,7 @@ function addRule() {
       mac: newRule.value.mac.trim() || null,
       fail_mode: newRule.value.fail_mode,
       strict_dns: Boolean(newRule.value.strict_dns),
+      qos_tier: normalizeQosTier(newRule.value.qos_tier),
       reason: newRule.value.reason.trim(),
     },
   ]
@@ -142,6 +162,7 @@ function addRule() {
     mac: '',
     fail_mode: 'fail_closed',
     strict_dns: true,
+    qos_tier: 0,
     reason: '',
   }
 }
@@ -159,7 +180,14 @@ async function savePolicy() {
       policy_generation: Number(policy.value.policy_generation || 0) + 1,
     }
     const res = await sysApi.saveSysProtection(nextPolicy)
-    if (res?.policy) policy.value = res.policy
+    if (res?.policy) {
+      policy.value = {
+        ...res.policy,
+        devices: Array.isArray(res.policy.devices)
+          ? res.policy.devices.map((d) => ({ ...d, qos_tier: normalizeQosTier(d?.qos_tier) }))
+          : [],
+      }
+    }
     if (res?.snapshot) protSnapshot.value = res.snapshot
     emit('notify', 'Fail-Closed 保护策略已保存并同步内核')
   } catch (e) {
@@ -174,7 +202,14 @@ async function disarmAll() {
   busy.value = 'disarm_protection'
   try {
     const res = await sysApi.disarmSysProtection()
-    if (res?.policy) policy.value = res.policy
+    if (res?.policy) {
+      policy.value = {
+        ...res.policy,
+        devices: Array.isArray(res.policy.devices)
+          ? res.policy.devices.map((d) => ({ ...d, qos_tier: normalizeQosTier(d?.qos_tier) }))
+          : [],
+      }
+    }
     if (res?.snapshot) protSnapshot.value = res.snapshot
     emit(
       'notify',
@@ -332,12 +367,16 @@ onMounted(() => {
               {{ dev.fail_mode === 'fail_closed' ? 'Fail-Closed' : 'Fail-Open' }}
             </span>
             <span v-if="dev.strict_dns" class="m3-chip mono">严格 DNS</span>
+            <span v-if="normalizeQosTier(dev.qos_tier) > 0" class="m3-chip mono">QoS {{ qosTierLabel(dev.qos_tier) }}</span>
             <span v-if="dev.reason" class="m3-muted">{{ dev.reason }}</span>
           </div>
           <div class="m3-row-acts">
             <select v-model="dev.fail_mode" class="m3-inp">
               <option value="fail_closed">Fail-Closed</option>
               <option value="fail_open">Fail-Open</option>
+            </select>
+            <select v-model.number="dev.qos_tier" class="m3-inp" aria-label="QoS 等级">
+              <option v-for="opt in QOS_TIER_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
             <button type="button" class="m3-btn danger" @click="removeRule(idx)">移除</button>
           </div>
@@ -352,6 +391,9 @@ onMounted(() => {
         <select v-model="newRule.fail_mode" class="m3-inp">
           <option value="fail_closed">Fail-Closed</option>
           <option value="fail_open">Fail-Open</option>
+        </select>
+        <select v-model.number="newRule.qos_tier" class="m3-inp" aria-label="QoS 等级">
+          <option v-for="opt in QOS_TIER_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
         </select>
         <label class="m3-check">
           <input v-model="newRule.strict_dns" type="checkbox" />

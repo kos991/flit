@@ -566,6 +566,13 @@ export function getSysProtection() {
   return sysRequest('/sys/protection', { method: 'GET', auth: true, timeoutMs: 10_000 })
 }
 
+function normalizeQosTier(raw) {
+  if (raw === undefined || raw === null || raw === '') return 0
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return 0
+  return Math.min(3, Math.max(0, Math.trunc(n)))
+}
+
 export function saveSysProtection(policy = {}) {
   const payload = {
     policy_generation: Number(policy.policy_generation || 0),
@@ -579,6 +586,7 @@ export function saveSysProtection(policy = {}) {
           fail_mode: d?.fail_mode === 'fail_closed' ? 'fail_closed' : 'fail_open',
           strict_dns: Boolean(d?.strict_dns),
           reason: String(d?.reason || '').trim(),
+          qos_tier: normalizeQosTier(d?.qos_tier),
         }))
       : [],
   }
@@ -650,5 +658,83 @@ export function evaluateSysEgressDiagnostics(payload = {}) {
     body: payload,
     auth: true,
     timeoutMs: 20_000,
+  })
+}
+
+export function getSysQdisc() {
+  return sysRequest('/sys/qdisc', { method: 'GET', auth: true, timeoutMs: 10_000 })
+}
+
+export function applySysQdisc({ mode, iface, upload_kbit, download_kbit } = {}) {
+  const payload = {
+    mode: mode === undefined || mode === null || String(mode).trim() === '' ? 'cake' : String(mode).trim(),
+  }
+  if (iface !== undefined && iface !== null && String(iface).trim() !== '') {
+    payload.iface = String(iface).trim()
+  }
+  if (upload_kbit !== undefined && upload_kbit !== null && String(upload_kbit).trim() !== '') {
+    const up = Number(upload_kbit)
+    if (Number.isFinite(up)) payload.upload_kbit = Math.max(0, Math.trunc(up))
+  }
+  if (download_kbit !== undefined && download_kbit !== null && String(download_kbit).trim() !== '') {
+    const down = Number(download_kbit)
+    if (Number.isFinite(down)) payload.download_kbit = Math.max(0, Math.trunc(down))
+  }
+  return sysRequest('/sys/qdisc', {
+    method: 'POST',
+    body: payload,
+    auth: true,
+    timeoutMs: 25_000,
+  })
+}
+
+export function getSysTopology() {
+  return sysRequest('/sys/topology', { method: 'GET', auth: true, timeoutMs: 10_000 })
+}
+
+export function applySysTopology(topology = {}) {
+  const src =
+    topology && typeof topology.topology === 'object' && topology.topology !== null
+      ? topology.topology
+      : topology || {}
+  const lanSubnets = Array.isArray(src.lan_subnets)
+    ? src.lan_subnets.map((s) => String(s || '').trim()).filter(Boolean)
+    : String(src.lan_subnets || '')
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+  const cfg = {
+    mode: String(src.mode || 'single_arm').trim() || 'single_arm',
+    ingress_if: String(src.ingress_if || '').trim(),
+    ingress_ip: String(src.ingress_ip || '').trim(),
+    egress_if: String(src.egress_if || '').trim(),
+    egress_ip: String(src.egress_ip || '').trim(),
+    upstream_router_ip: String(src.upstream_router_ip || '').trim(),
+    lan_subnets: lanSubnets,
+    egress_snat_direct: src.egress_snat_direct !== false,
+    icmp_gate_on_unhealthy: Boolean(src.icmp_gate_on_unhealthy),
+  }
+  if (src.probe_bind !== undefined) {
+    const bind = src.probe_bind === null ? '' : String(src.probe_bind).trim()
+    cfg.probe_bind = bind || null
+  }
+  return sysRequest('/sys/topology', {
+    method: 'POST',
+    body: { topology: cfg },
+    auth: true,
+    timeoutMs: 20_000,
+  })
+}
+
+export function confirmSysTopology({ id, nonce, token } = {}) {
+  return sysRequest('/sys/topology/confirm', {
+    method: 'POST',
+    body: {
+      id: String(id || '').trim(),
+      nonce: String(nonce || '').trim(),
+      token: String(token || '').trim(),
+    },
+    auth: true,
+    timeoutMs: 15_000,
   })
 }
