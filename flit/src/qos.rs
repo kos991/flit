@@ -6,15 +6,28 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::watch;
 
 const HANDLE: &str = "f110:";
+const CORE7_QDISC_ID: &str = "core7_prio";
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    interface: String,
-    upload_kbit: u32,
-    download_kbit: u32,
+pub struct QosConfig {
+    pub interface: String,
+    pub upload_kbit: u32,
+    pub download_kbit: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapingMode {
+    Full,
+    EgressOnly,
+    IngressOnly,
+}
+
+pub fn parse_yaml_str(text: &str) -> Result<QosConfig> {
+    serde_yaml::from_str(text).context("parse CAKE yaml")
 }
 
 pub fn run(path: &Path) -> Result<()> {
@@ -24,7 +37,7 @@ pub fn run(path: &Path) -> Result<()> {
 }
 
 pub fn run_yaml_str(text: &str) -> Result<()> {
-    let config: Config = serde_yaml::from_str(text).context("parse CAKE yaml")?;
+    let config = parse_yaml_str(text)?;
     ensure!(
         config.upload_kbit > 0 && config.download_kbit > 0,
         "CAKE rates must be positive"
@@ -37,105 +50,205 @@ pub fn run_yaml_str(text: &str) -> Result<()> {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-        let _shaping = Shaping::install(config)?;
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
-        }
-        Ok(())
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let sig_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+            }
+            let _ = cancel_tx.send(true);
+        });
+        let res = run_with_cancel(config, ShapingMode::Full, cancel_rx).await;
+        sig_task.abort();
+        res
     })
 }
 
-struct Shaping {
+pub async fn run_with_cancel(
+    config: QosConfig,
+    mode: ShapingMode,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<()> {
+    let _shaping = Shaping::install_mode(config, mode)?;
+    while !*cancel.borrow() {
+        if cancel.changed().await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub struct Shaping {
     wan: String,
     ifb: String,
     ifb_owned: bool,
     ingress_owned: bool,
     root_owned: bool,
+    root_kind: Option<String>,
 }
 
 impl Shaping {
-    fn install(config: Config) -> Result<Self> {
-        let wan = config.interface;
-        let interfaces = json("ip", &["-j", "link", "show", "dev", &wan])?;
+    pub fn new_handle(wan: &str) -> Result<Self> {
+        ensure!(!wan.is_empty(), "shaping interface must not be empty");
+        ensure!(wan != "lo", "loopback cannot be the shaping interface");
+        let interfaces = json("ip", &["-j", "link", "show", "dev", wan])?;
         let index = interfaces
             .first()
             .and_then(|link| link["ifindex"].as_u64())
             .context("read shaping interface index")?;
-        ensure!(wan != "lo", "loopback cannot be the shaping interface");
-        let mut shaping = Self {
+        Ok(Self {
             ifb: format!("flifb-{index:x}"),
-            wan,
+            wan: wan.to_owned(),
             ifb_owned: false,
             ingress_owned: false,
             root_owned: false,
-        };
+            root_kind: None,
+        })
+    }
+
+    pub fn install_mode(config: QosConfig, mode: ShapingMode) -> Result<Self> {
+        let mut shaping = Self::new_handle(&config.interface)?;
+        let wants_ingress = matches!(mode, ShapingMode::Full | ShapingMode::IngressOnly);
+        let wants_egress = matches!(mode, ShapingMode::Full | ShapingMode::EgressOnly);
+
         let qdiscs = json("tc", &["-j", "qdisc", "show", "dev", &shaping.wan])?;
         ensure!(
             qdiscs.iter().all(|qdisc| {
                 let ingress = matches!(qdisc["kind"].as_str(), Some("ingress" | "clsact"));
                 let configured_root = qdisc["root"] == true && qdisc["handle"] != "0:";
-                !ingress && !configured_root
+                (!wants_ingress || !ingress) && (!wants_egress || !configured_root)
             }),
             "the shaping interface already has an explicitly configured root or ingress qdisc"
         );
 
-        command("ip", &["link", "add", &shaping.ifb, "type", "ifb"])?;
-        shaping.ifb_owned = true;
-        command("ip", &["link", "set", "dev", &shaping.ifb, "up"])?;
-        add_cake(
-            &shaping.ifb,
-            config.download_kbit,
-            "ingress",
-            "dual-dsthost",
-        )?;
-        add_cake(&shaping.wan, config.upload_kbit, "egress", "dual-srchost")?;
-        shaping.root_owned = true;
+        if wants_ingress {
+            shaping.install_ingress(config.download_kbit)?;
+        }
+        if wants_egress {
+            shaping.replace_egress_cake(config.upload_kbit)?;
+        }
+
+        if mode == ShapingMode::Full {
+            println!(
+                "Flit CAKE on {} with upload {} kbit/s and download {} kbit/s via {}",
+                shaping.wan, config.upload_kbit, config.download_kbit, shaping.ifb
+            );
+        }
+        Ok(shaping)
+    }
+
+    pub fn iface(&self) -> &str {
+        &self.wan
+    }
+
+    pub fn ingress_active(&self) -> bool {
+        self.ifb_owned && self.ingress_owned
+    }
+
+    pub fn update_ingress_cake(&mut self, download_kbit: u32) -> Result<()> {
+        ensure!(download_kbit > 0, "CAKE download rate must be positive");
+        if self.ingress_active() {
+            replace_cake(&self.ifb, download_kbit, "ingress", "dual-dsthost")?;
+            return Ok(());
+        }
+        if self.ifb_owned || self.ingress_owned {
+            self.remove_ingress();
+        }
+        self.install_ingress(download_kbit)
+    }
+
+    fn install_ingress(&mut self, download_kbit: u32) -> Result<()> {
+        ensure!(download_kbit > 0, "CAKE download rate must be positive");
+        let qdiscs = json("tc", &["-j", "qdisc", "show", "dev", &self.wan])?;
+        ensure!(
+            qdiscs
+                .iter()
+                .all(|qdisc| !matches!(qdisc["kind"].as_str(), Some("ingress" | "clsact"))),
+            "the shaping interface already has an explicitly configured ingress qdisc"
+        );
+
+        let res = (|| -> Result<()> {
+            command("ip", &["link", "add", &self.ifb, "type", "ifb"])?;
+            self.ifb_owned = true;
+            command("ip", &["link", "set", "dev", &self.ifb, "up"])?;
+            replace_cake(&self.ifb, download_kbit, "ingress", "dual-dsthost")?;
+            command(
+                "tc",
+                &[
+                    "qdisc",
+                    "add",
+                    "dev",
+                    &self.wan,
+                    "handle",
+                    "ffff:",
+                    "ingress",
+                ],
+            )?;
+            self.ingress_owned = true;
+            command(
+                "tc",
+                &[
+                    "filter",
+                    "add",
+                    "dev",
+                    &self.wan,
+                    "parent",
+                    "ffff:",
+                    "protocol",
+                    "all",
+                    "pref",
+                    "1",
+                    "matchall",
+                    "action",
+                    "mirred",
+                    "egress",
+                    "redirect",
+                    "dev",
+                    &self.ifb,
+                ],
+            )?;
+            Ok(())
+        })();
+
+        if res.is_err() {
+            self.remove_ingress();
+        }
+        res
+    }
+
+    pub fn replace_egress_cake(&mut self, upload_kbit: u32) -> Result<()> {
+        if !self.root_owned {
+            self.ensure_no_foreign_root()?;
+        }
+        replace_cake(&self.wan, upload_kbit, "egress", "dual-srchost")?;
+        self.root_owned = true;
+        self.root_kind = Some("cake".to_owned());
+        Ok(())
+    }
+
+    pub fn replace_egress_core7(&mut self) -> Result<()> {
+        if !self.root_owned {
+            self.ensure_no_foreign_root()?;
+        }
         command(
             "tc",
             &[
                 "qdisc",
-                "add",
+                "replace",
                 "dev",
-                &shaping.wan,
+                &self.wan,
+                "root",
                 "handle",
-                "ffff:",
-                "ingress",
+                HANDLE,
+                CORE7_QDISC_ID,
             ],
         )?;
-        shaping.ingress_owned = true;
-        command(
-            "tc",
-            &[
-                "filter",
-                "add",
-                "dev",
-                &shaping.wan,
-                "parent",
-                "ffff:",
-                "protocol",
-                "all",
-                "pref",
-                "1",
-                "matchall",
-                "action",
-                "mirred",
-                "egress",
-                "redirect",
-                "dev",
-                &shaping.ifb,
-            ],
-        )?;
-        println!(
-            "Flit CAKE on {} with upload {} kbit/s and download {} kbit/s via {}",
-            shaping.wan, config.upload_kbit, config.download_kbit, shaping.ifb
-        );
-        Ok(shaping)
+        self.root_owned = true;
+        self.root_kind = Some(CORE7_QDISC_ID.to_owned());
+        Ok(())
     }
-}
 
-impl Drop for Shaping {
-    fn drop(&mut self) {
+    pub fn remove_ingress(&mut self) {
         if self.ingress_owned {
             let filters = json(
                 "tc",
@@ -147,26 +260,55 @@ impl Drop for Shaping {
             {
                 cleanup("tc", &["qdisc", "del", "dev", &self.wan, "ingress"]);
             }
-        }
-        if self.root_owned
-            && json("tc", &["-j", "qdisc", "show", "dev", &self.wan]).is_ok_and(|rows| {
-                rows.iter().any(|row| {
-                    row["root"] == true && row["kind"] == "cake" && row["handle"] == HANDLE
-                })
-            })
-        {
-            cleanup(
-                "tc",
-                &["qdisc", "del", "dev", &self.wan, "root", "handle", HANDLE],
-            );
+            self.ingress_owned = false;
         }
         if self.ifb_owned {
             cleanup("ip", &["link", "del", "dev", &self.ifb]);
+            self.ifb_owned = false;
         }
     }
-}
 
-impl Shaping {
+    pub fn remove_egress(&mut self) {
+        if self.root_owned {
+            let expected_kind = self.root_kind.as_deref();
+            let owned_present = json("tc", &["-j", "qdisc", "show", "dev", &self.wan]).is_ok_and(
+                |rows| {
+                    rows.iter().any(|row| {
+                        row["root"] == true
+                            && row["handle"] == HANDLE
+                            && match expected_kind {
+                                Some("cake") => row["kind"] == "cake",
+                                Some(CORE7_QDISC_ID) => {
+                                    matches!(row["kind"].as_str(), Some(CORE7_QDISC_ID | "bpf"))
+                                }
+                                Some(k) => row["kind"] == k,
+                                None => false,
+                            }
+                    })
+                },
+            );
+            if owned_present {
+                cleanup(
+                    "tc",
+                    &["qdisc", "del", "dev", &self.wan, "root", "handle", HANDLE],
+                );
+            }
+            self.root_owned = false;
+            self.root_kind = None;
+        }
+    }
+
+    fn ensure_no_foreign_root(&self) -> Result<()> {
+        let qdiscs = json("tc", &["-j", "qdisc", "show", "dev", &self.wan])?;
+        ensure!(
+            qdiscs
+                .iter()
+                .all(|qdisc| !(qdisc["root"] == true && qdisc["handle"] != "0:")),
+            "the shaping interface already has an explicitly configured root qdisc"
+        );
+        Ok(())
+    }
+
     fn owns_ingress_filter(&self, row: &Value) -> bool {
         row["kind"] == "matchall"
             && row["pref"] == 1
@@ -177,27 +319,55 @@ impl Shaping {
     }
 }
 
-fn add_cake(interface: &str, rate: u32, direction: &str, fairness: &str) -> Result<()> {
-    let rate = format!("{rate}kbit");
-    command(
-        "tc",
-        &[
-            "qdisc",
-            "add",
-            "dev",
-            interface,
-            "root",
-            "handle",
-            HANDLE,
-            "cake",
-            "bandwidth",
-            &rate,
-            "diffserv4",
-            fairness,
-            direction,
-            "no-ack-filter",
-        ],
-    )?;
+impl Drop for Shaping {
+    fn drop(&mut self) {
+        self.remove_ingress();
+        self.remove_egress();
+    }
+}
+
+fn replace_cake(interface: &str, rate: u32, direction: &str, fairness: &str) -> Result<()> {
+    let rate_str = format!("{rate}kbit");
+    if rate > 0 {
+        command(
+            "tc",
+            &[
+                "qdisc",
+                "replace",
+                "dev",
+                interface,
+                "root",
+                "handle",
+                HANDLE,
+                "cake",
+                "bandwidth",
+                &rate_str,
+                "diffserv4",
+                fairness,
+                direction,
+                "no-ack-filter",
+            ],
+        )?;
+    } else {
+        command(
+            "tc",
+            &[
+                "qdisc",
+                "replace",
+                "dev",
+                interface,
+                "root",
+                "handle",
+                HANDLE,
+                "cake",
+                "unlimited",
+                "diffserv4",
+                fairness,
+                direction,
+                "no-ack-filter",
+            ],
+        )?;
+    }
     Ok(())
 }
 

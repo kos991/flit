@@ -367,7 +367,10 @@ fn ensure_boot_extras_defaults(runtime_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn apply_extras_startup(runtime_dir: &Path) -> route_tune::RouteTuneState {
+async fn apply_extras_startup(
+    runtime_dir: &Path,
+    qdisc: &control::QdiscController<control::LiveQdiscBackend>,
+) -> route_tune::RouteTuneState {
     let mut rt_state = route_tune::RouteTuneState::default();
     let extras: serde_json::Value = fs::read_to_string(runtime_dir.join("extras.json"))
         .ok()
@@ -418,15 +421,47 @@ async fn apply_extras_startup(runtime_dir: &Path) -> route_tune::RouteTuneState 
     if extras["cake"] == true
         && let Ok(qos_yaml) = fs::read_to_string(runtime_dir.join("qos.yaml"))
     {
-        std::thread::spawn(move || {
-            let _ = crate::qos::run_yaml_str(&qos_yaml);
-        });
+        match crate::qos::parse_yaml_str(&qos_yaml) {
+            Ok(cfg) => {
+                let mode = if extras["qdisc_mode"].as_str() == Some("core7_qdisc") {
+                    control::QdiscMode::Core7Qdisc
+                } else {
+                    control::QdiscMode::Cake
+                };
+                if mode == control::QdiscMode::Cake
+                    && (cfg.upload_kbit == 0 || cfg.download_kbit == 0)
+                {
+                    eprintln!("flitd: ignoring qos.yaml with non-positive CAKE rates");
+                } else {
+                    match qdisc
+                        .apply(mode, &cfg.interface, cfg.upload_kbit, cfg.download_kbit)
+                        .await
+                    {
+                        Ok(status) => {
+                            if let Some(err) = status.fallback_error {
+                                eprintln!("flitd: qdisc fell back to cake: {err}");
+                            }
+                        }
+                        Err(err) => eprintln!("flitd: failed to apply qdisc at startup: {err:#}"),
+                    }
+                }
+            }
+            Err(err) => eprintln!("flitd: invalid qos.yaml: {err:#}"),
+        }
     }
     rt_state
 }
 
 async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
-    let rt_state = apply_extras_startup(&runtime_dir).await;
+    let control_store = Arc::new(control::ControlStore::open(Path::new(CONTROL_DB_PATH))?);
+    let qdisc = Arc::new(
+        control::QdiscController::new(
+            control::LiveQdiscBackend::new(),
+            PathBuf::from(control::DEFAULT_QDISC_PIN_DIR),
+        )
+        .with_store(Arc::clone(&control_store)),
+    );
+    let rt_state = apply_extras_startup(&runtime_dir, &qdisc).await;
 
     let children: ChildMap = Arc::new(Mutex::new(BTreeMap::new()));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -434,7 +469,6 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
     let (restart_tx, mut restart_rx) = mpsc::channel::<Component>(16);
 
     let sock_path = PathBuf::from(flit_config::supervisor::SUPERVISOR_SOCK_PATH);
-    let control_store = Arc::new(control::ControlStore::open(Path::new(CONTROL_DB_PATH))?);
     let jobs = Arc::new(control::JobManager::new(
         Arc::clone(&control_store),
         runtime_dir.clone(),
@@ -467,6 +501,7 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
         control_store,
         jobs,
         reconciler,
+        qdisc: Arc::clone(&qdisc),
     };
     tokio::spawn(rpc::serve(rpc_listener, rpc_ctx, shutdown_rx.clone()));
 
@@ -572,6 +607,7 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
     for mc in to_stop {
         let _ = proc_guard::safe_terminate(&mc.identity, Path::new("/proc"), Duration::from_secs(5));
     }
+    qdisc.shutdown().await;
     let _ = route_tune::restore(&rt_state).await;
     let _ = nft::delete_flit_tables().await;
     let _ = fs::remove_file(&sock_path);

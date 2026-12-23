@@ -12,8 +12,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use super::{
     ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, collect_runtime_files,
     control::{
-        ApplyRequest, ControlStore, JobManager, LiveReconcileBackend, NetworkConfirmStore,
-        PendingNetworkConfirm, Reconciler, apply_default_extras, network::now_epoch,
+        ApplyRequest, ControlStore, JobManager, LiveQdiscBackend, LiveReconcileBackend,
+        NetworkConfirmStore, PendingNetworkConfirm, QdiscController, QdiscMode, Reconciler,
+        apply_default_extras, network::now_epoch,
     },
 };
 use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
@@ -82,6 +83,7 @@ pub struct RpcContext {
     pub control_store: Arc<ControlStore>,
     pub jobs: Arc<JobManager>,
     pub reconciler: Arc<Reconciler<LiveReconcileBackend>>,
+    pub qdisc: Arc<QdiscController<LiveQdiscBackend>>,
 }
 
 pub fn seal_runtime_to_vault(runtime_dir: &Path) -> Result<u64> {
@@ -337,6 +339,51 @@ fn map_qdisc_mode(stats: Option<&Value>) -> &'static str {
     "cake"
 }
 
+fn parse_qdisc_apply_params(params: &Value, runtime_dir: &Path) -> Result<(QdiscMode, String, u32, u32)> {
+    let mode = match params.get("mode").and_then(Value::as_str) {
+        Some("cake") => QdiscMode::Cake,
+        Some("core7_qdisc") => QdiscMode::Core7Qdisc,
+        Some(other) => bail!("unknown qdisc mode: {other}"),
+        None => bail!("missing mode"),
+    };
+    let qos_defaults = fs::read_to_string(runtime_dir.join("qos.yaml"))
+        .ok()
+        .and_then(|raw| crate::qos::parse_yaml_str(&raw).ok());
+    let iface = params
+        .get("iface")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| qos_defaults.as_ref().map(|c| c.interface.clone()))
+        .context("missing iface")?;
+    ensure!(
+        iface != "lo"
+            && iface
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')),
+        "invalid qdisc iface: {iface}"
+    );
+    let parse_kbit = |field: &str, default: u32| -> Result<u32> {
+        match params.get(field) {
+            Some(v) if !v.is_null() => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .with_context(|| format!("{field} must be a non-negative u32 integer")),
+            _ => Ok(default),
+        }
+    };
+    let upload_kbit = parse_kbit(
+        "upload_kbit",
+        qos_defaults.as_ref().map_or(0, |c| c.upload_kbit),
+    )?;
+    let download_kbit = parse_kbit(
+        "download_kbit",
+        qos_defaults.as_ref().map_or(0, |c| c.download_kbit),
+    )?;
+    Ok((mode, iface, upload_kbit, download_kbit))
+}
+
 async fn build_telemetry_snapshot(ctx: &RpcContext) -> Result<Value> {
     let stats_fut = async {
         let client = reqwest::Client::builder()
@@ -370,15 +417,41 @@ async fn build_telemetry_snapshot(ctx: &RpcContext) -> Result<Value> {
         .and_then(|s| s.get("datapath_ready"))
         .is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true));
     let topology_mode = map_topology_mode(stats, &ctx.runtime_dir);
-    let qdisc_mode = map_qdisc_mode(stats);
+    let qdisc_status = ctx.qdisc.status().await;
+    let qdisc_mode = if qdisc_status.mode == QdiscMode::Core7Qdisc {
+        "core7_qdisc"
+    } else {
+        map_qdisc_mode(stats)
+    };
     let components = collect_components_health(ctx);
+    let live_qdisc_stats = qdisc_status.stats;
     let qdisc = json!({
-        "available": stats.is_some_and(|s| s.get("qdisc_hi_pkts").is_some() || s.get("egress_qos_hi_pkts").is_some()),
-        "hi_pkts": stats.and_then(|s| s.get("qdisc_hi_pkts").and_then(Value::as_u64)).unwrap_or(0),
-        "med_pkts": stats.and_then(|s| s.get("qdisc_med_pkts").and_then(Value::as_u64)).unwrap_or(0),
-        "lo_pkts": stats.and_then(|s| s.get("qdisc_lo_pkts").and_then(Value::as_u64)).unwrap_or(0),
-        "drops": stats.and_then(|s| s.get("qdisc_drops").and_then(Value::as_u64)).unwrap_or(0),
+        "available": live_qdisc_stats.is_some()
+            || stats.is_some_and(|s| s.get("qdisc_hi_pkts").is_some() || s.get("egress_qos_hi_pkts").is_some()),
+        "hi_pkts": live_qdisc_stats
+            .map(|s| s.hi_enqueued)
+            .or_else(|| stats.and_then(|s| s.get("qdisc_hi_pkts").and_then(Value::as_u64)))
+            .unwrap_or(0),
+        "med_pkts": live_qdisc_stats
+            .map(|s| s.med_enqueued)
+            .or_else(|| stats.and_then(|s| s.get("qdisc_med_pkts").and_then(Value::as_u64)))
+            .unwrap_or(0),
+        "lo_pkts": live_qdisc_stats
+            .map(|s| s.lo_enqueued)
+            .or_else(|| stats.and_then(|s| s.get("qdisc_lo_pkts").and_then(Value::as_u64)))
+            .unwrap_or(0),
+        "drops": live_qdisc_stats
+            .map(|s| s.total_dropped())
+            .or_else(|| stats.and_then(|s| s.get("qdisc_drops").and_then(Value::as_u64)))
+            .unwrap_or(0),
         "egress_qos_hi_pkts": stats.and_then(|s| s.get("egress_qos_hi_pkts").and_then(Value::as_u64)).unwrap_or(0),
+        "mode": qdisc_status.mode,
+        "iface": qdisc_status.iface,
+        "upload_kbit": qdisc_status.upload_kbit,
+        "download_kbit": qdisc_status.download_kbit,
+        "ingress_ifb_active": qdisc_status.ingress_ifb_active,
+        "fallback_error": qdisc_status.fallback_error,
+        "stats": live_qdisc_stats,
     });
     Ok(json!({
         "control_generation": control_generation,
@@ -795,6 +868,19 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             let outcome = ctx.reconciler.rollback_to_last_good(reason).await?;
             Ok(serde_json::to_value(outcome)?)
         }
+        "qdisc.get" => {
+            let status = ctx.qdisc.status().await;
+            Ok(serde_json::to_value(status)?)
+        }
+        "qdisc.apply" => {
+            let (mode, iface, upload_kbit, download_kbit) =
+                parse_qdisc_apply_params(&req.params, &ctx.runtime_dir)?;
+            let status = ctx
+                .qdisc
+                .apply(mode, &iface, upload_kbit, download_kbit)
+                .await?;
+            Ok(serde_json::to_value(status)?)
+        }
         other => bail!("unknown supervisor method: {other}"),
     }
 }
@@ -891,6 +977,10 @@ mod tests {
             )
             .with_extras_lock(Arc::clone(&extras_lock)),
         );
+        let qdisc = Arc::new(QdiscController::new(
+            LiveQdiscBackend::new(),
+            PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -900,6 +990,7 @@ mod tests {
             control_store,
             jobs,
             reconciler,
+            qdisc,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 
@@ -988,6 +1079,10 @@ mod tests {
             )
             .with_extras_lock(Arc::clone(&extras_lock)),
         );
+        let qdisc = Arc::new(QdiscController::new(
+            LiveQdiscBackend::new(),
+            PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -997,6 +1092,7 @@ mod tests {
             control_store: Arc::clone(&control_store),
             jobs,
             reconciler,
+            qdisc,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 
@@ -1072,6 +1168,29 @@ mod tests {
         assert_eq!(tel["qdisc_mode"], "cake");
         assert!(tel["components"]["flit-core"].is_object());
         assert!(tel["qdisc"].is_object());
+        assert_eq!(tel["qdisc"]["mode"], "cake");
+        assert_eq!(tel["qdisc"]["ingress_ifb_active"], false);
+
+        let sock_qg = sock.clone();
+        let qg = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(&sock_qg, "qdisc.get", json!({}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(qg["mode"], "cake");
+
+        let sock_qa = sock.clone();
+        let qa_bad = tokio::task::spawn_blocking(move || {
+            flit_config::supervisor::call(
+                &sock_qa,
+                "qdisc.apply",
+                json!({ "mode": "bogus", "iface": "eth0" }),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(qa_bad.is_err());
 
         let sock_seal = sock.clone();
         let sealed = tokio::task::spawn_blocking(move || {
@@ -1133,6 +1252,10 @@ mod tests {
         );
         let hold = reconciler.lock_write().await;
 
+        let qdisc = Arc::new(QdiscController::new(
+            LiveQdiscBackend::new(),
+            PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime,
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -1142,6 +1265,7 @@ mod tests {
             control_store,
             jobs,
             reconciler: Arc::clone(&reconciler),
+            qdisc,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 

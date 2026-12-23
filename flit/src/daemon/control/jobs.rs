@@ -2409,6 +2409,10 @@ mod tests {
             )
             .with_extras_lock(Arc::clone(&extras_lock)),
         );
+        let qdisc = Arc::new(crate::daemon::control::QdiscController::new(
+            crate::daemon::control::LiveQdiscBackend::new(),
+            PathBuf::from(crate::daemon::control::DEFAULT_QDISC_PIN_DIR),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -2418,6 +2422,7 @@ mod tests {
             control_store: Arc::clone(&store),
             jobs: Arc::clone(&jobs),
             reconciler,
+            qdisc,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 
