@@ -84,6 +84,8 @@ pub trait QdiscBackend: Send + Sync {
         download_kbit: u32,
     ) -> BoxFuture<'a, Result<bool>>;
 
+    fn remove_ingress<'a>(&'a self, iface: &'a str) -> BoxFuture<'a, ()>;
+
     fn apply_egress_cake<'a>(
         &'a self,
         iface: &'a str,
@@ -189,6 +191,25 @@ impl QdiscBackend for LiveQdiscBackend {
             })
             .await
             .context("join ensure_ingress_cake task")?
+        })
+    }
+
+    fn remove_ingress<'a>(&'a self, iface: &'a str) -> BoxFuture<'a, ()> {
+        let iface = iface.to_owned();
+        let shaping = Arc::clone(&self.shaping);
+        Box::pin(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut guard = shaping.lock().expect("qdisc shaping mutex poisoned");
+                if let Some(sh) = guard.as_mut()
+                    && sh.iface() == iface
+                {
+                    sh.remove_ingress();
+                    if !sh.has_owned_resources() {
+                        *guard = None;
+                    }
+                }
+            })
+            .await;
         })
     }
 
@@ -377,12 +398,14 @@ impl<B: QdiscBackend> QdiscController<B> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn revert_to_cake(
         &self,
         iface: &str,
         upload_kbit: u32,
         download_kbit: u32,
         ingress_active: bool,
+        newly_installed_ingress: bool,
         reason: String,
         unregister_core7: bool,
         started: Instant,
@@ -393,7 +416,13 @@ impl<B: QdiscBackend> QdiscController<B> {
         if unregister_core7 {
             let _ = self.backend.unregister_core7(&self.pin_dir).await;
         }
-        cake_res.with_context(|| format!("failed to revert egress to CAKE after: {reason}"))?;
+        if let Err(err) = cake_res {
+            if newly_installed_ingress {
+                self.backend.remove_ingress(iface).await;
+            }
+            return Err(err)
+                .with_context(|| format!("failed to revert egress to CAKE after: {reason}"));
+        }
 
         let status = QdiscStatus {
             mode: QdiscMode::Cake,
@@ -423,26 +452,35 @@ impl<B: QdiscBackend> QdiscController<B> {
         let _guard = self.op_lock.lock().await;
         let mut cancel_rx = self.cancel_tx.subscribe();
         if *cancel_rx.borrow() {
-            bail!("qdisc controller is shutting down");
+            bail!("qdisc controller shutting down");
         }
 
-        let (prev_mode, prev_iface) = {
+        let (prev_mode, prev_iface, prev_ingress_active) = {
             let st = self.state.lock().expect("qdisc state mutex poisoned");
-            (st.mode, st.iface.clone())
+            (st.mode, st.iface.clone(), st.ingress_ifb_active)
         };
 
-        if !prev_iface.is_empty() && prev_iface != iface {
+        let switched_iface = !prev_iface.is_empty() && prev_iface != iface;
+        if switched_iface {
             self.backend.shutdown(&prev_iface, &self.pin_dir).await;
+            *self.state.lock().expect("qdisc state mutex poisoned") = QdiscStatus::default();
         }
+        let had_prior_ingress = !switched_iface && prev_ingress_active;
 
         let ingress_active = self
             .backend
             .ensure_ingress_cake(iface, download_kbit)
             .await?;
+        let newly_installed_ingress = ingress_active && !had_prior_ingress;
 
         match mode {
             QdiscMode::Cake => {
-                self.backend.apply_egress_cake(iface, upload_kbit).await?;
+                if let Err(err) = self.backend.apply_egress_cake(iface, upload_kbit).await {
+                    if newly_installed_ingress {
+                        self.backend.remove_ingress(iface).await;
+                    }
+                    return Err(err);
+                }
                 if prev_mode == QdiscMode::Core7Qdisc {
                     let _ = self.backend.unregister_core7(&self.pin_dir).await;
                 }
@@ -467,7 +505,12 @@ impl<B: QdiscBackend> QdiscController<B> {
                 // Linux register_qdisc returns -EEXIST if another core7_prio instance is live;
                 // detach and unregister first when re-applying core7_qdisc on the same interface.
                 if prev_mode == QdiscMode::Core7Qdisc && prev_iface == iface {
-                    self.backend.apply_egress_cake(iface, upload_kbit).await?;
+                    if let Err(err) = self.backend.apply_egress_cake(iface, upload_kbit).await {
+                        if newly_installed_ingress {
+                            self.backend.remove_ingress(iface).await;
+                        }
+                        return Err(err);
+                    }
                     let _ = self.backend.unregister_core7(&self.pin_dir).await;
                 }
 
@@ -479,6 +522,7 @@ impl<B: QdiscBackend> QdiscController<B> {
                             upload_kbit,
                             download_kbit,
                             ingress_active,
+                            newly_installed_ingress,
                             format!("core7_qdisc register failed: {err:#}"),
                             false,
                             started,
@@ -493,6 +537,7 @@ impl<B: QdiscBackend> QdiscController<B> {
                             upload_kbit,
                             download_kbit,
                             ingress_active,
+                            newly_installed_ingress,
                             format!("core7_qdisc attach failed: {err:#}"),
                             true,
                             started,
@@ -509,6 +554,7 @@ impl<B: QdiscBackend> QdiscController<B> {
                                 upload_kbit,
                                 download_kbit,
                                 ingress_active,
+                                newly_installed_ingress,
                                 format!("core7_qdisc probe baseline stats failed: {err:#}"),
                                 true,
                                 started,
@@ -551,6 +597,7 @@ impl<B: QdiscBackend> QdiscController<B> {
                                         upload_kbit,
                                         download_kbit,
                                         ingress_active,
+                                        newly_installed_ingress,
                                         reason,
                                         true,
                                         started,
@@ -566,6 +613,7 @@ impl<B: QdiscBackend> QdiscController<B> {
                                     upload_kbit,
                                     download_kbit,
                                     ingress_active,
+                                    newly_installed_ingress,
                                     format!("core7_qdisc probe stats failed: {err:#}"),
                                     true,
                                     started,
@@ -616,7 +664,8 @@ impl<B: QdiscBackend> QdiscController<B> {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.cancel_tx.send(true);
+        // Use send_replace (not send) so shutdown is recorded even with zero active subscribers.
+        self.cancel_tx.send_replace(true);
         let _guard = self.op_lock.lock().await;
         let iface = self
             .state
@@ -626,7 +675,6 @@ impl<B: QdiscBackend> QdiscController<B> {
             .clone();
         self.backend.shutdown(&iface, &self.pin_dir).await;
         *self.state.lock().expect("qdisc state mutex poisoned") = QdiscStatus::default();
-        let _ = self.cancel_tx.send(false);
     }
 }
 
@@ -639,8 +687,11 @@ mod tests {
     struct MockState {
         calls: Vec<String>,
         ingress_active: bool,
+        egress_cake_err: Option<String>,
         attach_err: Option<String>,
         stats_seq: VecDeque<Result<QdiscStats>>,
+        shutdown_entered: Option<Arc<tokio::sync::Notify>>,
+        allow_shutdown_finish: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[derive(Clone, Default)]
@@ -672,6 +723,14 @@ mod tests {
             })
         }
 
+        fn remove_ingress<'a>(&'a self, iface: &'a str) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                let mut st = self.state.lock().unwrap();
+                st.calls.push(format!("remove_ingress:{iface}"));
+                st.ingress_active = false;
+            })
+        }
+
         fn apply_egress_cake<'a>(
             &'a self,
             iface: &'a str,
@@ -680,6 +739,9 @@ mod tests {
             Box::pin(async move {
                 let mut st = self.state.lock().unwrap();
                 st.calls.push(format!("egress_cake:{iface}:{upload_kbit}"));
+                if let Some(msg) = st.egress_cake_err.take() {
+                    bail!("{msg}");
+                }
                 Ok(())
             })
         }
@@ -736,10 +798,22 @@ mod tests {
 
         fn shutdown<'a>(&'a self, iface: &'a str, pin_dir: &'a Path) -> BoxFuture<'a, ()> {
             Box::pin(async move {
-                let mut st = self.state.lock().unwrap();
-                st.calls
-                    .push(format!("shutdown:{iface}:{}", pin_dir.display()));
-                st.ingress_active = false;
+                let (entered, allow) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.calls
+                        .push(format!("shutdown:{iface}:{}", pin_dir.display()));
+                    st.ingress_active = false;
+                    (
+                        st.shutdown_entered.take(),
+                        st.allow_shutdown_finish.take(),
+                    )
+                };
+                if let Some(n) = entered {
+                    n.notify_one();
+                }
+                if let Some(gate) = allow {
+                    gate.notified().await;
+                }
             })
         }
     }
@@ -843,8 +917,102 @@ mod tests {
         );
 
         let calls = backend.calls();
-        assert!(calls.iter().any(|c| c == "egress_cake:eth0:50000"));
-        assert!(calls.iter().any(|c| c == "unregister:/sys/fs/bpf/flit_qdisc"));
+        let cake_restore_idx = calls
+            .iter()
+            .position(|c| c == "egress_cake:eth0:50000")
+            .expect("expected CAKE egress restoration");
+        let unreg_idx = calls
+            .iter()
+            .position(|c| c == "unregister:/sys/fs/bpf/flit_qdisc")
+            .expect("expected core7_qdisc unregister");
+        assert!(
+            cake_restore_idx < unreg_idx,
+            "must replace root with CAKE before unregistering core7_qdisc: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_apply_after_shutdown_does_not_install_shaping() {
+        let backend = MockQdiscBackend::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let allow_finish = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.shutdown_entered = Some(Arc::clone(&entered));
+            st.allow_shutdown_finish = Some(Arc::clone(&allow_finish));
+        }
+
+        let ctrl = Arc::new(
+            QdiscController::new(backend.clone(), PathBuf::from(DEFAULT_QDISC_PIN_DIR))
+                .with_probe_timing(Duration::from_millis(20), Duration::from_millis(5)),
+        );
+
+        let ctrl_sd = Arc::clone(&ctrl);
+        let sd_task = tokio::spawn(async move {
+            ctrl_sd.shutdown().await;
+        });
+        entered.notified().await;
+
+        let ctrl_q = Arc::clone(&ctrl);
+        let queued_apply = tokio::spawn(async move {
+            ctrl_q.apply(QdiscMode::Cake, "eth0", 50_000, 100_000).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(
+            !queued_apply.is_finished(),
+            "queued apply must wait behind in-flight shutdown"
+        );
+
+        allow_finish.notify_one();
+        sd_task.await.unwrap();
+        let queued_err = queued_apply.await.unwrap().unwrap_err();
+        assert!(
+            queued_err.to_string().contains("shutting down"),
+            "unexpected queued apply error: {queued_err:#}"
+        );
+
+        let late_err = ctrl
+            .apply(QdiscMode::Core7Qdisc, "eth0", 50_000, 100_000)
+            .await
+            .unwrap_err();
+        assert!(
+            late_err.to_string().contains("shutting down"),
+            "unexpected late apply error: {late_err:#}"
+        );
+
+        assert!(!backend.ingress_active());
+        assert!(!ctrl.status().await.ingress_ifb_active);
+        assert_eq!(
+            backend.calls(),
+            vec!["shutdown::/sys/fs/bpf/flit_qdisc".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_initial_egress_cake_apply_rolls_back_ingress() {
+        let backend = MockQdiscBackend::default();
+        backend.state.lock().unwrap().egress_cake_err =
+            Some("the shaping interface already has an explicitly configured root qdisc".to_owned());
+
+        let ctrl = QdiscController::new(backend.clone(), PathBuf::from(DEFAULT_QDISC_PIN_DIR))
+            .with_probe_timing(Duration::from_millis(20), Duration::from_millis(5));
+
+        let err = ctrl
+            .apply(QdiscMode::Cake, "eth0", 100_000, 500_000)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("configured root qdisc"));
+
+        assert!(!backend.ingress_active(), "newly installed IFB must be rolled back");
+        assert!(!ctrl.status().await.ingress_ifb_active);
+        assert_eq!(
+            backend.calls(),
+            vec![
+                "ingress_cake:eth0:500000".to_owned(),
+                "egress_cake:eth0:100000".to_owned(),
+                "remove_ingress:eth0".to_owned(),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -116,7 +116,7 @@ impl Shaping {
             qdiscs.iter().all(|qdisc| {
                 let ingress = matches!(qdisc["kind"].as_str(), Some("ingress" | "clsact"));
                 let configured_root = qdisc["root"] == true && qdisc["handle"] != "0:";
-                (!wants_ingress || !ingress) && (!wants_egress || !configured_root)
+                (!wants_ingress || !ingress) && (shaping.root_owned || !configured_root)
             }),
             "the shaping interface already has an explicitly configured root or ingress qdisc"
         );
@@ -145,6 +145,10 @@ impl Shaping {
         self.ifb_owned && self.ingress_owned
     }
 
+    pub fn has_owned_resources(&self) -> bool {
+        self.ifb_owned || self.ingress_owned || self.root_owned
+    }
+
     pub fn update_ingress_cake(&mut self, download_kbit: u32) -> Result<()> {
         ensure!(download_kbit > 0, "CAKE download rate must be positive");
         if self.ingress_active() {
@@ -159,6 +163,9 @@ impl Shaping {
 
     fn install_ingress(&mut self, download_kbit: u32) -> Result<()> {
         ensure!(download_kbit > 0, "CAKE download rate must be positive");
+        if !self.root_owned {
+            self.ensure_no_foreign_root()?;
+        }
         let qdiscs = json("tc", &["-j", "qdisc", "show", "dev", &self.wan])?;
         ensure!(
             qdiscs
