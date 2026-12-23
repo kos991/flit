@@ -29,6 +29,7 @@ use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
 use proc_guard::ProcIdentity;
 
 pub const RUNTIME_DIR: &str = "/run/flit/runtime";
+pub const CONTROL_DB_PATH: &str = "/var/lib/flit/control.db";
 pub const VAULT_PATH: &str = "/var/lib/flit/vault.bin";
 pub const VAULT_LOCK_PATH: &str = "/var/lib/flit/vault.lock";
 pub const LEGACY_BACKUP_VAULT: &str = "/var/lib/flit/legacy-migration.vault";
@@ -406,6 +407,19 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
     let (restart_tx, mut restart_rx) = mpsc::channel::<Component>(16);
 
     let sock_path = PathBuf::from(flit_config::supervisor::SUPERVISOR_SOCK_PATH);
+    let control_store = Arc::new(control::ControlStore::open(Path::new(CONTROL_DB_PATH))?);
+    let jobs = Arc::new(control::JobManager::new(
+        Arc::clone(&control_store),
+        runtime_dir.clone(),
+    ));
+    match jobs.reconcile_interrupted_on_boot(
+        control::jobs::probe_installed_firmware_version,
+        control::jobs::probe_running_kernel_release,
+    ) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("flitd: reconciled {n} interrupted job(s) on boot"),
+        Err(err) => eprintln!("flitd: failed to reconcile interrupted jobs: {err:#}"),
+    }
     let rpc_listener = rpc::bind_socket(&sock_path)?;
     let rpc_ctx = rpc::RpcContext {
         runtime_dir: runtime_dir.clone(),
@@ -413,6 +427,8 @@ async fn supervise_main(runtime_dir: PathBuf) -> Result<()> {
         seal_tx: seal_tx.clone(),
         restart_tx,
         extras_lock: Arc::new(Mutex::new(())),
+        control_store,
+        jobs,
     };
     tokio::spawn(rpc::serve(rpc_listener, rpc_ctx, shutdown_rx.clone()));
 

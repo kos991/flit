@@ -9,7 +9,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 
-use super::{ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, collect_runtime_files};
+use super::{
+    ChildMap, Component, RUNTIME_DIR, VAULT_LOCK_PATH, VAULT_PATH, collect_runtime_files,
+    control::{ControlStore, JobManager},
+};
 use crate::obf::{assets::OBF_ROOT_MATERIAL, decode_zeroizing};
 use flit_config::vault::{Vault, host_machine_id};
 
@@ -73,6 +76,8 @@ pub struct RpcContext {
     pub seal_tx: mpsc::Sender<()>,
     pub restart_tx: mpsc::Sender<Component>,
     pub extras_lock: Arc<Mutex<()>>,
+    pub control_store: Arc<ControlStore>,
+    pub jobs: Arc<JobManager>,
 }
 
 pub fn seal_runtime_to_vault(runtime_dir: &Path) -> Result<u64> {
@@ -502,6 +507,51 @@ async fn dispatch(req: &RpcRequest, ctx: &RpcContext) -> Result<Value> {
             tokio::task::spawn_blocking(crate::upgrade::rollback_detached).await??;
             Ok(json!({ "queued": true, "unit": "flit-upgrade-rollback" }))
         }
+        "job.submit" => {
+            let kind = req.params["kind"].as_str().context("missing kind")?;
+            let payload = req
+                .params
+                .get("payload")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .unwrap_or_else(|| json!({}));
+            let record = ctx.jobs.submit(kind, payload).await?;
+            Ok(serde_json::to_value(record)?)
+        }
+        "job.get" => {
+            let job_id = req.params["job_id"].as_str().context("missing job_id")?;
+            let since_event_id = req.params["since_event_id"].as_i64().unwrap_or(0);
+            let (job, events) = ctx
+                .jobs
+                .get(job_id, since_event_id)?
+                .with_context(|| format!("job not found: {job_id}"))?;
+            Ok(json!({ "job": job, "events": events }))
+        }
+        "job.list" => {
+            let limit = req.params["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
+            let jobs = ctx.jobs.list(limit)?;
+            Ok(json!({ "jobs": jobs }))
+        }
+        "job.cancel" => {
+            let job_id = req.params["job_id"].as_str().context("missing job_id")?;
+            let cancelled = ctx.jobs.cancel(job_id)?;
+            Ok(json!({ "cancelled": cancelled }))
+        }
+        "control.state" => {
+            let last_good_generation = ctx.control_store.last_good_generation()?;
+            let active_jobs = ctx.control_store.list_running_jobs()?;
+            let observed = ctx.control_store.latest_observed()?;
+            let defaults = {
+                let _g = ctx.extras_lock.lock().unwrap();
+                super::control::jobs::read_extras_with_defaults(&ctx.runtime_dir)
+            };
+            Ok(json!({
+                "last_good_generation": last_good_generation,
+                "active_jobs": active_jobs,
+                "observed": observed,
+                "defaults": defaults,
+            }))
+        }
         other => bail!("unknown supervisor method: {other}"),
     }
 }
@@ -584,12 +634,19 @@ mod tests {
         let (seal_tx, mut seal_rx) = mpsc::channel(4);
         let (restart_tx, _restart_rx) = mpsc::channel(4);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let control_store = Arc::new(ControlStore::open(&dir.path().join("control.db")).unwrap());
+        let jobs = Arc::new(JobManager::new(
+            Arc::clone(&control_store),
+            runtime.clone(),
+        ));
         let ctx = RpcContext {
             runtime_dir: runtime.clone(),
             children: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             seal_tx,
             restart_tx,
             extras_lock: Arc::new(Mutex::new(())),
+            control_store,
+            jobs,
         };
         let srv = tokio::spawn(serve(listener, ctx, shutdown_rx));
 

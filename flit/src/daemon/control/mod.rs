@@ -1,4 +1,5 @@
+pub mod jobs;
 pub mod store;
 
-#[allow(unused_imports)]
-pub use store::{ControlStore, JobEvent, JobRecord, JobState};
+pub use jobs::JobManager;
+pub use store::{ControlStore, JobState};
