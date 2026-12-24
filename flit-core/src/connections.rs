@@ -279,16 +279,43 @@ impl Connections {
         let track_client = !flow.src_ip.is_loopback()
             && !flow.src_ip.is_unspecified()
             && !flow.src_ip.is_multicast();
-        let ip_counter = if track_client {
-            self.get_or_create_ip_counter(flow.src_ip, now_unix)
-        } else {
-            None
-        };
         let mac_norm = flow
             .mac
             .as_deref()
             .map(|m| m.trim().to_ascii_lowercase())
             .filter(|m| !m.is_empty());
+        let mut ip_reassigned = false;
+        if track_client
+            && let Some(m) = mac_norm.as_deref()
+            && let Ok(mut map) = self.client_ip_mac.write()
+        {
+            if let Some(prev) = map.get(&flow.src_ip)
+                && prev != m
+            {
+                ip_reassigned = true;
+            }
+            if !map.contains_key(&flow.src_ip) && map.len() >= MAX_CLIENT_COUNTERS {
+                let ip_map = self.client_by_ip.read().ok();
+                if let Some(oldest_ip) = map.keys().copied().min_by_key(|k| {
+                    ip_map
+                        .as_ref()
+                        .and_then(|im| im.get(k))
+                        .map(|c| c.last_seen_unix.load(Ordering::Relaxed))
+                        .unwrap_or(0)
+                }) {
+                    map.remove(&oldest_ip);
+                }
+            }
+            map.insert(flow.src_ip, m.to_string());
+        }
+        if ip_reassigned && let Ok(mut by_ip) = self.client_by_ip.write() {
+            by_ip.remove(&flow.src_ip);
+        }
+        let ip_counter = if track_client {
+            self.get_or_create_ip_counter(flow.src_ip, now_unix)
+        } else {
+            None
+        };
         let mac_counter = if track_client {
             mac_norm
                 .as_deref()
@@ -296,13 +323,6 @@ impl Connections {
         } else {
             None
         };
-        if track_client
-            && let Some(m) = mac_norm.as_deref()
-            && let Ok(mut map) = self.client_ip_mac.write()
-            && (map.len() < MAX_CLIENT_COUNTERS || map.contains_key(&flow.src_ip))
-        {
-            map.insert(flow.src_ip, m.to_string());
-        }
 
         let fp_finalized = fingerprint.l7_proto.is_some()
             && (fingerprint.ja4.is_some() || !matches!(fingerprint.l7_proto, Some("tls")));
@@ -375,8 +395,13 @@ impl Connections {
             c.last_seen_unix.store(now_unix, Ordering::Relaxed);
             return Some(Arc::clone(c));
         }
-        if write.len() >= MAX_CLIENT_COUNTERS {
-            return None;
+        if write.len() >= MAX_CLIENT_COUNTERS
+            && let Some(oldest) = write
+                .iter()
+                .min_by_key(|(_, c)| c.last_seen_unix.load(Ordering::Relaxed))
+                .map(|(k, _)| *k)
+        {
+            write.remove(&oldest);
         }
         let c = Arc::new(ClientTrafficCounter::default());
         c.last_seen_unix.store(now_unix, Ordering::Relaxed);
@@ -400,8 +425,13 @@ impl Connections {
             c.last_seen_unix.store(now_unix, Ordering::Relaxed);
             return Some(Arc::clone(c));
         }
-        if write.len() >= MAX_CLIENT_COUNTERS {
-            return None;
+        if write.len() >= MAX_CLIENT_COUNTERS
+            && let Some(oldest) = write
+                .iter()
+                .min_by_key(|(_, c)| c.last_seen_unix.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+        {
+            write.remove(&oldest);
         }
         let c = Arc::new(ClientTrafficCounter::default());
         c.last_seen_unix.store(now_unix, Ordering::Relaxed);
@@ -848,5 +878,79 @@ mod tests {
             .expect("client mac counter retained");
         assert_eq!(by_mac.upload_bytes, 10_240);
         assert_eq!(by_mac.download_bytes, 40_960);
+    }
+
+    #[test]
+    fn client_counters_evict_oldest_past_cap_instead_of_dropping_new_devices() {
+        let owner = Connections::default();
+        let make_flow = |idx: u32| ConnectionInfo {
+            src_ip: IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                ((idx >> 8) & 0xff) as u8,
+                (idx & 0xff) as u8,
+                1,
+            )),
+            src_port: 40000,
+            dst_ip: "1.1.1.1".parse().unwrap(),
+            dst_port: 443,
+            protocol: "tcp",
+            mac: Some(format!("02:00:00:00:{:02x}:{:02x}", (idx >> 8) & 0xff, idx & 0xff)),
+            dscp: None,
+            process_name: None,
+            domain: None,
+        };
+        for i in 0..(MAX_CLIENT_COUNTERS as u32 + 5) {
+            let f = make_flow(i);
+            let (g, _s) =
+                owner.track(&f, "direct", vec![], "cap", None, Binding::new(&f, None, None));
+            g.add_upload(123 + i as u64);
+            drop(g);
+        }
+        let snap = owner.snapshot_client_traffic();
+        assert_eq!(snap.by_ip.len(), MAX_CLIENT_COUNTERS);
+        assert_eq!(snap.by_mac.len(), MAX_CLIENT_COUNTERS);
+        assert_eq!(snap.ip_to_mac.len(), MAX_CLIENT_COUNTERS);
+        let newest = make_flow(MAX_CLIENT_COUNTERS as u32 + 4);
+        assert_eq!(
+            snap.by_ip.get(&newest.src_ip).unwrap().upload_bytes,
+            123 + MAX_CLIENT_COUNTERS as u64 + 4
+        );
+    }
+
+    #[test]
+    fn ip_reassignment_to_new_mac_resets_by_ip_counter() {
+        let owner = Connections::default();
+        let ip: IpAddr = "192.168.0.55".parse().unwrap();
+        let flow_a = ConnectionInfo {
+            src_ip: ip,
+            src_port: 40001,
+            dst_ip: "1.1.1.1".parse().unwrap(),
+            dst_port: 443,
+            protocol: "tcp",
+            mac: Some("aa:bb:cc:dd:ee:0a".into()),
+            dscp: None,
+            process_name: None,
+            domain: None,
+        };
+        let (ga, _sa) =
+            owner.track(&flow_a, "Proxy", vec![], "r", None, Binding::new(&flow_a, None, None));
+        ga.add_upload(9999);
+        ga.add_download(8888);
+        drop(ga);
+
+        let mut flow_b = flow_a.clone();
+        flow_b.mac = Some("aa:bb:cc:dd:ee:0b".into());
+        let (gb, _sb) =
+            owner.track(&flow_b, "Proxy", vec![], "r", None, Binding::new(&flow_b, None, None));
+        gb.add_upload(200);
+        gb.add_download(300);
+        drop(gb);
+
+        let snap = owner.snapshot_client_traffic();
+        assert_eq!(snap.by_ip.get(&ip).unwrap().upload_bytes, 200);
+        assert_eq!(snap.by_ip.get(&ip).unwrap().download_bytes, 300);
+        assert_eq!(snap.by_mac.get("aa:bb:cc:dd:ee:0a").unwrap().upload_bytes, 9999);
+        assert_eq!(snap.by_mac.get("aa:bb:cc:dd:ee:0b").unwrap().upload_bytes, 200);
+        assert_eq!(snap.ip_to_mac.get(&ip).map(String::as_str), Some("aa:bb:cc:dd:ee:0b"));
     }
 }

@@ -635,10 +635,12 @@ const DRAWER_WAVE_WINDOW = 36
 const waveHistory = ref({})
 const liveTrafficByKey = ref({})
 let lastTrafficSampleByKey = new Map()
+let lastWaveSampleAt = 0
 let activeTrafficLoad = null
 
 function recordWaveSamples(byKey) {
   const now = Date.now()
+  lastWaveSampleAt = now
   const next = { ...waveHistory.value }
   const seen = new Set([...byKey.keys(), ...Object.keys(next)])
   let changed = false
@@ -860,7 +862,9 @@ function mergeMonotonicTrafficRows(rows) {
     const up = Math.max(0, Number(row?.upload_bytes) || 0)
     const down = Math.max(0, Number(row?.download_bytes) || 0)
     const activeConns = Math.max(0, Number(row?.active_connections ?? row?.active_conns) || 0)
-    const keys = [mac, ip].filter(Boolean)
+    const keys = []
+    if (mac) keys.push(mac)
+    if (ip && !conflictingIpSet.value.has(ip)) keys.push(ip)
     for (const k of keys) {
       const prev = next[k]
       const mergedUp = Math.max(Number(prev?.upBytes || 0), up)
@@ -879,6 +883,42 @@ function mergeMonotonicTrafficRows(rows) {
   if (changed) liveTrafficByKey.value = next
 }
 
+function sampleCurrentWaves(
+  byKey = clientTrafficByIp.value,
+  devs = lanDevices.value,
+  liveMap = liveTrafficByKey.value,
+) {
+  const merged = new Map()
+  const upsert = (key, upBytes, downBytes) => {
+    if (!key) return
+    const prev = merged.get(key)
+    merged.set(key, {
+      upBytes: Math.max(Number(prev?.upBytes || 0), Math.max(0, Number(upBytes) || 0)),
+      downBytes: Math.max(Number(prev?.downBytes || 0), Math.max(0, Number(downBytes) || 0)),
+    })
+  }
+  for (const [key, entry] of byKey.entries()) {
+    upsert(key, entry?.upBytes, entry?.downBytes)
+  }
+  for (const [key, entry] of Object.entries(liveMap || {})) {
+    upsert(key, entry?.upBytes, entry?.downBytes)
+  }
+  for (const d of devs || []) {
+    const ip = String(d?.ip || '').trim().toLowerCase()
+    const mac = normalizeMacKey(d?.mac)
+    const key = deviceKeyFor(mac, ip)
+    if (!key) continue
+    const isConflict = Boolean(ip && conflictingIpSet.value.has(ip))
+    const liveHit = (mac && liveMap[mac]) || (!isConflict && ip && liveMap[ip]) || null
+    upsert(
+      key,
+      Math.max(Number(d?.upload_bytes || 0), Number(liveHit?.upBytes || 0)),
+      Math.max(Number(d?.download_bytes || 0), Number(liveHit?.downBytes || 0)),
+    )
+  }
+  recordWaveSamples(merged)
+}
+
 async function loadDeviceTraffic() {
   if (activeTrafficLoad || typeof api.getDeviceTraffic !== 'function') return activeTrafficLoad
   activeTrafficLoad = (async () => {
@@ -888,6 +928,7 @@ async function loadDeviceTraffic() {
     } catch {
       // Fall back silently to /sys/trace/devices & active connection totals.
     } finally {
+      sampleCurrentWaves()
       activeTrafficLoad = null
     }
   })()
@@ -915,34 +956,8 @@ async function loadLanDevices(forceRefresh = false) {
 watch(
   [clientTrafficByIp, lanDevices, liveTrafficByKey],
   ([byKey, devs, liveMap]) => {
-    const merged = new Map()
-    const upsert = (key, upBytes, downBytes) => {
-      if (!key) return
-      const prev = merged.get(key)
-      merged.set(key, {
-        upBytes: Math.max(Number(prev?.upBytes || 0), Math.max(0, Number(upBytes) || 0)),
-        downBytes: Math.max(Number(prev?.downBytes || 0), Math.max(0, Number(downBytes) || 0)),
-      })
-    }
-    for (const [key, entry] of byKey.entries()) {
-      upsert(key, entry?.upBytes, entry?.downBytes)
-    }
-    for (const [key, entry] of Object.entries(liveMap || {})) {
-      upsert(key, entry?.upBytes, entry?.downBytes)
-    }
-    for (const d of devs || []) {
-      const ip = String(d?.ip || '').trim().toLowerCase()
-      const mac = normalizeMacKey(d?.mac)
-      const key = deviceKeyFor(mac, ip)
-      if (!key) continue
-      const liveHit = (mac && liveMap[mac]) || (ip && liveMap[ip]) || null
-      upsert(
-        key,
-        Math.max(Number(d?.upload_bytes || 0), Number(liveHit?.upBytes || 0)),
-        Math.max(Number(d?.download_bytes || 0), Number(liveHit?.downBytes || 0)),
-      )
-    }
-    recordWaveSamples(merged)
+    if (lastWaveSampleAt && Date.now() - lastWaveSampleAt < 1200) return
+    sampleCurrentWaves(byKey, devs, liveMap)
   },
   { immediate: true },
 )

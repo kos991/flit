@@ -471,8 +471,6 @@ int core7_bpf_attach_egress_qos(struct core7_bpf_handle *h, int ifindex)
     struct bpf_link *new_link = bpf_program__attach_tcx(eq, ifindex, &tcx_opts);
     if (libbpf_get_error(new_link))
         return (int)libbpf_get_error(new_link);
-    if (h->lan_egress_link)
-        bpf_link__destroy(h->lan_egress_link);
     if (h->egress_qos_link)
         bpf_link__destroy(h->egress_qos_link);
     h->egress_qos_link = new_link;

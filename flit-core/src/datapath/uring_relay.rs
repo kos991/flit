@@ -304,7 +304,7 @@ impl ShardHandle {
             return false;
         }
         #[cfg(target_os = "linux")]
-        if !self.wakeup_pending.swap(true, Ordering::AcqRel) {
+        if !self.wakeup_pending.swap(true, Ordering::SeqCst) {
             let one = 1u64.to_ne_bytes();
             let _ = unsafe {
                 libc::write(self.event_fd.as_raw_fd(), one.as_ptr() as *const _, one.len())
@@ -794,16 +794,54 @@ fn submit_multishot_recv(
 }
 
 #[cfg(target_os = "linux")]
+fn queue_or_submit_cancel(
+    raw: *mut Core7UringShardRaw,
+    target_sid: u64,
+    cancel_queue: &mut VecDeque<u64>,
+) {
+    let mut rc = unsafe { core7_uring_prep_cancel(raw, target_sid, CANCEL_TAG) };
+    if rc == -libc::EAGAIN {
+        let _ = unsafe { core7_uring_submit(raw) };
+        rc = unsafe { core7_uring_prep_cancel(raw, target_sid, CANCEL_TAG) };
+    }
+    if rc == -libc::EAGAIN {
+        cancel_queue.push_back(target_sid);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_cancel_queue(raw: *mut Core7UringShardRaw, cancel_queue: &mut VecDeque<u64>) {
+    let mut attempts = cancel_queue.len();
+    while attempts > 0 {
+        attempts -= 1;
+        let Some(target_sid) = cancel_queue.pop_front() else {
+            break;
+        };
+        let mut rc = unsafe { core7_uring_prep_cancel(raw, target_sid, CANCEL_TAG) };
+        if rc == -libc::EAGAIN {
+            let _ = unsafe { core7_uring_submit(raw) };
+            rc = unsafe { core7_uring_prep_cancel(raw, target_sid, CANCEL_TAG) };
+        }
+        if rc == -libc::EAGAIN {
+            cancel_queue.push_front(target_sid);
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn drain_pending_rearms(
     raw: *mut Core7UringShardRaw,
     conns: &mut HashMap<u64, ConnEntry>,
     enobufs_waiters: &mut VecDeque<u64>,
     rearm_queue: &mut VecDeque<u64>,
+    free_pbufs: usize,
     next_sqe_id: &mut u64,
     sq_tags: &mut HashMap<u64, SqTag>,
 ) {
+    let mut enobufs_budget = free_pbufs;
     let mut attempts = enobufs_waiters.len();
-    while attempts > 0 {
+    while attempts > 0 && enobufs_budget > 0 {
         attempts -= 1;
         let Some(cid) = enobufs_waiters.pop_front() else {
             break;
@@ -818,6 +856,7 @@ fn drain_pending_rearms(
         if entry.state.inflight >= entry.state.max_inflight {
             continue;
         }
+        enobufs_budget -= 1;
         let rc = submit_multishot_recv(raw, cid, entry, next_sqe_id, sq_tags);
         if rc == -libc::EAGAIN {
             entry.enqueued_enobufs = true;
@@ -917,6 +956,8 @@ fn run_shard_thread(
     let mut rearm_queue: VecDeque<u64> = VecDeque::new();
     let mut next_sqe_id: u64 = 1;
     let mut cqe_buf = vec![Core7UringCqe::default(); 256];
+    let mut cancel_queue: VecDeque<u64> = VecDeque::new();
+    let mut shard_inflight: usize = 0;
     let mut shutting_down = false;
     let mut fatal_errors = 0u32;
 
@@ -926,9 +967,11 @@ fn run_shard_thread(
     let _ = unsafe { core7_uring_submit(raw) };
 
     loop {
-        if shutting_down && sends.is_empty() && sq_tags.is_empty() {
+        if shutting_down && sends.is_empty() && sq_tags.is_empty() && cancel_queue.is_empty() {
             break;
         }
+
+        drain_cancel_queue(raw, &mut cancel_queue);
 
         // Re-arm eventfd poll BEFORE clearing wakeup_pending so no producer signal is lost.
         if !poll_armed && !shutting_down {
@@ -945,11 +988,13 @@ fn run_shard_thread(
             poll_armed = rc == 0;
         }
 
-        // Clear wakeup flag BEFORE draining so concurrent producers re-signal eventfd.
-        wakeup_pending.store(false, Ordering::Release);
+        // Clear wakeup flag inside queue lock BEFORE draining so producers cannot lose a wakeup on ARM64.
         let drained: Vec<ShardCmd> = queue
             .lock()
-            .map(|mut q| q.drain(..).collect())
+            .map(|mut q| {
+                wakeup_pending.store(false, Ordering::SeqCst);
+                q.drain(..).collect()
+            })
             .unwrap_or_default();
 
         for cmd in drained {
@@ -987,26 +1032,30 @@ fn run_shard_thread(
                     if let Some(mut entry) = conns.remove(&conn_id) {
                         entry.state.mark_closed();
                         if let Some(sid) = entry.active_sqe_id.take() {
-                            let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                            queue_or_submit_cancel(raw, sid, &mut cancel_queue);
                         }
                     }
                     active_conns.store(conns.len() as u64, Ordering::Relaxed);
                 }
                 ShardCmd::ReturnBuf { conn_id, buf_id } => {
                     unsafe { core7_uring_pbuf_return(raw, buf_id) };
+                    shard_inflight = shard_inflight.saturating_sub(1);
                     metrics.pbuf_bufs_inflight.fetch_sub(1, Ordering::Relaxed);
                     if let Some(entry) = conns.get_mut(&conn_id)
                         && entry.state.on_buf_returned() == RecvAction::Rearm
                         && !entry.enqueued_rearm
+                        && !entry.enqueued_enobufs
                     {
                         entry.enqueued_rearm = true;
                         rearm_queue.push_back(conn_id);
                     }
+                    let free_pbufs = (cfg.pbuf_count_per_shard as usize).saturating_sub(shard_inflight);
                     drain_pending_rearms(
                         raw,
                         &mut conns,
                         &mut enobufs_waiters,
                         &mut rearm_queue,
+                        free_pbufs,
                         &mut next_sqe_id,
                         &mut sq_tags,
                     );
@@ -1091,7 +1140,7 @@ fn run_shard_thread(
                     for (_, mut entry) in conns.drain() {
                         entry.state.mark_closed();
                         if let Some(sid) = entry.active_sqe_id.take() {
-                            let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                            queue_or_submit_cancel(raw, sid, &mut cancel_queue);
                         }
                     }
                     active_conns.store(0, Ordering::Relaxed);
@@ -1099,17 +1148,20 @@ fn run_shard_thread(
             }
         }
 
+        let free_pbufs = (cfg.pbuf_count_per_shard as usize).saturating_sub(shard_inflight);
         drain_pending_rearms(
             raw,
             &mut conns,
             &mut enobufs_waiters,
             &mut rearm_queue,
+            free_pbufs,
             &mut next_sqe_id,
             &mut sq_tags,
         );
+        drain_cancel_queue(raw, &mut cancel_queue);
 
         let has_queued = queue.lock().is_ok_and(|q| !q.is_empty());
-        let timeout_ms = if has_queued || (!poll_armed && !shutting_down) {
+        let timeout_ms = if has_queued || !cancel_queue.is_empty() || (!poll_armed && !shutting_down) {
             0
         } else if shutting_down {
             50
@@ -1181,6 +1233,7 @@ fn run_shard_thread(
                             continue;
                         }
                         let n = (cqe.res as usize).min(cfg.pbuf_size as usize);
+                        shard_inflight += 1;
                         metrics.pbuf_bufs_inflight.fetch_add(1, Ordering::Relaxed);
                         metrics.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                         if let Some(a) = &arena {
@@ -1197,16 +1250,16 @@ fn run_shard_thread(
                         if entry.tx.send(RecvItem::Data(chunk)).is_err() {
                             entry.state.mark_closed();
                             if has_more {
-                                let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                                queue_or_submit_cancel(raw, sid, &mut cancel_queue);
                             }
                             continue;
                         }
                         match entry.state.on_data_received(has_more) {
                             RecvAction::PauseCancelActive => {
-                                let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                                queue_or_submit_cancel(raw, sid, &mut cancel_queue);
                             }
                             RecvAction::Rearm => {
-                                if !entry.enqueued_rearm {
+                                if !entry.enqueued_rearm && !entry.enqueued_enobufs {
                                     entry.enqueued_rearm = true;
                                     rearm_queue.push_back(conn_id);
                                 }
@@ -1235,7 +1288,7 @@ fn run_shard_thread(
                                 }
                             }
                             RecvCqeOutcome::CancelledRearm => {
-                                if !entry.enqueued_rearm {
+                                if !entry.enqueued_rearm && !entry.enqueued_enobufs {
                                     entry.enqueued_rearm = true;
                                     rearm_queue.push_back(conn_id);
                                 }
@@ -1270,6 +1323,7 @@ fn run_shard_thread(
                         continue;
                     };
                     let hold_notif = has_more;
+                    let mut retry_reg = false;
                     match &mut op.kind {
                         SendKind::SendZc { tx, offset, len } => {
                             if cqe.res > 0 {
@@ -1283,6 +1337,11 @@ fn run_shard_thread(
                                 if let Some(sender) = tx.take() {
                                     let _ = sender.send(SendAttempt::SentViaUring(Ok(*offset)));
                                 }
+                            } else if !hold_notif
+                                && (cqe.res == -libc::EOPNOTSUPP || cqe.res == -libc::EINVAL)
+                                && *offset < *len
+                            {
+                                retry_reg = true;
                             } else if let Some(sender) = tx.take() {
                                 let err = if cqe.res == 0 {
                                     io::Error::new(io::ErrorKind::WriteZero, "send_zc returned 0")
@@ -1314,7 +1373,60 @@ fn run_shard_thread(
                         }
                     }
 
-                    if hold_notif {
+                    if retry_reg {
+                        let (tx, offset, len) = match op.kind {
+                            SendKind::SendZc { tx, offset, len } => (tx, offset, len),
+                            SendKind::SendReg { tx, offset, len } => (tx, offset, len),
+                        };
+                        let retry_sid = alloc_sqe_id(&mut next_sqe_id);
+                        let mut rc = unsafe {
+                            core7_uring_prep_send(
+                                raw,
+                                op._fd.as_raw_fd(),
+                                op.slot,
+                                offset as u32,
+                                (len - offset) as u32,
+                                retry_sid,
+                            )
+                        };
+                        if rc == -libc::EAGAIN {
+                            let _ = unsafe { core7_uring_submit(raw) };
+                            rc = unsafe {
+                                core7_uring_prep_send(
+                                    raw,
+                                    op._fd.as_raw_fd(),
+                                    op.slot,
+                                    offset as u32,
+                                    (len - offset) as u32,
+                                    retry_sid,
+                                )
+                            };
+                        }
+                        if rc == 0 {
+                            sends.insert(
+                                retry_sid,
+                                InFlightSend {
+                                    slot: op.slot,
+                                    _fd: op._fd,
+                                    kind: SendKind::SendReg { tx, offset, len },
+                                },
+                            );
+                            sq_tags.insert(retry_sid, SqTag::Send { send_id: retry_sid });
+                        } else {
+                            if let Some(sender) = tx {
+                                let _ = sender.send(SendAttempt::SentViaUring(Err(
+                                    io::Error::from_raw_os_error(-rc),
+                                )));
+                            }
+                            unpin_slot(
+                                op.slot,
+                                &mut slots,
+                                &mut free_slots,
+                                &free_send_slots,
+                                &metrics,
+                            );
+                        }
+                    } else if hold_notif {
                         sends.insert(send_id, op);
                     } else {
                         unpin_slot(
@@ -1329,14 +1441,17 @@ fn run_shard_thread(
             }
         }
 
+        let free_pbufs = (cfg.pbuf_count_per_shard as usize).saturating_sub(shard_inflight);
         drain_pending_rearms(
             raw,
             &mut conns,
             &mut enobufs_waiters,
             &mut rearm_queue,
+            free_pbufs,
             &mut next_sqe_id,
             &mut sq_tags,
         );
+        drain_cancel_queue(raw, &mut cancel_queue);
         let _ = unsafe { core7_uring_submit(raw) };
     }
 

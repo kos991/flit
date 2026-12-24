@@ -243,6 +243,8 @@ test('Settings.vue and App.vue preserve 4 top-level pages, remove manual sync bu
   const watchIdx = rulesLf.indexOf('watch(\n  [clientTrafficByIp, lanDevices, liveTrafficByKey]')
   assert.ok(declIdx > 0 && lanIdx > 0 && watchIdx > declIdx && watchIdx > lanIdx, 'clientTrafficByIp and lanDevices must be declared before watch')
   assert.equal(rulesLf.split('watch(\n  [clientTrafficByIp, lanDevices, liveTrafficByKey]').length - 1, 1, 'wave watch must appear exactly once')
+  assert.ok(rulesLf.includes('sampleCurrentWaves()'), 'idle 1.5s traffic poll must sample waves unconditionally')
+  assert.ok(rulesLf.includes('if (!conflictingIpSet.value.has(ip))') || rulesLf.includes('!isConflict && ip'), 'traffic merge and wave watch must guard conflicting IPs')
   assert.ok(rulesSfc.includes('shouldShowIpMeta('))
   const drawerSfc = fs.readFileSync(path.join(__dirname, '../src/components/DeviceServiceDrawer.vue'), 'utf8')
   assert.ok(drawerSfc.includes('shouldShowIpMeta('))
