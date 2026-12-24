@@ -246,7 +246,10 @@ impl TlsWarmPool {
                     return None;
                 }
                 self.evict_expired_locked(&mut state, now);
-                state.idle.pop_back()?
+                let Some(entry) = state.idle.pop_back() else {
+                    break;
+                };
+                entry
             };
             if is_tls_stream_alive(&mut candidate.stream) {
                 chosen = Some(candidate.stream);
