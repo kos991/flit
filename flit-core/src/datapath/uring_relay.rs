@@ -1049,16 +1049,6 @@ fn run_shard_thread(
                         entry.enqueued_rearm = true;
                         rearm_queue.push_back(conn_id);
                     }
-                    let free_pbufs = (cfg.pbuf_count_per_shard as usize).saturating_sub(shard_inflight);
-                    drain_pending_rearms(
-                        raw,
-                        &mut conns,
-                        &mut enobufs_waiters,
-                        &mut rearm_queue,
-                        free_pbufs,
-                        &mut next_sqe_id,
-                        &mut sq_tags,
-                    );
                 }
                 ShardCmd::Send {
                     op_id: _,
@@ -1711,17 +1701,24 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         drop(held);
 
-        for (i, (uconn, exp, _reader)) in streams.iter_mut().enumerate() {
-            while let Ok(Some(item)) =
-                tokio::time::timeout(Duration::from_secs(10), uconn.rx.recv()).await
-            {
-                match item {
-                    RecvItem::Data(chunk) => collected[i].extend_from_slice(&chunk),
-                    RecvItem::Eof => break,
-                    RecvItem::Err(e) => panic!("stream {i} failed under ENOBUFS: {e}"),
+        let mut drain_tasks = Vec::with_capacity(streams.len());
+        for (i, (mut uconn, exp, _reader)) in streams.into_iter().enumerate() {
+            let mut buf = std::mem::take(&mut collected[i]);
+            drain_tasks.push(tokio::spawn(async move {
+                while let Ok(Some(item)) =
+                    tokio::time::timeout(Duration::from_secs(10), uconn.rx.recv()).await
+                {
+                    match item {
+                        RecvItem::Data(chunk) => buf.extend_from_slice(&chunk),
+                        RecvItem::Eof => break,
+                        RecvItem::Err(e) => panic!("stream {i} failed under ENOBUFS: {e}"),
+                    }
                 }
-            }
-            assert_eq!(collected[i], *exp, "stream {i} payload mismatch");
+                assert_eq!(buf, exp, "stream {i} payload mismatch");
+            }));
+        }
+        for h in drain_tasks {
+            h.await.unwrap();
         }
         for _ in 0..50 {
             if pool.metrics_snapshot().pbuf_bufs_inflight == 0 {
