@@ -15,6 +15,7 @@ BIN_DIR="${PEER_DIR}/bin"
 RULE_DIR="${PEER_DIR}/rules"
 WORK_DIR="${BENCH_WORK_DIR:-/tmp/flit-bench}"
 OUT_DIR="${BENCH_OUT_DIR:-${PEER_DIR}/results}"
+FLIT_CORE_BIN="${FLIT_CORE_BIN:-/usr/lib/flit/flit-core}"
 
 LAN_IF="veth-gw-lan"
 WAN_IF="veth-gw-wan"
@@ -55,20 +56,21 @@ require_cmds() {
       missing=1
     fi
   done
-  [[ -x /usr/bin/flit-core ]] || { echo "Missing /usr/bin/flit-core" >&2; missing=1; }
+  [[ -x "${FLIT_CORE_BIN}" ]] || { echo "Missing ${FLIT_CORE_BIN}" >&2; missing=1; }
   [[ -x /usr/lib/flit/oxidns ]] || { echo "Missing /usr/lib/flit/oxidns" >&2; missing=1; }
   [[ "$missing" -eq 0 ]] || exit 1
 }
 
 stop_flit_systemd() {
   log "Stopping systemd flit units for clean isolated benchmark..."
+  systemctl stop flitd 2>/dev/null || true
   systemctl stop flit-panel flit-oxidns flit-core flit-single-arm-nat flit-netwatch 2>/dev/null || true
   rm -f /sys/fs/bpf/flit_tcx_lan 2>/dev/null || true
 }
 
 start_flit_systemd() {
   log "Restoring systemd flit units..."
-  systemctl start flit-core flit-oxidns flit-panel flit-single-arm-nat flit-netwatch 2>/dev/null || true
+  systemctl start flitd 2>/dev/null || systemctl start flit-core flit-oxidns flit-panel flit-single-arm-nat flit-netwatch 2>/dev/null || true
 }
 
 cleanup_peer_state() {
@@ -438,7 +440,7 @@ EOF
       # Match flit-core.service production memory allocator + asset environment
       ulimit -n 65535
       nohup env DAE_LOCATION_ASSET=/var/lib/flit MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 \
-        /usr/bin/flit-core gateway "${LAN_IF}" 10.200.1.1 "${WORK_DIR}/flit/config.dae" bench_vless >"${WORK_DIR}/flit/flit.log" 2>&1 &
+        "${FLIT_CORE_BIN}" gateway "${LAN_IF}" 10.200.1.1 "${WORK_DIR}/flit/config.dae" bench_vless ${FLIT_CORE_EXTRA_ARGS:-} >"${WORK_DIR}/flit/flit.log" 2>&1 &
       echo $! > "${WORK_DIR}/gateway.pid"
       for _ in $(seq 1 40); do
         if curl -fsS http://127.0.0.1:19529/stats 2>/dev/null | grep -q '"datapath_ready":1'; then
@@ -600,6 +602,10 @@ trigger_reload() {
   local peer="$1"
   case "$peer" in
     flit)
+      if [[ -s /var/lib/flit/state/guardian.token ]]; then
+        curl -fsS -X POST -H "Authorization: Bearer $(tr -d '[:space:]' < /var/lib/flit/state/guardian.token)" -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:9527/api/v1/operations/reload >/dev/null
+        return $?
+      fi
       if [[ -n "${FLIT_ADMIN_USER:-}" && -n "${FLIT_ADMIN_PASS:-}" ]]; then
         local tok
         tok=$(curl -fsS -X POST -H 'Content-Type: application/json' \
