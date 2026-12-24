@@ -321,6 +321,8 @@ async fn ws_and_endpoint_ipv6_verify_ip_san_certificate() {
             connector: builder.build(),
             chrome: false,
             alps: false,
+            allow_resumption: false,
+            ticket_scope: Arc::from("test"),
             ech_config_list: None,
             ech_discovery: false,
         };
