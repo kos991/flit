@@ -756,108 +756,121 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
 async fn tls13_session_resumption_reuses_ticket_and_isolates_policy() {
     use boring::hash::MessageDigest;
     use std::io::Write;
+    use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
-    let (cert, key) = server_cert();
-    let pin: String = X509::from_pem(cert.as_bytes())
-        .unwrap()
-        .digest(MessageDigest::sha256())
-        .unwrap()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (cert, key) = server_cert();
+        let pin: String = X509::from_pem(cert.as_bytes())
+            .unwrap()
+            .digest(MessageDigest::sha256())
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
 
-    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-    acceptor
-        .set_certificate(&X509::from_pem(cert.as_bytes()).unwrap())
-        .unwrap();
-    acceptor
-        .set_private_key(&PKey::private_key_from_pem(key.as_bytes()).unwrap())
-        .unwrap();
-    acceptor.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
-    let acceptor = acceptor.build();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor
+            .set_certificate(&X509::from_pem(cert.as_bytes()).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(&PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+        acceptor.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        let acceptor = acceptor.build();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = thread::spawn(move || {
-        for _ in 0..4 {
-            let (stream, _) = listener.accept().unwrap();
-            if let Ok(mut tls) = acceptor.accept(stream) {
-                let _ = tls.write_all(b"ok");
-                let _ = tls.flush();
-                let mut sink = [0u8; 16];
-                let _ = tls.read(&mut sink);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut workers = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let acceptor = acceptor.clone();
+                workers.push(thread::spawn(move || {
+                    if let Ok(mut tls) = acceptor.accept(stream) {
+                        let _ = tls.write_all(b"ok");
+                        let _ = tls.flush();
+                        let mut sink = [0u8; 16];
+                        let _ = tls.read(&mut sink);
+                    }
+                }));
             }
-        }
-    });
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
 
-    set_tls_mode("tls");
-    let mut node = test_node();
-    let connector = build_connector(&node).unwrap();
-    let id = format!("127.0.0.1:{port}|localhost");
+        set_tls_mode("tls");
+        let mut node = test_node();
+        let connector = build_connector(&node).unwrap();
+        let id = format!("127.0.0.1:{port}|localhost");
 
-    // Connection 1: cold full handshake; read server byte to receive NewSessionTicket.
-    let tcp1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let mut tls1 = connector
-        .connect_with_ticket_key("localhost", &id, tcp1)
-        .await
-        .unwrap();
-    assert!(!tls1.ssl().session_reused());
-    let mut buf = [0u8; 2];
-    tls1.read_exact(&mut buf).await.unwrap();
-    assert_eq!(&buf, b"ok");
-    drop(tls1);
+        // Connection 1: cold full handshake; read server byte to receive NewSessionTicket.
+        let tcp1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut tls1 = connector
+            .connect_with_ticket_key("localhost", &id, tcp1)
+            .await
+            .unwrap();
+        assert_eq!(tls1.ssl().version2(), Some(SslVersion::TLS1_3));
+        assert!(!tls1.ssl().session_reused());
+        let mut buf = [0u8; 2];
+        tls1.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        drop(tls1);
 
-    // Connection 2: same policy & ticket_identity resumes TLS 1.3 session.
-    let tcp2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let mut tls2 = connector
-        .connect_with_ticket_key("localhost", &id, tcp2)
-        .await
-        .unwrap();
-    assert!(
-        tls2.ssl().session_reused(),
-        "second TLS 1.3 connection should reuse cached session ticket"
-    );
-    tls2.read_exact(&mut buf).await.unwrap();
-    drop(tls2);
+        // Connection 2: same policy & ticket_identity resumes TLS 1.3 session.
+        let tcp2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut tls2 = connector
+            .connect_with_ticket_key("localhost", &id, tcp2)
+            .await
+            .unwrap();
+        assert!(
+            tls2.ssl().session_reused(),
+            "second TLS 1.3 connection should reuse cached session ticket"
+        );
+        tls2.read_exact(&mut buf).await.unwrap();
+        drop(tls2);
 
-    // Connection 3: pin_sha256 must never resume cached tickets.
-    let mut pinned_node = node.clone();
-    pinned_node.tls_mut().unwrap().pin_sha256 = Some(pin);
-    let pinned_connector = build_connector(&pinned_node).unwrap();
-    let tcp3 = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let mut tls3 = pinned_connector
-        .connect_with_ticket_key("localhost", &id, tcp3)
-        .await
-        .unwrap();
-    assert!(
-        !tls3.ssl().session_reused(),
-        "pinned TLS connector must not resume cached session ticket"
-    );
-    tls3.read_exact(&mut buf).await.unwrap();
-    drop(tls3);
+        // Connection 3: pin_sha256 must never resume cached tickets.
+        let mut pinned_node = node.clone();
+        pinned_node.tls_mut().unwrap().pin_sha256 = Some(pin);
+        let pinned_connector = build_connector(&pinned_node).unwrap();
+        let tcp3 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut tls3 = pinned_connector
+            .connect_with_ticket_key("localhost", &id, tcp3)
+            .await
+            .unwrap();
+        assert!(
+            !tls3.ssl().session_reused(),
+            "pinned TLS connector must not resume cached session ticket"
+        );
+        tls3.read_exact(&mut buf).await.unwrap();
+        drop(tls3);
 
-    // Connection 4: different ticket_identity must not reuse conn 1's ticket.
-    node.tls_mut().unwrap().skip_cert_verify = true;
-    let tcp4 = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let mut tls4 = connector
-        .connect_with_ticket_key("localhost", &format!("127.0.0.1:{port}|other"), tcp4)
-        .await
-        .unwrap();
-    assert!(
-        !tls4.ssl().session_reused(),
-        "distinct ticket identity must not share cached session ticket"
-    );
-    tls4.read_exact(&mut buf).await.unwrap();
-    drop(tls4);
+        // Connection 4: different ticket_identity must not reuse conn 1's ticket.
+        node.tls_mut().unwrap().skip_cert_verify = true;
+        let tcp4 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut tls4 = connector
+            .connect_with_ticket_key("localhost", &format!("127.0.0.1:{port}|other"), tcp4)
+            .await
+            .unwrap();
+        assert!(
+            !tls4.ssl().session_reused(),
+            "distinct ticket identity must not share cached session ticket"
+        );
+        tls4.read_exact(&mut buf).await.unwrap();
+        drop(tls4);
 
-    server.join().unwrap();
+        server.join().unwrap();
+    })
+    .await
+    .expect("test timed out");
 }

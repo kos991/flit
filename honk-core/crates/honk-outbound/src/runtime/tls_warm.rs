@@ -514,18 +514,25 @@ mod tests {
         let handshakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&handshakes);
         let handle = thread::spawn(move || {
+            let mut workers = Vec::with_capacity(expected);
             for idx in 0..expected {
                 let (stream, _) = listener.accept().unwrap();
-                if let Ok(mut tls) = acceptor.accept(stream) {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    if close_first && idx == 0 {
-                        let _ = tls.shutdown();
-                        drop(tls);
-                        continue;
+                let acceptor = acceptor.clone();
+                let counter = Arc::clone(&counter);
+                workers.push(thread::spawn(move || {
+                    if let Ok(mut tls) = acceptor.accept(stream) {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        if close_first && idx == 0 {
+                            let _ = tls.shutdown();
+                            return;
+                        }
+                        let mut buf = [0u8; 32];
+                        let _ = tls.read(&mut buf);
                     }
-                    let mut buf = [0u8; 32];
-                    let _ = tls.read(&mut buf);
-                }
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         (port, handshakes, handle)
@@ -540,67 +547,83 @@ mod tests {
 
     #[tokio::test]
     async fn pop_fresh_reuses_warm_stream_without_extra_handshake() {
-        let (cert, key) = test_cert();
-        let (port, handshakes, server) = spawn_tls_server(&cert, &key, 1, false);
-        let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
-        let stream = dial_local(port).await;
-        pool.push_idle_for_test(stream, Instant::now());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cert, key) = test_cert();
+            let (port, handshakes, server) = spawn_tls_server(&cert, &key, 1, false);
+            let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
+            let stream = dial_local(port).await;
+            pool.push_idle_for_test(stream, Instant::now());
 
-        let mut reused = pool.pop_fresh().expect("expected warm TLS stream");
-        reused.write_all(b"hello").await.unwrap();
-        reused.shutdown().await.unwrap();
-        drop(reused);
-        server.join().unwrap();
-        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
-        assert!(pool.pop_fresh().is_none());
+            let mut reused = pool.pop_fresh().expect("expected warm TLS stream");
+            reused.write_all(b"hello").await.unwrap();
+            reused.shutdown().await.unwrap();
+            drop(reused);
+            server.join().unwrap();
+            assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+            assert!(pool.pop_fresh().is_none());
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test]
     async fn pop_fresh_evicts_expired_ttl_entries() {
-        let (cert, key) = test_cert();
-        let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 1, false);
-        let pool = TlsWarmPool::with_config(1, 4, Duration::from_millis(20), 1);
-        let stream = dial_local(port).await;
-        pool.push_idle_for_test(stream, Instant::now() - Duration::from_millis(50));
-        assert!(pool.pop_fresh().is_none());
-        assert_eq!(pool.rotation_count(), 1);
-        server.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cert, key) = test_cert();
+            let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 1, false);
+            let pool = TlsWarmPool::with_config(1, 4, Duration::from_millis(20), 1);
+            let stream = dial_local(port).await;
+            pool.push_idle_for_test(stream, Instant::now() - Duration::from_millis(50));
+            assert!(pool.pop_fresh().is_none());
+            assert_eq!(pool.rotation_count(), 1);
+            server.join().unwrap();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test]
     async fn pop_fresh_discards_dead_socket_and_returns_healthy_entry() {
-        let (cert, key) = test_cert();
-        let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 2, true);
-        let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cert, key) = test_cert();
+            let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 2, true);
+            let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
 
-        let dead = dial_local(port).await;
-        let healthy = dial_local(port).await;
-        // Wait briefly so server's close_notify on connection #0 arrives.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Push healthy first, dead last so LIFO pops the dead socket first.
-        pool.push_idle_for_test(healthy, Instant::now());
-        pool.push_idle_for_test(dead, Instant::now());
+            let dead = dial_local(port).await;
+            let healthy = dial_local(port).await;
+            // Wait briefly so server's close_notify on connection #0 arrives.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Push healthy first, dead last so LIFO pops the dead socket first.
+            pool.push_idle_for_test(healthy, Instant::now());
+            pool.push_idle_for_test(dead, Instant::now());
 
-        let mut picked = pool.pop_fresh().expect("should skip dead and return healthy");
-        assert_eq!(pool.rotation_count(), 1);
-        picked.write_all(b"ok").await.unwrap();
-        picked.shutdown().await.unwrap();
-        drop(picked);
-        server.join().unwrap();
+            let mut picked = pool.pop_fresh().expect("should skip dead and return healthy");
+            assert_eq!(pool.rotation_count(), 1);
+            picked.write_all(b"ok").await.unwrap();
+            picked.shutdown().await.unwrap();
+            drop(picked);
+            server.join().unwrap();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[tokio::test]
     async fn close_drains_all_idle_entries() {
-        let (cert, key) = test_cert();
-        let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 2, false);
-        let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
-        pool.push_idle_for_test(dial_local(port).await, Instant::now());
-        pool.push_idle_for_test(dial_local(port).await, Instant::now());
-        assert_eq!(pool.pool_stats().2, 2);
-        pool.shutdown();
-        assert_eq!(pool.pool_stats().2, 0);
-        assert!(pool.pop_fresh().is_none());
-        server.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cert, key) = test_cert();
+            let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 2, false);
+            let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
+            pool.push_idle_for_test(dial_local(port).await, Instant::now());
+            pool.push_idle_for_test(dial_local(port).await, Instant::now());
+            assert_eq!(pool.pool_stats().2, 2);
+            pool.shutdown();
+            assert_eq!(pool.pool_stats().2, 0);
+            assert!(pool.pop_fresh().is_none());
+            server.join().unwrap();
+        })
+        .await
+        .expect("test timed out");
     }
 
     #[test]
