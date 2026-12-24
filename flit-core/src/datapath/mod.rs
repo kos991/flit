@@ -7,6 +7,7 @@ pub use qos_classifier::{QosSnapshot, qos_snapshot};
 pub mod udp_batch;
 pub mod udp_reply_pool;
 pub mod uring_relay;
+pub mod uring_state;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc::{Sender, error::TrySendError};

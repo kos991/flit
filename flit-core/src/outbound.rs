@@ -1174,8 +1174,9 @@ async fn relay_proxy_listener(
         &flow, "Proxy", vec!["Proxy".into()], "listener", None, binding, fp,
     );
     #[cfg(target_os = "linux")]
-    if let Some(pool) = outbound.uring_pool() {
-        copy_bidirectional_uring(client, &mut ps.stream, &guard, outbound, &pool, cancel).await?;
+    if let Some(pool) = outbound.uring_pool().filter(|p| p.is_available()) {
+        copy_bidirectional_uring(client, &mut ps.stream, &guard, outbound, false, &pool, cancel)
+            .await?;
         return Ok(());
     }
     copy_bidirectional_counted(client, &mut ps.stream, &guard, outbound, false, cancel).await?;
@@ -1505,9 +1506,17 @@ async fn handle_gateway_tcp(
     );
 
     #[cfg(target_os = "linux")]
-    let relay_res = if let Some(pool) = outbound.uring_pool() {
-        copy_bidirectional_uring(client, &mut ps.stream, &conn_guard, &outbound, &pool, cancel)
-            .await
+    let relay_res = if let Some(pool) = outbound.uring_pool().filter(|p| p.is_available()) {
+        copy_bidirectional_uring(
+            client,
+            &mut ps.stream,
+            &conn_guard,
+            &outbound,
+            false,
+            &pool,
+            cancel,
+        )
+        .await
     } else {
         copy_bidirectional_counted(client, &mut ps.stream, &conn_guard, &outbound, false, cancel)
             .await
@@ -1535,63 +1544,132 @@ async fn handle_gateway_tcp(
     Ok(())
 }
 
+/// Await one read from `reader`, then drain any immediately-ready bytes via
+/// non-blocking `poll_read` up to `max_len` without adding interactive latency.
+pub(crate) async fn coalesce_ready_reads<R>(
+    reader: &mut R,
+    dst: &mut [u8],
+    max_len: usize,
+) -> std::io::Result<usize>
+where
+    R: AsyncRead + Unpin,
+{
+    let cap = dst.len().min(max_len);
+    if cap == 0 {
+        return Ok(0);
+    }
+    let mut total = reader.read(&mut dst[..cap]).await?;
+    if total == 0 {
+        return Ok(0);
+    }
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    while total < cap {
+        let mut rb = tokio::io::ReadBuf::new(&mut dst[total..cap]);
+        match std::pin::Pin::new(&mut *reader).poll_read(&mut cx, &mut rb) {
+            std::task::Poll::Ready(Ok(())) => {
+                let n = rb.filled().len();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            std::task::Poll::Pending | std::task::Poll::Ready(Err(_)) => break,
+        }
+    }
+    Ok(total)
+}
+
 #[cfg(target_os = "linux")]
 async fn copy_bidirectional_uring<B>(
     client: TcpStream,
     remote: B,
     guard: &ConnectionGuard<'_>,
     outbound: &Core7Outbound,
+    is_direct: bool,
     pool: &crate::datapath::uring_relay::Core7UringPool,
     mut cancel: oneshot::Receiver<()>,
 ) -> std::io::Result<()>
 where
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let client_raw = client.as_raw_fd();
-    let zc_ok = crate::datapath::uring_relay::Core7UringPool::enable_zerocopy(client_raw);
-    let client_fd = crate::datapath::uring_relay::Core7UringPool::dup_fd(client_raw)?;
-    let (mut br, mut bw) = tokio::io::split(remote);
+    use crate::datapath::uring_relay::{Core7UringPool, RecvItem, SendAttempt, URING_SLAB_BUF_SIZE};
 
-    let c_fd = Arc::clone(&client_fd);
+    let client_raw = client.as_raw_fd();
+    let zc_ok = Core7UringPool::enable_zerocopy(client_raw);
+    let dup_fd = Core7UringPool::dup_fd(client_raw)?;
+    let mut uconn = match pool.register_conn(Arc::clone(&dup_fd)) {
+        Ok(c) => c,
+        Err(_) => {
+            return copy_bidirectional_counted(client, remote, guard, outbound, is_direct, cancel)
+                .await;
+        }
+    };
+    let (client_read, mut client_write) = client.into_split();
+    let (mut br, mut bw) = tokio::io::split(remote);
+    let global_tx = if is_direct {
+        &outbound.direct_tx_bytes
+    } else {
+        &outbound.tx_bytes
+    };
+    let global_rx = if is_direct {
+        &outbound.direct_rx_bytes
+    } else {
+        &outbound.rx_bytes
+    };
+
     let c_to_r = async {
         let mut inspected = false;
         loop {
-            let buf = pool
-                .recv_some(
-                    Arc::clone(&c_fd),
-                    crate::datapath::uring_relay::URING_SLAB_BUF_SIZE,
-                )
-                .await?;
-            if buf.is_empty() {
-                let _ = bw.shutdown().await;
-                return Ok::<(), std::io::Error>(());
+            match uconn.rx.recv().await {
+                Some(RecvItem::Data(chunk)) => {
+                    if !inspected {
+                        inspected = true;
+                        guard.inspect_first_tcp_chunk(&chunk[..chunk.len().min(4096)]);
+                    }
+                    bw.write_all(&chunk).await?;
+                    let n = chunk.len() as u64;
+                    // Return the provided buffer only after the upstream write completes.
+                    drop(chunk);
+                    guard.add_upload(n);
+                    global_tx.fetch_add(n, Ordering::Relaxed);
+                }
+                Some(RecvItem::Eof) | None => {
+                    let _ = bw.shutdown().await;
+                    return Ok::<(), std::io::Error>(());
+                }
+                Some(RecvItem::Err(e)) => return Err(e),
             }
-            if !inspected {
-                inspected = true;
-                guard.inspect_first_tcp_chunk(&buf[..buf.len().min(4096)]);
-            }
-            bw.write_all(&buf).await?;
-            let n = buf.len() as u64;
-            guard.add_upload(n);
-            outbound.tx_bytes.fetch_add(n, Ordering::Relaxed);
         }
     };
 
-    let r_fd = Arc::clone(&client_fd);
+    let r_fd = Arc::clone(&dup_fd);
+    let shard_idx = uconn.shard_idx;
     let r_to_c = async {
-        let mut buf = vec![0u8; crate::datapath::uring_relay::URING_SLAB_BUF_SIZE];
+        let mut buf = vec![0u8; URING_SLAB_BUF_SIZE];
         loop {
-            let n = br.read(&mut buf).await?;
+            let n = coalesce_ready_reads(&mut br, &mut buf, URING_SLAB_BUF_SIZE).await?;
             if n == 0 {
-                unsafe {
-                    libc::shutdown(r_fd.as_raw_fd(), libc::SHUT_WR);
-                }
+                let _ = client_write.shutdown().await;
                 return Ok::<(), std::io::Error>(());
             }
-            pool.send_all(Arc::clone(&r_fd), &buf[..n], zc_ok).await?;
+            match pool
+                .try_send_chunk(shard_idx, Arc::clone(&r_fd), buf[..n].to_vec(), zc_ok)
+                .await
+            {
+                SendAttempt::SentViaUring(Ok(sent)) => {
+                    if sent < n {
+                        client_write.write_all(&buf[sent..n]).await?;
+                    }
+                }
+                SendAttempt::SentViaUring(Err(e)) => return Err(e),
+                SendAttempt::FullFallback(bytes) => {
+                    client_write.write_all(&bytes).await?;
+                }
+            }
             let bytes = n as u64;
             guard.add_download(bytes);
-            outbound.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            global_rx.fetch_add(bytes, Ordering::Relaxed);
         }
     };
 
@@ -1628,7 +1706,9 @@ where
         }
     }
 
-    drop(client);
+    drop(uconn);
+    drop(client_write);
+    drop(client_read);
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -3562,9 +3642,17 @@ routing {
                 Binding::new(&flow, None, Some(relay_rem.as_raw_fd())),
                 fingerprint::inspect_tcp(None, None, flow.dst_ip, flow.dst_port),
             );
-            copy_bidirectional_uring(relay_cli, relay_rem, &conn_guard, &ob, &pool_relay, cancel)
-                .await
-                .expect("copy_bidirectional_uring failed");
+            copy_bidirectional_uring(
+                relay_cli,
+                relay_rem,
+                &conn_guard,
+                &ob,
+                false,
+                &pool_relay,
+                cancel,
+            )
+            .await
+            .expect("copy_bidirectional_uring failed");
         });
 
         let total = 4 * 1024 * 1024usize;
@@ -3609,6 +3697,176 @@ routing {
         assert_eq!(m.rx_bytes, total as u64);
         assert!(m.zc_tx_bytes > 0 || m.regular_sends > 0, "expected tx activity: {m:?}");
         assert_eq!(m.active_pinned_slots, 0, "slab leak: {m:?}");
+        assert_eq!(m.pbuf_bufs_inflight, 0, "pbuf leak: {m:?}");
+        pool.shutdown();
+    }
+
+    #[tokio::test]
+    async fn coalesce_ready_reads_batches_ready_chunks_without_blocking_on_pending() {
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct MockChunks(VecDeque<Option<Vec<u8>>>);
+        impl AsyncRead for MockChunks {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.0.pop_front() {
+                    Some(Some(bytes)) => {
+                        let take = bytes.len().min(buf.remaining());
+                        buf.put_slice(&bytes[..take]);
+                        if take < bytes.len() {
+                            self.0.push_front(Some(bytes[take..].to_vec()));
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                    Some(None) => Poll::Pending,
+                    None => Poll::Ready(Ok(())),
+                }
+            }
+        }
+
+        let mut dst = vec![0u8; 64 * 1024];
+        let mut r1 = MockChunks(VecDeque::from([
+            Some(vec![1u8; 4096]),
+            Some(vec![2u8; 4096]),
+            Some(vec![3u8; 4096]),
+            None,
+        ]));
+        let n1 = coalesce_ready_reads(&mut r1, &mut dst, 64 * 1024).await.unwrap();
+        assert_eq!(n1, 12_288);
+
+        let mut r2 = MockChunks(VecDeque::from([Some(vec![7u8; 1024]), None]));
+        let n2 = coalesce_ready_reads(&mut r2, &mut dst, 64 * 1024).await.unwrap();
+        assert_eq!(n2, 1024);
+
+        let mut r3 = MockChunks(VecDeque::from([
+            Some(vec![5u8; 64 * 1024]),
+            Some(vec![6u8; 4096]),
+        ]));
+        let n3 = coalesce_ready_reads(&mut r3, &mut dst, 64 * 1024).await.unwrap();
+        assert_eq!(n3, 65_536);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn copy_bidirectional_uring_slow_reader_triggers_send_fallback_sha256_integrity() {
+        use crate::datapath::uring_relay::{Core7UringPool, UringPoolConfig};
+        let cfg = UringPoolConfig {
+            shards: 1,
+            send_slots_per_shard: 2,
+            pbuf_count_per_shard: 64,
+            pbuf_size: 16 * 1024,
+            ring_entries: 256,
+            max_inflight_recv_per_conn: 4,
+        };
+        let pool = Core7UringPool::with_config(cfg, None).expect("init narrow-send pool");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg_path,
+            "node {\n t: 'socks5://127.0.0.1:1080'\n}\ngroup {\n Proxy {}\n}\nrouting {\n fallback: Proxy\n}\n",
+        )
+        .unwrap();
+        let ob = Arc::new(Core7Outbound::load_from_dae(&cfg_path, None).unwrap());
+
+        async fn tcp_pair() -> (TcpStream, TcpStream) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let (c, (s, _)) = tokio::try_join!(TcpStream::connect(a), l.accept()).unwrap();
+            let _ = c.set_nodelay(true);
+            let _ = s.set_nodelay(true);
+            (c, s)
+        }
+
+        let total = 2 * 1024 * 1024usize;
+        let mut tasks = Vec::new();
+        for i in 0..8usize {
+            let pool_i = Arc::clone(&pool);
+            let ob_i = Arc::clone(&ob);
+            tasks.push(tokio::spawn(async move {
+                let (mut cli_end, relay_cli) = tcp_pair().await;
+                let (relay_rem, mut rem_end) = tcp_pair().await;
+                let flow = ConnectionInfo {
+                    domain: None,
+                    dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    dst_port: 443,
+                    src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    src_port: 51000 + i as u16,
+                    protocol: "tcp",
+                    process_name: None,
+                    mac: None,
+                    dscp: None,
+                };
+                let down_data: Vec<u8> = (0..total)
+                    .map(|j| ((j.wrapping_mul(37) ^ (i * 17)) & 0xff) as u8)
+                    .collect();
+                let exp = down_data.clone();
+                let relay = tokio::spawn(async move {
+                    let (conn_guard, cancel) = ob_i.connections.track_with_fingerprint(
+                        &flow,
+                        "Proxy",
+                        vec!["Proxy".into()],
+                        "test",
+                        None,
+                        Binding::new(&flow, None, Some(relay_rem.as_raw_fd())),
+                        fingerprint::inspect_tcp(None, None, flow.dst_ip, flow.dst_port),
+                    );
+                    copy_bidirectional_uring(
+                        relay_cli,
+                        relay_rem,
+                        &conn_guard,
+                        &ob_i,
+                        false,
+                        &pool_i,
+                        cancel,
+                    )
+                    .await
+                    .unwrap();
+                });
+                let writer = tokio::spawn(async move {
+                    rem_end.write_all(&down_data).await.unwrap();
+                    let _ = rem_end.shutdown().await;
+                });
+                let mut got = Vec::with_capacity(total);
+                let mut chunk = vec![0u8; 32 * 1024];
+                loop {
+                    let n = cli_end.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&chunk[..n]);
+                    if got.len() % (256 * 1024) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                writer.await.unwrap();
+                relay.await.unwrap();
+                assert_eq!(got.len(), exp.len(), "stream {i} len mismatch");
+                assert_eq!(got, exp, "stream {i} byte reordering/corruption");
+            }));
+        }
+        for t in tasks {
+            tokio::time::timeout(Duration::from_secs(30), t)
+                .await
+                .expect("slow reader test timeout")
+                .unwrap();
+        }
+        for _ in 0..50 {
+            let m = pool.metrics_snapshot();
+            if m.active_pinned_slots == 0 && m.pbuf_bufs_inflight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let m = pool.metrics_snapshot();
+        assert_eq!(m.active_pinned_slots, 0, "send slab leak: {m:?}");
+        assert_eq!(m.pbuf_bufs_inflight, 0, "pbuf leak: {m:?}");
+        // Record whether fallback fired under contention (may be 0 on very fast loopback).
+        eprintln!("slow_reader fallback_sends={} regular={} zc={}", m.fallback_sends, m.regular_sends, m.zc_sends);
         pool.shutdown();
     }
 

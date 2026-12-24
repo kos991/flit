@@ -1,35 +1,52 @@
-//! Dedicated single-issuer Linux 7.x `io_uring` relay pool (`SINGLE_ISSUER | DEFER_TASKRUN` + `SEND_ZC`).
+//! Dedicated single-issuer Linux 7.x `io_uring` relay pool v2:
+//! `SINGLE_ISSUER | DEFER_TASKRUN` + provided buffer ring (`io_uring_setup_buf_ring`)
+//! + `multishot recv` (`K=4` fairness cap + `ENOBUFS` FIFO re-arm)
+//! + demand-paged `mmap` fixed send slab (`SEND_ZC` >= 16 KiB) + non-blocking Tokio fallback.
 //!
 //! Safety invariants:
 //! 1. Each `io_uring` shard is created and touched exclusively on its own OS thread.
-//! 2. Each in-flight operation holds a dup'd `Arc<OwnedFd>` and a pinned slab slot index.
+//! 2. `PbufChunk` shares an `Arc<MmapRegion>` with the shard; C never `munmap`s `pbuf_base`,
+//!    so dropping a `PbufChunk` after shard shutdown cannot cause use-after-free.
 //! 3. A `SEND_ZC` slab slot (and its `Arc<OwnedFd>`) is ONLY released once both the primary
 //!    completion CQE and every `IORING_CQE_F_NOTIF` notification CQE have arrived (`pin_count == 0`).
-//! 4. Caller drop sends `ASYNC_CANCEL` to the shard; the shard drains kernel CQEs before freeing.
+//! 4. `free_send_slots` is atomically reserved before enqueueing a send; when saturated,
+//!    `try_send_chunk` immediately returns `SendAttempt::FullFallback(data)` with zero blocking.
+//! 5. Any CQE carrying `IORING_CQE_F_BUFFER` on `res <= 0` or an unregistered connection
+//!    immediately returns `buf_id` to the kernel buffer ring.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::ops::Deref;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
 use anyhow::{Result, bail};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::arena::ArenaView;
+pub use super::uring_state::{
+    ConnRecvState, RecvAction, RecvCqeOutcome, URING_DEFAULT_MAX_INFLIGHT_RECV, URING_PBUF_SIZE,
+    URING_SLAB_BUF_SIZE, URING_ZC_THRESHOLD, UringPoolConfig, parse_uring_enable_env,
+};
+#[cfg(target_os = "linux")]
+use super::uring_state::{select_round_robin_shard, should_use_send_zc};
 
-pub const URING_SLAB_BUF_SIZE: usize = 64 * 1024;
-pub const URING_ZC_THRESHOLD: usize = 16 * 1024;
-
+#[cfg(target_os = "linux")]
+const IORING_CQE_F_BUFFER: u32 = 1 << 0;
 #[cfg(target_os = "linux")]
 const IORING_CQE_F_MORE: u32 = 1 << 1;
 #[cfg(target_os = "linux")]
 const IORING_CQE_F_NOTIF: u32 = 1 << 3;
 #[cfg(target_os = "linux")]
+const IORING_CQE_BUFFER_SHIFT: u32 = 16;
+#[cfg(target_os = "linux")]
 const EVENTFD_TAG: u64 = 0;
 #[cfg(target_os = "linux")]
 const CANCEL_TAG: u64 = u64::MAX;
+#[cfg(target_os = "linux")]
+const PBUF_BGID: u16 = 1;
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -48,15 +65,20 @@ struct Core7UringCqe {
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
-    fn core7_uring_shard_create(
+    fn core7_uring_shard_create_v2(
         entries: u32,
-        buf_count: u32,
-        buf_size: u32,
+        send_buf_count: u32,
+        send_buf_size: u32,
+        pbuf_base: *mut u8,
+        pbuf_count: u32,
+        pbuf_size: u32,
+        pbuf_bgid: u16,
         flags_out: *mut u32,
     ) -> *mut Core7UringShardRaw;
-    fn core7_uring_shard_destroy(s: *mut Core7UringShardRaw);
+    fn core7_uring_shard_destroy_v2(s: *mut Core7UringShardRaw);
     fn core7_uring_shard_buf_ptr(s: *mut Core7UringShardRaw, slot: u32) -> *mut u8;
     fn core7_uring_shard_bufs_registered(s: *mut Core7UringShardRaw) -> i32;
+    fn core7_uring_pbuf_enabled(s: *mut Core7UringShardRaw) -> i32;
     fn core7_uring_set_zerocopy(fd: i32) -> i32;
     fn core7_uring_prep_send_zc_fixed(
         s: *mut Core7UringShardRaw,
@@ -74,13 +96,13 @@ unsafe extern "C" {
         len: u32,
         user_data: u64,
     ) -> i32;
-    fn core7_uring_prep_recv(
+    fn core7_uring_prep_recv_multishot_pbuf(
         s: *mut Core7UringShardRaw,
         fd: i32,
-        slot: u32,
-        len: u32,
+        bgid: u16,
         user_data: u64,
     ) -> i32;
+    fn core7_uring_pbuf_return(s: *mut Core7UringShardRaw, buf_id: u16);
     fn core7_uring_prep_poll_in(
         s: *mut Core7UringShardRaw,
         fd: i32,
@@ -100,6 +122,114 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Rust-owned anonymous `mmap` region backing a shard's provided buffer ring.
+pub struct MmapRegion {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for MmapRegion {}
+unsafe impl Sync for MmapRegion {}
+
+impl MmapRegion {
+    #[cfg(target_os = "linux")]
+    fn new_anonymous(len: usize) -> io::Result<Arc<Self>> {
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mmap length must be > 0",
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Arc::new(Self {
+            ptr: ptr as *mut u8,
+            len,
+        }))
+    }
+
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+}
+
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+/// Lease on a single kernel-provided receive buffer. Returns `buf_id` on drop.
+pub struct PbufChunk {
+    region: Arc<MmapRegion>,
+    offset: usize,
+    len: usize,
+    buf_id: u16,
+    conn_id: u64,
+    shard: Weak<ShardHandle>,
+}
+
+impl Deref for PbufChunk {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        unsafe { std::slice::from_raw_parts(self.region.ptr.add(self.offset), self.len) }
+    }
+}
+
+impl Drop for PbufChunk {
+    fn drop(&mut self) {
+        if let Some(shard) = self.shard.upgrade() {
+            let _ = shard.push(ShardCmd::ReturnBuf {
+                conn_id: self.conn_id,
+                buf_id: self.buf_id,
+            });
+        }
+    }
+}
+
+pub enum RecvItem {
+    Data(PbufChunk),
+    Eof,
+    Err(io::Error),
+}
+
+pub enum SendAttempt {
+    SentViaUring(io::Result<usize>),
+    FullFallback(Vec<u8>),
+}
+
+pub struct UringConnHandle {
+    pub shard_idx: usize,
+    pub conn_id: u64,
+    pub rx: mpsc::UnboundedReceiver<RecvItem>,
+    shard: Arc<ShardHandle>,
+}
+
+impl Drop for UringConnHandle {
+    fn drop(&mut self) {
+        let _ = self.shard.push(ShardCmd::UnregisterConn {
+            conn_id: self.conn_id,
+        });
+    }
+}
+
 #[derive(Default)]
 pub struct UringMetrics {
     pub zc_tx_bytes: AtomicU64,
@@ -107,44 +237,64 @@ pub struct UringMetrics {
     pub regular_sends: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub active_pinned_slots: AtomicUsize,
+    pub pbuf_bufs_total: AtomicU64,
+    pub pbuf_bufs_inflight: AtomicU64,
+    pub pbuf_enobufs: AtomicU64,
+    pub fallback_sends: AtomicU64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UringMetricsSnapshot {
     pub zc_tx_bytes: u64,
     pub zc_sends: u64,
     pub regular_sends: u64,
     pub rx_bytes: u64,
     pub active_pinned_slots: usize,
+    pub pbuf_bufs_total: u64,
+    pub pbuf_bufs_inflight: u64,
+    pub pbuf_enobufs: u64,
+    pub fallback_sends: u64,
+    pub active_conns_per_shard: Vec<u64>,
 }
 
 enum ShardCmd {
+    RegisterConn {
+        conn_id: u64,
+        fd: Arc<OwnedFd>,
+        tx: mpsc::UnboundedSender<RecvItem>,
+    },
+    UnregisterConn {
+        conn_id: u64,
+    },
+    ReturnBuf {
+        conn_id: u64,
+        buf_id: u16,
+    },
     Send {
         op_id: u64,
         fd: Arc<OwnedFd>,
         data: Vec<u8>,
         zc_enabled: bool,
-        tx: oneshot::Sender<io::Result<usize>>,
-    },
-    Recv {
-        op_id: u64,
-        fd: Arc<OwnedFd>,
-        max_len: usize,
-        tx: oneshot::Sender<io::Result<Vec<u8>>>,
-    },
-    Cancel {
-        op_id: u64,
+        tx: oneshot::Sender<SendAttempt>,
     },
     Shutdown,
 }
 
 struct ShardHandle {
     tx: Arc<Mutex<VecDeque<ShardCmd>>>,
+    wakeup_pending: Arc<AtomicBool>,
+    free_send_slots: Arc<AtomicUsize>,
+    active_conns: Arc<AtomicU64>,
     #[cfg(target_os = "linux")]
     event_fd: OwnedFd,
     thread: Mutex<Option<JoinHandle<()>>>,
     flags_used: u32,
     bufs_registered: bool,
+    pbuf_enabled: bool,
+    pbuf_region: Arc<MmapRegion>,
+    pbuf_size: usize,
+    #[cfg(target_os = "linux")]
+    self_weak: Mutex<Weak<ShardHandle>>,
 }
 
 impl ShardHandle {
@@ -155,7 +305,7 @@ impl ShardHandle {
             return false;
         }
         #[cfg(target_os = "linux")]
-        {
+        if !self.wakeup_pending.swap(true, Ordering::AcqRel) {
             let one = 1u64.to_ne_bytes();
             let _ = unsafe {
                 libc::write(self.event_fd.as_raw_fd(), one.as_ptr() as *const _, one.len())
@@ -163,18 +313,44 @@ impl ShardHandle {
         }
         true
     }
+
+    fn try_reserve_send_slot(&self) -> bool {
+        self.free_send_slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n > 0 { Some(n - 1) } else { None }
+            })
+            .is_ok()
+    }
+
+    fn release_send_slot_reservation(&self) {
+        self.free_send_slots.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 pub struct Core7UringPool {
     shards: Vec<Arc<ShardHandle>>,
     next_op_id: AtomicU64,
+    next_conn_id: AtomicU64,
+    next_shard: AtomicUsize,
     metrics: Arc<UringMetrics>,
+    available: Arc<AtomicBool>,
     shutting_down: AtomicBool,
 }
 
 impl Core7UringPool {
     pub fn enabled() -> bool {
-        cfg!(target_os = "linux") && std::env::var("FLIT_DISABLE_URING").as_deref() != Ok("1")
+        let enable_val = std::env::var("FLIT_ENABLE_URING").ok();
+        let disable_val = std::env::var("FLIT_DISABLE_URING").ok();
+        cfg!(target_os = "linux")
+            && parse_uring_enable_env(enable_val.as_deref(), disable_val.as_deref())
+    }
+
+    pub fn is_available(&self) -> bool {
+        !self.shutting_down.load(Ordering::Acquire) && self.available.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_unavailable(&self) {
+        self.available.store(false, Ordering::Release);
     }
 
     pub fn new(
@@ -182,24 +358,41 @@ impl Core7UringPool {
         mem_mb: Option<u64>,
         arena: Option<Arc<ArenaView>>,
     ) -> Result<Arc<Self>> {
+        Self::with_config(UringPoolConfig::from_mem_mb(workers, mem_mb), arena)
+    }
+
+    pub fn with_config(
+        cfg: UringPoolConfig,
+        arena: Option<Arc<ArenaView>>,
+    ) -> Result<Arc<Self>> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (workers, mem_mb, arena);
+            let _ = (cfg, arena);
             bail!("Core7UringPool requires Linux");
         }
         #[cfg(target_os = "linux")]
         {
-            let n_shards = workers.clamp(1, 4);
-            let buf_count: u32 = if mem_mb.is_some_and(|m| m < 1536) {
-                32
-            } else {
-                128
-            };
-            let entries: u32 = (buf_count * 4).max(256);
+            let n_shards = cfg.shards.clamp(1, 4);
+            if cfg.send_slots_per_shard == 0 {
+                bail!("send_slots_per_shard must be > 0");
+            }
+            if cfg.pbuf_count_per_shard == 0 || !cfg.pbuf_count_per_shard.is_power_of_two() {
+                bail!("pbuf_count_per_shard must be a power of 2");
+            }
+            let pbuf_bytes = (cfg.pbuf_count_per_shard as usize)
+                .checked_mul(cfg.pbuf_size as usize)
+                .ok_or_else(|| anyhow::anyhow!("pbuf ring size overflow"))?;
+
             let metrics = Arc::new(UringMetrics::default());
+            metrics.pbuf_bufs_total.store(
+                (n_shards as u64) * (cfg.pbuf_count_per_shard as u64),
+                Ordering::Relaxed,
+            );
+            let available = Arc::new(AtomicBool::new(true));
             let mut shards = Vec::with_capacity(n_shards);
 
             for idx in 0..n_shards {
+                let pbuf_region = MmapRegion::new_anonymous(pbuf_bytes)?;
                 let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
                 if raw_efd < 0 {
                     bail!("eventfd failed: {}", io::Error::last_os_error());
@@ -212,44 +405,72 @@ impl Core7UringPool {
                 let efd_thread = unsafe { OwnedFd::from_raw_fd(dup_efd) };
 
                 let queue = Arc::new(Mutex::new(VecDeque::<ShardCmd>::new()));
+                let wakeup_pending = Arc::new(AtomicBool::new(false));
+                let free_send_slots =
+                    Arc::new(AtomicUsize::new(cfg.send_slots_per_shard as usize));
+                let active_conns = Arc::new(AtomicU64::new(0));
                 let q_thread = Arc::clone(&queue);
+                let wake_thread = Arc::clone(&wakeup_pending);
+                let free_send_thread = Arc::clone(&free_send_slots);
+                let active_thread = Arc::clone(&active_conns);
                 let arena_thread = arena.clone();
                 let metrics_thread = Arc::clone(&metrics);
+                let available_thread = Arc::clone(&available);
+                let region_thread = Arc::clone(&pbuf_region);
                 let (init_tx, init_rx) =
-                    std::sync::mpsc::sync_channel::<Result<(u32, bool)>>(1);
+                    std::sync::mpsc::sync_channel::<Result<(u32, bool, bool)>>(1);
+                let (weak_tx, weak_rx) = std::sync::mpsc::sync_channel::<Weak<ShardHandle>>(1);
 
                 let thread = std::thread::Builder::new()
                     .name(format!("core7-uring-{idx}"))
                     .spawn(move || {
                         run_shard_thread(
-                            entries,
-                            buf_count,
-                            URING_SLAB_BUF_SIZE as u32,
+                            cfg,
+                            region_thread,
                             efd_thread,
                             q_thread,
+                            wake_thread,
+                            free_send_thread,
+                            active_thread,
                             arena_thread,
                             metrics_thread,
+                            available_thread,
                             init_tx,
+                            weak_rx,
                         );
                     })?;
 
-                let (flags_used, bufs_registered) = init_rx
+                let (flags_used, bufs_registered, pbuf_enabled) = init_rx
                     .recv()
                     .map_err(|_| anyhow::anyhow!("core7-uring-{idx} exited before init"))??;
 
-                shards.push(Arc::new(ShardHandle {
+                let handle = Arc::new(ShardHandle {
                     tx: queue,
+                    wakeup_pending,
+                    free_send_slots,
+                    active_conns,
                     event_fd: efd_owner,
                     thread: Mutex::new(Some(thread)),
                     flags_used,
                     bufs_registered,
-                }));
+                    pbuf_enabled,
+                    pbuf_region,
+                    pbuf_size: cfg.pbuf_size as usize,
+                    self_weak: Mutex::new(Weak::new()),
+                });
+                let weak = Arc::downgrade(&handle);
+                *handle.self_weak.lock().unwrap() = weak.clone();
+                let _ = weak_tx.send(weak);
+                shards.push(handle);
             }
 
             Ok(Arc::new(Self {
                 shards,
                 next_op_id: AtomicU64::new(1),
+                next_conn_id: AtomicU64::new(1),
+                next_shard: AtomicUsize::new(0),
                 metrics,
+                available,
                 shutting_down: AtomicBool::new(false),
             }))
         }
@@ -267,6 +488,10 @@ impl Core7UringPool {
         self.shards.iter().all(|s| s.bufs_registered)
     }
 
+    pub fn pbuf_enabled(&self) -> bool {
+        self.shards.iter().all(|s| s.pbuf_enabled)
+    }
+
     pub fn metrics_snapshot(&self) -> UringMetricsSnapshot {
         UringMetricsSnapshot {
             zc_tx_bytes: self.metrics.zc_tx_bytes.load(Ordering::Relaxed),
@@ -274,98 +499,102 @@ impl Core7UringPool {
             regular_sends: self.metrics.regular_sends.load(Ordering::Relaxed),
             rx_bytes: self.metrics.rx_bytes.load(Ordering::Relaxed),
             active_pinned_slots: self.metrics.active_pinned_slots.load(Ordering::Relaxed),
+            pbuf_bufs_total: self.metrics.pbuf_bufs_total.load(Ordering::Relaxed),
+            pbuf_bufs_inflight: self.metrics.pbuf_bufs_inflight.load(Ordering::Relaxed),
+            pbuf_enobufs: self.metrics.pbuf_enobufs.load(Ordering::Relaxed),
+            fallback_sends: self.metrics.fallback_sends.load(Ordering::Relaxed),
+            active_conns_per_shard: self
+                .shards
+                .iter()
+                .map(|s| s.active_conns.load(Ordering::Relaxed))
+                .collect(),
         }
     }
 
-    pub fn dup_fd(raw_fd: RawFd) -> io::Result<Arc<OwnedFd>> {
+    pub fn dup_fd(raw: RawFd) -> io::Result<Arc<OwnedFd>> {
         #[cfg(target_os = "linux")]
         {
-            let dup = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
-            if dup < 0 {
+            let fd = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Arc::new(unsafe { OwnedFd::from_raw_fd(dup) }))
+            Ok(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = raw_fd;
-            Err(io::Error::new(io::ErrorKind::Unsupported, "requires Linux"))
+            let _ = raw;
+            Err(io::Error::from(io::ErrorKind::Unsupported))
         }
     }
 
-    pub fn enable_zerocopy(fd: RawFd) -> bool {
+    pub fn enable_zerocopy(raw: RawFd) -> bool {
         #[cfg(target_os = "linux")]
         {
-            unsafe { core7_uring_set_zerocopy(fd) == 0 }
+            unsafe { core7_uring_set_zerocopy(raw) == 0 }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = fd;
+            let _ = raw;
             false
         }
     }
 
-    fn alloc_op_id(&self) -> u64 {
-        loop {
-            let id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 && id != u64::MAX {
-                return id;
+    pub fn register_conn(&self, fd: Arc<OwnedFd>) -> io::Result<UringConnHandle> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = fd;
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !self.is_available() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "io_uring pool unavailable",
+                ));
             }
+            let shard_idx = select_round_robin_shard(&self.next_shard, self.shards.len());
+            let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+            let shard = Arc::clone(&self.shards[shard_idx]);
+            let (tx, rx) = mpsc::unbounded_channel();
+            if !shard.push(ShardCmd::RegisterConn { conn_id, fd, tx }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "io_uring shard unavailable",
+                ));
+            }
+            Ok(UringConnHandle {
+                shard_idx,
+                conn_id,
+                rx,
+                shard,
+            })
         }
     }
 
-    fn shard_for(&self, fd: RawFd) -> &Arc<ShardHandle> {
-        let idx = (fd.max(0) as usize) % self.shards.len();
-        &self.shards[idx]
-    }
-
-    /// Sends an entire slice over `fd` using the shard owning `fd`, splitting into `<= 64 KiB` chunks.
-    /// Chunks `>= 16 KiB` use registered `SEND_ZC` when `zc_enabled == true`; smaller chunks use regular `send`.
-    pub async fn send_all(
+    /// Attempt to send `data` via `shard_idx`'s fixed send slab without waiting for a slot.
+    /// Returns `SendAttempt::FullFallback(data)` immediately if all slots are busy or SQ is full.
+    pub async fn try_send_chunk(
         &self,
-        fd: Arc<OwnedFd>,
-        data: &[u8],
-        zc_enabled: bool,
-    ) -> io::Result<()> {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let end = (offset + URING_SLAB_BUF_SIZE).min(data.len());
-            let chunk = data[offset..end].to_vec();
-            let sent = self.send_chunk(Arc::clone(&fd), chunk, zc_enabled).await?;
-            if sent == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "uring send returned 0"));
-            }
-            offset += sent;
-        }
-        Ok(())
-    }
-
-    pub async fn send_chunk(
-        &self,
+        shard_idx: usize,
         fd: Arc<OwnedFd>,
         data: Vec<u8>,
         zc_enabled: bool,
-    ) -> io::Result<usize> {
-        if self.shutting_down.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "uring pool shutting down"));
-        }
+    ) -> SendAttempt {
         if data.is_empty() {
-            return Ok(0);
+            return SendAttempt::SentViaUring(Ok(0));
         }
-        if data.len() > URING_SLAB_BUF_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "chunk exceeds slab size",
-            ));
+        if !self.is_available() || shard_idx >= self.shards.len() {
+            self.metrics.fallback_sends.fetch_add(1, Ordering::Relaxed);
+            return SendAttempt::FullFallback(data);
         }
-        let shard = Arc::clone(self.shard_for(fd.as_raw_fd()));
-        let op_id = self.alloc_op_id();
+        let shard = &self.shards[shard_idx];
+        if !shard.try_reserve_send_slot() {
+            self.metrics.fallback_sends.fetch_add(1, Ordering::Relaxed);
+            return SendAttempt::FullFallback(data);
+        }
+        let op_id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        let mut guard = CancelGuard {
-            shard: Arc::clone(&shard),
-            op_id,
-            active: true,
-        };
         if !shard.push(ShardCmd::Send {
             op_id,
             fd,
@@ -373,55 +602,71 @@ impl Core7UringPool {
             zc_enabled,
             tx,
         }) {
-            guard.active = false;
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "uring shard stopped"));
+            shard.release_send_slot_reservation();
+            self.metrics.fallback_sends.fetch_add(1, Ordering::Relaxed);
+            return SendAttempt::SentViaUring(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "io_uring shard stopped",
+            )));
         }
-        let res = rx
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "uring shard dropped op"))?;
-        guard.active = false;
-        res
+        match rx.await {
+            Ok(attempt) => {
+                if matches!(attempt, SendAttempt::FullFallback(_)) {
+                    self.metrics.fallback_sends.fetch_add(1, Ordering::Relaxed);
+                }
+                attempt
+            }
+            Err(_) => SendAttempt::SentViaUring(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "io_uring shard dropped send",
+            ))),
+        }
     }
 
-    pub async fn recv_some(&self, fd: Arc<OwnedFd>, max_len: usize) -> io::Result<Vec<u8>> {
-        if self.shutting_down.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "uring pool shutting down"));
+    /// Convenience helper for standalone tests / bulk callers that retry fallback chunks in-line.
+    #[cfg(all(test, target_os = "linux"))]
+    pub async fn send_all(
+        &self,
+        fd: Arc<OwnedFd>,
+        data: &[u8],
+        zc_enabled: bool,
+    ) -> io::Result<()> {
+        let shard_idx = select_round_robin_shard(&self.next_shard, self.shards.len());
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = (off + URING_SLAB_BUF_SIZE).min(data.len());
+            let mut chunk = data[off..end].to_vec();
+            loop {
+                match self
+                    .try_send_chunk(shard_idx, Arc::clone(&fd), chunk, zc_enabled)
+                    .await
+                {
+                    SendAttempt::SentViaUring(Ok(n)) => {
+                        off += n.max(1).min(end - off);
+                        break;
+                    }
+                    SendAttempt::SentViaUring(Err(e)) => return Err(e),
+                    SendAttempt::FullFallback(returned) => {
+                        chunk = returned;
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+            }
         }
-        let cap = max_len.clamp(1, URING_SLAB_BUF_SIZE);
-        let shard = Arc::clone(self.shard_for(fd.as_raw_fd()));
-        let op_id = self.alloc_op_id();
-        let (tx, rx) = oneshot::channel();
-        let mut guard = CancelGuard {
-            shard: Arc::clone(&shard),
-            op_id,
-            active: true,
-        };
-        if !shard.push(ShardCmd::Recv {
-            op_id,
-            fd,
-            max_len: cap,
-            tx,
-        }) {
-            guard.active = false;
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "uring shard stopped"));
-        }
-        let res = rx
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "uring shard dropped op"))?;
-        guard.active = false;
-        res
+        Ok(())
     }
 
     pub fn shutdown(&self) {
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
-        for shard in &self.shards {
-            let _ = shard.push(ShardCmd::Shutdown);
+        self.available.store(false, Ordering::Release);
+        for s in &self.shards {
+            let _ = s.push(ShardCmd::Shutdown);
         }
-        for shard in &self.shards {
-            if let Ok(mut slot) = shard.thread.lock()
-                && let Some(handle) = slot.take()
+        for s in &self.shards {
+            if let Ok(mut guard) = s.thread.lock()
+                && let Some(handle) = guard.take()
             {
                 let _ = handle.join();
             }
@@ -435,386 +680,460 @@ impl Drop for Core7UringPool {
     }
 }
 
-struct CancelGuard {
-    shard: Arc<ShardHandle>,
-    op_id: u64,
-    active: bool,
-}
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.shard.push(ShardCmd::Cancel { op_id: self.op_id });
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 struct SlotState {
     pin_count: u32,
-    fd: Option<Arc<OwnedFd>>,
+    fd_keep: Option<Arc<OwnedFd>>,
 }
 
 #[cfg(target_os = "linux")]
-enum OpKind {
+struct ConnEntry {
+    fd: Arc<OwnedFd>,
+    tx: mpsc::UnboundedSender<RecvItem>,
+    state: ConnRecvState,
+    active_sqe_id: Option<u64>,
+    enqueued_enobufs: bool,
+    enqueued_rearm: bool,
+}
+
+#[cfg(target_os = "linux")]
+enum SendKind {
     SendZc {
-        tx: Option<oneshot::Sender<io::Result<usize>>>,
+        tx: Option<oneshot::Sender<SendAttempt>>,
         offset: usize,
         len: usize,
     },
     SendReg {
-        tx: Option<oneshot::Sender<io::Result<usize>>>,
+        tx: Option<oneshot::Sender<SendAttempt>>,
         offset: usize,
         len: usize,
-    },
-    Recv {
-        tx: Option<oneshot::Sender<io::Result<Vec<u8>>>>,
     },
 }
 
 #[cfg(target_os = "linux")]
-struct InFlightOp {
+struct InFlightSend {
     slot: u32,
     fd: Arc<OwnedFd>,
-    kind: OpKind,
-    cancelled: bool,
-    resubmit_pending: bool,
+    kind: SendKind,
+}
+
+#[cfg(target_os = "linux")]
+enum SqTag {
+    Recv { conn_id: u64 },
+    Send { send_id: u64 },
+}
+
+#[cfg(target_os = "linux")]
+fn alloc_sqe_id(next: &mut u64) -> u64 {
+    let mut id = *next;
+    if id == EVENTFD_TAG || id >= CANCEL_TAG - 1 {
+        id = 1;
+    }
+    *next = id + 1;
+    id
+}
+
+#[cfg(target_os = "linux")]
+fn pin_slot(slot: u32, fd: &Arc<OwnedFd>, slots: &mut [SlotState], metrics: &UringMetrics) {
+    let st = &mut slots[slot as usize];
+    if st.pin_count == 0 {
+        st.fd_keep = Some(Arc::clone(fd));
+        metrics.active_pinned_slots.fetch_add(1, Ordering::Relaxed);
+    }
+    st.pin_count += 1;
+}
+
+#[cfg(target_os = "linux")]
+fn unpin_slot(
+    slot: u32,
+    slots: &mut [SlotState],
+    free_slots: &mut Vec<u32>,
+    free_send_slots: &AtomicUsize,
+    metrics: &UringMetrics,
+) {
+    let st = &mut slots[slot as usize];
+    if st.pin_count == 0 {
+        return;
+    }
+    st.pin_count -= 1;
+    if st.pin_count == 0 {
+        st.fd_keep = None;
+        free_slots.push(slot);
+        free_send_slots.fetch_add(1, Ordering::AcqRel);
+        metrics.active_pinned_slots.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn submit_multishot_recv(
+    raw: *mut Core7UringShardRaw,
+    conn_id: u64,
+    entry: &mut ConnEntry,
+    next_sqe_id: &mut u64,
+    sq_tags: &mut HashMap<u64, SqTag>,
+) -> i32 {
+    if entry.state.closed || entry.state.armed || entry.state.cancelling_for_fairness {
+        return 0;
+    }
+    let sid = alloc_sqe_id(next_sqe_id);
+    let mut rc = unsafe {
+        core7_uring_prep_recv_multishot_pbuf(raw, entry.fd.as_raw_fd(), PBUF_BGID, sid)
+    };
+    if rc == -libc::EAGAIN {
+        let _ = unsafe { core7_uring_submit(raw) };
+        rc = unsafe {
+            core7_uring_prep_recv_multishot_pbuf(raw, entry.fd.as_raw_fd(), PBUF_BGID, sid)
+        };
+    }
+    if rc == 0 {
+        entry.state.mark_armed();
+        entry.active_sqe_id = Some(sid);
+        entry.enqueued_enobufs = false;
+        entry.enqueued_rearm = false;
+        sq_tags.insert(sid, SqTag::Recv { conn_id });
+    }
+    rc
+}
+
+#[cfg(target_os = "linux")]
+fn drain_pending_rearms(
+    raw: *mut Core7UringShardRaw,
+    conns: &mut HashMap<u64, ConnEntry>,
+    enobufs_waiters: &mut VecDeque<u64>,
+    rearm_queue: &mut VecDeque<u64>,
+    next_sqe_id: &mut u64,
+    sq_tags: &mut HashMap<u64, SqTag>,
+) {
+    let mut attempts = enobufs_waiters.len();
+    while attempts > 0 {
+        attempts -= 1;
+        let Some(cid) = enobufs_waiters.pop_front() else {
+            break;
+        };
+        let Some(entry) = conns.get_mut(&cid) else {
+            continue;
+        };
+        entry.enqueued_enobufs = false;
+        if entry.state.closed || entry.state.armed || entry.state.cancelling_for_fairness {
+            continue;
+        }
+        if entry.state.inflight >= entry.state.max_inflight {
+            continue;
+        }
+        let rc = submit_multishot_recv(raw, cid, entry, next_sqe_id, sq_tags);
+        if rc == -libc::EAGAIN {
+            entry.enqueued_enobufs = true;
+            enobufs_waiters.push_front(cid);
+            break;
+        } else if rc < 0 {
+            entry.state.mark_closed();
+            let _ = entry
+                .tx
+                .send(RecvItem::Err(io::Error::from_raw_os_error(-rc)));
+        }
+    }
+
+    let mut r_attempts = rearm_queue.len();
+    while r_attempts > 0 {
+        r_attempts -= 1;
+        let Some(cid) = rearm_queue.pop_front() else {
+            break;
+        };
+        let Some(entry) = conns.get_mut(&cid) else {
+            continue;
+        };
+        entry.enqueued_rearm = false;
+        if entry.state.closed || entry.state.armed || entry.state.cancelling_for_fairness {
+            continue;
+        }
+        if entry.state.inflight >= entry.state.max_inflight {
+            continue;
+        }
+        let rc = submit_multishot_recv(raw, cid, entry, next_sqe_id, sq_tags);
+        if rc == -libc::EAGAIN {
+            entry.enqueued_rearm = true;
+            rearm_queue.push_front(cid);
+            break;
+        } else if rc < 0 {
+            entry.state.mark_closed();
+            let _ = entry
+                .tx
+                .send(RecvItem::Err(io::Error::from_raw_os_error(-rc)));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn run_shard_thread(
-    entries: u32,
-    buf_count: u32,
-    buf_size: u32,
+    cfg: UringPoolConfig,
+    pbuf_region: Arc<MmapRegion>,
     event_fd: OwnedFd,
     queue: Arc<Mutex<VecDeque<ShardCmd>>>,
+    wakeup_pending: Arc<AtomicBool>,
+    free_send_slots: Arc<AtomicUsize>,
+    active_conns: Arc<AtomicU64>,
     arena: Option<Arc<ArenaView>>,
     metrics: Arc<UringMetrics>,
-    init_tx: std::sync::mpsc::SyncSender<Result<(u32, bool)>>,
+    available: Arc<AtomicBool>,
+    init_tx: std::sync::mpsc::SyncSender<Result<(u32, bool, bool)>>,
+    weak_rx: std::sync::mpsc::Receiver<Weak<ShardHandle>>,
 ) {
     let mut flags_used = 0u32;
-    let raw = unsafe { core7_uring_shard_create(entries, buf_count, buf_size, &mut flags_used) };
+    let raw = unsafe {
+        core7_uring_shard_create_v2(
+            cfg.ring_entries,
+            cfg.send_slots_per_shard,
+            URING_SLAB_BUF_SIZE as u32,
+            pbuf_region.as_mut_ptr(),
+            cfg.pbuf_count_per_shard,
+            cfg.pbuf_size,
+            PBUF_BGID,
+            &mut flags_used,
+        )
+    };
     if raw.is_null() {
-        let _ = init_tx.send(Err(anyhow::anyhow!("core7_uring_shard_create failed")));
+        let _ = init_tx.send(Err(anyhow::anyhow!("core7_uring_shard_create_v2 failed")));
         return;
     }
     let bufs_registered = unsafe { core7_uring_shard_bufs_registered(raw) != 0 };
-    let _ = init_tx.send(Ok((flags_used, bufs_registered)));
+    let pbuf_enabled = unsafe { core7_uring_pbuf_enabled(raw) != 0 };
+    let _ = init_tx.send(Ok((flags_used, bufs_registered, pbuf_enabled)));
+    let Ok(shard_weak) = weak_rx.recv() else {
+        unsafe { core7_uring_shard_destroy_v2(raw) };
+        return;
+    };
 
-    let mut free_slots: VecDeque<u32> = (0..buf_count).collect();
+    let buf_count = cfg.send_slots_per_shard;
+    let mut free_slots: Vec<u32> = (0..buf_count).rev().collect();
     let mut slots: Vec<SlotState> = (0..buf_count)
         .map(|_| SlotState {
             pin_count: 0,
-            fd: None,
+            fd_keep: None,
         })
         .collect();
-    // Map kernel user_data -> InFlightOp (each op may have a distinct submission id on partial resubmit).
-    let mut ops: HashMap<u64, InFlightOp> = HashMap::new();
-    // Map logical caller op_id -> current active kernel submission id (for ASYNC_CANCEL).
-    let mut logical_to_sqe: HashMap<u64, u64> = HashMap::new();
-    let mut sqe_to_logical: HashMap<u64, u64> = HashMap::new();
+    let mut conns: HashMap<u64, ConnEntry> = HashMap::new();
+    let mut sends: HashMap<u64, InFlightSend> = HashMap::new();
+    let mut sq_tags: HashMap<u64, SqTag> = HashMap::new();
+    let mut enobufs_waiters: VecDeque<u64> = VecDeque::new();
+    let mut rearm_queue: VecDeque<u64> = VecDeque::new();
     let mut next_sqe_id: u64 = 1;
-    let mut pending_cmds: VecDeque<ShardCmd> = VecDeque::new();
+    let mut cqe_buf = vec![Core7UringCqe::default(); 256];
     let mut shutting_down = false;
-    let mut poll_armed = false;
+    let mut fatal_errors = 0u32;
 
-    let mut cqes = [Core7UringCqe::default(); 64];
-
-    let alloc_sqe_id = |next: &mut u64| -> u64 {
-        loop {
-            let id = *next;
-            *next = next.wrapping_add(1);
-            if id != 0 && id != CANCEL_TAG {
-                return id;
-            }
-        }
+    let mut poll_armed = unsafe {
+        core7_uring_prep_poll_in(raw, event_fd.as_raw_fd(), EVENTFD_TAG) == 0
     };
-
-    let pin_slot = |slot: u32,
-                    fd: &Arc<OwnedFd>,
-                    slots: &mut [SlotState],
-                    metrics: &UringMetrics| {
-        let st = &mut slots[slot as usize];
-        if st.pin_count == 0 {
-            st.fd = Some(Arc::clone(fd));
-            metrics.active_pinned_slots.fetch_add(1, Ordering::Relaxed);
-        }
-        st.pin_count += 1;
-    };
-
-    let unpin_slot = |slot: u32,
-                      slots: &mut [SlotState],
-                      free_slots: &mut VecDeque<u32>,
-                      metrics: &UringMetrics| {
-        let st = &mut slots[slot as usize];
-        debug_assert!(st.pin_count > 0);
-        st.pin_count = st.pin_count.saturating_sub(1);
-        if st.pin_count == 0 {
-            st.fd = None;
-            free_slots.push_back(slot);
-            metrics.active_pinned_slots.fetch_sub(1, Ordering::Relaxed);
-        }
-    };
+    let _ = unsafe { core7_uring_submit(raw) };
 
     loop {
-        if !poll_armed && !shutting_down {
-            let rc = unsafe { core7_uring_prep_poll_in(raw, event_fd.as_raw_fd(), EVENTFD_TAG) };
-            if rc == 0 {
-                poll_armed = true;
-            }
+        if shutting_down && sends.is_empty() && sq_tags.is_empty() {
+            break;
         }
 
-        // Drain incoming commands from Tokio workers.
-        {
-            let mut drained = Vec::new();
-            if let Ok(mut q) = queue.lock() {
-                while let Some(cmd) = q.pop_front() {
-                    drained.push(cmd);
-                }
-            }
-            for cmd in drained {
-                match cmd {
-                    ShardCmd::Shutdown => {
-                        shutting_down = true;
-                        // Cancel all currently in-flight ops.
-                        let targets: Vec<u64> = ops.keys().copied().collect();
-                        for sid in targets {
-                            if let Some(op) = ops.get_mut(&sid) {
-                                op.cancelled = true;
-                            }
-                            let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
-                        }
-                        // Fail queued commands that were never submitted.
-                        for p in pending_cmds.drain(..) {
-                            match p {
-                                ShardCmd::Send { tx, .. } => {
-                                    let _ = tx.send(Err(io::Error::new(
-                                        io::ErrorKind::BrokenPipe,
-                                        "uring pool shutting down",
-                                    )));
-                                }
-                                ShardCmd::Recv { tx, .. } => {
-                                    let _ = tx.send(Err(io::Error::new(
-                                        io::ErrorKind::BrokenPipe,
-                                        "uring pool shutting down",
-                                    )));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    ShardCmd::Cancel { op_id } => {
-                        if let Some(&sid) = logical_to_sqe.get(&op_id) {
-                            if let Some(op) = ops.get_mut(&sid) {
-                                op.cancelled = true;
-                                if let OpKind::SendZc { tx, .. } | OpKind::SendReg { tx, .. } =
-                                    &mut op.kind
-                                    && let Some(sender) = tx.take()
-                                {
-                                    let _ = sender.send(Err(io::Error::new(
-                                        io::ErrorKind::Interrupted,
-                                        "cancelled",
-                                    )));
-                                } else if let OpKind::Recv { tx } = &mut op.kind
-                                    && let Some(sender) = tx.take()
-                                {
-                                    let _ = sender.send(Err(io::Error::new(
-                                        io::ErrorKind::Interrupted,
-                                        "cancelled",
-                                    )));
-                                }
-                            }
-                            let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
-                        } else {
-                            // Remove if still sitting in pending_cmds.
-                            pending_cmds.retain(|c| match c {
-                                ShardCmd::Send { op_id: id, .. }
-                                | ShardCmd::Recv { op_id: id, .. } => *id != op_id,
-                                _ => true,
-                            });
-                        }
-                    }
-                    other => {
-                        if shutting_down {
-                            match other {
-                                ShardCmd::Send { tx, .. } => {
-                                    let _ = tx.send(Err(io::Error::new(
-                                        io::ErrorKind::BrokenPipe,
-                                        "uring pool shutting down",
-                                    )));
-                                }
-                                ShardCmd::Recv { tx, .. } => {
-                                    let _ = tx.send(Err(io::Error::new(
-                                        io::ErrorKind::BrokenPipe,
-                                        "uring pool shutting down",
-                                    )));
-                                }
-                                _ => {}
-                            }
-                        } else {
-                            pending_cmds.push_back(other);
-                        }
-                    }
-                }
-            }
-        }
+        // Clear wakeup flag BEFORE draining so concurrent producers re-signal eventfd.
+        wakeup_pending.store(false, Ordering::Release);
+        let drained: Vec<ShardCmd> = queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
 
-        // Submit as many queued commands as we have free slab slots & SQEs.
-        if !shutting_down { loop {
-            let Some(&slot) = free_slots.front() else {
-                break;
-            };
-            let Some(cmd) = pending_cmds.pop_front() else {
-                break;
-            };
+        for cmd in drained {
             match cmd {
+                ShardCmd::RegisterConn { conn_id, fd, tx } => {
+                    if shutting_down {
+                        let _ = tx.send(RecvItem::Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "io_uring shutting down",
+                        )));
+                        continue;
+                    }
+                    let mut entry = ConnEntry {
+                        fd,
+                        tx,
+                        state: ConnRecvState::new(cfg.max_inflight_recv_per_conn),
+                        active_sqe_id: None,
+                        enqueued_enobufs: false,
+                        enqueued_rearm: false,
+                    };
+                    let rc = submit_multishot_recv(raw, conn_id, &mut entry, &mut next_sqe_id, &mut sq_tags);
+                    if rc == -libc::EAGAIN {
+                        entry.enqueued_rearm = true;
+                        rearm_queue.push_back(conn_id);
+                    } else if rc < 0 {
+                        entry.state.mark_closed();
+                        let _ = entry
+                            .tx
+                            .send(RecvItem::Err(io::Error::from_raw_os_error(-rc)));
+                    }
+                    conns.insert(conn_id, entry);
+                    active_conns.store(conns.len() as u64, Ordering::Relaxed);
+                }
+                ShardCmd::UnregisterConn { conn_id } => {
+                    if let Some(mut entry) = conns.remove(&conn_id) {
+                        entry.state.mark_closed();
+                        if let Some(sid) = entry.active_sqe_id.take() {
+                            let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                        }
+                    }
+                    active_conns.store(conns.len() as u64, Ordering::Relaxed);
+                }
+                ShardCmd::ReturnBuf { conn_id, buf_id } => {
+                    unsafe { core7_uring_pbuf_return(raw, buf_id) };
+                    metrics.pbuf_bufs_inflight.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(entry) = conns.get_mut(&conn_id)
+                        && entry.state.on_buf_returned() == RecvAction::Rearm
+                        && !entry.enqueued_rearm
+                    {
+                        entry.enqueued_rearm = true;
+                        rearm_queue.push_back(conn_id);
+                    }
+                    drain_pending_rearms(
+                        raw,
+                        &mut conns,
+                        &mut enobufs_waiters,
+                        &mut rearm_queue,
+                        &mut next_sqe_id,
+                        &mut sq_tags,
+                    );
+                }
                 ShardCmd::Send {
-                    op_id,
+                    op_id: _,
                     fd,
                     data,
                     zc_enabled,
                     tx,
                 } => {
-                    let len = data.len();
+                    if shutting_down {
+                        free_send_slots.fetch_add(1, Ordering::AcqRel);
+                        let _ = tx.send(SendAttempt::FullFallback(data));
+                        continue;
+                    }
+                    let Some(slot) = free_slots.pop() else {
+                        free_send_slots.fetch_add(1, Ordering::AcqRel);
+                        let _ = tx.send(SendAttempt::FullFallback(data));
+                        continue;
+                    };
+                    let n = data.len().min(URING_SLAB_BUF_SIZE);
                     let ptr = unsafe { core7_uring_shard_buf_ptr(raw, slot) };
                     unsafe {
-                        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, len);
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, n);
                     }
-                    let sqe_id = alloc_sqe_id(&mut next_sqe_id);
-                    let use_zc = zc_enabled && len >= URING_ZC_THRESHOLD;
-                    let rc = if use_zc {
+                    let use_zc = should_use_send_zc(zc_enabled, n);
+                    let sid = alloc_sqe_id(&mut next_sqe_id);
+                    let mut rc = if use_zc {
                         unsafe {
-                            core7_uring_prep_send_zc_fixed(
-                                raw,
-                                fd.as_raw_fd(),
-                                slot,
-                                0,
-                                len as u32,
-                                sqe_id,
-                            )
+                            core7_uring_prep_send_zc_fixed(raw, fd.as_raw_fd(), slot, 0, n as u32, sid)
                         }
                     } else {
                         unsafe {
-                            core7_uring_prep_send(
-                                raw,
-                                fd.as_raw_fd(),
-                                slot,
-                                0,
-                                len as u32,
-                                sqe_id,
-                            )
+                            core7_uring_prep_send(raw, fd.as_raw_fd(), slot, 0, n as u32, sid)
                         }
                     };
                     if rc == -libc::EAGAIN {
-                        pending_cmds.push_front(ShardCmd::Send {
-                            op_id,
-                            fd,
-                            data,
-                            zc_enabled,
-                            tx,
-                        });
-                        break;
+                        let _ = unsafe { core7_uring_submit(raw) };
+                        rc = if use_zc {
+                            unsafe {
+                                core7_uring_prep_send_zc_fixed(
+                                    raw,
+                                    fd.as_raw_fd(),
+                                    slot,
+                                    0,
+                                    n as u32,
+                                    sid,
+                                )
+                            }
+                        } else {
+                            unsafe {
+                                core7_uring_prep_send(raw, fd.as_raw_fd(), slot, 0, n as u32, sid)
+                            }
+                        };
                     }
-                    if rc < 0 {
-                        let _ = tx.send(Err(io::Error::from_raw_os_error(-rc)));
+                    if rc != 0 {
+                        free_slots.push(slot);
+                        free_send_slots.fetch_add(1, Ordering::AcqRel);
+                        let _ = tx.send(SendAttempt::FullFallback(data));
                         continue;
                     }
-                    free_slots.pop_front();
                     pin_slot(slot, &fd, &mut slots, &metrics);
-                    logical_to_sqe.insert(op_id, sqe_id);
-                    sqe_to_logical.insert(sqe_id, op_id);
                     let kind = if use_zc {
-                        OpKind::SendZc {
+                        SendKind::SendZc {
                             tx: Some(tx),
                             offset: 0,
-                            len,
+                            len: n,
                         }
                     } else {
-                        OpKind::SendReg {
+                        SendKind::SendReg {
                             tx: Some(tx),
                             offset: 0,
-                            len,
+                            len: n,
                         }
                     };
-                    ops.insert(
-                        sqe_id,
-                        InFlightOp {
-                            slot,
-                            fd,
-                            kind,
-                            cancelled: false,
-                            resubmit_pending: false,
-                        },
-                    );
+                    sends.insert(sid, InFlightSend { slot, fd, kind });
+                    sq_tags.insert(sid, SqTag::Send { send_id: sid });
                 }
-                ShardCmd::Recv {
-                    op_id,
-                    fd,
-                    max_len,
-                    tx,
-                } => {
-                    let sqe_id = alloc_sqe_id(&mut next_sqe_id);
-                    let rc = unsafe {
-                        core7_uring_prep_recv(raw, fd.as_raw_fd(), slot, max_len as u32, sqe_id)
-                    };
-                    if rc == -libc::EAGAIN {
-                        pending_cmds.push_front(ShardCmd::Recv {
-                            op_id,
-                            fd,
-                            max_len,
-                            tx,
-                        });
-                        break;
+                ShardCmd::Shutdown => {
+                    shutting_down = true;
+                    for (_, mut entry) in conns.drain() {
+                        entry.state.mark_closed();
+                        if let Some(sid) = entry.active_sqe_id.take() {
+                            let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                        }
                     }
-                    if rc < 0 {
-                        let _ = tx.send(Err(io::Error::from_raw_os_error(-rc)));
-                        continue;
-                    }
-                    free_slots.pop_front();
-                    pin_slot(slot, &fd, &mut slots, &metrics);
-                    logical_to_sqe.insert(op_id, sqe_id);
-                    sqe_to_logical.insert(sqe_id, op_id);
-                    ops.insert(
-                        sqe_id,
-                        InFlightOp {
-                            slot,
-                            fd,
-                            kind: OpKind::Recv { tx: Some(tx) },
-                            cancelled: false,
-                            resubmit_pending: false,
-                        },
-                    );
+                    active_conns.store(0, Ordering::Relaxed);
                 }
-                _ => {}
             }
-        } }
-
-        if shutting_down && ops.is_empty() && metrics.active_pinned_slots.load(Ordering::Relaxed) == 0
-        {
-            break;
-        }
-        // Also exit shutdown cleanly once this shard's own slots are all unpinned.
-        if shutting_down && ops.is_empty() && slots.iter().all(|s| s.pin_count == 0) {
-            break;
         }
 
-        let timeout_ms = if shutting_down { 50 } else { 250 };
-        let count =
-            unsafe { core7_uring_wait_and_drain(raw, timeout_ms, cqes.as_mut_ptr(), cqes.len() as u32) };
-        if count < 0 {
-            if shutting_down && ops.is_empty() && slots.iter().all(|s| s.pin_count == 0) {
+        if !poll_armed && !shutting_down {
+            let mut ebuf = [0u8; 8];
+            while unsafe {
+                libc::read(event_fd.as_raw_fd(), ebuf.as_mut_ptr() as *mut _, ebuf.len())
+            } > 0
+            {}
+            poll_armed =
+                unsafe { core7_uring_prep_poll_in(raw, event_fd.as_raw_fd(), EVENTFD_TAG) == 0 };
+        }
+
+        drain_pending_rearms(
+            raw,
+            &mut conns,
+            &mut enobufs_waiters,
+            &mut rearm_queue,
+            &mut next_sqe_id,
+            &mut sq_tags,
+        );
+
+        let has_queued = queue.lock().is_ok_and(|q| !q.is_empty());
+        let timeout_ms = if has_queued {
+            0
+        } else if shutting_down {
+            50
+        } else {
+            250
+        };
+        let n_cqe = unsafe {
+            core7_uring_wait_and_drain(raw, timeout_ms, cqe_buf.as_mut_ptr(), cqe_buf.len() as u32)
+        };
+        if n_cqe < 0 {
+            fatal_errors = fatal_errors.saturating_add(1);
+            if fatal_errors >= 8 {
+                available.store(false, Ordering::Release);
                 break;
             }
             continue;
         }
+        fatal_errors = 0;
 
-        for cqe in &cqes[..count as usize] {
+        for cqe in &cqe_buf[..n_cqe as usize] {
             let sid = cqe.user_data;
             if sid == EVENTFD_TAG {
                 poll_armed = false;
-                let mut tmp = [0u8; 8];
-                while unsafe { libc::read(event_fd.as_raw_fd(), tmp.as_mut_ptr() as *mut _, 8) } > 0
+                let mut ebuf = [0u8; 8];
+                while unsafe {
+                    libc::read(event_fd.as_raw_fd(), ebuf.as_mut_ptr() as *mut _, ebuf.len())
+                } > 0
                 {}
                 continue;
             }
@@ -824,225 +1143,218 @@ fn run_shard_thread(
 
             let is_notif = (cqe.flags & IORING_CQE_F_NOTIF) != 0;
             let has_more = (cqe.flags & IORING_CQE_F_MORE) != 0;
+            let has_buf = (cqe.flags & IORING_CQE_F_BUFFER) != 0;
+            let buf_id = (cqe.flags >> IORING_CQE_BUFFER_SHIFT) as u16;
 
-            if is_notif {
-                if let Some(op) = ops.get(&sid) {
-                    let slot = op.slot;
-                    unpin_slot(slot, &mut slots, &mut free_slots, &metrics);
-                    if !op.resubmit_pending {
-                        // Primary CQE already finished; drop tracking entry.
-                        let primary_done = match &op.kind {
-                            OpKind::SendZc { tx, .. } | OpKind::SendReg { tx, .. } => tx.is_none(),
-                            OpKind::Recv { tx } => tx.is_none(),
-                        };
-                        if primary_done {
-                            ops.remove(&sid);
-                            if let Some(lid) = sqe_to_logical.remove(&sid) {
-                                if logical_to_sqe.get(&lid) == Some(&sid) {
-                                    logical_to_sqe.remove(&lid);
-                                }
-                            }
-                        }
-                    }
+            let tag = if has_more || is_notif {
+                sq_tags.get(&sid).map(|t| match t {
+                    SqTag::Recv { conn_id } => SqTag::Recv { conn_id: *conn_id },
+                    SqTag::Send { send_id } => SqTag::Send { send_id: *send_id },
+                })
+            } else {
+                sq_tags.remove(&sid)
+            };
+
+            let Some(tag) = tag else {
+                if has_buf {
+                    unsafe { core7_uring_pbuf_return(raw, buf_id) };
                 }
-                continue;
-            }
-
-            let Some(mut op) = ops.remove(&sid) else {
                 continue;
             };
-            let logical_id = sqe_to_logical.remove(&sid);
-            let slot = op.slot;
 
-            // If kernel promises a follow-up IORING_CQE_F_NOTIF, transfer primary ref -> notif ref.
-            let hold_notif_ref = has_more;
-            let mut resubmit_info: Option<(usize, usize, bool)> = None; // (new_off, len, is_zc)
-
-            match &mut op.kind {
-                OpKind::SendZc { tx, offset, len } => {
+            match tag {
+                SqTag::Recv { conn_id } => {
                     if cqe.res > 0 {
-                        let sent = cqe.res as usize;
-                        metrics.zc_tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
-                        if let Some(a) = &arena {
-                            a.add_uring_stats(sent as u64, 1, 0, 0);
-                        }
-                        metrics.zc_sends.fetch_add(1, Ordering::Relaxed);
-                        *offset += sent;
-                        if *offset < *len && !op.cancelled && !shutting_down {
-                            resubmit_info = Some((*offset, *len, true));
-                        } else if let Some(sender) = tx.take() {
-                            let _ = sender.send(Ok(*len));
-                        }
-                    } else if cqe.res == -libc::EOPNOTSUPP || cqe.res == -libc::EINVAL {
-                        // Graceful fallback to regular send on sockets that reject SEND_ZC.
-                        if !op.cancelled && !shutting_down {
-                            resubmit_info = Some((*offset, *len, false));
-                        } else if let Some(sender) = tx.take() {
-                            let _ = sender.send(Err(io::Error::from_raw_os_error(-cqe.res)));
-                        }
-                    } else if let Some(sender) = tx.take() {
-                        let err = if cqe.res == 0 {
-                            io::Error::new(io::ErrorKind::WriteZero, "send_zc returned 0")
-                        } else {
-                            io::Error::from_raw_os_error(-cqe.res)
+                        let Some(entry) = conns.get_mut(&conn_id) else {
+                            if has_buf {
+                                unsafe { core7_uring_pbuf_return(raw, buf_id) };
+                            }
+                            continue;
                         };
-                        let _ = sender.send(Err(err));
-                    }
-                }
-                OpKind::SendReg { tx, offset, len } => {
-                    if cqe.res > 0 {
-                        let sent = cqe.res as usize;
-                        metrics.regular_sends.fetch_add(1, Ordering::Relaxed);
-                        if let Some(a) = &arena {
-                            a.add_uring_stats(0, 0, 1, 0);
+                        if !has_more {
+                            entry.active_sqe_id = None;
                         }
-                        *offset += sent;
-                        if *offset < *len && !op.cancelled && !shutting_down {
-                            resubmit_info = Some((*offset, *len, false));
-                        } else if let Some(sender) = tx.take() {
-                            let _ = sender.send(Ok(*len));
+                        if !has_buf {
+                            continue;
                         }
-                    } else if let Some(sender) = tx.take() {
-                        let err = if cqe.res == 0 {
-                            io::Error::new(io::ErrorKind::WriteZero, "send returned 0")
-                        } else {
-                            io::Error::from_raw_os_error(-cqe.res)
-                        };
-                        let _ = sender.send(Err(err));
-                    }
-                }
-                OpKind::Recv { tx } => {
-                    if cqe.res > 0 {
-                        let n = cqe.res as usize;
-                        let ptr = unsafe { core7_uring_shard_buf_ptr(raw, slot) };
-                        let mut out = Vec::with_capacity(n);
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), n);
-                            out.set_len(n);
-                        }
+                        let n = (cqe.res as usize).min(cfg.pbuf_size as usize);
+                        metrics.pbuf_bufs_inflight.fetch_add(1, Ordering::Relaxed);
                         metrics.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                         if let Some(a) = &arena {
                             a.add_uring_stats(0, 0, 0, n as u64);
                         }
-                        if let Some(sender) = tx.take() {
-                            let _ = sender.send(Ok(out));
+                        let chunk = PbufChunk {
+                            region: Arc::clone(&pbuf_region),
+                            offset: (buf_id as usize) * (cfg.pbuf_size as usize),
+                            len: n,
+                            buf_id,
+                            conn_id,
+                            shard: shard_weak.clone(),
+                        };
+                        if entry.tx.send(RecvItem::Data(chunk)).is_err() {
+                            entry.state.mark_closed();
+                            if has_more {
+                                let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                            }
+                            continue;
                         }
-                    } else if cqe.res == 0 {
-                        if let Some(sender) = tx.take() {
-                            let _ = sender.send(Ok(Vec::new()));
-                        }
-                    } else if let Some(sender) = tx.take() {
-                        let _ = sender.send(Err(io::Error::from_raw_os_error(-cqe.res)));
-                    }
-                }
-            }
-
-            if let Some((new_off, total_len, use_zc)) = resubmit_info {
-                let remain = total_len - new_off;
-                let new_sid = alloc_sqe_id(&mut next_sqe_id);
-                let rc = if use_zc {
-                    unsafe {
-                        core7_uring_prep_send_zc_fixed(
-                            raw,
-                            op.fd.as_raw_fd(),
-                            slot,
-                            new_off as u32,
-                            remain as u32,
-                            new_sid,
-                        )
-                    }
-                } else {
-                    unsafe {
-                        core7_uring_prep_send(
-                            raw,
-                            op.fd.as_raw_fd(),
-                            slot,
-                            new_off as u32,
-                            remain as u32,
-                            new_sid,
-                        )
-                    }
-                };
-                if rc == 0 {
-                    // Add a pin for the newly submitted SQE (old notif ref remains attached to `sid` if has_more).
-                    pin_slot(slot, &op.fd, &mut slots, &metrics);
-                    let tx = match &mut op.kind {
-                        OpKind::SendZc { tx, .. } | OpKind::SendReg { tx, .. } => tx.take(),
-                        OpKind::Recv { .. } => None,
-                    };
-                    let new_kind = if use_zc {
-                        OpKind::SendZc {
-                            tx,
-                            offset: new_off,
-                            len: total_len,
+                        match entry.state.on_data_received(has_more) {
+                            RecvAction::PauseCancelActive => {
+                                let _ = unsafe { core7_uring_prep_cancel(raw, sid, CANCEL_TAG) };
+                            }
+                            RecvAction::Rearm => {
+                                if !entry.enqueued_rearm {
+                                    entry.enqueued_rearm = true;
+                                    rearm_queue.push_back(conn_id);
+                                }
+                            }
+                            RecvAction::None
+                            | RecvAction::PauseWaitBuffers
+                            | RecvAction::WaitForBuffer => {}
                         }
                     } else {
-                        OpKind::SendReg {
-                            tx,
-                            offset: new_off,
-                            len: total_len,
+                        // CRITICAL: Always recycle IORING_CQE_F_BUFFER on res <= 0.
+                        if has_buf {
+                            unsafe { core7_uring_pbuf_return(raw, buf_id) };
                         }
+                        let Some(entry) = conns.get_mut(&conn_id) else {
+                            continue;
+                        };
+                        if !has_more {
+                            entry.active_sqe_id = None;
+                        }
+                        match entry.state.on_cqe_terminated(cqe.res) {
+                            RecvCqeOutcome::WaitEnobufs => {
+                                metrics.pbuf_enobufs.fetch_add(1, Ordering::Relaxed);
+                                if !entry.enqueued_enobufs {
+                                    entry.enqueued_enobufs = true;
+                                    enobufs_waiters.push_back(conn_id);
+                                }
+                            }
+                            RecvCqeOutcome::CancelledRearm => {
+                                if !entry.enqueued_rearm {
+                                    entry.enqueued_rearm = true;
+                                    rearm_queue.push_back(conn_id);
+                                }
+                            }
+                            RecvCqeOutcome::CancelledNoop => {}
+                            RecvCqeOutcome::Eof => {
+                                let _ = entry.tx.send(RecvItem::Eof);
+                            }
+                            RecvCqeOutcome::Error(errno) => {
+                                let _ = entry
+                                    .tx
+                                    .send(RecvItem::Err(io::Error::from_raw_os_error(errno)));
+                            }
+                        }
+                    }
+                }
+                SqTag::Send { send_id } => {
+                    if is_notif {
+                        if let Some(op) = sends.remove(&send_id) {
+                            sq_tags.remove(&send_id);
+                            unpin_slot(
+                                op.slot,
+                                &mut slots,
+                                &mut free_slots,
+                                &free_send_slots,
+                                &metrics,
+                            );
+                        }
+                        continue;
+                    }
+                    let Some(mut op) = sends.remove(&send_id) else {
+                        continue;
                     };
-                    if let Some(lid) = logical_id {
-                        logical_to_sqe.insert(lid, new_sid);
-                        sqe_to_logical.insert(new_sid, lid);
+                    let hold_notif = has_more;
+                    match &mut op.kind {
+                        SendKind::SendZc { tx, offset, len } => {
+                            if cqe.res > 0 {
+                                let sent = cqe.res as usize;
+                                *offset = (*offset + sent).min(*len);
+                                metrics.zc_tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                metrics.zc_sends.fetch_add(1, Ordering::Relaxed);
+                                if let Some(a) = &arena {
+                                    a.add_uring_stats(sent as u64, 1, 0, 0);
+                                }
+                                if let Some(sender) = tx.take() {
+                                    let _ = sender.send(SendAttempt::SentViaUring(Ok(*offset)));
+                                }
+                            } else if let Some(sender) = tx.take() {
+                                let err = if cqe.res == 0 {
+                                    io::Error::new(io::ErrorKind::WriteZero, "send_zc returned 0")
+                                } else {
+                                    io::Error::from_raw_os_error(-cqe.res)
+                                };
+                                let _ = sender.send(SendAttempt::SentViaUring(Err(err)));
+                            }
+                        }
+                        SendKind::SendReg { tx, offset, len } => {
+                            if cqe.res > 0 {
+                                let sent = cqe.res as usize;
+                                *offset = (*offset + sent).min(*len);
+                                metrics.regular_sends.fetch_add(1, Ordering::Relaxed);
+                                if let Some(a) = &arena {
+                                    a.add_uring_stats(0, 0, 1, 0);
+                                }
+                                if let Some(sender) = tx.take() {
+                                    let _ = sender.send(SendAttempt::SentViaUring(Ok(*offset)));
+                                }
+                            } else if let Some(sender) = tx.take() {
+                                let err = if cqe.res == 0 {
+                                    io::Error::new(io::ErrorKind::WriteZero, "send returned 0")
+                                } else {
+                                    io::Error::from_raw_os_error(-cqe.res)
+                                };
+                                let _ = sender.send(SendAttempt::SentViaUring(Err(err)));
+                            }
+                        }
                     }
-                    let fd_keep = Arc::clone(&op.fd);
-                    ops.insert(
-                        new_sid,
-                        InFlightOp {
-                            slot,
-                            fd: fd_keep,
-                            kind: new_kind,
-                            cancelled: false,
-                            resubmit_pending: false,
-                        },
-                    );
-                    if hold_notif_ref {
-                        // Keep old sid entry solely so its IORING_CQE_F_NOTIF unpins the extra ref.
-                        op.resubmit_pending = false;
-                        ops.insert(sid, op);
-                    } else {
-                        unpin_slot(slot, &mut slots, &mut free_slots, &metrics);
-                    }
-                    continue;
-                } else {
-                    // Could not resubmit; fail caller cleanly and release primary ref.
-                    if let OpKind::SendZc { tx, .. } | OpKind::SendReg { tx, .. } = &mut op.kind
-                        && let Some(sender) = tx.take()
-                    {
-                        let _ = sender.send(Err(io::Error::from_raw_os_error(-rc)));
-                    }
-                }
-            }
 
-            if hold_notif_ref {
-                // Do NOT unpin yet: wait for IORING_CQE_F_NOTIF CQE on `sid`.
-                if let Some(lid) = logical_id {
-                    logical_to_sqe.remove(&lid);
+                    if hold_notif {
+                        sends.insert(send_id, op);
+                    } else {
+                        unpin_slot(
+                            op.slot,
+                            &mut slots,
+                            &mut free_slots,
+                            &free_send_slots,
+                            &metrics,
+                        );
+                    }
                 }
-                ops.insert(sid, op);
-            } else {
-                if let Some(lid) = logical_id
-                    && logical_to_sqe.get(&lid) == Some(&sid)
-                {
-                    logical_to_sqe.remove(&lid);
-                }
-                unpin_slot(slot, &mut slots, &mut free_slots, &metrics);
             }
         }
 
+        drain_pending_rearms(
+            raw,
+            &mut conns,
+            &mut enobufs_waiters,
+            &mut rearm_queue,
+            &mut next_sqe_id,
+            &mut sq_tags,
+        );
         let _ = unsafe { core7_uring_submit(raw) };
     }
 
-    unsafe { core7_uring_shard_destroy(raw) };
+    // Release any leftover send slot reservations on abnormal exit.
+    for (_, op) in sends.drain() {
+        unpin_slot(
+            op.slot,
+            &mut slots,
+            &mut free_slots,
+            &free_send_slots,
+            &metrics,
+        );
+    }
+    unsafe { core7_uring_shard_destroy_v2(raw) };
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -1056,7 +1368,7 @@ mod tests {
 
     #[tokio::test]
     async fn uring_zc_bulk_16mib_sha256_integrity() {
-        let pool = Core7UringPool::new(2, Some(4096), None).expect("init Core7UringPool");
+        let pool = Core7UringPool::new(2, Some(4096), None).expect("init Core7UringPool v2");
         let (tx_sock, mut rx_sock) = tcp_pair().await;
         let zc_ok = Core7UringPool::enable_zerocopy(tx_sock.as_raw_fd());
         let tx_fd = Core7UringPool::dup_fd(tx_sock.as_raw_fd()).unwrap();
@@ -1098,7 +1410,7 @@ mod tests {
 
     #[tokio::test]
     async fn uring_small_packets_use_regular_send() {
-        let pool = Core7UringPool::new(1, Some(4096), None).expect("init Core7UringPool");
+        let pool = Core7UringPool::new(1, Some(4096), None).expect("init Core7UringPool v2");
         let (tx_sock, mut rx_sock) = tcp_pair().await;
         let zc_ok = Core7UringPool::enable_zerocopy(tx_sock.as_raw_fd());
         let tx_fd = Core7UringPool::dup_fd(tx_sock.as_raw_fd()).unwrap();
@@ -1127,18 +1439,17 @@ mod tests {
 
     #[tokio::test]
     async fn uring_concurrent_streams_and_midflight_cancel_drain_safely() {
-        let pool = Core7UringPool::new(2, Some(1024), None).expect("init Core7UringPool"); // low-mem 32 slots
+        let pool = Core7UringPool::new(2, Some(1024), None).expect("init Core7UringPool v2");
 
-        // 1. Mid-flight recv cancellation must drain cleanly with 0 leaked slots.
         let (peer_a, sock_a) = tcp_pair().await;
         let recv_fd = Core7UringPool::dup_fd(sock_a.as_raw_fd()).unwrap();
-        let recv_fut = pool.recv_some(recv_fd, 4096);
-        let timed = tokio::time::timeout(Duration::from_millis(50), recv_fut).await;
+        let mut uconn = pool.register_conn(recv_fd).unwrap();
+        let timed = tokio::time::timeout(Duration::from_millis(50), uconn.rx.recv()).await;
         assert!(timed.is_err(), "expected recv timeout triggering cancel");
+        drop(uconn);
         drop(peer_a);
         drop(sock_a);
 
-        // 2. 12 concurrent 1 MiB streams sharing low-mem 32-slot slabs.
         let mut tasks = Vec::new();
         for i in 0..12usize {
             let p = Arc::clone(&pool);
@@ -1165,7 +1476,6 @@ mod tests {
             t.await.unwrap();
         }
 
-        // Wait briefly for trailing IORING_CQE_F_NOTIF CQEs to settle.
         for _ in 0..50 {
             if pool.metrics_snapshot().active_pinned_slots == 0 {
                 break;
@@ -1178,6 +1488,132 @@ mod tests {
             "slab leak after concurrent SEND_ZC + cancel: {:?}",
             pool.metrics_snapshot()
         );
+        pool.shutdown();
+    }
+
+    #[tokio::test]
+    async fn uring_2000_idle_keepalive_plus_active_streams_no_stall() {
+        let pool = Core7UringPool::new(4, Some(4096), None).expect("init Core7UringPool v2");
+        let mut idle_handles = Vec::with_capacity(2000);
+        let mut idle_socks = Vec::with_capacity(2000);
+        for _ in 0..2000 {
+            let (s1, s2) = std::os::unix::net::UnixStream::pair().unwrap();
+            let fd = Core7UringPool::dup_fd(s1.as_raw_fd()).unwrap();
+            idle_handles.push(pool.register_conn(fd).unwrap());
+            idle_socks.push((s1, s2));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let m0 = pool.metrics_snapshot();
+        assert_eq!(m0.pbuf_bufs_inflight, 0, "idle sockets must hold 0 pbufs: {m0:?}");
+
+        let mut tasks = Vec::new();
+        for i in 0..20usize {
+            let p = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move {
+                let (mut writer, reader) = tcp_pair().await;
+                let fd = Core7UringPool::dup_fd(reader.as_raw_fd()).unwrap();
+                let mut uconn = p.register_conn(fd).unwrap();
+                let payload = vec![(i as u8).wrapping_add(1); 64 * 1024];
+                let exp = payload.clone();
+                let w = tokio::spawn(async move {
+                    writer.write_all(&payload).await.unwrap();
+                    let _ = writer.shutdown().await;
+                });
+                let mut got = Vec::with_capacity(exp.len());
+                while let Some(item) = tokio::time::timeout(Duration::from_secs(10), uconn.rx.recv())
+                    .await
+                    .expect("active stream stalled under 2000 idle sockets")
+                {
+                    match item {
+                        RecvItem::Data(chunk) => got.extend_from_slice(&chunk),
+                        RecvItem::Eof => break,
+                        RecvItem::Err(e) => panic!("recv err: {e}"),
+                    }
+                }
+                w.await.unwrap();
+                assert_eq!(got, exp);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        drop(idle_handles);
+        drop(idle_socks);
+        for _ in 0..50 {
+            let m = pool.metrics_snapshot();
+            if m.active_pinned_slots == 0 && m.pbuf_bufs_inflight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let m1 = pool.metrics_snapshot();
+        assert_eq!(m1.active_pinned_slots, 0, "{m1:?}");
+        assert_eq!(m1.pbuf_bufs_inflight, 0, "{m1:?}");
+        pool.shutdown();
+    }
+
+    #[tokio::test]
+    async fn uring_enobufs_recovery_and_sha256_integrity() {
+        let cfg = UringPoolConfig {
+            shards: 1,
+            send_slots_per_shard: 4,
+            pbuf_count_per_shard: 8,
+            pbuf_size: 16 * 1024,
+            ring_entries: 256,
+            max_inflight_recv_per_conn: 4,
+        };
+        let pool = Core7UringPool::with_config(cfg, None).expect("init tiny pbuf pool");
+        let mut streams = Vec::new();
+        for i in 0..16usize {
+            let (mut writer, reader) = tcp_pair().await;
+            let fd = Core7UringPool::dup_fd(reader.as_raw_fd()).unwrap();
+            let uconn = pool.register_conn(fd).unwrap();
+            let payload: Vec<u8> = (0..(32 * 1024))
+                .map(|j| ((j.wrapping_mul(31) ^ i) & 0xff) as u8)
+                .collect();
+            let exp = payload.clone();
+            tokio::spawn(async move {
+                writer.write_all(&payload).await.unwrap();
+                let _ = writer.shutdown().await;
+            });
+            streams.push((uconn, exp, reader));
+        }
+
+        // Hold initial chunks across streams briefly to exhaust the 8-buffer ring.
+        let mut held = Vec::new();
+        let mut collected: Vec<Vec<u8>> = vec![Vec::new(); 16];
+        for i in 0..8 {
+            if let Ok(Some(RecvItem::Data(chunk))) =
+                tokio::time::timeout(Duration::from_secs(5), streams[i].0.rx.recv()).await
+            {
+                collected[i].extend_from_slice(&chunk);
+                held.push(chunk);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(held);
+
+        for (i, (uconn, exp, _reader)) in streams.iter_mut().enumerate() {
+            while let Ok(Some(item)) =
+                tokio::time::timeout(Duration::from_secs(10), uconn.rx.recv()).await
+            {
+                match item {
+                    RecvItem::Data(chunk) => collected[i].extend_from_slice(&chunk),
+                    RecvItem::Eof => break,
+                    RecvItem::Err(e) => panic!("stream {i} failed under ENOBUFS: {e}"),
+                }
+            }
+            assert_eq!(collected[i], *exp, "stream {i} payload mismatch");
+        }
+        for _ in 0..50 {
+            if pool.metrics_snapshot().pbuf_bufs_inflight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let m = pool.metrics_snapshot();
+        assert!(m.pbuf_enobufs > 0, "expected ENOBUFS to fire with 8 bufs / 16 streams: {m:?}");
+        assert_eq!(m.pbuf_bufs_inflight, 0, "pbuf leak after ENOBUFS recovery: {m:?}");
         pool.shutdown();
     }
 }

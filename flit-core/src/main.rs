@@ -1054,6 +1054,7 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 checker_arena.is_carrier_degraded(cookie)
             }));
             if datapath::uring_relay::Core7UringPool::enabled() {
+                eprintln!("flit-core: io_uring relay: enabled (FLIT_ENABLE_URING=1)");
                 match datapath::uring_relay::Core7UringPool::new(
                     workers,
                     mem_mb,
@@ -1061,10 +1062,11 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 ) {
                     Ok(pool) => {
                         eprintln!(
-                            "flit-core io_uring pool ACTIVE: shards={} flags={:#x} registered={}",
+                            "flit-core io_uring pool ACTIVE: shards={} flags={:#x} registered={} pbuf={}",
                             pool.shard_count(),
                             pool.flags_used(),
-                            pool.bufs_registered()
+                            pool.bufs_registered(),
+                            pool.pbuf_enabled()
                         );
                         ob.set_uring_pool(pool);
                         bpf.arena.set_feature_bit(arena::CORE7_FEAT_URING_RELAY, true);
@@ -1076,6 +1078,10 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                         );
                     }
                 }
+            } else if std::env::var("FLIT_DISABLE_URING").as_deref() == Ok("1") {
+                eprintln!("flit-core: io_uring relay: disabled (FLIT_DISABLE_URING=1)");
+            } else {
+                eprintln!("flit-core: io_uring relay: disabled (default)");
             }
             let snap_path = PathBuf::from("/var/lib/flit/state/core7_domain_registry.snapshot");
             let hint_ob = Arc::clone(&ob);
@@ -1231,8 +1237,39 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                         let (tx, rx, ac, tc) = stats_ob.traffic_snapshot();
                         let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode) =
                             stats_ob.warm_pool_snapshot();
+                        let uring_pool = stats_ob.uring_pool();
+                        let (uring_enabled, uring_shards, uring_snap) = match uring_pool.as_ref() {
+                            Some(p) if p.is_available() => {
+                                (true, p.shard_count(), Some(p.metrics_snapshot()))
+                            }
+                            _ => (false, 0, None),
+                        };
+                        let (
+                            uring_pbuf_total,
+                            uring_pbuf_inflight,
+                            uring_pbuf_enobufs,
+                            uring_fallback_sends,
+                            uring_active_conns_json,
+                        ) = match uring_snap {
+                            Some(m) => {
+                                let arr = m
+                                    .active_conns_per_shard
+                                    .iter()
+                                    .map(|v| v.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                (
+                                    m.pbuf_bufs_total,
+                                    m.pbuf_bufs_inflight,
+                                    m.pbuf_enobufs,
+                                    m.fallback_sends,
+                                    format!("[{arr}]"),
+                                )
+                            }
+                            None => (0, 0, 0, 0, "[]".to_string()),
+                        };
                         let body = format!(
-                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"warm_pool\":{{\"floor\":{},\"live\":{},\"idle\":{},\"busy\":{},\"rotations\":{},\"mode\":\"{}\"}},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{},\"feature_flags\":{},\"ebpf_datapath_flags\":{},\"routing_mode\":{},\"quic_icmp_rejects\":{},\"nf_quic_drops\":{},\"egress_qos_hi_pkts\":{},\"carrier_retrans_events\":{},\"carrier_degraded_evictions\":{},\"uring_zc_tx_bytes\":{},\"uring_zc_sends\":{},\"uring_regular_sends\":{},\"uring_rx_bytes\":{},\"control_generation\":{},\"topology_mode\":{},\"qdisc_mode\":{},\"udp_batch_rx_pkts\":{},\"udp_batch_tx_pkts\":{},\"udp_fastpath_direct_pkts\":{},\"udp_fastpath_proxy_pkts\":{},\"udp_trunc_drops\":{}}}\n",
+                            "{{\"active_node\":\"{}\",\"datapath_ready\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"active_conns\":{},\"total_conns\":{},\"warm_pool\":{{\"floor\":{},\"live\":{},\"idle\":{},\"busy\":{},\"rotations\":{},\"mode\":\"{}\"}},\"cgroup_direct_bypasses\":{},\"cgroup_proxy_redirects\":{},\"cn_lpm_hits\":{},\"proj_hits\":{},\"dns_l1_hits\":{},\"netkit_dns_l1_replies\":{},\"lan_tproxy_marks\":{},\"sk_lookup_assigns\":{},\"sockmap_redirect_pkts\":{},\"sockmap_redirect_bytes\":{},\"sock_destroyed_count\":{},\"feature_flags\":{},\"ebpf_datapath_flags\":{},\"routing_mode\":{},\"quic_icmp_rejects\":{},\"nf_quic_drops\":{},\"egress_qos_hi_pkts\":{},\"carrier_retrans_events\":{},\"carrier_degraded_evictions\":{},\"uring_zc_tx_bytes\":{},\"uring_zc_sends\":{},\"uring_regular_sends\":{},\"uring_rx_bytes\":{},\"uring_enabled\":{},\"uring_shards\":{},\"uring_pbuf_bufs_total\":{},\"uring_pbuf_bufs_inflight\":{},\"uring_pbuf_enobufs\":{},\"uring_fallback_sends\":{},\"uring_active_conns_per_shard\":{},\"control_generation\":{},\"topology_mode\":{},\"qdisc_mode\":{},\"udp_batch_rx_pkts\":{},\"udp_batch_tx_pkts\":{},\"udp_fastpath_direct_pkts\":{},\"udp_fastpath_proxy_pkts\":{},\"udp_trunc_drops\":{}}}\n",
                             aname,
                             h.datapath_ready,
                             tx,
@@ -1268,6 +1305,13 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                             h.uring_zc_sends,
                             h.uring_regular_sends,
                             h.uring_rx_bytes,
+                            uring_enabled,
+                            uring_shards,
+                            uring_pbuf_total,
+                            uring_pbuf_inflight,
+                            uring_pbuf_enobufs,
+                            uring_fallback_sends,
+                            uring_active_conns_json,
                             h.control_generation,
                             h.topology_mode,
                             h.qdisc_mode,

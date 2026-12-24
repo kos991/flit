@@ -1851,45 +1851,63 @@ struct core7_uring_cqe {
 struct core7_uring_shard {
     struct io_uring ring;
     uint8_t *slab;
+    size_t slab_bytes;
     struct iovec *iovs;
     uint32_t buf_count;
     uint32_t buf_size;
     uint32_t flags_used;
     int bufs_registered;
+    struct io_uring_buf_ring *pbuf_ring;
+    uint8_t *pbuf_base; /* Owned by Rust Arc<MmapRegion>; C MUST NOT munmap. */
+    uint32_t pbuf_count;
+    uint32_t pbuf_size;
+    uint16_t pbuf_bgid;
+    int pbuf_mask;
 };
 
-struct core7_uring_shard *core7_uring_shard_create(uint32_t entries,
-                                                   uint32_t buf_count,
-                                                   uint32_t buf_size,
-                                                   uint32_t *flags_out)
+struct core7_uring_shard *core7_uring_shard_create_v2(uint32_t entries,
+                                                      uint32_t send_buf_count,
+                                                      uint32_t send_buf_size,
+                                                      uint8_t *pbuf_base,
+                                                      uint32_t pbuf_count,
+                                                      uint32_t pbuf_size,
+                                                      uint16_t pbuf_bgid,
+                                                      uint32_t *flags_out)
 {
-    if (entries < 16 || buf_count == 0 || buf_size == 0)
+    if (entries < 16 || send_buf_count == 0 || send_buf_size == 0)
+        return NULL;
+    if (!pbuf_base || pbuf_count == 0 || (pbuf_count & (pbuf_count - 1U)) != 0 || pbuf_size == 0)
         return NULL;
 
     struct core7_uring_shard *s = calloc(1, sizeof(*s));
     if (!s)
         return NULL;
-    s->buf_count = buf_count;
-    s->buf_size = buf_size;
+    s->buf_count = send_buf_count;
+    s->buf_size = send_buf_size;
+    s->pbuf_base = pbuf_base;
+    s->pbuf_count = pbuf_count;
+    s->pbuf_size = pbuf_size;
+    s->pbuf_bgid = pbuf_bgid;
 
-    size_t slab_bytes = (size_t)buf_count * (size_t)buf_size;
-    void *mem = NULL;
-    if (posix_memalign(&mem, 4096, slab_bytes) != 0 || !mem) {
+    s->slab_bytes = (size_t)send_buf_count * (size_t)send_buf_size;
+    /* Intentionally skip memset: demand-paged mmap avoids touching unused pages. */
+    void *mem = mmap(NULL, s->slab_bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
         free(s);
         return NULL;
     }
-    memset(mem, 0, slab_bytes);
     s->slab = (uint8_t *)mem;
 
-    s->iovs = calloc(buf_count, sizeof(struct iovec));
+    s->iovs = calloc(send_buf_count, sizeof(struct iovec));
     if (!s->iovs) {
-        free(s->slab);
+        munmap(s->slab, s->slab_bytes);
         free(s);
         return NULL;
     }
-    for (uint32_t i = 0; i < buf_count; i++) {
-        s->iovs[i].iov_base = s->slab + (size_t)i * (size_t)buf_size;
-        s->iovs[i].iov_len = buf_size;
+    for (uint32_t i = 0; i < send_buf_count; i++) {
+        s->iovs[i].iov_base = s->slab + (size_t)i * (size_t)send_buf_size;
+        s->iovs[i].iov_len = send_buf_size;
     }
 
     struct io_uring_params params;
@@ -1901,7 +1919,7 @@ struct core7_uring_shard *core7_uring_shard_create(uint32_t entries,
         ret = io_uring_queue_init_params(entries, &s->ring, &params);
         if (ret < 0) {
             free(s->iovs);
-            free(s->slab);
+            munmap(s->slab, s->slab_bytes);
             free(s);
             return NULL;
         }
@@ -1910,22 +1928,89 @@ struct core7_uring_shard *core7_uring_shard_create(uint32_t entries,
     if (flags_out)
         *flags_out = params.flags;
 
-    if (io_uring_register_buffers(&s->ring, s->iovs, buf_count) == 0) {
+    if (io_uring_register_buffers(&s->ring, s->iovs, send_buf_count) == 0) {
         s->bufs_registered = 1;
     }
+
+    int br_err = 0;
+    s->pbuf_ring = io_uring_setup_buf_ring(&s->ring, pbuf_count, pbuf_bgid, 0, &br_err);
+    if (!s->pbuf_ring) {
+        if (s->bufs_registered)
+            io_uring_unregister_buffers(&s->ring);
+        io_uring_queue_exit(&s->ring);
+        free(s->iovs);
+        munmap(s->slab, s->slab_bytes);
+        free(s);
+        return NULL;
+    }
+    s->pbuf_mask = io_uring_buf_ring_mask(pbuf_count);
+    for (uint32_t i = 0; i < pbuf_count; i++) {
+        io_uring_buf_ring_add(s->pbuf_ring,
+                              pbuf_base + (size_t)i * (size_t)pbuf_size,
+                              pbuf_size,
+                              (uint16_t)i,
+                              s->pbuf_mask,
+                              (int)i);
+    }
+    io_uring_buf_ring_advance(s->pbuf_ring, (int)pbuf_count);
     return s;
 }
 
-void core7_uring_shard_destroy(struct core7_uring_shard *s)
+void core7_uring_shard_destroy_v2(struct core7_uring_shard *s)
 {
     if (!s)
         return;
+    if (s->pbuf_ring)
+        io_uring_free_buf_ring(&s->ring, s->pbuf_ring, s->pbuf_count, s->pbuf_bgid);
     if (s->bufs_registered)
         io_uring_unregister_buffers(&s->ring);
     io_uring_queue_exit(&s->ring);
     free(s->iovs);
-    free(s->slab);
+    if (s->slab && s->slab_bytes > 0)
+        munmap(s->slab, s->slab_bytes);
     free(s);
+}
+
+int core7_uring_pbuf_enabled(struct core7_uring_shard *s)
+{
+    return (s && s->pbuf_ring) ? 1 : 0;
+}
+
+int core7_uring_prep_recv_multishot_pbuf(struct core7_uring_shard *s,
+                                         int fd,
+                                         uint16_t bgid,
+                                         uint64_t user_data)
+{
+    if (!s || !s->pbuf_ring || fd < 0)
+        return -EINVAL;
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&s->ring);
+    if (!sqe)
+        return -EAGAIN;
+    io_uring_prep_recv_multishot(sqe, fd, NULL, 0, 0);
+    sqe->flags |= IOSQE_BUFFER_SELECT;
+    sqe->buf_group = bgid;
+    io_uring_sqe_set_data64(sqe, user_data);
+    return 0;
+}
+
+void core7_uring_pbuf_return(struct core7_uring_shard *s, uint16_t buf_id)
+{
+    if (!s || !s->pbuf_ring || !s->pbuf_base || buf_id >= s->pbuf_count)
+        return;
+    io_uring_buf_ring_add(s->pbuf_ring,
+                          s->pbuf_base + (size_t)buf_id * (size_t)s->pbuf_size,
+                          s->pbuf_size,
+                          buf_id,
+                          s->pbuf_mask,
+                          0);
+    io_uring_buf_ring_advance(s->pbuf_ring, 1);
+}
+
+uint8_t *core7_uring_pbuf_ptr(struct core7_uring_shard *s, uint16_t buf_id)
+{
+    if (!s || !s->pbuf_base || buf_id >= s->pbuf_count)
+        return NULL;
+    return s->pbuf_base + (size_t)buf_id * (size_t)s->pbuf_size;
 }
 
 uint8_t *core7_uring_shard_buf_ptr(struct core7_uring_shard *s, uint32_t slot)
@@ -1989,23 +2074,6 @@ int core7_uring_prep_send(struct core7_uring_shard *s,
         return -EAGAIN;
     uint8_t *ptr = s->slab + (size_t)slot * (size_t)s->buf_size + offset;
     io_uring_prep_send(sqe, fd, ptr, len, MSG_NOSIGNAL);
-    io_uring_sqe_set_data64(sqe, user_data);
-    return 0;
-}
-
-int core7_uring_prep_recv(struct core7_uring_shard *s,
-                          int fd,
-                          uint32_t slot,
-                          uint32_t len,
-                          uint64_t user_data)
-{
-    if (!s || slot >= s->buf_count || len > s->buf_size)
-        return -EINVAL;
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&s->ring);
-    if (!sqe)
-        return -EAGAIN;
-    uint8_t *ptr = s->slab + (size_t)slot * (size_t)s->buf_size;
-    io_uring_prep_recv(sqe, fd, ptr, len, 0);
     io_uring_sqe_set_data64(sqe, user_data);
     return 0;
 }
