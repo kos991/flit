@@ -162,8 +162,8 @@ jobs:
             echo "::endgroup::"
           done
           echo "::group::build flit-core privileged test binary"
-          TEST_EXE="$(cargo test --locked --no-run --manifest-path flit-core/Cargo.toml --message-format=json \
-            | python3 -c 'import sys, json; exe=""; [exe:=d["executable"] for line in sys.stdin if (d:=json.loads(line)).get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("target",{}).get("name")=="flit_core" and d.get("executable")]; print(exe)')"
+          TEST_EXE="$(cargo test --locked --no-run --bin flit-core --manifest-path flit-core/Cargo.toml --message-format=json \
+            | python3 -c 'import sys, json; exe=""; [exe:=d["executable"] for line in sys.stdin if (d:=json.loads(line)).get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("target",{}).get("name") in ("flit-core", "flit_core") and d.get("executable")]; print(exe)')"
           test -n "$TEST_EXE" -a -x "$TEST_EXE"
           cp "$TEST_EXE" out-release/flit-core-tests
           chmod +x out-release/flit-core-tests

@@ -3876,7 +3876,15 @@ mod auto_selector_tests {
         )
         .unwrap();
         let outbound = Arc::new(Core7Outbound::load_from_dae(&cfg, None).unwrap());
-        let arena = Arc::new(unsafe { ArenaView::from_raw(Box::into_raw(Box::new(std::mem::zeroed()))) }.unwrap());
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (_layout, arena) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = crate::arena::CORE7_ARENA_VERSION;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
         arena.set_gw_ip4(Ipv4Addr::new(192, 168, 0, 128));
         let projection = Arc::new(crate::projection::ProjectionBridge::new(
             Arc::clone(&arena),
@@ -3887,7 +3895,7 @@ mod auto_selector_tests {
         let cp = Arc::new(ControlPlane {
             outbound: Arc::clone(&outbound),
             bpf: None,
-            arena,
+            arena: Arc::clone(&arena),
             started_at: Instant::now(),
             guardian_tokens: tokens,
             sessions: RwLock::new(HashMap::new()),
