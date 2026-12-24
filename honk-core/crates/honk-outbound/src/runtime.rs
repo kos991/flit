@@ -511,6 +511,7 @@ impl NodeRuntime {
         hops: Option<Box<[Arc<NodeRuntime>]>>,
     ) -> Arc<Self> {
         let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
+        let is_chain = hops.is_some();
         let build = || {
             Arc::new(Self {
                 node: Arc::new(node.clone()),
@@ -528,7 +529,7 @@ impl NodeRuntime {
                 },
                 xhttp: Self::build_xhttp(node),
                 tls_warm: (!ephemeral
-                    && hops.is_none()
+                    && !is_chain
                     && tls_warm::is_tls_warm_eligible(node))
                     .then(tls_warm::TlsWarmPool::new_default),
                 ephemeral,

@@ -236,7 +236,7 @@ pub(crate) async fn maybe_tls_wrap_concrete_runtime(
             if let Some(observer) = crate::runtime::flow_observation::current() {
                 observer.publish(
                     crate::runtime::flow_observation::FlowEvent::TransportAttached {
-                        server_addr: stream.get_ref().get_ref().peer_addr().ok(),
+                        server_addr: stream.get_ref().peer_addr().ok(),
                         resolution_location:
                             crate::runtime::flow_observation::ResolutionLocation::Unknown,
                     },
