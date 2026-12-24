@@ -4069,7 +4069,10 @@ routing {
 
         let mut xhttp_vless = tls_vless.clone();
         xhttp_vless.name = "vless-xhttp".into();
-        xhttp_vless.transport_mut().unwrap().transport = "xhttp".into();
+        xhttp_vless.tls_mut().unwrap().alpn = vec!["h2".into()];
+        let transport = xhttp_vless.transport_mut().unwrap();
+        transport.transport = "xhttp".into();
+        transport.xhttp = Some(Default::default());
         xhttp_vless.id = xhttp_vless.derive_id();
 
         let mut trojan_tls = honk_config::node::Node {
