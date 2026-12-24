@@ -38,6 +38,7 @@ struct core7_bpf_handle {
     struct bpf_link *netkit_link;
     struct bpf_link *netkit_peer_link;
     struct bpf_link *egress_qos_link;
+    struct bpf_link *lan_egress_link;
     struct bpf_link *nf_quic_v4_link;
     struct bpf_link *nf_quic_v6_link;
     struct bpf_link *sock_iter_link;
@@ -53,6 +54,7 @@ struct core7_bpf_handle {
     int netkit_prog_fd;
     int netkit_peer_prog_fd;
     int egress_qos_prog_fd;
+    int lan_egress_prog_fd;
     int nf_quic_prog_fd;
     int iter_prog_fd;
     int crypto_enc_fd;
@@ -66,6 +68,7 @@ struct core7_bpf_handle {
     int sport_dst_fd;
     int lan_metadata_fd;
     int lan_metadata_v6_fd;
+    int lan_traffic_fd;
     int crypto_key_map_fd;
     int bss_map_fd;
     int sockmap_attached;
@@ -92,6 +95,7 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     h->netkit_prog_fd = -1;
     h->netkit_peer_prog_fd = -1;
     h->egress_qos_prog_fd = -1;
+    h->lan_egress_prog_fd = -1;
     h->nf_quic_prog_fd = -1;
     h->iter_prog_fd = -1;
     h->crypto_enc_fd = -1;
@@ -220,6 +224,7 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     struct bpf_program *nk  = bpf_object__find_program_by_name(h->obj, "core7_netkit_primary");
     struct bpf_program *nkp = bpf_object__find_program_by_name(h->obj, "core7_netkit_peer");
     struct bpf_program *eq  = bpf_object__find_program_by_name(h->obj, "core7_egress_qos");
+    struct bpf_program *le  = bpf_object__find_program_by_name(h->obj, "core7_lan_egress");
     struct bpf_program *nfq = bpf_object__find_program_by_name(h->obj, "core7_nf_quic_guard");
     struct bpf_program *it  = bpf_object__find_program_by_name(h->obj, "core7_sock_destroy_iter");
     struct bpf_program *ce  = bpf_object__find_program_by_name(h->obj, "core7_crypto_encrypt_tc");
@@ -229,6 +234,7 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     if (nk  && bpf_program__autoload(nk))  h->netkit_prog_fd  = bpf_program__fd(nk);
     if (nkp && bpf_program__autoload(nkp)) h->netkit_peer_prog_fd = bpf_program__fd(nkp);
     if (eq  && bpf_program__autoload(eq))  h->egress_qos_prog_fd = bpf_program__fd(eq);
+    if (le  && bpf_program__autoload(le))  h->lan_egress_prog_fd = bpf_program__fd(le);
     if (nfq && bpf_program__autoload(nfq)) h->nf_quic_prog_fd = bpf_program__fd(nfq);
     if (it  && bpf_program__autoload(it))  h->iter_prog_fd    = bpf_program__fd(it);
     if (ce  && bpf_program__autoload(ce))  h->crypto_enc_fd   = bpf_program__fd(ce);
@@ -258,6 +264,8 @@ struct core7_bpf_handle *core7_bpf_load_ex(const void *obj_buf, size_t obj_len, 
     h->lan_metadata_fd = lan_map ? bpf_map__fd(lan_map) : -1;
     struct bpf_map *lan_v6_map = bpf_object__find_map_by_name(h->obj, "flit_src_l2_v6");
     h->lan_metadata_v6_fd = lan_v6_map ? bpf_map__fd(lan_v6_map) : -1;
+    struct bpf_map *lt_map = bpf_object__find_map_by_name(h->obj, "flit_lan_traffic");
+    h->lan_traffic_fd = lt_map ? bpf_map__fd(lt_map) : -1;
     if (sd_map)
         h->sport_dst_fd = bpf_map__fd(sd_map);
     struct bpf_map *ck_map = bpf_object__find_map_by_name(h->obj, "core7_crypto_key_map");
@@ -463,6 +471,8 @@ int core7_bpf_attach_egress_qos(struct core7_bpf_handle *h, int ifindex)
     struct bpf_link *new_link = bpf_program__attach_tcx(eq, ifindex, &tcx_opts);
     if (libbpf_get_error(new_link))
         return (int)libbpf_get_error(new_link);
+    if (h->lan_egress_link)
+        bpf_link__destroy(h->lan_egress_link);
     if (h->egress_qos_link)
         bpf_link__destroy(h->egress_qos_link);
     h->egress_qos_link = new_link;
@@ -471,6 +481,87 @@ int core7_bpf_attach_egress_qos(struct core7_bpf_handle *h, int ifindex)
         __sync_fetch_and_or(&a->hdr.ebpf_datapath_flags, CORE7_ATTACHED_TCX_EGRESS);
     }
     return 0;
+}
+
+int core7_bpf_attach_lan_egress(struct core7_bpf_handle *h, int ifindex)
+{
+    if (!h || h->lan_egress_prog_fd < 0 || ifindex <= 0)
+        return -EINVAL;
+    struct bpf_program *le = bpf_object__find_program_by_name(h->obj, "core7_lan_egress");
+    if (!le)
+        return -ENOENT;
+    LIBBPF_OPTS(bpf_tcx_opts, tcx_opts);
+    struct bpf_link *new_link = bpf_program__attach_tcx(le, ifindex, &tcx_opts);
+    if (libbpf_get_error(new_link))
+        return (int)libbpf_get_error(new_link);
+    if (h->lan_egress_link)
+        bpf_link__destroy(h->lan_egress_link);
+    h->lan_egress_link = new_link;
+    return 0;
+}
+
+int core7_bpf_test_lan_egress(struct core7_bpf_handle *h,
+                              const uint8_t *in_pkt,
+                              uint32_t in_len,
+                              uint32_t *retval_out)
+{
+    if (!h || h->lan_egress_prog_fd < 0)
+        return -EINVAL;
+    uint8_t out_buf[2048];
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+        .data_in = in_pkt,
+        .data_size_in = in_len,
+        .data_out = out_buf,
+        .data_size_out = sizeof(out_buf),
+        .repeat = 1,
+    );
+    int err = bpf_prog_test_run_opts(h->lan_egress_prog_fd, &opts);
+    if (err)
+        return err;
+    if (retval_out)
+        *retval_out = opts.retval;
+    return 0;
+}
+
+int core7_bpf_dump_lan_traffic(struct core7_bpf_handle *h,
+                               struct flit_lan_traffic_row *out,
+                               uint32_t max_out)
+{
+    if (!h || h->lan_traffic_fd < 0 || !out || max_out == 0)
+        return 0;
+    int ncpus = libbpf_num_possible_cpus();
+    if (ncpus <= 0)
+        return -EINVAL;
+    struct flit_lan_traffic_val *vals = calloc((size_t)ncpus, sizeof(*vals));
+    if (!vals)
+        return -ENOMEM;
+
+    uint32_t key = 0, next_key = 0;
+    int has_key = 0;
+    uint32_t count = 0;
+    uint32_t visited = 0;
+    while (visited < 1024U && count < max_out) {
+        int rc = bpf_map_get_next_key(h->lan_traffic_fd, has_key ? &key : NULL, &next_key);
+        if (rc != 0)
+            break;
+        has_key = 1;
+        key = next_key;
+        visited++;
+        if (bpf_map_lookup_elem(h->lan_traffic_fd, &key, vals) != 0)
+            continue;
+        unsigned long long tx = 0, rx = 0;
+        for (int i = 0; i < ncpus; i++) {
+            tx += vals[i].tx_bytes;
+            rx += vals[i].rx_bytes;
+        }
+        out[count].ip4_be = key;
+        out[count]._pad = 0;
+        out[count].tx_bytes = tx;
+        out[count].rx_bytes = rx;
+        count++;
+    }
+    free(vals);
+    return (int)count;
 }
 
 int core7_bpf_attach_nf_quic_guard(struct core7_bpf_handle *h)
@@ -1056,6 +1147,8 @@ void core7_bpf_close(struct core7_bpf_handle *h)
         bpf_link__destroy(h->nf_quic_v4_link);
     if (h->nf_quic_v6_link)
         bpf_link__destroy(h->nf_quic_v6_link);
+    if (h->lan_egress_link)
+        bpf_link__destroy(h->lan_egress_link);
     if (h->egress_qos_link)
         bpf_link__destroy(h->egress_qos_link);
     if (h->netkit_peer_link)

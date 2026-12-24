@@ -194,6 +194,50 @@ struct {
 } flit_src_l2_v6 SEC(".maps");
 
 struct {
+    __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+    __uint(max_entries, 512);
+    __type(key, __u32);
+    __type(value, struct flit_lan_traffic_val);
+} flit_lan_traffic SEC(".maps");
+
+static __always_inline __u32 skb_acct_l3_bytes(const struct __sk_buff *skb,
+                                               __u32 l3_off,
+                                               __u16 ip_tot_be)
+{
+    __u32 skb_l3 = skb->len > l3_off ? (skb->len - l3_off) : 0U;
+    __u32 tot = bpf_ntohs(ip_tot_be);
+    return (skb_l3 > 64U || tot == 0U) ? skb_l3 : tot;
+}
+
+static __always_inline void account_lan_traffic_v4(__u32 lan_ip, __u32 bytes, int is_rx)
+{
+    if (bytes == 0U)
+        return;
+    struct flit_lan_traffic_val *val = bpf_map_lookup_elem(&flit_lan_traffic, &lan_ip);
+    if (!val) {
+        struct flit_lan_traffic_val zero = {};
+        if (is_rx)
+            zero.rx_bytes = bytes;
+        else
+            zero.tx_bytes = bytes;
+        if (bpf_map_update_elem(&flit_lan_traffic, &lan_ip, &zero, BPF_NOEXIST) != 0) {
+            val = bpf_map_lookup_elem(&flit_lan_traffic, &lan_ip);
+            if (val) {
+                if (is_rx)
+                    val->rx_bytes += bytes;
+                else
+                    val->tx_bytes += bytes;
+            }
+        }
+        return;
+    }
+    if (is_rx)
+        val->rx_bytes += bytes;
+    else
+        val->tx_bytes += bytes;
+}
+
+struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 4096);
     __type(key, struct core7_lan_tcp_key);
@@ -1095,7 +1139,7 @@ SEC("tcx/egress")
 int core7_egress_qos(struct __sk_buff *skb)
 {
     struct core7_arena_layout __arena *a = get_arena();
-    if (!a || !a->hdr.datapath_ready || !(a->hdr.feature_flags & CORE7_FEAT_PKT_QOS))
+    if (!a || !a->hdr.datapath_ready)
         return TCX_NEXT;
 
     struct bpf_dynptr dptr;
@@ -1128,6 +1172,16 @@ int core7_egress_qos(struct __sk_buff *skb)
         struct iphdr *iph = bpf_dynptr_slice(&dptr, off, &ip_buf, sizeof(ip_buf));
         if (!iph || iph->version != 4 || iph->ihl < 5)
             return TCX_NEXT;
+        /* Lock-free per-CPU LAN download accounting (WAN->LAN) independent of PKT_QOS flag. */
+        __u32 dst_ip = iph->daddr;
+        __u32 dst_first = bpf_ntohl(dst_ip) >> 24;
+        if (!is_private_or_special_ip4(iph->saddr) &&
+            dst_ip != a->hdr.gw_ip4_be && dst_first != 0U && dst_first != 127U &&
+            dst_first < 224U && is_private_or_special_ip4(dst_ip)) {
+            account_lan_traffic_v4(dst_ip, skb_acct_l3_bytes(skb, off, iph->tot_len), 1);
+        }
+        if (!(a->hdr.feature_flags & CORE7_FEAT_PKT_QOS))
+            return TCX_NEXT;
         proto = iph->protocol;
         l3_len = bpf_ntohs(iph->tot_len);
         if (l3_len == 0U)
@@ -1144,6 +1198,8 @@ int core7_egress_qos(struct __sk_buff *skb)
             dev_tier = core7_device_qos_tier(a, src_ip, src_mac);
         }
     } else if (h_proto == ETH_P_IPV6) {
+        if (!(a->hdr.feature_flags & CORE7_FEAT_PKT_QOS))
+            return TCX_NEXT;
         struct ipv6hdr ip6_buf;
         struct ipv6hdr *ip6 = bpf_dynptr_slice(&dptr, off, &ip6_buf, sizeof(ip6_buf));
         if (!ip6)
@@ -1349,7 +1405,7 @@ int core7_netkit_peer(struct __sk_buff *skb)
     if (ihl < sizeof(struct iphdr) || ihl > 60)
         return TCX_NEXT;
 
-    /* Capture L2 source MAC + DSCP for LAN clients before any protocol early return */
+    /* Capture L2 source MAC + DSCP and account LAN->WAN upload bytes before any early return */
     {
         __u32 src_ip = iph->saddr;
         __u32 src_first = bpf_ntohl(src_ip) >> 24;
@@ -1358,6 +1414,9 @@ int core7_netkit_peer(struct __sk_buff *skb)
             struct flit_lan_metadata metadata = { .dscp = iph->tos >> 2 };
             __builtin_memcpy(metadata.mac, eth->h_source, sizeof(metadata.mac));
             bpf_map_update_elem(&flit_src_l2, &src_ip, &metadata, BPF_ANY);
+            if (!is_private_or_special_ip4(iph->daddr)) {
+                account_lan_traffic_v4(src_ip, skb_acct_l3_bytes(skb, l3_off, iph->tot_len), 0);
+            }
         }
     }
 
@@ -1460,6 +1519,50 @@ int core7_netkit_peer(struct __sk_buff *skb)
     if (direct)
         return TCX_NEXT;
     return deliver_lan(skb, a, proto == IPPROTO_TCP_VAL ? 0 : 1, 0);
+}
+
+/* Dual-arm gateway LAN egress hook: accounts WAN->LAN download bytes on ingress_if. */
+SEC("tcx/egress")
+int core7_lan_egress(struct __sk_buff *skb)
+{
+    struct core7_arena_layout __arena *a = get_arena();
+    if (!a || !a->hdr.datapath_ready)
+        return TCX_NEXT;
+
+    struct bpf_dynptr dptr;
+    if (bpf_dynptr_from_skb(skb, 0, &dptr) < 0)
+        return TCX_NEXT;
+
+    struct ethhdr eth_buf;
+    struct ethhdr *eth = bpf_dynptr_slice(&dptr, 0, &eth_buf, sizeof(eth_buf));
+    if (!eth)
+        return TCX_NEXT;
+
+    __u32 off = sizeof(struct ethhdr);
+    __u16 h_proto = bpf_ntohs(eth->h_proto);
+    if (h_proto == 0x8100 || h_proto == 0x88a8) {
+        __be16 tag[2];
+        if (bpf_dynptr_read(tag, sizeof(tag), &dptr, off, 0) < 0)
+            return TCX_NEXT;
+        h_proto = bpf_ntohs(tag[1]);
+        off += 4;
+    }
+    if (h_proto != ETH_P_IP)
+        return TCX_NEXT;
+
+    struct iphdr ip_buf;
+    struct iphdr *iph = bpf_dynptr_slice(&dptr, off, &ip_buf, sizeof(ip_buf));
+    if (!iph || iph->version != 4 || iph->ihl < 5)
+        return TCX_NEXT;
+
+    __u32 dst_ip = iph->daddr;
+    __u32 dst_first = bpf_ntohl(dst_ip) >> 24;
+    if (!is_private_or_special_ip4(iph->saddr) &&
+        dst_ip != a->hdr.gw_ip4_be && dst_first != 0U && dst_first != 127U &&
+        dst_first < 224U && is_private_or_special_ip4(dst_ip)) {
+        account_lan_traffic_v4(dst_ip, skb_acct_l3_bytes(skb, off, iph->tot_len), 1);
+    }
+    return TCX_NEXT;
 }
 
 /* -------------------------------------------------------------------------

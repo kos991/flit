@@ -56,6 +56,15 @@ struct LanMetadata {
     _pad: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LanTrafficRow {
+    ip4_be: u32,
+    _pad: u32,
+    tx_bytes: u64,
+    rx_bytes: u64,
+}
+
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn core7_bpf_load(obj_buf: *const c_void, obj_len: usize, verbose: i32) -> *mut Core7BpfHandle;
@@ -89,6 +98,18 @@ unsafe extern "C" {
     fn core7_bpf_is_netkit_peer_pinned(h: *mut Core7BpfHandle) -> i32;
     fn core7_bpf_detach_netkit_peer(h: *mut Core7BpfHandle);
     fn core7_bpf_attach_egress_qos(h: *mut Core7BpfHandle, ifindex: i32) -> i32;
+    fn core7_bpf_attach_lan_egress(h: *mut Core7BpfHandle, ifindex: i32) -> i32;
+    fn core7_bpf_test_lan_egress(
+        h: *mut Core7BpfHandle,
+        in_pkt: *const u8,
+        in_len: u32,
+        retval_out: *mut u32,
+    ) -> i32;
+    fn core7_bpf_dump_lan_traffic(
+        h: *mut Core7BpfHandle,
+        out: *mut LanTrafficRow,
+        max_out: u32,
+    ) -> i32;
     fn core7_bpf_attach_nf_quic_guard(h: *mut Core7BpfHandle) -> i32;
     fn core7_bpf_test_netkit_peer(
         h: *mut Core7BpfHandle,
@@ -328,6 +349,65 @@ impl Core7Bpf {
     #[cfg(not(target_os = "linux"))]
     pub fn attach_egress_qos(&self, _ifindex: i32) -> Result<()> {
         bail!("core7 eBPF requires Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_lan_egress(&self, ifindex: i32) -> Result<()> {
+        let err = unsafe { core7_bpf_attach_lan_egress(self.raw, ifindex) };
+        if err != 0 {
+            bail!("core7_bpf_attach_lan_egress(ifindex={ifindex}) failed: {err}");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn attach_lan_egress(&self, _ifindex: i32) -> Result<()> {
+        bail!("core7 eBPF requires Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn test_lan_egress(&self, in_pkt: &[u8]) -> Result<u32> {
+        let mut retval = 0u32;
+        let err = unsafe {
+            core7_bpf_test_lan_egress(self.raw, in_pkt.as_ptr(), in_pkt.len() as u32, &mut retval)
+        };
+        if err != 0 {
+            bail!("bpf_prog_test_run(core7_lan_egress) failed: {err}");
+        }
+        Ok(retval)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn dump_lan_traffic(&self) -> Vec<(std::net::Ipv4Addr, u64, u64)> {
+        let mut rows = vec![LanTrafficRow::default(); 512];
+        let n = unsafe { core7_bpf_dump_lan_traffic(self.raw, rows.as_mut_ptr(), rows.len() as u32) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        rows.truncate(n as usize);
+        rows.into_iter()
+            .map(|r| {
+                let ip = std::net::Ipv4Addr::from(r.ip4_be.to_ne_bytes());
+                (ip, r.tx_bytes, r.rx_bytes)
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn dump_lan_traffic(&self) -> Vec<(std::net::Ipv4Addr, u64, u64)> {
+        Vec::new()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn lookup_lan_mac(&self, ip: std::net::Ipv4Addr) -> Option<[u8; 6]> {
+        let mut meta = LanMetadata::default();
+        let ok = unsafe { core7_bpf_lan_metadata(self.raw, ip.octets().as_ptr(), 0, &mut meta) };
+        (ok == 0 && meta.mac != [0u8; 6]).then_some(meta.mac)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn lookup_lan_mac(&self, _ip: std::net::Ipv4Addr) -> Option<[u8; 6]> {
+        None
     }
 
     #[cfg(target_os = "linux")]
@@ -1128,6 +1208,38 @@ mod tests {
         bpf.arena.set_feature_flags(0);
         assert_eq!(bpf.test_egress_qos(&dns_pkt).unwrap().0, 0);
         assert!(bpf.arena.header().egress_qos_hi_pkts >= 9);
+    }
+
+    #[test]
+    fn tcx_lan_traffic_accounts_bidirectional_bytes_without_double_count() {
+        if unsafe { libc::geteuid() } != 0 || !crate::kernel7::probe().bpf_arena {
+            eprintln!("skipping tcx_lan_traffic test: requires root + Linux 7.x bpf_arena");
+            return;
+        }
+        let bpf = Core7Bpf::load_gateway(false).expect("load gateway bpf");
+        bpf.arena.set_gw_ip4(Ipv4Addr::new(192, 168, 0, 128));
+        bpf.arena.set_datapath_ready(true);
+        // Feature flag 0 verifies accounting works even when PKT_QOS is off.
+        bpf.arena.set_feature_flags(0);
+        let ifidx = default_route_ifindex();
+        let lan = Ipv4Addr::new(192, 168, 0, 88);
+        let wan = Ipv4Addr::new(114, 114, 114, 114);
+
+        let up_pkt = build_tcp_pkt(lan, wan, 44444, 443, 0x18, &[0x41u8; 1000]);
+        let down_pkt = build_tcp_pkt(wan, lan, 443, 44444, 0x18, &[0x42u8; 1200]);
+        let lan_to_lan = build_tcp_pkt(lan, Ipv4Addr::new(192, 168, 0, 99), 1234, 80, 0x10, &[0x43u8; 200]);
+
+        let _ = bpf.test_netkit_peer(ifidx, &up_pkt).unwrap();
+        let _ = bpf.test_netkit_peer(ifidx, &lan_to_lan).unwrap();
+        assert_eq!(bpf.test_egress_qos(&down_pkt).unwrap().0, 0);
+        let _ = bpf.test_lan_egress(&down_pkt).unwrap();
+
+        let rows = bpf.dump_lan_traffic();
+        let hit = rows.into_iter().find(|(ip, _, _)| *ip == lan).expect("lan row missing");
+        let up_l3 = (up_pkt.len() - 14) as u64;
+        let down_l3 = (down_pkt.len() - 14) as u64;
+        assert_eq!(hit.1, up_l3, "upload bytes should exclude LAN->LAN traffic");
+        assert_eq!(hit.2, down_l3 * 2, "each egress hook counts WAN->LAN once");
     }
 
     #[test]

@@ -697,6 +697,18 @@ struct flit_lan_metadata {
     unsigned char pad;
 };
 
+struct flit_lan_traffic_val {
+    unsigned long long tx_bytes;
+    unsigned long long rx_bytes;
+};
+
+struct flit_lan_traffic_row {
+    unsigned int ip4_be;
+    unsigned int _pad;
+    unsigned long long tx_bytes;
+    unsigned long long rx_bytes;
+};
+
 struct core7_splice_peer {
     unsigned long long peer_cookie;
     unsigned long long bytes;

@@ -1401,6 +1401,9 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 .unwrap_or_else(|| PathBuf::from(contracts::BPF_TCX_PIN_DEFAULT_PATH));
             let tcx_pinned = bpf.attach_netkit_peer_pinned(ingress_ifidx, &tcx_pin_path)?;
             bpf.attach_egress_qos(egress_ifidx)?;
+            if ingress_ifidx != egress_ifidx {
+                bpf.attach_lan_egress(ingress_ifidx)?;
+            }
             if let Err(err) = bpf.attach_nf_quic_guard() {
                 eprintln!("flit-core: warn: attach_nf_quic_guard skipped/failed: {err:#}");
             }
