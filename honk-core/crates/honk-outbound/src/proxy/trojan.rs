@@ -56,8 +56,22 @@ impl TrojanHandler {
         let header = Self::build_request_header(password, target, target_domain)?;
         let (stream, preparation) =
             super::transport::prepare_transport(node, runtime, tcp, connect_timeout).await?;
+        let from_warm = preparation.from_tls_warm();
         preparation.commit()?;
-        Self::send_request(stream, &header, target, target_domain).await
+        match Self::send_request(stream, &header, target, target_domain).await {
+            Ok(proxy_stream) => Ok(proxy_stream),
+            Err(error) if from_warm => {
+                tracing::debug!(
+                    node = %node.name,
+                    error = %error,
+                    "Trojan warm TLS header write failed; retrying cold dial once"
+                );
+                let cold =
+                    super::transport::wrap_transport(node, None, connect_timeout).await?;
+                Self::send_request(cold, &header, target, target_domain).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Sends a request header built before the transport was opened, so an
@@ -356,9 +370,18 @@ impl WarmableOutbound for TrojanHandler {
         &self,
         runtime: Arc<crate::runtime::NodeRuntime>,
         connect_timeout: std::time::Duration,
-        _requirement: WarmRequirement,
+        requirement: WarmRequirement,
     ) -> anyhow::Result<()> {
-        super::transport::xhttp::XhttpRuntime::warm(&runtime, connect_timeout).await
+        if runtime.xhttp.is_some() {
+            return super::transport::xhttp::XhttpRuntime::warm(&runtime, connect_timeout).await;
+        }
+        if requirement == WarmRequirement::Session
+            && let Some(pool) = &runtime.tls_warm
+        {
+            return crate::runtime::flow_observation::without(pool.warm(&runtime, connect_timeout))
+                .await;
+        }
+        anyhow::bail!("Trojan path is not warmable")
     }
 }
 

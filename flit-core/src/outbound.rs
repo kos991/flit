@@ -881,11 +881,15 @@ impl Core7Outbound {
             return (0, 0, 0, 0, 0, "direct");
         };
         let rotations = runtime.warm_pool_rotations();
-        let mode = match (proxy_tcp_profile(), active_proto) {
-            (ProxyTcpProfile::LossTolerant, NodeProtocol::VLess | NodeProtocol::VMess) => "mux1",
-            (_, NodeProtocol::AnyTLS) => "anytls",
-            (ProxyTcpProfile::Configured, _) => "mux",
-            _ => "direct",
+        let mode = if runtime.is_tls_warm_active() {
+            "tls_warm"
+        } else {
+            match (proxy_tcp_profile(), active_proto) {
+                (ProxyTcpProfile::LossTolerant, NodeProtocol::VLess | NodeProtocol::VMess) => "mux1",
+                (_, NodeProtocol::AnyTLS) => "anytls",
+                (ProxyTcpProfile::Configured, _) => "mux",
+                _ => "direct",
+            }
         };
         (floor, live, idle, busy, rotations, mode)
     }
@@ -4033,5 +4037,117 @@ routing {
         assert_eq!(target, "direct");
         assert_eq!(rule, "builtin:proxy_server_ip");
         assert_eq!(tb.view.header().udp_fastpath_proxy_pkts, 1);
+    }
+
+    #[test]
+    fn tls_warm_runtime_eligibility_and_snapshot_mode() {
+        let tls_vless_config = honk_config::node::VlessConfig {
+            uuid: Some("11111111-1111-4111-8111-111111111111".into()),
+            tls: honk_config::node::TlsOptions {
+                enabled: true,
+                sni: Some("example.com".into()),
+                skip_cert_verify: true,
+                ..Default::default()
+            },
+            multiplex: honk_config::node::VlessMultiplex::Off,
+            ..Default::default()
+        };
+        let mut tls_vless = Node {
+            name: "vless-tls".into(),
+            address: "203.0.113.10:443".into(),
+            host: "203.0.113.10".into(),
+            port: 443,
+            outbound: honk_config::node::OutboundConfig::Vless(tls_vless_config),
+            ..Default::default()
+        };
+        tls_vless.id = tls_vless.derive_id();
+
+        let mut cleartext_vless = tls_vless.clone();
+        cleartext_vless.name = "vless-plain".into();
+        cleartext_vless.tls_mut().unwrap().enabled = false;
+        cleartext_vless.id = cleartext_vless.derive_id();
+
+        let mut xhttp_vless = tls_vless.clone();
+        xhttp_vless.name = "vless-xhttp".into();
+        xhttp_vless.transport_mut().unwrap().transport = "xhttp".into();
+        xhttp_vless.id = xhttp_vless.derive_id();
+
+        let mut trojan_tls = Node {
+            name: "trojan-tls".into(),
+            address: "203.0.113.11:443".into(),
+            host: "203.0.113.11".into(),
+            port: 443,
+            outbound: honk_config::node::OutboundConfig::Trojan(honk_config::node::TrojanConfig {
+                password: Some("secret".into()),
+                tls: honk_config::node::TlsOptions {
+                    enabled: true,
+                    sni: Some("example.com".into()),
+                    skip_cert_verify: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        trojan_tls.id = trojan_tls.derive_id();
+
+        let reg = OutboundRuntimeRegistry::build(&[
+            tls_vless.clone(),
+            cleartext_vless.clone(),
+            xhttp_vless.clone(),
+            trojan_tls.clone(),
+        ])
+        .unwrap();
+
+        let vless_rt = reg.get(&tls_vless.id).unwrap();
+        let plain_rt = reg.get(&cleartext_vless.id).unwrap();
+        let xhttp_rt = reg.get(&xhttp_vless.id).unwrap();
+        let trojan_rt = reg.get(&trojan_tls.id).unwrap();
+
+        assert!(vless_rt.is_tls_warm_active());
+        assert!(trojan_rt.is_tls_warm_active());
+        assert!(!plain_rt.is_tls_warm_active());
+        assert!(!xhttp_rt.is_tls_warm_active());
+        assert_eq!(
+            vless_rt.warm_pool_stats(),
+            Some((honk_outbound::runtime::tls_warm_floor(), 0, 0, 0))
+        );
+
+        let outbound = Core7Outbound {
+            registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            generation: RwLock::new(Arc::new(reg)),
+            active: Arc::new(RwLock::new((
+                tls_vless.id,
+                tls_vless.name.clone(),
+                tls_vless.protocol(),
+            ))),
+            selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
+            healthy_order: RwLock::new(vec![tls_vless.id]),
+            mux_warm_carriers: 1,
+            proxy_server_ips: RwLock::new(Vec::new()),
+            candidate_nodes: RwLock::new(Vec::new()),
+            resolved_node_ips: RwLock::new(HashMap::new()),
+            active_dial_fail_streak: AtomicU32::new(0),
+            manual_pinned: AtomicBool::new(false),
+            on_dataplane_failover: RwLock::new(None),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            direct_tx_bytes: AtomicU64::new(0),
+            direct_rx_bytes: AtomicU64::new(0),
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            connections: Connections::default(),
+            router: RwLock::new(None),
+            rule_expressions: RwLock::new(Vec::new()),
+            groups: RwLock::new(Arc::new(GroupManager::new(&[], &[tls_vless.clone()]))),
+            mode: AtomicU32::new(0),
+            config_gen: AtomicU64::new(1),
+            arp_cache: Mutex::new((Instant::now(), HashMap::new())),
+            uring_pool: RwLock::new(None),
+        };
+        let (floor, live, idle, busy, rotations, mode) = outbound.warm_pool_snapshot();
+        assert_eq!(floor, honk_outbound::runtime::tls_warm_floor());
+        assert_eq!((live, idle, busy, rotations), (0, 0, 0, 0));
+        assert_eq!(mode, "tls_warm");
     }
 }

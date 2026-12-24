@@ -114,6 +114,39 @@ impl PooledLifecycle for super::VmessRuntime {
     }
 }
 
+impl PooledLifecycle for super::tls_warm::TlsWarmPool {
+    fn sync_warm_retention(&self, retention: u8, _: bool) {
+        self.set_warm_retained(retention & WarmRetention::Selector.bit() != 0);
+    }
+    fn retire(&self) {
+        self.retire();
+    }
+    fn shutdown(&self) {
+        self.shutdown();
+    }
+    fn reap_unretained_idle(&self) -> usize {
+        self.reap_unretained_idle()
+    }
+    fn live_session_count(&self) -> usize {
+        self.live_session_count()
+    }
+    fn is_warm_or_stateless_for(&self, _: crate::proxy::WarmRequirement) -> bool {
+        true
+    }
+    fn bind_dial_admission(&self, admission: &CapturedDialAdmission) {
+        self.set_dial_admission(admission.clone());
+    }
+    fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        Some(self.pool_stats())
+    }
+    fn warm_pool_rotations(&self) -> u64 {
+        self.rotation_count()
+    }
+    fn hint_replenish(&self) {
+        self.hint_replenish();
+    }
+}
+
 impl PooledLifecycle for XhttpRuntime {
     fn sync_warm_retention(&self, retention: u8, _: bool) {
         self.set_warm_retained(retention != 0);
@@ -156,10 +189,17 @@ impl NodeRuntime {
             .map(|runtime| runtime as &dyn PooledLifecycle)
     }
 
+    fn tls_warm_pool(&self) -> Option<&dyn PooledLifecycle> {
+        self.tls_warm
+            .as_deref()
+            .map(|pool| pool as &dyn PooledLifecycle)
+    }
+
     fn pooled_lifecycles(&self) -> impl DoubleEndedIterator<Item = &dyn PooledLifecycle> {
         self.transport_pool()
             .into_iter()
             .chain(self.protocol_pool())
+            .chain(self.tls_warm_pool())
     }
 
     fn sync_pooled_retention(&self, retention: u8, was_unretained: bool) {
@@ -201,17 +241,25 @@ impl NodeRuntime {
     pub fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
         self.protocol_pool()
             .and_then(PooledLifecycle::warm_pool_stats)
+            .or_else(|| self.tls_warm_pool().and_then(PooledLifecycle::warm_pool_stats))
     }
 
     /// Cumulative stale idle carrier rotations on this node's session pool.
     pub fn warm_pool_rotations(&self) -> u64 {
         self.protocol_pool()
             .map_or(0, PooledLifecycle::warm_pool_rotations)
+            .saturating_add(
+                self.tls_warm_pool()
+                    .map_or(0, PooledLifecycle::warm_pool_rotations),
+            )
     }
 
     /// Nudge single-stream carrier prewarming when overseas activity is predicted.
     pub fn hint_replenish(&self) {
         if let Some(pool) = self.protocol_pool() {
+            pool.hint_replenish();
+        }
+        if let Some(pool) = self.tls_warm_pool() {
             pool.hint_replenish();
         }
     }
@@ -378,12 +426,7 @@ impl super::OutboundRuntimeRegistry {
     pub(super) fn reap_session_pools(&self) -> usize {
         self.nodes
             .values()
-            .filter_map(|runtime| runtime.protocol_pool())
-            .chain(
-                self.nodes
-                    .values()
-                    .filter_map(|runtime| runtime.transport_pool()),
-            )
+            .flat_map(|runtime| runtime.pooled_lifecycles())
             .map(PooledLifecycle::reap_unretained_idle)
             .sum()
     }

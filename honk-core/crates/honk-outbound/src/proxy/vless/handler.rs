@@ -567,6 +567,11 @@ impl TcpOutbound for VLessHandler {
                     preparation.commit()?;
                     return Ok(stream);
                 }
+                if runtime.tls_warm.is_some() {
+                    return self
+                        .dial_base_runtime(&runtime, target, target_domain, connect_timeout)
+                        .await;
+                }
                 self.dial_base(&runtime.node, target, target_domain, None, connect_timeout)
                     .await
             }
@@ -622,6 +627,11 @@ impl WarmableOutbound for VLessHandler {
             if runtime.xhttp.is_some() {
                 crate::proxy::transport::xhttp::XhttpRuntime::warm(&runtime, connect_timeout)
                     .await?;
+            } else if path.is_none()
+                && requirement == WarmRequirement::Session
+                && let Some(pool) = &runtime.tls_warm
+            {
+                return pool.warm(&runtime, connect_timeout).await;
             } else {
                 anyhow::ensure!(
                     path.is_some(),

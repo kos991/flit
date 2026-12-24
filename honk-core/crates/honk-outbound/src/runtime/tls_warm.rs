@@ -1,0 +1,627 @@
+//! Pre-handshaken TLS warm pool for direct TCP proxy protocols (VLESS direct/Vision,
+//! Trojan, and non-mux VMess).
+//!
+//! Keeps a bounded LIFO deque of idle [`crate::tls::TlsStream<ObservedTcp>`] sockets
+//! already past TCP connect + TLS/REALITY handshake. Hot dials pop the freshest entry
+//! after a zero-blocking `poll_read` liveness probe and asynchronously replenish back
+//! up to `floor` while the node is selector-retained.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use honk_config::node::{Node, VlessTcpPath};
+use honk_config::types::NodeProtocol;
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::time::Instant;
+
+use super::{CapturedDialAdmission, NodeRuntime};
+use crate::transport_quality::tcp::ObservedTcp;
+
+/// Default resident pre-handshaken TLS stream floor for active direct nodes.
+pub const DEFAULT_TLS_WARM_FLOOR: usize = 4;
+/// Maximum idle age before an unused pre-handshaken TLS socket is evicted.
+pub const DEFAULT_TLS_WARM_TTL: Duration = Duration::from_secs(40);
+/// Minimum idle capacity even when `floor` is small.
+const MIN_MAX_IDLE: usize = 16;
+/// Backoff applied to background replenishment after a dial failure.
+const REPLENISH_ERROR_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Configured resident TLS warm-pool floor from `FLIT_TLS_WARM_FLOOR` (`0..=16`).
+/// Default is `4`; `0` disables the TLS warm pool entirely.
+pub fn tls_warm_floor() -> usize {
+    static FLOOR: OnceLock<usize> = OnceLock::new();
+    *FLOOR.get_or_init(|| match std::env::var("FLIT_TLS_WARM_FLOOR") {
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .map(|n| n.min(16))
+            .unwrap_or(DEFAULT_TLS_WARM_FLOOR),
+        Err(_) => DEFAULT_TLS_WARM_FLOOR,
+    })
+}
+
+/// Whether `node` qualifies for the direct pre-handshaken TLS warm pool.
+pub fn is_tls_warm_eligible(node: &Node) -> bool {
+    is_tls_warm_eligible_with_floor(node, tls_warm_floor())
+}
+
+pub(crate) fn is_tls_warm_eligible_with_floor(node: &Node, floor: usize) -> bool {
+    if floor == 0 || node.is_xhttp() {
+        return false;
+    }
+    let plain_tcp = node
+        .transport()
+        .is_some_and(|transport| matches!(transport.transport.as_str(), "" | "tcp"));
+    if !plain_tcp {
+        return false;
+    }
+    let encrypted = node.tls().is_some_and(|tls| tls.enabled)
+        || crate::reality::parse_reality_config(node)
+            .ok()
+            .flatten()
+            .is_some();
+    if !encrypted {
+        return false;
+    }
+    match node.protocol() {
+        NodeProtocol::Trojan => true,
+        NodeProtocol::VLess => node.vless().is_some_and(|vless| {
+            crate::util::proxy_tcp_profile().vless_tcp_path(vless) == VlessTcpPath::Direct
+        }),
+        NodeProtocol::VMess => node
+            .vmess()
+            .is_some_and(|vmess| !crate::util::proxy_tcp_profile().uses_vmess_mux(vmess)),
+        _ => false,
+    }
+}
+
+pub(crate) type TlsWarmStream = crate::tls::TlsStream<ObservedTcp>;
+type TlsWarmDialer =
+    Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<TlsWarmStream>> + Send + Sync>;
+
+struct WarmEntry {
+    stream: TlsWarmStream,
+    created_at: Instant,
+}
+
+struct TlsWarmState {
+    idle: VecDeque<WarmEntry>,
+    inflight: usize,
+    retained: bool,
+    closed: bool,
+    rotations: u64,
+    backoff_until: Option<Instant>,
+    dial_admission: Option<CapturedDialAdmission>,
+    dialer: Option<TlsWarmDialer>,
+    task_scope: super::TaskScope,
+}
+
+/// Bounded LIFO pool of pre-handshaken TLS streams scoped to one `NodeRuntime`.
+pub struct TlsWarmPool {
+    self_weak: Weak<Self>,
+    floor: usize,
+    max_idle: usize,
+    idle_ttl: Duration,
+    max_inflight: usize,
+    state: parking_lot::Mutex<TlsWarmState>,
+}
+
+impl std::fmt::Debug for TlsWarmPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
+        f.debug_struct("TlsWarmPool")
+            .field("floor", &self.floor)
+            .field("max_idle", &self.max_idle)
+            .field("idle_ttl", &self.idle_ttl)
+            .field("idle", &state.idle.len())
+            .field("inflight", &state.inflight)
+            .field("retained", &state.retained)
+            .field("closed", &state.closed)
+            .field("rotations", &state.rotations)
+            .finish()
+    }
+}
+
+struct InflightGuard {
+    pool: Arc<TlsWarmPool>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock();
+        state.inflight = state.inflight.saturating_sub(1);
+    }
+}
+
+impl TlsWarmPool {
+    /// Construct a pool with process default floor, capacity, TTL, and concurrency.
+    pub fn new_default() -> Arc<Self> {
+        let floor = tls_warm_floor();
+        Self::with_config(
+            floor,
+            floor.max(MIN_MAX_IDLE),
+            DEFAULT_TLS_WARM_TTL,
+            floor.clamp(4, 16),
+        )
+    }
+
+    /// Construct a pool with explicit sizing parameters (also used by unit tests).
+    pub fn with_config(
+        floor: usize,
+        max_idle: usize,
+        idle_ttl: Duration,
+        max_inflight: usize,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
+            floor,
+            max_idle: max_idle.max(1),
+            idle_ttl,
+            max_inflight: max_inflight.max(1),
+            state: parking_lot::Mutex::new(TlsWarmState {
+                idle: VecDeque::new(),
+                inflight: 0,
+                retained: false,
+                closed: false,
+                rotations: 0,
+                backoff_until: None,
+                dial_admission: None,
+                dialer: None,
+                task_scope: super::TaskScope::default(),
+            }),
+        })
+    }
+
+    /// Install a custom replenish dialer (used directly by unit tests).
+    #[cfg(test)]
+    pub(crate) fn set_dialer(&self, dialer: TlsWarmDialer) {
+        let mut state = self.state.lock();
+        if !state.closed {
+            state.dialer = Some(dialer);
+        }
+    }
+
+    /// Lazily bind a weak reference to the owning `NodeRuntime` for background dials.
+    /// Captures only `Weak<NodeRuntime>` so no reference cycle is created.
+    pub fn bind_runtime_dialer(&self, runtime: &Arc<NodeRuntime>, connect_timeout: Duration) {
+        let mut state = self.state.lock();
+        if state.closed || state.dialer.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(runtime);
+        state.task_scope = runtime.task_scope();
+        state.dialer = Some(Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(runtime) = weak.upgrade() else {
+                    anyhow::bail!("TLS warm pool owner dropped");
+                };
+                runtime
+                    .scope_tasks(runtime.transport_quality().scope(
+                        super::flow_observation::without(
+                            crate::proxy::transport::dial_fresh_tls_stream(
+                                &runtime.node,
+                                connect_timeout,
+                            ),
+                        ),
+                    ))
+                    .await
+            })
+        }));
+    }
+
+    /// Bind generation dial admission so background replenishes honor the dial ceiling.
+    pub(super) fn set_dial_admission(&self, admission: CapturedDialAdmission) {
+        self.state.lock().dial_admission = Some(admission);
+    }
+
+    fn evict_expired_locked(&self, state: &mut TlsWarmState, now: Instant) -> usize {
+        let mut evicted = 0usize;
+        while let Some(front) = state.idle.front() {
+            if now.duration_since(front.created_at) >= self.idle_ttl {
+                state.idle.pop_front();
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        state.rotations = state.rotations.saturating_add(evicted as u64);
+        evicted
+    }
+
+    /// Pop the freshest healthy pre-handshaken TLS stream, or `None` if empty.
+    /// Expired entries and sockets failing a zero-blocking `poll_read` liveness probe
+    /// are discarded and counted in `rotations`.
+    pub fn pop_fresh(&self) -> Option<TlsWarmStream> {
+        let now = Instant::now();
+        let mut chosen = None;
+        loop {
+            let mut candidate = {
+                let mut state = self.state.lock();
+                if state.closed {
+                    return None;
+                }
+                self.evict_expired_locked(&mut state, now);
+                state.idle.pop_back()?
+            };
+            if is_tls_stream_alive(&mut candidate.stream) {
+                chosen = Some(candidate.stream);
+                break;
+            }
+            // EOF, RST, error, or unexpected pre-request bytes: discard and keep probing.
+            let mut state = self.state.lock();
+            state.rotations = state.rotations.saturating_add(1);
+        }
+        self.maybe_spawn_replenish();
+        chosen
+    }
+
+    /// Insert a freshly dialed stream (primarily for tests / explicit pre-fill).
+    #[cfg(test)]
+    pub(crate) fn push_idle_for_test(&self, stream: TlsWarmStream, created_at: Instant) {
+        let mut state = self.state.lock();
+        if !state.closed && state.idle.len() < self.max_idle {
+            state.idle.push_back(WarmEntry { stream, created_at });
+        }
+    }
+
+    /// Warm this pool synchronously with at least 1 live pre-handshaken TLS stream,
+    /// then schedule background replenishment up to `floor`.
+    pub async fn warm(
+        &self,
+        runtime: &Arc<NodeRuntime>,
+        connect_timeout: Duration,
+    ) -> anyhow::Result<()> {
+        if self.floor == 0 {
+            return Ok(());
+        }
+        self.bind_runtime_dialer(runtime, connect_timeout);
+        {
+            let mut state = self.state.lock();
+            if state.closed {
+                anyhow::bail!("TLS warm pool is closed");
+            }
+            self.evict_expired_locked(&mut state, Instant::now());
+            if !state.idle.is_empty() {
+                drop(state);
+                self.maybe_spawn_replenish();
+                return Ok(());
+            }
+        }
+        let stream = super::flow_observation::without(
+            crate::proxy::transport::dial_fresh_tls_stream(&runtime.node, connect_timeout),
+        )
+        .await?;
+        {
+            let mut state = self.state.lock();
+            if !state.closed && state.idle.len() < self.max_idle {
+                state.idle.push_back(WarmEntry {
+                    stream,
+                    created_at: Instant::now(),
+                });
+                state.backoff_until = None;
+            }
+        }
+        self.maybe_spawn_replenish();
+        Ok(())
+    }
+
+    /// Spawn background dials to refill `idle + inflight` up to `floor` while retained.
+    pub fn maybe_spawn_replenish(&self) {
+        let Some(pool_arc) = self.self_weak.upgrade() else {
+            return;
+        };
+        let (need, dialer, admission, scope) = {
+            let mut state = self.state.lock();
+            if state.closed || !state.retained || self.floor == 0 {
+                return;
+            }
+            let now = Instant::now();
+            self.evict_expired_locked(&mut state, now);
+            if state.backoff_until.is_some_and(|until| now < until) {
+                return;
+            }
+            let Some(dialer) = state.dialer.as_ref().map(Arc::clone) else {
+                return;
+            };
+            let have = state.idle.len().saturating_add(state.inflight);
+            let deficit = self.floor.saturating_sub(have);
+            let budget = self.max_inflight.saturating_sub(state.inflight);
+            let need = deficit.min(budget);
+            if need == 0 {
+                return;
+            }
+            state.inflight = state.inflight.saturating_add(need);
+            (
+                need,
+                dialer,
+                state.dial_admission.clone(),
+                state.task_scope.clone(),
+            )
+        };
+        for _ in 0..need {
+            let pool = Arc::clone(&pool_arc);
+            let dialer = Arc::clone(&dialer);
+            let admission = admission.clone();
+            let task = async move {
+                let _guard = InflightGuard {
+                    pool: Arc::clone(&pool),
+                };
+                let result = match admission {
+                    Some(admission) => admission.scope(dialer()).await,
+                    None => dialer().await,
+                };
+                let mut state = pool.state.lock();
+                match result {
+                    Ok(stream) => {
+                        if !state.closed && state.retained && state.idle.len() < pool.max_idle {
+                            state.idle.push_back(WarmEntry {
+                                stream,
+                                created_at: Instant::now(),
+                            });
+                            state.backoff_until = None;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(error = %error, "TLS warm pool background dial failed");
+                        state.backoff_until = Some(Instant::now() + REPLENISH_ERROR_BACKOFF);
+                    }
+                }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = scope.spawn(task);
+            } else {
+                drop(task);
+            }
+        }
+    }
+
+    pub(super) fn set_warm_retained(&self, retained: bool) {
+        let should_replenish = {
+            let mut state = self.state.lock();
+            state.retained = retained && !state.closed;
+            if !state.retained {
+                state.idle.clear();
+                false
+            } else {
+                true
+            }
+        };
+        if should_replenish {
+            self.maybe_spawn_replenish();
+        }
+    }
+
+    pub(super) fn reap_unretained_idle(&self) -> usize {
+        let mut state = self.state.lock();
+        let mut reaped = self.evict_expired_locked(&mut state, Instant::now());
+        if !state.retained {
+            reaped = reaped.saturating_add(state.idle.len());
+            state.idle.clear();
+        }
+        reaped
+    }
+
+    pub(super) fn retire(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.retained = false;
+        state.dialer = None;
+        state.dial_admission = None;
+        state.idle.clear();
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.retire();
+    }
+
+    /// Snapshot `(floor, live, idle, inflight)`.
+    pub fn pool_stats(&self) -> (usize, usize, usize, usize) {
+        let mut state = self.state.lock();
+        self.evict_expired_locked(&mut state, Instant::now());
+        let idle = state.idle.len();
+        (self.floor, idle, idle, state.inflight)
+    }
+
+    /// Cumulative expired or dead-probe entries discarded from this pool.
+    pub fn rotation_count(&self) -> u64 {
+        self.state.lock().rotations
+    }
+
+    pub(super) fn hint_replenish(&self) {
+        self.maybe_spawn_replenish();
+    }
+
+    pub(super) fn live_session_count(&self) -> usize {
+        let mut state = self.state.lock();
+        self.evict_expired_locked(&mut state, Instant::now());
+        state.idle.len()
+    }
+}
+
+/// Zero-blocking TLS socket liveness probe: only `Poll::Pending` is treated as healthy.
+/// Any `Poll::Ready(_)` (EOF, error, or unexpected early server bytes) discards the socket.
+/// Polling also lets BoringSSL consume any post-handshake TLS 1.3 `NewSessionTicket` waiting
+/// in the kernel receive buffer, populating the client session cache.
+fn is_tls_stream_alive(stream: &mut TlsWarmStream) -> bool {
+    let mut byte = [0u8; 1];
+    let mut read_buf = ReadBuf::new(&mut byte);
+    let mut cx = Context::from_waker(Waker::noop());
+    matches!(
+        Pin::new(stream).poll_read(&mut cx, &mut read_buf),
+        Poll::Pending
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boring::pkey::PKey;
+    use boring::ssl::{SslAcceptor, SslMethod, SslVersion};
+    use boring::x509::X509;
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use tokio::io::AsyncWriteExt;
+
+    fn test_cert() -> (String, String) {
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn test_trojan_tls_node(port: u16) -> Node {
+        let mut node = Node {
+            name: "tls-warm-test".into(),
+            address: format!("127.0.0.1:{port}"),
+            host: "127.0.0.1".into(),
+            port,
+            outbound: honk_config::node::OutboundConfig::Trojan(honk_config::node::TrojanConfig {
+                password: Some("secret".into()),
+                tls: honk_config::node::TlsOptions {
+                    enabled: true,
+                    sni: Some("localhost".into()),
+                    skip_cert_verify: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        node.id = node.derive_id();
+        node
+    }
+
+    fn spawn_tls_server(
+        cert_pem: &str,
+        key_pem: &str,
+        expected: usize,
+        close_first: bool,
+    ) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor
+            .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
+            .unwrap();
+        acceptor.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        let acceptor = acceptor.build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&handshakes);
+        let handle = thread::spawn(move || {
+            for idx in 0..expected {
+                let (stream, _) = listener.accept().unwrap();
+                if let Ok(mut tls) = acceptor.accept(stream) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if close_first && idx == 0 {
+                        let _ = tls.shutdown();
+                        drop(tls);
+                        continue;
+                    }
+                    let mut buf = [0u8; 32];
+                    let _ = tls.read(&mut buf);
+                }
+            }
+        });
+        (port, handshakes, handle)
+    }
+
+    async fn dial_local(port: u16) -> TlsWarmStream {
+        let node = test_trojan_tls_node(port);
+        crate::proxy::transport::dial_fresh_tls_stream(&node, Duration::from_secs(5))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pop_fresh_reuses_warm_stream_without_extra_handshake() {
+        let (cert, key) = test_cert();
+        let (port, handshakes, server) = spawn_tls_server(&cert, &key, 1, false);
+        let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
+        let stream = dial_local(port).await;
+        pool.push_idle_for_test(stream, Instant::now());
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+
+        let mut reused = pool.pop_fresh().expect("expected warm TLS stream");
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        reused.write_all(b"hello").await.unwrap();
+        reused.shutdown().await.unwrap();
+        drop(reused);
+        server.join().unwrap();
+        assert!(pool.pop_fresh().is_none());
+    }
+
+    #[tokio::test]
+    async fn pop_fresh_evicts_expired_ttl_entries() {
+        let (cert, key) = test_cert();
+        let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 1, false);
+        let pool = TlsWarmPool::with_config(1, 4, Duration::from_millis(20), 1);
+        let stream = dial_local(port).await;
+        pool.push_idle_for_test(stream, Instant::now() - Duration::from_millis(50));
+        assert!(pool.pop_fresh().is_none());
+        assert_eq!(pool.rotation_count(), 1);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pop_fresh_discards_dead_socket_and_returns_healthy_entry() {
+        let (cert, key) = test_cert();
+        let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 2, true);
+        let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
+
+        let dead = dial_local(port).await;
+        let healthy = dial_local(port).await;
+        // Wait briefly so server's close_notify on connection #0 arrives.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Push healthy first, dead last so LIFO pops the dead socket first.
+        pool.push_idle_for_test(healthy, Instant::now());
+        pool.push_idle_for_test(dead, Instant::now());
+
+        let mut picked = pool.pop_fresh().expect("should skip dead and return healthy");
+        assert_eq!(pool.rotation_count(), 1);
+        picked.write_all(b"ok").await.unwrap();
+        picked.shutdown().await.unwrap();
+        drop(picked);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_drains_all_idle_entries() {
+        let (cert, key) = test_cert();
+        let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 2, false);
+        let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
+        pool.push_idle_for_test(dial_local(port).await, Instant::now());
+        pool.push_idle_for_test(dial_local(port).await, Instant::now());
+        assert_eq!(pool.pool_stats().2, 2);
+        pool.shutdown();
+        assert_eq!(pool.pool_stats().2, 0);
+        assert!(pool.pop_fresh().is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn eligibility_respects_floor_zero_and_protocol() {
+        let trojan_tls = test_trojan_tls_node(443);
+        assert!(is_tls_warm_eligible_with_floor(&trojan_tls, 4));
+        assert!(!is_tls_warm_eligible_with_floor(&trojan_tls, 0));
+
+        let mut cleartext = trojan_tls.clone();
+        cleartext.tls_mut().unwrap().enabled = false;
+        assert!(!is_tls_warm_eligible_with_floor(&cleartext, 4));
+
+        let mut xhttp = trojan_tls.clone();
+        xhttp.transport_mut().unwrap().transport = "xhttp".into();
+        assert!(!is_tls_warm_eligible_with_floor(&xhttp, 4));
+    }
+}

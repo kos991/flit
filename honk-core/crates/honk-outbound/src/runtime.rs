@@ -16,12 +16,14 @@ pub mod flow_observation;
 mod pooled;
 mod route;
 mod tasks;
+pub mod tls_warm;
 pub use route::{MAX_ROUTE_RUNTIMES, RouteRuntime};
 pub use tasks::TaskOwner;
 pub use tasks::TaskScope;
 pub(crate) use tasks::{
     RuntimeEndpoint, SharedTask, new_owned_quic_endpoint, spawn_joinable, spawn_owned,
 };
+pub use tls_warm::{TlsWarmPool, is_tls_warm_eligible, tls_warm_floor};
 #[cfg(any(feature = "rprx", test))]
 mod vless;
 #[cfg(any(feature = "rprx", test))]
@@ -460,6 +462,8 @@ pub struct NodeRuntime {
     pub runtime: ProtocolRuntime,
     /// Transport-owned physical H2 sessions, independent of protocol UDP/mux state.
     pub(crate) xhttp: Option<Arc<crate::proxy::transport::xhttp::XhttpRuntime>>,
+    /// Pre-handshaken TLS warm pool for direct TLS/REALITY TCP nodes.
+    pub(crate) tls_warm: Option<Arc<tls_warm::TlsWarmPool>>,
     transport_quality: Arc<crate::transport_quality::TransportQuality>,
     /// One-shot runtime outside any generation (see [`Self::ephemeral`]).
     /// Session protocols skip their standby janitor for these: there is no
@@ -523,6 +527,10 @@ impl NodeRuntime {
                         .build(node, !ephemeral, Arc::clone(&transport_quality)),
                 },
                 xhttp: Self::build_xhttp(node),
+                tls_warm: (!ephemeral
+                    && hops.is_none()
+                    && tls_warm::is_tls_warm_eligible(node))
+                    .then(tls_warm::TlsWarmPool::new_default),
                 ephemeral,
                 transport_quality,
                 #[cfg(feature = "owned-tasks")]
@@ -616,6 +624,11 @@ impl NodeRuntime {
 
     pub(crate) fn is_ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    /// Whether this runtime owns a direct pre-handshaken TLS warm pool.
+    pub fn is_tls_warm_active(&self) -> bool {
+        self.tls_warm.is_some()
     }
 
     /// Scope protocol jobs to this runtime, never to a caller's probe owner.

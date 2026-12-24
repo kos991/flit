@@ -758,8 +758,40 @@ impl TcpOutbound for VmessHandler {
             return Self::open_cool_tcp(runtime, target, target_domain, connect_timeout).await;
         }
         let uuid = uuid(&runtime.node)?;
-        let stream =
-            super::transport::wrap_transport_runtime(&runtime, None, connect_timeout).await?;
+        let (mut stream, preparation) =
+            super::transport::prepare_transport_runtime(&runtime, None, connect_timeout).await?;
+        let from_warm = preparation.from_tls_warm();
+        preparation.commit()?;
+        if from_warm {
+            let (header_wire, session) =
+                Self::request_header(uuid.as_bytes(), target, target_domain, false)?;
+            match super::transport::write_request(&mut stream, &header_wire).await {
+                Ok(()) => {
+                    return Ok(ProxyStream {
+                        stream: Box::new(VmessStream::start(stream, Vec::new(), session)?),
+                        target_addr: target,
+                        target_domain: target_domain.map(|s| s.to_string()),
+                    });
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        node = %runtime.node.name,
+                        error = %error,
+                        "VMess warm TLS header write failed; retrying cold dial once"
+                    );
+                    let cold =
+                        super::transport::wrap_transport(&runtime.node, None, connect_timeout)
+                            .await?;
+                    return Self::perform_handshake(
+                        uuid.as_bytes(),
+                        cold,
+                        target,
+                        target_domain,
+                        false,
+                    );
+                }
+            }
+        }
         Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, false)
     }
 
@@ -810,6 +842,11 @@ impl WarmableOutbound for VmessHandler {
             };
             if runtime.xhttp.is_some() {
                 super::transport::xhttp::XhttpRuntime::warm(&runtime, connect_timeout).await?;
+            } else if cool_path.is_none()
+                && requirement == WarmRequirement::Session
+                && let Some(pool) = &runtime.tls_warm
+            {
+                return pool.warm(&runtime, connect_timeout).await;
             } else {
                 anyhow::ensure!(
                     cool_path.is_some(),

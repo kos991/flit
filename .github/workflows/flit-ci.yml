@@ -147,6 +147,13 @@ jobs:
             fi
             echo "::endgroup::"
           done
+          echo "::group::cargo test (honk-outbound tls_warm & session cache)"
+          cargo test --locked --manifest-path honk-core/Cargo.toml \
+            -p honk-outbound --features rprx,flow-observation --lib -- \
+            tls::tests::tls13_session_resumption_reuses_ticket_and_isolates_policy \
+            runtime::tls_warm::tests \
+            descriptor::tests
+          echo "::endgroup::"
 
       - name: Build Linux release binaries
         shell: bash

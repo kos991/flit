@@ -34,15 +34,25 @@ use crate::proxy::transport::grpc::wrap_grpc;
 use super::AsyncReadWrite;
 use crate::transport_quality::tcp::ObservedTcp;
 
-pub(crate) struct TransportPreparation(Option<xhttp::XhttpPreparation>);
+pub(crate) struct TransportPreparation {
+    xhttp: Option<xhttp::XhttpPreparation>,
+    from_tls_warm: bool,
+}
 
 impl TransportPreparation {
     pub(crate) fn none() -> Self {
-        Self(None)
+        Self {
+            xhttp: None,
+            from_tls_warm: false,
+        }
+    }
+
+    pub(crate) fn from_tls_warm(&self) -> bool {
+        self.from_tls_warm
     }
 
     pub(crate) fn commit(self) -> anyhow::Result<()> {
-        self.0.map_or(Ok(()), xhttp::XhttpPreparation::commit)
+        self.xhttp.map_or(Ok(()), xhttp::XhttpPreparation::commit)
     }
 }
 
@@ -112,12 +122,34 @@ pub(crate) async fn prepare_transport_runtime(
 ) -> anyhow::Result<(Box<dyn AsyncReadWrite>, TransportPreparation)> {
     if let Some(xhttp) = &runtime.xhttp {
         let (stream, preparation) = xhttp.prepare(runtime, tcp, connect_timeout).await?;
-        return Ok((stream, TransportPreparation(Some(preparation))));
+        return Ok((
+            stream,
+            TransportPreparation {
+                xhttp: Some(preparation),
+                from_tls_warm: false,
+            },
+        ));
     }
-    let stream = maybe_tls_wrap(&runtime.node, tcp, connect_timeout).await?;
+    let (stream, from_tls_warm) = if tcp.is_none() && runtime.tls_warm.is_some() {
+        let (maybe, from_warm) =
+            maybe_tls_wrap_concrete_runtime(runtime, None, connect_timeout).await?;
+        let boxed: Box<dyn AsyncReadWrite> = match maybe {
+            MaybeTls::Tls(s) => Box::new(crate::tls::BatchRead::new(s)),
+            MaybeTls::Plain(s) => s,
+        };
+        (boxed, from_warm)
+    } else {
+        (
+            maybe_tls_wrap(&runtime.node, tcp, connect_timeout).await?,
+            false,
+        )
+    };
     Ok((
         wrap_after_tls(&runtime.node, stream).await?,
-        TransportPreparation::none(),
+        TransportPreparation {
+            xhttp: None,
+            from_tls_warm,
+        },
     ))
 }
 
@@ -176,6 +208,49 @@ fn validate_stream_options(node: &Node) -> anyhow::Result<()> {
         node.validate_protocol()?;
     }
     Ok(())
+}
+
+pub(crate) async fn dial_fresh_tls_stream(
+    node: &Node,
+    connect_timeout: std::time::Duration,
+) -> anyhow::Result<crate::tls::TlsStream<ObservedTcp>> {
+    match maybe_tls_wrap_concrete(node, None, connect_timeout).await? {
+        MaybeTls::Tls(stream) => Ok(stream),
+        MaybeTls::Plain(_) => anyhow::bail!(
+            "node '{}' did not negotiate TLS or REALITY for warm pool",
+            node.name
+        ),
+    }
+}
+
+pub(crate) async fn maybe_tls_wrap_concrete_runtime(
+    runtime: &Arc<crate::runtime::NodeRuntime>,
+    tcp: Option<TcpStream>,
+    connect_timeout: std::time::Duration,
+) -> anyhow::Result<(MaybeTls, bool)> {
+    if tcp.is_none()
+        && let Some(pool) = &runtime.tls_warm
+    {
+        pool.bind_runtime_dialer(runtime, connect_timeout);
+        if let Some(stream) = pool.pop_fresh() {
+            if let Some(observer) = crate::runtime::flow_observation::current() {
+                observer.publish(
+                    crate::runtime::flow_observation::FlowEvent::TransportAttached {
+                        server_addr: stream.get_ref().get_ref().peer_addr().ok(),
+                        resolution_location:
+                            crate::runtime::flow_observation::ResolutionLocation::Unknown,
+                    },
+                );
+            }
+            crate::runtime::flow_observation::milestone(
+                crate::runtime::flow_observation::Milestone::TransportReady,
+            );
+            return Ok((MaybeTls::Tls(stream), true));
+        }
+    }
+    maybe_tls_wrap_concrete(&runtime.node, tcp, connect_timeout)
+        .await
+        .map(|stream| (stream, false))
 }
 
 pub(crate) async fn maybe_tls_wrap_concrete(
@@ -263,7 +338,10 @@ pub(crate) async fn maybe_tls_wrap_concrete(
     if tls.enabled {
         let connector = crate::tls::build_connector(node)?;
         let server_name = node.tls_server_name();
-        let mut tls_stream = connector.connect(&server_name, tcp).await?;
+        let ticket_identity = format!("{}:{}|{server_name}", node.host(), node.port);
+        let mut tls_stream = connector
+            .connect_with_ticket_key(&server_name, &ticket_identity, tcp)
+            .await?;
         if node.is_xhttp() {
             anyhow::ensure!(
                 tls_stream.ssl().selected_alpn_protocol() == Some(b"h2"),
@@ -323,7 +401,13 @@ pub(crate) async fn wrap_tunnel(
             if connector.discovers_ech(&server_name) {
                 return Err(crate::proxy::TunnelUnsupported("tls ech discovery").into());
             }
-            let tls_stream = connector.connect(&server_name, carrier).await?;
+            let tls_stream = connector
+                .connect_with_ticket_key(
+                    &server_name,
+                    &format!("{}:{}|{server_name}", node.host(), node.port),
+                    carrier,
+                )
+                .await?;
             Box::new(crate::tls::BatchRead::new(tls_stream))
         } else {
             carrier

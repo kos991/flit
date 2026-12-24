@@ -12,9 +12,10 @@
 //! Controlled by global config: tls_implementation ("tls"|"utls"), utls_imitate
 //! (only the Chrome profile exists; other values warn and fall back).
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use anyhow::Context as _;
 use boring::error::ErrorStack;
@@ -175,6 +176,103 @@ impl CertificateCompressor for BrotliCertCompression {
     }
 }
 
+/// Env toggle for the BoringSSL TCP client TLS 1.3 session ticket cache.
+/// Defaults to enabled (`true`); set `FLIT_TLS_SESSION_CACHE=0|false|off` to disable.
+pub fn tls_session_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("FLIT_TLS_SESSION_CACHE") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
+        Err(_) => true,
+    })
+}
+
+/// Hard cap on cached TCP TLS session tickets (insertion-order eviction).
+const TCP_SESSION_TICKETS_CAP: usize = 64;
+
+#[derive(Default)]
+struct TcpTicketCache {
+    slots: HashMap<String, usize>,
+    order: VecDeque<String>,
+}
+
+impl TcpTicketCache {
+    fn get_up_ref(&self, key: &str) -> Option<*mut boring_sys::SSL_SESSION> {
+        let &raw = self.slots.get(key)?;
+        let session = raw as *mut boring_sys::SSL_SESSION;
+        unsafe { boring_sys::SSL_SESSION_up_ref(session) };
+        Some(session)
+    }
+
+    fn insert(&mut self, key: String, session: usize) {
+        if let Some(old) = self.slots.insert(key.clone(), session) {
+            self.order.retain(|k| k != &key);
+            unsafe { boring_sys::SSL_SESSION_free(old as *mut boring_sys::SSL_SESSION) };
+        }
+        self.order.push_back(key);
+        while self.slots.len() > TCP_SESSION_TICKETS_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.slots.remove(&oldest) {
+                unsafe { boring_sys::SSL_SESSION_free(old as *mut boring_sys::SSL_SESSION) };
+            }
+        }
+    }
+}
+
+static TCP_SESSION_TICKETS: LazyLock<parking_lot::Mutex<TcpTicketCache>> =
+    LazyLock::new(Default::default);
+
+static TCP_TICKET_KEY_INDEX: LazyLock<boring::ex_data::Index<boring::ssl::Ssl, String>> =
+    LazyLock::new(|| {
+        boring::ssl::Ssl::new_ex_index::<String>()
+            .expect("allocate BoringSSL ex_data index for TCP ticket key")
+    });
+
+unsafe extern "C" fn on_tcp_new_session_cb(
+    ssl: *mut boring_sys::SSL,
+    session: *mut boring_sys::SSL_SESSION,
+) -> i32 {
+    if !tls_session_cache_enabled() || ssl.is_null() || session.is_null() {
+        return 0;
+    }
+    let key = unsafe {
+        let ssl_ref = boring::ssl::SslRef::from_ptr(ssl);
+        ssl_ref.ex_data(*TCP_TICKET_KEY_INDEX).cloned()
+    };
+    if let Some(key) = key {
+        unsafe { boring_sys::SSL_SESSION_up_ref(session) };
+        TCP_SESSION_TICKETS.lock().insert(key, session as usize);
+    }
+    0
+}
+
+fn enable_client_session_cache(builder: &mut SslContextBuilder) {
+    unsafe {
+        boring_sys::SSL_CTX_set_session_cache_mode(
+            builder.as_ptr(),
+            boring_sys::SSL_SESS_CACHE_CLIENT,
+        );
+        boring_sys::SSL_CTX_sess_set_new_cb(builder.as_ptr(), Some(on_tcp_new_session_cb));
+    }
+}
+
+fn format_ticket_scope(skip_verify: bool, chrome: bool, alpn_wire: Option<&[u8]>) -> Arc<str> {
+    let mut alpn_hex = String::with_capacity(alpn_wire.map_or(0, |wire| wire.len() * 2));
+    if let Some(wire) = alpn_wire {
+        use std::fmt::Write as _;
+        for byte in wire {
+            let _ = write!(&mut alpn_hex, "{byte:02x}");
+        }
+    }
+    Arc::from(format!(
+        "skip_cert_verify={skip_verify}|chrome={chrome}|alpn={alpn_hex}"
+    ))
+}
+
 /// BoringSSL connector carrying per-node ECH settings and the global
 /// fingerprint mode. Clone-cheap (Arc inside); build once per node.
 #[derive(Clone, Debug)]
@@ -182,6 +280,8 @@ pub struct TlsConnector {
     connector: SslConnector,
     chrome: bool,
     alps: bool,
+    allow_resumption: bool,
+    ticket_scope: Arc<str>,
     ech_config_list: Option<Arc<Vec<u8>>>,
     /// `ech_enabled` without a static config: discover via DNS HTTPS RR at
     /// connect time (best-effort, fail-open).
@@ -192,7 +292,11 @@ impl TlsConnector {
     /// Per-connection `Ssl` configuration: applies the parts of the Chrome
     /// profile that only exist per-SSL (permuted extensions, key shares,
     /// ALPS, ECH) — BoringSSL has no ctx-level API for these.
-    fn configuration(&self, ech: Option<&[u8]>) -> anyhow::Result<ConnectConfiguration> {
+    fn configuration(
+        &self,
+        ech: Option<&[u8]>,
+        ticket_identity: Option<&str>,
+    ) -> anyhow::Result<ConnectConfiguration> {
         let mut cfg = self.connector.configure()?;
         if self.chrome {
             cfg.set_permute_extensions(true);
@@ -205,6 +309,19 @@ impl TlsConnector {
         }
         if let Some(list) = ech {
             cfg.set_ech_config_list(list)?;
+        }
+        if self.allow_resumption
+            && tls_session_cache_enabled()
+            && let Some(identity) = ticket_identity
+        {
+            let ticket_key = format!("{identity}|{}", self.ticket_scope);
+            cfg.set_ex_data(*TCP_TICKET_KEY_INDEX, ticket_key.clone());
+            if let Some(session) = TCP_SESSION_TICKETS.lock().get_up_ref(&ticket_key) {
+                unsafe {
+                    boring_sys::SSL_set_session((&*cfg).as_ptr(), session);
+                    boring_sys::SSL_SESSION_free(session);
+                }
+            }
         }
         Ok(cfg)
     }
@@ -230,13 +347,34 @@ impl TlsConnector {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
+        self.connect_with_ticket_key(domain, domain, stream).await
+    }
+
+    /// TLS client handshake over `stream` using `ticket_identity` to scope
+    /// TLS 1.3 session resumption tickets independently from SNI verification.
+    pub async fn connect_with_ticket_key<S>(
+        &self,
+        domain: &str,
+        ticket_identity: &str,
+        stream: S,
+    ) -> anyhow::Result<TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let (cfg, has_ech) = match &self.ech_config_list {
-            Some(list) => (self.configuration(Some(list.as_slice()))?, true),
+            Some(list) => (
+                self.configuration(Some(list.as_slice()), Some(ticket_identity))?,
+                true,
+            ),
             None if self.ech_discovery => {
                 let ech = discover_ech_config(domain).await;
-                (self.configuration(ech.as_deref())?, ech.is_some())
+                let has_ech = ech.is_some();
+                (
+                    self.configuration(ech.as_deref(), Some(ticket_identity))?,
+                    has_ech,
+                )
             }
-            None => (self.configuration(None)?, false),
+            None => (self.configuration(None, Some(ticket_identity))?, false),
         };
         match tokio_boring::connect(cfg, domain, stream).await {
             Ok(stream) => {
@@ -677,6 +815,8 @@ pub fn build_connector(node: &Node) -> anyhow::Result<TlsConnector> {
         let mut builder = base_builder(skip_verify)?;
         if let Some(pin) = pin {
             builder.set_custom_verify_callback(SslVerifyMode::PEER, pin_sha256_custom_verify(pin));
+        } else {
+            enable_client_session_cache(&mut builder);
         }
         if chrome {
             apply_chrome_ctx(&mut builder)?;
@@ -691,6 +831,8 @@ pub fn build_connector(node: &Node) -> anyhow::Result<TlsConnector> {
         connector,
         chrome,
         alps,
+        allow_resumption: pin.is_none(),
+        ticket_scope: format_ticket_scope(skip_verify, chrome, alpn_wire),
         ech_discovery: tls.uses_ech_discovery(),
         ech_config_list: ech_config_list.map(Arc::new),
     })
@@ -712,6 +854,7 @@ pub fn build_dns_connector(
     };
     let connector = shared_connector(key, || {
         let mut builder = base_builder(skip_cert_verify)?;
+        enable_client_session_cache(&mut builder);
         if chrome {
             apply_chrome_ctx(&mut builder)?;
         }
@@ -724,6 +867,12 @@ pub fn build_dns_connector(
         connector,
         chrome,
         alps: chrome && alpn_wire.windows(3).any(|proto| proto == b"\x02h2"),
+        allow_resumption: true,
+        ticket_scope: format_ticket_scope(
+            skip_cert_verify,
+            chrome,
+            (!alpn_wire.is_empty()).then_some(alpn_wire),
+        ),
         ech_config_list: None,
         ech_discovery: false,
     })

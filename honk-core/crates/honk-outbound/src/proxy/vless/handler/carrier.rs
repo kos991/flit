@@ -68,6 +68,86 @@ impl VLessHandler {
         start_boxed(encryption, stream, &header, vision).await
     }
 
+    async fn dial_carrier_runtime(
+        &self,
+        runtime: &Arc<crate::runtime::NodeRuntime>,
+        uuid: [u8; 16],
+        header: Vec<u8>,
+        connect_timeout: std::time::Duration,
+    ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
+        let node = &runtime.node;
+        let vless = node.vless().unwrap();
+        let vision = vless.is_vision().then_some(uuid);
+        let encryption = self.encryption_config(node)?;
+        let (maybe_tls, from_warm) =
+            crate::proxy::transport::maybe_tls_wrap_concrete_runtime(runtime, None, connect_timeout)
+                .await?;
+        let attempt = if encryption.is_none()
+            && vision.is_some()
+            && matches!(vless.transport.transport.as_str(), "" | "tcp")
+        {
+            match maybe_tls {
+                crate::proxy::transport::MaybeTls::Tls(tls) => {
+                    if tls.ssl().version2() != Some(boring::ssl::SslVersion::TLS1_3) {
+                        anyhow::bail!("VLESS Vision requires negotiated TLS 1.3");
+                    }
+                    start(tls, &header, vision).await.map_err(anyhow::Error::from)
+                }
+                crate::proxy::transport::MaybeTls::Plain(_) => {
+                    anyhow::bail!("unencrypted VLESS Vision requires TLS or REALITY");
+                }
+            }
+        } else {
+            let stream: Box<dyn AsyncReadWrite> = match maybe_tls {
+                crate::proxy::transport::MaybeTls::Tls(tls) => {
+                    Box::new(crate::tls::BatchRead::new(tls))
+                }
+                crate::proxy::transport::MaybeTls::Plain(plain) => plain,
+            };
+            let stream = crate::proxy::transport::wrap_after_tls(node, stream).await?;
+            start_boxed(encryption, stream, &header, vision).await
+        };
+        match attempt {
+            Ok(stream) => Ok(stream),
+            Err(error) if from_warm => {
+                tracing::debug!(
+                    node = %node.name,
+                    error = %error,
+                    "VLESS warm TLS header write failed; retrying cold dial once"
+                );
+                self.dial_carrier(node, uuid, header, None, connect_timeout, None)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn dial_base_runtime(
+        &self,
+        runtime: &Arc<crate::runtime::NodeRuntime>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: std::time::Duration,
+    ) -> anyhow::Result<ProxyStream> {
+        let vless = runtime.node.vless().unwrap();
+        let uuid = Self::parse_uuid(vless.uuid.as_deref().unwrap_or(""))?;
+        let header = Self::build_request_header(
+            &uuid,
+            CMD_TCP,
+            Some(target),
+            target_domain,
+            vless.wire_flow(),
+        )?;
+        let operation = self.dial_carrier_runtime(runtime, uuid, header, connect_timeout);
+        let stream =
+            crate::runtime::flow_observation::request_write(std::pin::pin!(operation)).await?;
+        Ok(ProxyStream {
+            stream,
+            target_addr: target,
+            target_domain: target_domain.map(str::to_string),
+        })
+    }
+
     pub(super) async fn dial_base(
         &self,
         node: &Node,

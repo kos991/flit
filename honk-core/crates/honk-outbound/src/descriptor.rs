@@ -49,10 +49,15 @@ fn stream_pool_bare_tcp(node: &Node) -> bool {
     !node.is_xhttp()
 }
 
+fn tls_warm_supports_warm(node: &Node, requirement: WarmRequirement) -> bool {
+    requirement == WarmRequirement::Session && crate::runtime::tls_warm::is_tls_warm_eligible(node)
+}
+
 fn stream_supports_warm(node: &Node, requirement: WarmRequirement) -> bool {
-    node.is_xhttp()
+    (node.is_xhttp()
         && (requirement == WarmRequirement::Session
-            || (descriptor(node.protocol()).supports_udp)(node))
+            || (descriptor(node.protocol()).supports_udp)(node)))
+        || tls_warm_supports_warm(node, requirement)
 }
 
 fn pooled_supports_warm(node: &Node, requirement: WarmRequirement) -> bool {
