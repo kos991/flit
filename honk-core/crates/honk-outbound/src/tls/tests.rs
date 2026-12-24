@@ -767,7 +767,7 @@ async fn tls13_session_resumption_reuses_ticket_and_isolates_policy() {
         .map(|byte| format!("{byte:02x}"))
         .collect();
 
-    let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
     acceptor
         .set_certificate(&X509::from_pem(cert.as_bytes()).unwrap())
         .unwrap();

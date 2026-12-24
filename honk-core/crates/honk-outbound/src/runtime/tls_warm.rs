@@ -176,15 +176,6 @@ impl TlsWarmPool {
         })
     }
 
-    /// Install a custom replenish dialer (used directly by unit tests).
-    #[cfg(test)]
-    pub(crate) fn set_dialer(&self, dialer: TlsWarmDialer) {
-        let mut state = self.state.lock();
-        if !state.closed {
-            state.dialer = Some(dialer);
-        }
-    }
-
     /// Lazily bind a weak reference to the owning `NodeRuntime` for background dials.
     /// Captures only `Weak<NodeRuntime>` so no reference cycle is created.
     pub fn bind_runtime_dialer(&self, runtime: &Arc<NodeRuntime>, connect_timeout: Duration) {
@@ -508,7 +499,7 @@ mod tests {
         expected: usize,
         close_first: bool,
     ) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<()>) {
-        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
         acceptor
             .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
             .unwrap();
@@ -554,14 +545,13 @@ mod tests {
         let pool = TlsWarmPool::with_config(2, 8, Duration::from_secs(40), 2);
         let stream = dial_local(port).await;
         pool.push_idle_for_test(stream, Instant::now());
-        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
 
         let mut reused = pool.pop_fresh().expect("expected warm TLS stream");
-        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
         reused.write_all(b"hello").await.unwrap();
         reused.shutdown().await.unwrap();
         drop(reused);
         server.join().unwrap();
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
         assert!(pool.pop_fresh().is_none());
     }
 
