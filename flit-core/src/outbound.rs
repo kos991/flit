@@ -1618,10 +1618,11 @@ where
         &outbound.rx_bytes
     };
 
+    let c_rx = &mut uconn.rx;
     let c_to_r = async {
         let mut inspected = false;
         loop {
-            match uconn.rx.recv().await {
+            match c_rx.recv().await {
                 Some(RecvItem::Data(chunk)) => {
                     if !inspected {
                         inspected = true;
@@ -1673,43 +1674,46 @@ where
         }
     };
 
-    tokio::pin!(c_to_r);
-    tokio::pin!(r_to_c);
+    let res = {
+        tokio::pin!(c_to_r);
+        tokio::pin!(r_to_c);
 
-    let mut c_done = false;
-    let mut r_done = false;
-    let mut first_err: Option<std::io::Error> = None;
+        let mut c_done = false;
+        let mut r_done = false;
+        let mut first_err: Option<std::io::Error> = None;
 
-    while !(c_done && r_done) {
-        let half_closed = c_done || r_done;
-        tokio::select! {
-            _ = &mut cancel => {
-                return Ok(());
-            }
-            res = &mut c_to_r, if !c_done => {
-                c_done = true;
-                if let Err(e) = res {
-                    first_err.get_or_insert(e);
+        while !(c_done && r_done) {
+            let half_closed = c_done || r_done;
+            tokio::select! {
+                _ = &mut cancel => {
+                    return Ok(());
+                }
+                res = &mut c_to_r, if !c_done => {
+                    c_done = true;
+                    if let Err(e) = res {
+                        first_err.get_or_insert(e);
+                        break;
+                    }
+                }
+                res = &mut r_to_c, if !r_done => {
+                    r_done = true;
+                    if let Err(e) = res {
+                        first_err.get_or_insert(e);
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(15)), if half_closed => {
                     break;
                 }
-            }
-            res = &mut r_to_c, if !r_done => {
-                r_done = true;
-                if let Err(e) = res {
-                    first_err.get_or_insert(e);
-                    break;
-                }
-            }
-            _ = tokio::time::sleep(Duration::from_secs(15)), if half_closed => {
-                break;
             }
         }
-    }
+        first_err
+    };
 
     drop(uconn);
     drop(client_write);
     drop(client_read);
-    match first_err {
+    match res {
         Some(e) => Err(e),
         None => Ok(()),
     }

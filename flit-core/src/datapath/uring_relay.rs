@@ -27,9 +27,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::arena::ArenaView;
 pub use super::uring_state::{
-    ConnRecvState, RecvAction, RecvCqeOutcome, URING_DEFAULT_MAX_INFLIGHT_RECV, URING_PBUF_SIZE,
-    URING_SLAB_BUF_SIZE, URING_ZC_THRESHOLD, UringPoolConfig, parse_uring_enable_env,
+    URING_SLAB_BUF_SIZE, UringPoolConfig, parse_uring_enable_env,
 };
+use super::uring_state::{ConnRecvState, RecvAction, RecvCqeOutcome};
 #[cfg(target_os = "linux")]
 use super::uring_state::{select_round_robin_shard, should_use_send_zc};
 
@@ -1571,7 +1571,7 @@ mod tests {
             let (mut writer, reader) = tcp_pair().await;
             let fd = Core7UringPool::dup_fd(reader.as_raw_fd()).unwrap();
             let uconn = pool.register_conn(fd).unwrap();
-            let payload: Vec<u8> = (0..(32 * 1024))
+            let payload: Vec<u8> = (0usize..(32 * 1024))
                 .map(|j| ((j.wrapping_mul(31) ^ i) & 0xff) as u8)
                 .collect();
             let exp = payload.clone();
