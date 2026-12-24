@@ -4052,7 +4052,7 @@ routing {
             multiplex: honk_config::node::VlessMultiplex::Off,
             ..Default::default()
         };
-        let mut tls_vless = Node {
+        let mut tls_vless = honk_config::node::Node {
             name: "vless-tls".into(),
             address: "203.0.113.10:443".into(),
             host: "203.0.113.10".into(),
@@ -4072,7 +4072,7 @@ routing {
         xhttp_vless.transport_mut().unwrap().transport = "xhttp".into();
         xhttp_vless.id = xhttp_vless.derive_id();
 
-        let mut trojan_tls = Node {
+        let mut trojan_tls = honk_config::node::Node {
             name: "trojan-tls".into(),
             address: "203.0.113.11:443".into(),
             host: "203.0.113.11".into(),
