@@ -265,3 +265,105 @@ export function formatRate(bytesPerSec) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB/s`
   return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 2 : 1)} MB/s`
 }
+
+export function formatCompactRate(bytesPerSec) {
+  const n = Math.max(0, Number(bytesPerSec) || 0)
+  if (n < 100) return '0 B'
+  if (n < 1024) return `${Math.round(n)}B`
+  if (n < 1024 * 1024) {
+    const kb = n / 1024
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)}K`
+  }
+  if (n < 1024 * 1024 * 1024) {
+    const mb = n / (1024 * 1024)
+    return `${mb < 100 ? mb.toFixed(1) : Math.round(mb)}M`
+  }
+  const gb = n / (1024 * 1024 * 1024)
+  return `${gb < 100 ? gb.toFixed(1) : Math.round(gb)}G`
+}
+
+export function formatCompactBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0)
+  if (n <= 0) return '0 B'
+  if (n >= 1099511627776) return `${(n / 1099511627776).toFixed(2)} TB`
+  if (n >= 1073741824) {
+    const gb = n / 1073741824
+    return `${gb >= 100 ? Math.round(gb) : gb.toFixed(1)} GB`
+  }
+  if (n >= 1048576) {
+    const mb = n / 1048576
+    return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`
+  }
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`
+  return `${Math.round(n)} B`
+}
+
+export function buildBidirectionalImpulseBars(
+  upSamples = [],
+  downSamples = [],
+  { count = 28, width = 92, height = 28, minPeak = 512 * 1024, activeThreshold = 1024 } = {},
+) {
+  const n = Math.max(4, Math.floor(Number(count) || 28))
+  const w = Math.max(24, Number(width) || 92)
+  const h = Math.max(16, Number(height) || 28)
+  const midY = h / 2
+  const maxHalf = Math.max(3, midY - 1.5)
+  const stepX = w / n
+  const barW = +Math.max(1.2, Math.min(stepX * 0.65, stepX - 0.8)).toFixed(2)
+  const gapOffset = +((stepX - barW) / 2).toFixed(2)
+
+  const norm = (arr) => {
+    const src = Array.isArray(arr) ? arr.map((v) => Math.max(0, Number(v) || 0)) : []
+    const sliced = src.slice(-n)
+    while (sliced.length < n) sliced.unshift(0)
+    return sliced
+  }
+  const upArr = norm(upSamples)
+  const downArr = norm(downSamples)
+
+  let peak = 0
+  for (let i = 0; i < n; i += 1) {
+    if (upArr[i] > peak) peak = upArr[i]
+    if (downArr[i] > peak) peak = downArr[i]
+  }
+  const scalePeak = Math.max(minPeak, peak)
+  let active = false
+
+  const bars = []
+  for (let i = 0; i < n; i += 1) {
+    const up = upArr[i]
+    const down = downArr[i]
+    const upActive = up >= activeThreshold
+    const downActive = down >= activeThreshold
+    if (upActive || downActive) active = true
+    const hUp = upActive
+      ? +Math.max(2.0, Math.pow(Math.min(1, up / scalePeak), 0.42) * maxHalf).toFixed(2)
+      : 1.2
+    const hDown = downActive
+      ? +Math.max(2.0, Math.pow(Math.min(1, down / scalePeak), 0.42) * maxHalf).toFixed(2)
+      : 1.2
+    bars.push({
+      x: +(i * stepX + gapOffset).toFixed(2),
+      w: barW,
+      yUp: +(midY - 0.5 - hUp).toFixed(2),
+      hUp,
+      yDown: +(midY + 0.5).toFixed(2),
+      hDown,
+      upActive,
+      downActive,
+      up,
+      down,
+    })
+  }
+
+  return {
+    bars,
+    midY,
+    width: w,
+    height: h,
+    peak,
+    active,
+    latestUp: upArr[n - 1] || 0,
+    latestDown: downArr[n - 1] || 0,
+  }
+}

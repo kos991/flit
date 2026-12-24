@@ -320,19 +320,30 @@ onBeforeUnmount(() => {
             <div class="dsd-head-title-row">
               <h3>实时流量 & 默认出口</h3>
               <span class="dsd-rate-badge mono" :class="{ active: wave?.active }">
-                {{ wave?.rateLabel || '空闲' }}
+                <template v-if="wave?.drawerBars">
+                  <span style="color: #3b82f6">↑ {{ wave.upRateCompact }}</span>
+                  <span style="opacity: 0.45; margin: 0 4px">/</span>
+                  <span style="color: #22c55e">↓ {{ wave.downRateCompact }}</span>
+                </template>
+                <template v-else>{{ wave?.rateLabel || '空闲' }}</template>
               </span>
             </div>
             <span class="dsd-hint mono">
               <template v-if="device.stats && (device.stats.totalBytes > 0 || device.stats.conns > 0)">
-                ↑{{ device.stats.upLabel }} ↓{{ device.stats.downLabel }} · {{ device.stats.conns }} 连接
+                ↑{{ device.stats.upCompact || device.stats.upLabel }} ↓{{ device.stats.downCompact || device.stats.downLabel }} · {{ device.stats.conns }} 连接
               </template>
               <template v-else>未单独指定平台的流量走向</template>
             </span>
           </div>
 
           <div class="dsd-wave-wrap">
-            <svg class="dsd-wave-svg" viewBox="0 0 320 42" preserveAspectRatio="none" aria-hidden="true">
+            <svg v-if="wave?.drawerBars?.length" class="dsd-wave-svg" viewBox="0 0 320 44" preserveAspectRatio="none" aria-hidden="true">
+              <template v-for="(bar, bi) in wave.drawerBars" :key="bi">
+                <rect :x="bar.x" :y="bar.yUp" :width="bar.w" :height="bar.hUp" rx="1.1" fill="#3b82f6" :opacity="bar.upActive ? 0.95 : 0.28" />
+                <rect :x="bar.x" :y="bar.yDown" :width="bar.w" :height="bar.hDown" rx="1.1" fill="#22c55e" :opacity="bar.downActive ? 0.95 : 0.25" />
+              </template>
+            </svg>
+            <svg v-else class="dsd-wave-svg" viewBox="0 0 320 42" preserveAspectRatio="none" aria-hidden="true">
               <defs>
                 <linearGradient id="dsd-wf-grad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stop-color="currentColor" stop-opacity="0.32" />

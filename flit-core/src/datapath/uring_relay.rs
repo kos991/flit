@@ -291,8 +291,7 @@ struct ShardHandle {
     flags_used: u32,
     bufs_registered: bool,
     pbuf_enabled: bool,
-    pbuf_region: Arc<MmapRegion>,
-    pbuf_size: usize,
+    _pbuf_region: Arc<MmapRegion>,
     #[cfg(target_os = "linux")]
     self_weak: Mutex<Weak<ShardHandle>>,
 }
@@ -454,8 +453,7 @@ impl Core7UringPool {
                     flags_used,
                     bufs_registered,
                     pbuf_enabled,
-                    pbuf_region,
-                    pbuf_size: cfg.pbuf_size as usize,
+                    _pbuf_region: pbuf_region,
                     self_weak: Mutex::new(Weak::new()),
                 });
                 let weak = Arc::downgrade(&handle);
@@ -713,7 +711,7 @@ enum SendKind {
 #[cfg(target_os = "linux")]
 struct InFlightSend {
     slot: u32,
-    fd: Arc<OwnedFd>,
+    _fd: Arc<OwnedFd>,
     kind: SendKind,
 }
 
@@ -932,6 +930,21 @@ fn run_shard_thread(
             break;
         }
 
+        // Re-arm eventfd poll BEFORE clearing wakeup_pending so no producer signal is lost.
+        if !poll_armed && !shutting_down {
+            let mut ebuf = [0u8; 8];
+            while unsafe {
+                libc::read(event_fd.as_raw_fd(), ebuf.as_mut_ptr() as *mut _, ebuf.len())
+            } > 0
+            {}
+            let mut rc = unsafe { core7_uring_prep_poll_in(raw, event_fd.as_raw_fd(), EVENTFD_TAG) };
+            if rc == -libc::EAGAIN {
+                let _ = unsafe { core7_uring_submit(raw) };
+                rc = unsafe { core7_uring_prep_poll_in(raw, event_fd.as_raw_fd(), EVENTFD_TAG) };
+            }
+            poll_armed = rc == 0;
+        }
+
         // Clear wakeup flag BEFORE draining so concurrent producers re-signal eventfd.
         wakeup_pending.store(false, Ordering::Release);
         let drained: Vec<ShardCmd> = queue
@@ -1070,7 +1083,7 @@ fn run_shard_thread(
                             len: n,
                         }
                     };
-                    sends.insert(sid, InFlightSend { slot, fd, kind });
+                    sends.insert(sid, InFlightSend { slot, _fd: fd, kind });
                     sq_tags.insert(sid, SqTag::Send { send_id: sid });
                 }
                 ShardCmd::Shutdown => {
@@ -1086,16 +1099,6 @@ fn run_shard_thread(
             }
         }
 
-        if !poll_armed && !shutting_down {
-            let mut ebuf = [0u8; 8];
-            while unsafe {
-                libc::read(event_fd.as_raw_fd(), ebuf.as_mut_ptr() as *mut _, ebuf.len())
-            } > 0
-            {}
-            poll_armed =
-                unsafe { core7_uring_prep_poll_in(raw, event_fd.as_raw_fd(), EVENTFD_TAG) == 0 };
-        }
-
         drain_pending_rearms(
             raw,
             &mut conns,
@@ -1106,7 +1109,7 @@ fn run_shard_thread(
         );
 
         let has_queued = queue.lock().is_ok_and(|q| !q.is_empty());
-        let timeout_ms = if has_queued {
+        let timeout_ms = if has_queued || (!poll_armed && !shutting_down) {
             0
         } else if shutting_down {
             50

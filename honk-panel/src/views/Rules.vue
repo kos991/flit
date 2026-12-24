@@ -7,7 +7,16 @@ import * as sysApi from '../api/sys'
 import { getLanDevices, saveLanDeviceAlias } from '../api/trace'
 import { formatNodeDisplayName, nodePresentation } from '../nodePresentation'
 import { classifyConnectionEgress, extractClientIp, toNum } from '../topologyModel'
-import { buildAppSpotlight, buildSparklinePaths, computeAppOccupancy, formatRate, shouldShowIpMeta } from '../appTelemetry'
+import {
+  buildAppSpotlight,
+  buildBidirectionalImpulseBars,
+  buildSparklinePaths,
+  computeAppOccupancy,
+  formatCompactBytes,
+  formatCompactRate,
+  formatRate,
+  shouldShowIpMeta,
+} from '../appTelemetry'
 import ServiceIcon from '../components/ServiceIcon.vue'
 import DeviceBrandIcon from '../components/DeviceBrandIcon.vue'
 import DeviceServiceDrawer from '../components/DeviceServiceDrawer.vue'
@@ -621,33 +630,45 @@ function formatAppTooltip(app) {
   return parts.join(' | ')
 }
 
-const WAVE_WINDOW = 16
+const WAVE_WINDOW = 28
+const DRAWER_WAVE_WINDOW = 36
 const waveHistory = ref({})
-let lastTrafficSampleByIp = new Map()
+const liveTrafficByKey = ref({})
+let lastTrafficSampleByKey = new Map()
+let activeTrafficLoad = null
 
-function recordWaveSamples(byIp) {
+function recordWaveSamples(byKey) {
   const now = Date.now()
   const next = { ...waveHistory.value }
-  const seen = new Set([...byIp.keys(), ...Object.keys(next)])
+  const seen = new Set([...byKey.keys(), ...Object.keys(next)])
   let changed = false
 
-  for (const ip of seen) {
-    const cur = byIp.get(ip)
-    const curBytes = Number(cur?.totalBytes || 0)
-    const prev = lastTrafficSampleByIp.get(ip)
-    let rateBps = 0
+  for (const key of seen) {
+    const cur = byKey.get(key)
+    const curUp = Math.max(0, Number(cur?.upBytes || 0))
+    const curDown = Math.max(0, Number(cur?.downBytes || 0))
+    const prev = lastTrafficSampleByKey.get(key)
+    let upBps = 0
+    let downBps = 0
     if (prev) {
-      const dtSec = Math.max(1, (now - prev.tsMs) / 1000)
-      const delta = curBytes - prev.bytes
-      if (delta > 0) {
-        rateBps = Math.round(delta / dtSec)
-      }
+      const dtSec = Math.max(0.5, (now - prev.tsMs) / 1000)
+      const dUp = curUp - prev.upBytes
+      const dDown = curDown - prev.downBytes
+      if (dUp > 0) upBps = Math.round(dUp / dtSec)
+      if (dDown > 0) downBps = Math.round(dDown / dtSec)
     }
-    lastTrafficSampleByIp.set(ip, { bytes: curBytes, tsMs: now })
-    const arr = Array.isArray(next[ip]) ? next[ip].slice(-(WAVE_WINDOW - 1)) : []
-    while (arr.length < WAVE_WINDOW - 1) arr.unshift(0)
-    arr.push(rateBps)
-    next[ip] = arr
+    const nextUp = prev ? Math.max(prev.upBytes, curUp) : curUp
+    const nextDown = prev ? Math.max(prev.downBytes, curDown) : curDown
+    lastTrafficSampleByKey.set(key, { upBytes: nextUp, downBytes: nextDown, tsMs: now })
+
+    const rawHist = next[key]
+    const prevUpArr = Array.isArray(rawHist?.up) ? rawHist.up.slice(-(DRAWER_WAVE_WINDOW - 1)) : []
+    const prevDownArr = Array.isArray(rawHist?.down) ? rawHist.down.slice(-(DRAWER_WAVE_WINDOW - 1)) : []
+    while (prevUpArr.length < DRAWER_WAVE_WINDOW - 1) prevUpArr.unshift(0)
+    while (prevDownArr.length < DRAWER_WAVE_WINDOW - 1) prevDownArr.unshift(0)
+    prevUpArr.push(upBps)
+    prevDownArr.push(downBps)
+    next[key] = { up: prevUpArr, down: prevDownArr }
     changed = true
   }
   if (changed) waveHistory.value = next
@@ -655,17 +676,42 @@ function recordWaveSamples(byIp) {
 
 function deviceWave(ip, mac = '', stats = null) {
   const key = deviceKeyFor(mac, ip)
-  const samples = key && Array.isArray(waveHistory.value[key]) ? waveHistory.value[key] : Array(WAVE_WINDOW).fill(0)
-  const card = buildSparklinePaths(samples, 112, 28, 3)
-  const drawer = buildSparklinePaths(samples, 320, 42, 4)
-  const rateBps = samples.length ? samples[samples.length - 1] : 0
+  const hist = key ? waveHistory.value[key] : null
+  const upSamples = Array.isArray(hist?.up) ? hist.up : Array(DRAWER_WAVE_WINDOW).fill(0)
+  const downSamples = Array.isArray(hist?.down) ? hist.down : Array(DRAWER_WAVE_WINDOW).fill(0)
+  const combinedSamples = upSamples.slice(-WAVE_WINDOW).map((u, i) => u + (downSamples.slice(-WAVE_WINDOW)[i] || 0))
+
+  const cardImpulse = buildBidirectionalImpulseBars(upSamples, downSamples, {
+    count: WAVE_WINDOW,
+    width: 92,
+    height: 28,
+  })
+  const drawerImpulse = buildBidirectionalImpulseBars(upSamples, downSamples, {
+    count: DRAWER_WAVE_WINDOW,
+    width: 320,
+    height: 44,
+  })
+  const card = buildSparklinePaths(combinedSamples, 112, 28, 3)
+  const drawer = buildSparklinePaths(combinedSamples, 320, 42, 4)
+
+  const upRateBps = cardImpulse.latestUp
+  const downRateBps = cardImpulse.latestDown
+  const rateBps = upRateBps + downRateBps
   const hasActiveConns = Number(stats?.activeConns ?? stats?.conns ?? 0) > 0
   return {
-    samples,
+    samples: combinedSamples,
+    upSamples: upSamples.slice(-WAVE_WINDOW),
+    downSamples: downSamples.slice(-WAVE_WINDOW),
+    bars: cardImpulse.bars,
+    drawerBars: drawerImpulse.bars,
+    upRateBps,
+    downRateBps,
+    upRateCompact: formatCompactRate(upRateBps),
+    downRateCompact: formatCompactRate(downRateBps),
     rateBps,
     rateLabel: rateBps > 0 ? formatRate(rateBps) : (hasActiveConns ? '活跃' : '空闲'),
-    peakLabel: formatRate(card.peak),
-    active: card.active || hasActiveConns,
+    peakLabel: formatRate(Math.max(cardImpulse.peak, card.peak)),
+    active: cardImpulse.active || card.active || hasActiveConns,
     linePath: card.linePath,
     areaPath: card.areaPath,
     drawerLinePath: drawer.linePath,
@@ -713,10 +759,14 @@ const clientTrafficByIp = computed(() => {
       conns: c.conns,
       proxyConns: c.proxyConns,
       directConns: c.directConns,
+      upBytes: c.upBytes,
+      downBytes: c.downBytes,
       totalBytes: c.totalBytes,
       totalLabel: formatByteSize(c.totalBytes),
       upLabel: formatByteSize(c.upBytes),
       downLabel: formatByteSize(c.downBytes),
+      upCompact: formatCompactBytes(c.upBytes),
+      downCompact: formatCompactBytes(c.downBytes),
     })
   }
   return out
@@ -734,11 +784,31 @@ function statsForDevice(ip, mac = '', isConflict = false) {
     const hit = clientTrafficByIp.value.get(ipLow)
     if (hit) return hit
   }
-  return { conns: 0, proxyConns: 0, directConns: 0, totalBytes: 0, totalLabel: '0 B', upLabel: '0 B', downLabel: '0 B' }
+  return {
+    conns: 0,
+    proxyConns: 0,
+    directConns: 0,
+    upBytes: 0,
+    downBytes: 0,
+    totalBytes: 0,
+    totalLabel: '0 B',
+    upLabel: '0 B',
+    downLabel: '0 B',
+    upCompact: '0 B',
+    downCompact: '0 B',
+  }
 }
 
 function effectiveStatsForDevice(ip, mac = '', apps = [], isConflict = false) {
   const base = statsForDevice(ip, mac, isConflict)
+  const macLow = normalizeMacKey(mac)
+  const ipLow = String(ip || '').trim().toLowerCase()
+  const conflict = isConflict || (ipLow && conflictingIpSet.value.has(ipLow))
+  const liveHit =
+    (macLow && liveTrafficByKey.value[macLow]) ||
+    (!conflict && ipLow ? liveTrafficByKey.value[ipLow] : null) ||
+    null
+
   let appBytes = 0
   let appConns = 0
   let appActiveConns = 0
@@ -747,13 +817,22 @@ function effectiveStatsForDevice(ip, mac = '', apps = [], isConflict = false) {
     appConns += Number(a?.conns) || 0
     appActiveConns += Number(a?.active_conns) || 0
   }
-  const totalBytes = Math.max(base.totalBytes, appBytes)
-  const conns = Math.max(base.conns, appActiveConns || appConns)
+  const upBytes = Math.max(Number(base.upBytes || 0), Number(liveHit?.upBytes || 0))
+  const downBytes = Math.max(Number(base.downBytes || 0), Number(liveHit?.downBytes || 0))
+  const totalBytes = Math.max(upBytes + downBytes, Number(base.totalBytes || 0), appBytes)
+  const activeConns = Math.max(base.conns, appActiveConns, Number(liveHit?.activeConns || 0))
+  const conns = Math.max(activeConns, appConns)
   return {
     ...base,
     conns,
-    activeConns: Math.max(base.conns, appActiveConns),
+    activeConns,
+    upBytes,
+    downBytes,
     totalBytes,
+    upLabel: formatByteSize(upBytes),
+    downLabel: formatByteSize(downBytes),
+    upCompact: formatCompactBytes(upBytes),
+    downCompact: formatCompactBytes(downBytes),
     totalLabel: formatByteSize(totalBytes),
   }
 }
@@ -771,12 +850,58 @@ const lanDevices = ref([])
 const lanLoading = ref(false)
 let activeLanLoad = null
 
+function mergeMonotonicTrafficRows(rows) {
+  if (!Array.isArray(rows) || !rows.length) return
+  const next = { ...liveTrafficByKey.value }
+  let changed = false
+  for (const row of rows) {
+    const ip = String(row?.ip || '').trim().toLowerCase()
+    const mac = normalizeMacKey(row?.mac)
+    const up = Math.max(0, Number(row?.upload_bytes) || 0)
+    const down = Math.max(0, Number(row?.download_bytes) || 0)
+    const activeConns = Math.max(0, Number(row?.active_connections ?? row?.active_conns) || 0)
+    const keys = [mac, ip].filter(Boolean)
+    for (const k of keys) {
+      const prev = next[k]
+      const mergedUp = Math.max(Number(prev?.upBytes || 0), up)
+      const mergedDown = Math.max(Number(prev?.downBytes || 0), down)
+      if (
+        !prev ||
+        mergedUp !== prev.upBytes ||
+        mergedDown !== prev.downBytes ||
+        activeConns !== prev.activeConns
+      ) {
+        next[k] = { upBytes: mergedUp, downBytes: mergedDown, activeConns }
+        changed = true
+      }
+    }
+  }
+  if (changed) liveTrafficByKey.value = next
+}
+
+async function loadDeviceTraffic() {
+  if (activeTrafficLoad || typeof api.getDeviceTraffic !== 'function') return activeTrafficLoad
+  activeTrafficLoad = (async () => {
+    try {
+      const res = await api.getDeviceTraffic()
+      mergeMonotonicTrafficRows(res?.devices)
+    } catch {
+      // Fall back silently to /sys/trace/devices & active connection totals.
+    } finally {
+      activeTrafficLoad = null
+    }
+  })()
+  return activeTrafficLoad
+}
+
 async function loadLanDevices(forceRefresh = false) {
   if (activeLanLoad) return activeLanLoad
   lanLoading.value = true
   activeLanLoad = (async () => {
     try {
-      lanDevices.value = (await getLanDevices(undefined, { refresh: Boolean(forceRefresh) })) || []
+      const list = (await getLanDevices(undefined, { refresh: Boolean(forceRefresh) })) || []
+      lanDevices.value = list
+      mergeMonotonicTrafficRows(list)
     } catch {
       // ignore scan error
     } finally {
@@ -788,28 +913,34 @@ async function loadLanDevices(forceRefresh = false) {
 }
 
 watch(
-  [clientTrafficByIp, lanDevices],
-  ([byKey, devs]) => {
+  [clientTrafficByIp, lanDevices, liveTrafficByKey],
+  ([byKey, devs, liveMap]) => {
     const merged = new Map()
+    const upsert = (key, upBytes, downBytes) => {
+      if (!key) return
+      const prev = merged.get(key)
+      merged.set(key, {
+        upBytes: Math.max(Number(prev?.upBytes || 0), Math.max(0, Number(upBytes) || 0)),
+        downBytes: Math.max(Number(prev?.downBytes || 0), Math.max(0, Number(downBytes) || 0)),
+      })
+    }
     for (const [key, entry] of byKey.entries()) {
-      merged.set(key, { totalBytes: Number(entry?.totalBytes || 0) })
+      upsert(key, entry?.upBytes, entry?.downBytes)
+    }
+    for (const [key, entry] of Object.entries(liveMap || {})) {
+      upsert(key, entry?.upBytes, entry?.downBytes)
     }
     for (const d of devs || []) {
       const ip = String(d?.ip || '').trim().toLowerCase()
       const mac = normalizeMacKey(d?.mac)
       const key = deviceKeyFor(mac, ip)
       if (!key) continue
-      const isConflict = Boolean(d?.ip_conflict) || (ip && conflictingIpSet.value.has(ip))
-      let appBytes = 0
-      for (const a of d?.apps || []) appBytes += Number(a?.bytes) || 0
-      const liveApps =
-        (mac && liveAppsByKey.value.get(mac)) ||
-        (!isConflict && ip ? liveAppsByKey.value.get(ip) : null)
-      if (liveApps) {
-        for (const a of liveApps.apps.values()) appBytes += Number(a?.bytes) || 0
-      }
-      const prev = merged.get(key)?.totalBytes || 0
-      if (appBytes > prev) merged.set(key, { totalBytes: appBytes })
+      const liveHit = (mac && liveMap[mac]) || (ip && liveMap[ip]) || null
+      upsert(
+        key,
+        Math.max(Number(d?.upload_bytes || 0), Number(liveHit?.upBytes || 0)),
+        Math.max(Number(d?.download_bytes || 0), Number(liveHit?.downBytes || 0)),
+      )
     }
     recordWaveSamples(merged)
   },
@@ -1394,15 +1525,22 @@ async function refreshAll() {
 }
 
 let livePollTimer = null
+let trafficPollTimer = null
 
 onMounted(() => {
   loadLanDevices()
+  loadDeviceTraffic()
   if (!data.config?.sources?.length || !data.rules?.length) {
     Promise.allSettled([data.refreshConfig(), data.refreshRules(), data.refreshGroups()])
   }
   if (typeof data.refreshConnections === 'function') {
     data.refreshConnections().catch(() => null)
   }
+  trafficPollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (busy.value) return
+    loadDeviceTraffic()
+  }, 1500)
   livePollTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (busy.value) return
@@ -1410,10 +1548,14 @@ onMounted(() => {
     if (typeof data.refreshConnections === 'function') {
       data.refreshConnections().catch(() => null)
     }
-  }, 4000)
+  }, 4500)
 })
 
 onBeforeUnmount(() => {
+  if (trafficPollTimer) {
+    clearInterval(trafficPollTimer)
+    trafficPollTimer = null
+  }
   if (livePollTimer) {
     clearInterval(livePollTimer)
     livePollTimer = null
@@ -1477,158 +1619,152 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-if="configuredDevices.length" class="rl-dev-list">
+        <div v-if="configuredDevices.length" class="rl-term-table">
+          <div class="rl-term-head">
+            <div>终端设备</div>
+            <div>IP / MAC</div>
+            <div>代理出口</div>
+            <div class="ta-right">实时速率</div>
+            <div class="ta-right">累计流量</div>
+          </div>
           <article
-            v-for="(dev, idx) in configuredDevices"
+            v-for="dev in configuredDevices"
             :key="dev.id"
-            class="rl-dev-card"
+            class="rl-dev-card rl-term-row"
             :class="{ selected: drawerDeviceId === dev.id, offline: !dev.online }"
           >
-            <div class="rl-dev-top">
-              <!-- 左：设备标识 -->
-              <div class="rd-ident">
-                <div class="rd-ico" :class="[dev.online ? 'on' : 'off', { branded: !!dev.brand }]" :title="dev.evidence || dev.vendor || ''">
-                  <DeviceBrandIcon :brand="dev.brand" :device-type="dev.iconKind" :size="16" />
-                </div>
+            <!-- 1. 终端设备 -->
+            <div class="rd-ident">
+              <div class="rd-ico" :class="[dev.online ? 'on' : 'off', { branded: !!dev.brand }]" :title="dev.evidence || dev.vendor || ''">
+                <DeviceBrandIcon :brand="dev.brand" :device-type="dev.iconKind" :size="17" />
+              </div>
 
-                <div class="rd-ident-text">
-                  <div class="rd-name-row">
-                    <input
-                      v-if="renamingId === dev.id"
-                      v-model="renameDraft"
-                      :data-rename-input="dev.id"
-                      class="rl-rename-input"
-                      maxlength="32"
-                      placeholder="输入备注名，留空恢复自动识别"
-                      @keydown.enter.prevent="commitInlineRename(dev)"
-                      @keydown.esc.prevent="renamingId = ''"
-                      @blur="commitInlineRename(dev)"
-                    />
-                    <button
-                      v-else
-                      type="button"
-                      class="rd-name-btn"
-                      title="点击修改设备备注名"
-                      @click="startInlineRename(dev)"
+              <div class="rd-ident-text">
+                <div class="rd-name-row">
+                  <input
+                    v-if="renamingId === dev.id"
+                    v-model="renameDraft"
+                    :data-rename-input="dev.id"
+                    class="rl-rename-input"
+                    maxlength="32"
+                    placeholder="输入备注名，留空恢复自动识别"
+                    @keydown.enter.prevent="commitInlineRename(dev)"
+                    @keydown.esc.prevent="renamingId = ''"
+                    @blur="commitInlineRename(dev)"
+                  />
+                  <button
+                    v-else
+                    type="button"
+                    class="rd-name-btn"
+                    title="点击修改设备备注名"
+                    @click="startInlineRename(dev)"
+                  >
+                    <span class="rd-name" :class="{ mono: !dev.isCustomName && !dev.isAutoIdentified }">{{ dev.label }}</span>
+                  </button>
+                  <span class="rl-dot" :class="dev.online ? 'on' : 'off'"></span>
+                  <span v-if="dev.fpTag" class="rd-fp-chip" :title="dev.evidence || ''">{{ dev.fpTag }}</span>
+                </div>
+                <div v-if="dev.hostname && dev.hostname !== dev.label && shouldShowIpMeta(dev.label, dev.hostname)" class="rl-term-sub mono">{{ dev.hostname }}</div>
+                <div v-if="dev.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(dev)">
+                  <div class="rl-app-stack">
+                    <span
+                      v-for="item in dev.spotlight.icons"
+                      :key="item.key"
+                      class="rl-stack-ico"
+                      :class="{ live: item.active_conns > 0 }"
+                      :title="`${item.name} ${formatOccMetric(item)}`"
                     >
-                      <span class="rd-name" :class="{ mono: !dev.isCustomName && !dev.isAutoIdentified }">{{ dev.label }}</span>
-                    </button>
-                    <span v-if="dev.fpTag" class="rd-fp-chip" :title="dev.evidence || ''">{{ dev.fpTag }}</span>
-                    <span class="rl-dot" :class="dev.online ? 'on' : 'off'"></span>
-                  </div>
-                  <div class="rd-meta mono">
-                    <span v-if="shouldShowIpMeta(dev.label, dev.ip)">{{ dev.ip }} · </span>
-                    <span>{{ dev.mac || '按 IP 匹配' }}</span>
-                    <span v-if="dev.randomMac" class="rd-rand-tag" :title="dev.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
-                    <span v-if="dev.ipConflict" class="rd-conflict-tag mono" title="检测到同一 IP 存在多个不同 MAC，请检查主路由 DHCP 地址冲突">IP 冲突</span>
-                    <span v-if="!dev.online" class="rd-off-tag">离线</span>
-                  </div>
-                  <div v-if="dev.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(dev)">
-                    <div class="rl-app-stack">
-                      <span
-                        v-for="item in dev.spotlight.icons"
-                        :key="item.key"
-                        class="rl-stack-ico"
-                        :class="{ live: item.active_conns > 0 }"
-                        :title="`${item.name} ${formatOccMetric(item)}`"
-                      >
-                        <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="13" />
-                        <span v-else class="rl-occ-dot" :style="{ background: item.color }"></span>
-                      </span>
-                      <span v-if="dev.spotlight.overflowCount > 0" class="rl-stack-more mono">+{{ dev.spotlight.overflowCount }}</span>
-                    </div>
-                    <span class="rl-app-focus">
-                      <template v-if="dev.spotlight.isLive && dev.spotlight.leadApp">
-                        <span class="rl-eq" aria-hidden="true"><i></i><i></i><i></i></span>
-                        <span class="focus-lead">{{ dev.spotlight.leadApp.app_name || dev.spotlight.leadApp.name }} {{ formatOccMetric(dev.spotlight.leadApp) }}</span>
-                        <span v-if="dev.spotlight.totalCount > 1" class="focus-sub">等 {{ dev.spotlight.totalCount }} 应用</span>
-                      </template>
-                      <template v-else>
-                        <span class="focus-sub">近期 {{ dev.spotlight.totalCount }} 应用 · {{ dev.spotlight.topNames }} 为主</span>
-                      </template>
+                      <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="12" />
+                      <span v-else class="rl-occ-dot" :style="{ background: item.color }"></span>
                     </span>
+                    <span v-if="dev.spotlight.overflowCount > 0" class="rl-stack-more mono">+{{ dev.spotlight.overflowCount }}</span>
                   </div>
+                  <span class="rl-app-focus">
+                    <template v-if="dev.spotlight.isLive && dev.spotlight.leadApp">
+                      <span class="rl-eq" aria-hidden="true"><i></i><i></i><i></i></span>
+                      <span class="focus-lead">{{ dev.spotlight.leadApp.app_name || dev.spotlight.leadApp.name }}</span>
+                    </template>
+                    <template v-else>
+                      <span class="focus-sub">{{ dev.spotlight.topNames }}</span>
+                    </template>
+                  </span>
                 </div>
               </div>
+            </div>
 
-              <!-- 中左：细分服务胶囊 -->
-              <div class="rd-services" @click="openDeviceDrawer(dev)">
-                <template v-if="dev.serviceEntries.length">
-                  <span
-                    v-for="item in dev.serviceEntries.slice(0, 6)"
-                    :key="item.key"
-                    class="rl-svc-pill"
-                    :title="`${item.name} → ${formatOutboundBadge(item.outbound)}`"
-                  >
-                    <ServiceIcon :name="item.key" :size="13" />
-                    <span>{{ item.shortName }}</span>
-                    <span class="sp-out">{{ formatShortOutboundBadge(item.outbound) }}</span>
-                  </span>
-                  <span v-if="dev.serviceEntries.length > 6" class="rl-cnt mono">+{{ dev.serviceEntries.length - 6 }}</span>
+            <!-- 2. IP / MAC -->
+            <div class="rl-ip-cell mono">
+              <div class="rl-ip-val">{{ dev.ip || '按 MAC 匹配' }}</div>
+              <div class="rl-mac-row">
+                <span class="rl-mac-val">{{ dev.mac || '按 IP 匹配' }}</span>
+                <span v-if="dev.randomMac" class="rd-rand-tag" :title="dev.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机</span>
+                <span v-if="dev.ipConflict" class="rd-conflict-tag" title="检测到同一 IP 存在多个不同 MAC，请检查主路由 DHCP 地址冲突">冲突</span>
+                <span v-if="!dev.online" class="rd-off-tag">离线</span>
+              </div>
+            </div>
+
+            <!-- 3. 代理出口 -->
+            <div class="rd-acts">
+              <select
+                class="rl-select"
+                :value="dev.base || 'none'"
+                :disabled="!!busy"
+                :aria-label="`${dev.label} 默认流量`"
+                @change="setDeviceServiceRoute(dev.id, 'base', $event.target.value)"
+              >
+                <option v-for="opt in baseOutboundOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+                <option
+                  v-if="dev.base && dev.base !== 'none' && !baseOutboundOptions.some((o) => o.value === dev.base)"
+                  :value="dev.base"
+                >
+                  {{ formatShortOutboundBadge(dev.base) }}
+                </option>
+              </select>
+
+              <button
+                type="button"
+                class="rl-btn-sm"
+                :class="{ active: drawerDeviceId === dev.id }"
+                :disabled="!!busy"
+                :title="dev.serviceEntries.length ? dev.serviceEntries.map((s) => `${s.shortName} → ${formatShortOutboundBadge(s.outbound)}`).join(' · ') : '配置应用平台细分分流'"
+                @click="openDeviceDrawer(dev)"
+              >
+                细分<span v-if="dev.serviceCount > 0" class="mono">({{ dev.serviceCount }})</span>
+              </button>
+
+              <button
+                type="button"
+                class="rl-btn-sm danger"
+                title="移除此设备全部规则"
+                :disabled="!!busy"
+                @click="removeDeviceAllRules(dev.id)"
+              >
+                ×
+              </button>
+            </div>
+
+            <!-- 4. 实时速率（镜像双向流量冲击柱） -->
+            <div
+              class="rl-wave-box rl-impulse-cell"
+              :title="`实时 ↑ ${dev.wave.upRateCompact} / ↓ ${dev.wave.downRateCompact} · 峰值 ${dev.wave.peakLabel}`"
+              @click="openDeviceDrawer(dev)"
+            >
+              <svg class="rl-wave-svg rl-impulse-svg" viewBox="0 0 92 28" width="92" height="28" aria-hidden="true">
+                <template v-for="(bar, bi) in dev.wave.bars" :key="bi">
+                  <rect :x="bar.x" :y="bar.yUp" :width="bar.w" :height="bar.hUp" rx="0.95" fill="#3b82f6" :opacity="bar.upActive ? 0.95 : 0.28" />
+                  <rect :x="bar.x" :y="bar.yDown" :width="bar.w" :height="bar.hDown" rx="0.95" fill="#22c55e" :opacity="bar.downActive ? 0.95 : 0.25" />
                 </template>
-                <span v-else class="rl-muted-hint">未细分平台 · 点击配置</span>
+              </svg>
+              <div class="rl-rate-stack mono">
+                <span class="r-up" :class="{ active: dev.wave.upRateBps >= 1024 }">↑ {{ dev.wave.upRateCompact }}</span>
+                <span class="r-down" :class="{ active: dev.wave.downRateBps >= 1024 }">↓ {{ dev.wave.downRateCompact }}</span>
               </div>
+            </div>
 
-              <!-- 中右：实时流量波形 -->
-              <div class="rl-wave-box" @click="openDeviceDrawer(dev)" :title="`实时速率 ${dev.wave.rateLabel} · 峰值 ${dev.wave.peakLabel} · 累计 ${dev.stats.totalLabel}`">
-                <svg class="rl-wave-svg" viewBox="0 0 112 28" preserveAspectRatio="none" aria-hidden="true">
-                  <defs>
-                    <linearGradient :id="`wf-c-${idx}`" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="currentColor" stop-opacity="0.34" />
-                      <stop offset="100%" stop-color="currentColor" stop-opacity="0.02" />
-                    </linearGradient>
-                  </defs>
-                  <line x1="0" y1="14" x2="112" y2="14" class="wf-grid" />
-                  <path :d="dev.wave.areaPath" :fill="`url(#wf-c-${idx})`" :class="dev.wave.active ? 'wf-area active' : 'wf-area'" />
-                  <path :d="dev.wave.linePath" fill="none" :class="dev.wave.active ? 'wf-line active' : 'wf-line'" />
-                </svg>
-                <div class="rl-wave-meta mono">
-                  <span class="w-rate" :class="{ active: dev.wave.active }">{{ dev.wave.rateLabel }}</span>
-                  <span class="w-sub">
-                    {{ dev.stats.totalBytes > 0 ? dev.stats.totalLabel : (dev.stats.conns > 0 ? `${dev.stats.conns}连接` : '0 B') }}
-                  </span>
-                </div>
-              </div>
-
-              <!-- 右：默认出口 + 细分 + 删除 -->
-              <div class="rd-acts">
-                <select
-                  class="rl-select"
-                  :value="dev.base || 'none'"
-                  :disabled="!!busy"
-                  :aria-label="`${dev.label} 默认流量`"
-                  @change="setDeviceServiceRoute(dev.id, 'base', $event.target.value)"
-                >
-                  <option v-for="opt in baseOutboundOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-                  <option
-                    v-if="dev.base && dev.base !== 'none' && !baseOutboundOptions.some((o) => o.value === dev.base)"
-                    :value="dev.base"
-                  >
-                    {{ formatShortOutboundBadge(dev.base) }}
-                  </option>
-                </select>
-
-                <button
-                  type="button"
-                  class="rl-btn-sm"
-                  :class="{ active: drawerDeviceId === dev.id }"
-                  :disabled="!!busy"
-                  @click="openDeviceDrawer(dev)"
-                >
-                  细分
-                  <span v-if="dev.serviceCount > 0" class="mono">({{ dev.serviceCount }})</span>
-                </button>
-
-                <button
-                  type="button"
-                  class="rl-btn-sm danger"
-                  title="移除此设备全部规则"
-                  :disabled="!!busy"
-                  @click="removeDeviceAllRules(dev.id)"
-                >
-                  ×
-                </button>
-              </div>
+            <!-- 5. 累计流量 -->
+            <div class="rl-total-cell mono" @click="openDeviceDrawer(dev)">
+              <div class="t-row"><span class="t-arrow up">↑</span><span class="t-val">{{ dev.stats.upCompact }}</span></div>
+              <div class="t-row"><span class="t-arrow down">↓</span><span class="t-val strong">{{ dev.stats.downCompact }}</span></div>
             </div>
           </article>
         </div>
@@ -1648,101 +1784,118 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-if="unconfiguredLanDevices.length" class="rl-lan-list">
+        <div v-if="unconfiguredLanDevices.length" class="rl-term-table">
+          <div class="rl-term-head">
+            <div>终端设备</div>
+            <div>IP / MAC</div>
+            <div>代理出口</div>
+            <div class="ta-right">实时速率</div>
+            <div class="ta-right">累计流量</div>
+          </div>
           <article
-            v-for="(d, idx) in unconfiguredLanDevices"
+            v-for="d in unconfiguredLanDevices"
             :key="d.id"
-            class="rl-lan-row"
+            class="rl-lan-row rl-term-row"
             :class="{ selected: drawerDeviceId === d.id }"
           >
-            <div class="rl-lan-top">
-              <div class="rl-lan-left">
-                <div class="rl-lan-ico" :class="{ branded: !!d.brand }" :title="d.evidence || d.vendor || '点击名称可自定义备注'">
-                  <DeviceBrandIcon :brand="d.brand" :device-type="d.iconKind" :size="15" />
-                  <span class="rl-lan-online-dot"></span>
-                </div>
-                <div class="rl-lan-ident-text">
-                  <div class="rl-lan-head-row">
-                    <input
-                      v-if="renamingId === d.id"
-                      v-model="renameDraft"
-                      :data-rename-input="d.id"
-                      class="rl-rename-input"
-                      maxlength="32"
-                      placeholder="输入备注名，留空恢复自动识别"
-                      @keydown.enter.prevent="commitInlineRename(d)"
-                      @keydown.esc.prevent="renamingId = ''"
-                      @blur="commitInlineRename(d)"
-                    />
-                    <button v-else type="button" class="rd-name-btn" :title="d.evidence ? `${d.evidence} · 点击自定义备注` : '点击自定义设备备注'" @click="startInlineRename(d)">
-                      <span class="rd-name" :class="{ mono: !d.isCustomName && !d.isAutoIdentified }">{{ d.label }}</span>
-                    </button>
-                    <span v-if="d.fpTag" class="rd-fp-chip" :title="d.evidence || ''">{{ d.fpTag }}</span>
-                    <span v-if="shouldShowIpMeta(d.label, d.ip)" class="rd-meta mono">{{ d.ip }}</span>
-                    <span v-if="d.mac" class="rd-meta mono">{{ d.mac }}</span>
-                    <span v-if="d.randomMac" class="rd-rand-tag mono" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机 MAC</span>
-                    <span v-if="d.ipConflict" class="rd-conflict-tag mono" title="检测到同一 IP 存在多个不同 MAC，请检查主路由 DHCP 地址冲突">IP 冲突</span>
-                  </div>
-                  <div v-if="d.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(d)">
-                    <div class="rl-app-stack">
-                      <span
-                        v-for="item in d.spotlight.icons"
-                        :key="item.key"
-                        class="rl-stack-ico"
-                        :class="{ live: item.active_conns > 0 }"
-                        :title="`${item.name} ${formatOccMetric(item)}`"
-                      >
-                        <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="13" />
-                        <span v-else class="rl-occ-dot" :style="{ background: item.color }"></span>
-                      </span>
-                      <span v-if="d.spotlight.overflowCount > 0" class="rl-stack-more mono">+{{ d.spotlight.overflowCount }}</span>
-                    </div>
-                    <span class="rl-app-focus">
-                      <template v-if="d.spotlight.isLive && d.spotlight.leadApp">
-                        <span class="rl-eq" aria-hidden="true"><i></i><i></i><i></i></span>
-                        <span class="focus-lead">{{ d.spotlight.leadApp.app_name || d.spotlight.leadApp.name }} {{ formatOccMetric(d.spotlight.leadApp) }}</span>
-                        <span v-if="d.spotlight.totalCount > 1" class="focus-sub">等 {{ d.spotlight.totalCount }} 应用</span>
-                      </template>
-                      <template v-else>
-                        <span class="focus-sub">近期 {{ d.spotlight.totalCount }} 应用 · {{ d.spotlight.topNames }} 为主</span>
-                      </template>
-                    </span>
-                  </div>
-                </div>
+            <!-- 1. 终端设备 -->
+            <div class="rd-ident">
+              <div class="rd-ico on" :class="{ branded: !!d.brand }" :title="d.evidence || d.vendor || '点击名称可自定义备注'">
+                <DeviceBrandIcon :brand="d.brand" :device-type="d.iconKind" :size="17" />
               </div>
-
-              <div class="rl-wave-box" @click="openDeviceDrawer(d)" :title="`实时速率 ${d.wave.rateLabel} · 累计 ${d.stats.totalLabel}`">
-                <svg class="rl-wave-svg" viewBox="0 0 112 28" preserveAspectRatio="none" aria-hidden="true">
-                  <defs>
-                    <linearGradient :id="`wf-u-${idx}`" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="currentColor" stop-opacity="0.34" />
-                      <stop offset="100%" stop-color="currentColor" stop-opacity="0.02" />
-                    </linearGradient>
-                  </defs>
-                  <line x1="0" y1="14" x2="112" y2="14" class="wf-grid" />
-                  <path :d="d.wave.areaPath" :fill="`url(#wf-u-${idx})`" :class="d.wave.active ? 'wf-area active' : 'wf-area'" />
-                  <path :d="d.wave.linePath" fill="none" :class="d.wave.active ? 'wf-line active' : 'wf-line'" />
-                </svg>
-                <div class="rl-wave-meta mono">
-                  <span class="w-rate" :class="{ active: d.wave.active }">{{ d.wave.rateLabel }}</span>
-                  <span class="w-sub">
-                    {{ d.stats.activeConns > 0 ? `${d.stats.activeConns}活跃 · ${d.stats.totalLabel}` : (d.stats.totalBytes > 0 ? d.stats.totalLabel : (d.recent_dns_hits > 0 ? `近期 DNS ${d.recent_dns_hits}次` : '空闲')) }}
+              <div class="rd-ident-text">
+                <div class="rd-name-row">
+                  <input
+                    v-if="renamingId === d.id"
+                    v-model="renameDraft"
+                    :data-rename-input="d.id"
+                    class="rl-rename-input"
+                    maxlength="32"
+                    placeholder="输入备注名，留空恢复自动识别"
+                    @keydown.enter.prevent="commitInlineRename(d)"
+                    @keydown.esc.prevent="renamingId = ''"
+                    @blur="commitInlineRename(d)"
+                  />
+                  <button v-else type="button" class="rd-name-btn" :title="d.evidence ? `${d.evidence} · 点击自定义备注` : '点击自定义设备备注'" @click="startInlineRename(d)">
+                    <span class="rd-name" :class="{ mono: !d.isCustomName && !d.isAutoIdentified }">{{ d.label }}</span>
+                  </button>
+                  <span class="rl-dot on"></span>
+                  <span v-if="d.fpTag" class="rd-fp-chip" :title="d.evidence || ''">{{ d.fpTag }}</span>
+                </div>
+                <div v-if="d.hostname && d.hostname !== d.label && shouldShowIpMeta(d.label, d.hostname)" class="rl-term-sub mono">{{ d.hostname }}</div>
+                <div v-if="d.spotlight?.totalCount" class="rl-unifi-apps" @click.stop="openDeviceDrawer(d)">
+                  <div class="rl-app-stack">
+                    <span
+                      v-for="item in d.spotlight.icons"
+                      :key="item.key"
+                      class="rl-stack-ico"
+                      :class="{ live: item.active_conns > 0 }"
+                      :title="`${item.name} ${formatOccMetric(item)}`"
+                    >
+                      <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="12" />
+                      <span v-else class="rl-occ-dot" :style="{ background: item.color }"></span>
+                    </span>
+                    <span v-if="d.spotlight.overflowCount > 0" class="rl-stack-more mono">+{{ d.spotlight.overflowCount }}</span>
+                  </div>
+                  <span class="rl-app-focus">
+                    <template v-if="d.spotlight.isLive && d.spotlight.leadApp">
+                      <span class="rl-eq" aria-hidden="true"><i></i><i></i><i></i></span>
+                      <span class="focus-lead">{{ d.spotlight.leadApp.app_name || d.spotlight.leadApp.name }}</span>
+                    </template>
+                    <template v-else>
+                      <span class="focus-sub">{{ d.spotlight.topNames }}</span>
+                    </template>
                   </span>
                 </div>
               </div>
+            </div>
 
-              <div class="rl-lan-acts">
-                <select
-                  class="rl-select"
-                  :disabled="!!busy"
-                  :aria-label="`为 ${d.label} 指派默认出口`"
-                  @change="if ($event.target.value) { setDeviceServiceRoute(d.id, 'base', $event.target.value); $event.target.value = '' }"
-                >
-                  <option value="">指派默认出口…</option>
-                  <option v-for="opt in quickAssignOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-                </select>
-                <button type="button" class="rl-btn-sm" :disabled="!!busy" @click="openDeviceDrawer(d)">细分配置</button>
+            <!-- 2. IP / MAC -->
+            <div class="rl-ip-cell mono">
+              <div class="rl-ip-val">{{ d.ip || '按 MAC 匹配' }}</div>
+              <div class="rl-mac-row">
+                <span class="rl-mac-val">{{ d.mac || '按 IP 匹配' }}</span>
+                <span v-if="d.randomMac" class="rd-rand-tag" :title="d.evidence || '设备开启了随机私有 Wi-Fi MAC'">随机</span>
+                <span v-if="d.ipConflict" class="rd-conflict-tag" title="检测到同一 IP 存在多个不同 MAC，请检查主路由 DHCP 地址冲突">冲突</span>
               </div>
+            </div>
+
+            <!-- 3. 代理出口 -->
+            <div class="rl-lan-acts">
+              <select
+                class="rl-select"
+                :disabled="!!busy"
+                :aria-label="`为 ${d.label} 指派默认出口`"
+                @change="if ($event.target.value) { setDeviceServiceRoute(d.id, 'base', $event.target.value); $event.target.value = '' }"
+              >
+                <option value="">跟随全局分流…</option>
+                <option v-for="opt in quickAssignOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+              <button type="button" class="rl-btn-sm" :disabled="!!busy" @click="openDeviceDrawer(d)">细分配置</button>
+            </div>
+
+            <!-- 4. 实时速率（镜像双向流量冲击柱） -->
+            <div
+              class="rl-wave-box rl-impulse-cell"
+              :title="`实时 ↑ ${d.wave.upRateCompact} / ↓ ${d.wave.downRateCompact} · 累计 ${d.stats.totalLabel}`"
+              @click="openDeviceDrawer(d)"
+            >
+              <svg class="rl-wave-svg rl-impulse-svg" viewBox="0 0 92 28" width="92" height="28" aria-hidden="true">
+                <template v-for="(bar, bi) in d.wave.bars" :key="bi">
+                  <rect :x="bar.x" :y="bar.yUp" :width="bar.w" :height="bar.hUp" rx="0.95" fill="#3b82f6" :opacity="bar.upActive ? 0.95 : 0.28" />
+                  <rect :x="bar.x" :y="bar.yDown" :width="bar.w" :height="bar.hDown" rx="0.95" fill="#22c55e" :opacity="bar.downActive ? 0.95 : 0.25" />
+                </template>
+              </svg>
+              <div class="rl-rate-stack mono">
+                <span class="r-up" :class="{ active: d.wave.upRateBps >= 1024 }">↑ {{ d.wave.upRateCompact }}</span>
+                <span class="r-down" :class="{ active: d.wave.downRateBps >= 1024 }">↓ {{ d.wave.downRateCompact }}</span>
+              </div>
+            </div>
+
+            <!-- 5. 累计流量 -->
+            <div class="rl-total-cell mono" @click="openDeviceDrawer(d)">
+              <div class="t-row"><span class="t-arrow up">↑</span><span class="t-val">{{ d.stats.upCompact }}</span></div>
+              <div class="t-row"><span class="t-arrow down">↓</span><span class="t-val strong">{{ d.stats.downCompact }}</span></div>
             </div>
           </article>
         </div>
@@ -2305,6 +2458,185 @@ onBeforeUnmount(() => {
   color: var(--ink-3);
 }
 
+/* Layout 1B: 对齐 5 列终端表（保留 rl-dev-card / rl-lan-row 类名） */
+.rl-term-table {
+  border-radius: 12px;
+  border: 1px solid var(--line-soft);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+}
+
+.rl-term-head,
+.rl-term-row {
+  display: grid;
+  grid-template-columns: minmax(210px, 1.45fr) minmax(140px, 0.95fr) minmax(190px, 1.2fr) minmax(174px, 1.05fr) minmax(96px, 0.65fr);
+  column-gap: 12px;
+  align-items: center;
+  padding: 0 15px;
+}
+
+.rl-term-head {
+  min-height: 32px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--ink-3);
+  background: color-mix(in srgb, var(--sunk) 55%, transparent);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.rl-term-head .ta-right {
+  text-align: right;
+}
+
+.rl-dev-card.rl-term-row,
+.rl-lan-row.rl-term-row {
+  display: grid;
+  flex-direction: unset;
+  gap: 0 12px;
+  padding: 10px 15px;
+  border: none;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line-soft);
+  background: transparent;
+  box-shadow: none;
+  transition: background 0.14s ease;
+}
+
+.rl-dev-card.rl-term-row:last-child,
+.rl-lan-row.rl-term-row:last-child {
+  border-bottom: none;
+}
+
+.rl-dev-card.rl-term-row:hover,
+.rl-lan-row.rl-term-row:hover {
+  background: color-mix(in srgb, var(--sunk) 45%, transparent);
+}
+
+.rl-dev-card.rl-term-row.selected,
+.rl-lan-row.rl-term-row.selected {
+  background: color-mix(in srgb, var(--accent-wash) 60%, transparent);
+}
+
+.rl-dev-card.rl-term-row.offline {
+  opacity: 0.76;
+}
+
+.rl-term-sub {
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rl-ip-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.rl-ip-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #3b82f6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rl-mac-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rl-mac-val {
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rl-wave-box.rl-impulse-cell {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.rl-wave-box.rl-impulse-cell:hover {
+  border-color: var(--line-soft);
+  background: color-mix(in srgb, var(--sunk) 65%, transparent);
+}
+
+.rl-impulse-svg {
+  width: 92px;
+  height: 28px;
+  flex: 0 0 auto;
+  display: block;
+}
+
+.rl-rate-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 56px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.rl-rate-stack .r-up,
+.rl-rate-stack .r-down {
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.rl-rate-stack .r-up.active {
+  color: #3b82f6;
+  font-weight: 600;
+}
+
+.rl-rate-stack .r-down.active {
+  color: #22c55e;
+  font-weight: 600;
+}
+
+.rl-total-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rl-total-cell .t-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rl-total-cell .t-arrow.up { color: #3b82f6; }
+.rl-total-cell .t-arrow.down { color: #22c55e; }
+.rl-total-cell .t-val { color: var(--ink-3); }
+.rl-total-cell .t-val.strong { color: var(--ink); font-weight: 600; }
+
 /* 已配置设备卡片 */
 .rl-dev-list {
   display: flex;
@@ -2850,17 +3182,29 @@ onBeforeUnmount(() => {
 @media (max-width: 1080px) {
   .rl-header { grid-template-columns: 1fr; justify-items: start; }
   .rl-head-right { justify-content: flex-start; }
-  .rl-dev-top { grid-template-columns: 1fr; gap: 10px; }
-  .rl-wave-box { width: fit-content; }
+  .rl-term-head,
+  .rl-term-row {
+    grid-template-columns: minmax(175px, 1.35fr) minmax(125px, 0.9fr) minmax(168px, 1.15fr) minmax(160px, 1fr) minmax(84px, 0.6fr);
+    column-gap: 8px;
+    padding: 0 12px;
+  }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 860px) {
   .rl-shell { padding: 14px 12px calc(80px + env(safe-area-inset-bottom)); }
-  .rl-lan-top { grid-template-columns: 1fr; gap: 10px; }
-  .rl-wave-box { width: 100%; min-width: 0; justify-content: space-between; padding: 6px 10px; }
-  .rl-wave-svg { flex: 1 1 120px; width: auto; max-width: 190px; height: 28px; }
+  .rl-term-head { display: none; }
+  .rl-dev-card.rl-term-row,
+  .rl-lan-row.rl-term-row {
+    grid-template-columns: 1fr auto;
+    gap: 8px 10px;
+    padding: 12px;
+  }
+  .rl-ip-cell { grid-column: 1 / 2; }
+  .rl-total-cell { grid-column: 2 / 3; grid-row: 1 / 2; align-self: start; }
+  .rl-wave-box.rl-impulse-cell { grid-column: 1 / 3; justify-content: space-between; width: 100%; padding: 4px 8px; background: color-mix(in srgb, var(--sunk) 55%, transparent); }
+  .rl-impulse-svg { flex: 1 1 120px; width: auto; max-width: 210px; height: 28px; }
   .rd-acts,
-  .rl-lan-acts { width: 100%; flex-wrap: nowrap; gap: 6px; }
+  .rl-lan-acts { grid-column: 1 / 3; width: 100%; flex-wrap: nowrap; gap: 6px; }
   .rd-acts .rl-select,
   .rl-lan-acts .rl-select { flex: 1 1 0; min-width: 0; }
   .rl-modal-grid { grid-template-columns: 1fr; }

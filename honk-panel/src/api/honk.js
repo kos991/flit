@@ -742,3 +742,4 @@ export function openSseStream(
 
 export const streamEvents = (opts = {}) => openSseStream('/api/v1/events', opts)
 export const streamLogs = (opts = {}) => openSseStream('/api/v1/logs', opts)
+export const getDeviceTraffic = () => request('/api/v1/devices/traffic')

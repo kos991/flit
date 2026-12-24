@@ -1,10 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 import {
   buildAppSpotlight,
+  buildBidirectionalImpulseBars,
   buildSparklinePaths,
   computeAppOccupancy,
+  formatCompactBytes,
+  formatCompactRate,
   formatRate,
   getAppColor,
   shouldShowIpMeta,
@@ -143,4 +151,58 @@ test('buildAppSpotlight builds UniFi overlapping icon stack & lead/idle summary'
   const idleSpot = buildAppSpotlight(idleOcc, 5)
   assert.equal(idleSpot.isLive, false)
   assert.equal(idleSpot.topNames, 'Apple / YouTube')
+})
+
+test('buildBidirectionalImpulseBars renders mirrored up/down bars with nonlinear scaling', () => {
+  const idle = buildBidirectionalImpulseBars([], [], { count: 28, width: 92, height: 28 })
+  assert.equal(idle.bars.length, 28)
+  assert.equal(idle.peak, 0)
+  assert.equal(idle.active, false)
+  assert.equal(idle.bars.every((b) => !b.upActive && !b.downActive), true)
+  assert.equal(idle.bars.every((b) => b.hUp === 1.2 && b.hDown === 1.2), true)
+
+  const busy = buildBidirectionalImpulseBars(
+    [172 * 1024, 3.4 * 1048576],
+    [13.3 * 1048576, 3.5 * 1048576],
+    { count: 28, width: 92, height: 28 },
+  )
+  assert.equal(busy.active, true)
+  assert.equal(busy.bars.length, 28)
+  const last = busy.bars[27]
+  const prev = busy.bars[26]
+  assert.equal(prev.upActive, true)
+  assert.equal(prev.downActive, true)
+  assert.ok(prev.hUp >= 2, '172K upload must stay clearly visible against 13.3M download')
+  assert.ok(prev.hDown > prev.hUp, '13.3M download bar must be taller than 172K upload bar')
+  assert.ok(last.yUp + last.hUp <= 14, 'upload bar stays strictly above center baseline')
+  assert.ok(last.yDown >= 14, 'download bar stays strictly below center baseline')
+})
+
+test('formatCompactRate and formatCompactBytes format values cleanly', () => {
+  assert.equal(formatCompactRate(0), '0 B')
+  assert.equal(formatCompactRate(512), '512B')
+  assert.equal(formatCompactRate(172 * 1024), '172K')
+  assert.equal(formatCompactRate(3.4 * 1048576), '3.4M')
+  assert.equal(formatCompactRate(13.3 * 1048576), '13.3M')
+  assert.equal(formatCompactRate(1.2 * 1073741824), '1.2G')
+
+  assert.equal(formatCompactBytes(0), '0 B')
+  assert.equal(formatCompactBytes(820 * 1024), '820 KB')
+  assert.equal(formatCompactBytes(428 * 1048576), '428 MB')
+  assert.equal(formatCompactBytes(10.8 * 1073741824), '10.8 GB')
+  assert.equal(formatCompactBytes(155 * 1073741824), '155 GB')
+  assert.equal(formatCompactBytes(1.25 * 1099511627776), '1.25 TB')
+})
+
+test('Rules.vue uses Layout 1B 5-column table with mirrored impulse bars and omits AP Wi-Fi columns', () => {
+  const sfc = fs.readFileSync(path.join(__dirname, '../src/views/Rules.vue'), 'utf8')
+  for (const label of ['终端设备', 'IP / MAC', '代理出口', '实时速率', '累计流量']) {
+    assert.ok(sfc.includes(label), `missing column header: ${label}`)
+  }
+  assert.ok(sfc.includes('getDeviceTraffic'))
+  assert.ok(sfc.includes('rl-impulse-svg'))
+  assert.ok(sfc.includes('rl-dev-card'))
+  assert.ok(sfc.includes('rl-lan-row'))
+  assert.ok(!sfc.includes('接入上联'))
+  assert.ok(!sfc.includes('信号体验'))
 })
