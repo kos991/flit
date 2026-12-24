@@ -919,6 +919,105 @@ impl ControlPlane {
         json!({ "groups": groups })
     }
 
+    fn build_devices_traffic_json(&self) -> Value {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let gw_ip = Ipv4Addr::from(self.arena.header().gw_ip4_be.to_ne_bytes());
+        let is_eligible_ip = |ip: IpAddr| match ip {
+            IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && !v4.is_unspecified()
+                    && !v4.is_multicast()
+                    && !v4.is_broadcast()
+                    && (gw_ip.is_unspecified() || v4 != gw_ip)
+            }
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
+        };
+
+        let mut map: std::collections::BTreeMap<String, (String, Option<String>, u64, u64, usize, u64)> =
+            std::collections::BTreeMap::new();
+
+        if let Some(ref bpf) = self.bpf {
+            for (v4, tx, rx) in bpf.dump_lan_traffic() {
+                let ip = IpAddr::V4(v4);
+                if !is_eligible_ip(ip) {
+                    continue;
+                }
+                let mac = bpf.lookup_lan_mac(v4).map(|m| {
+                    format!(
+                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        m[0], m[1], m[2], m[3], m[4], m[5]
+                    )
+                });
+                let ip_s = v4.to_string();
+                map.entry(ip_s.clone())
+                    .and_modify(|e| {
+                        e.2 = e.2.max(tx);
+                        e.3 = e.3.max(rx);
+                        if e.1.is_none() {
+                            e.1 = mac.clone();
+                        }
+                    })
+                    .or_insert((ip_s, mac, tx, rx, 0, 0));
+            }
+        }
+
+        let snap = self.outbound.connections.snapshot_client_traffic();
+        for (ip, row) in snap.by_ip {
+            if !is_eligible_ip(ip) {
+                continue;
+            }
+            let mac = snap.ip_to_mac.get(&ip).cloned();
+            let ip_s = ip.to_string();
+            let (mut up, mut down, mut active, mut last_seen) = (
+                row.upload_bytes,
+                row.download_bytes,
+                row.active_connections,
+                row.last_seen_unix,
+            );
+            if let Some(m) = mac.as_deref()
+                && let Some(mrow) = snap.by_mac.get(m)
+            {
+                up = up.max(mrow.upload_bytes);
+                down = down.max(mrow.download_bytes);
+                active = active.max(mrow.active_connections);
+                last_seen = last_seen.max(mrow.last_seen_unix);
+            }
+            map.entry(ip_s.clone())
+                .and_modify(|e| {
+                    e.2 = e.2.max(up);
+                    e.3 = e.3.max(down);
+                    e.4 = e.4.max(active);
+                    e.5 = e.5.max(last_seen);
+                    if e.1.is_none() {
+                        e.1 = mac.clone();
+                    }
+                })
+                .or_insert((ip_s, mac, up, down, active, last_seen));
+        }
+
+        let devices: Vec<Value> = map
+            .into_values()
+            .map(|(ip, mac, upload_bytes, download_bytes, active_connections, last_seen_unix)| {
+                json!({
+                    "ip": ip,
+                    "mac": mac.unwrap_or_default(),
+                    "upload_bytes": upload_bytes,
+                    "download_bytes": download_bytes,
+                    "active_connections": active_connections,
+                    "last_seen_unix": last_seen_unix,
+                })
+            })
+            .collect();
+
+        json!({
+            "timestamp_ms": now_ms,
+            "devices": devices,
+        })
+    }
+
     fn build_runtime_json(&self) -> Value {
         let h = self.arena.header();
         let (active_id, active_name, active_proto) = self.outbound.active_node();
@@ -2073,6 +2172,9 @@ impl ControlPlane {
                         "destination_address_supplied": !dip.is_empty() && !dst_ip.is_unspecified(),
                     }),
                 )
+            }
+            ("GET", "/api/v1/devices/traffic") => {
+                (200, self.build_devices_traffic_json())
             }
             ("GET", "/api/v1/connections") => {
                 let limit = query_param(query, "limit")
@@ -3762,5 +3864,98 @@ mod auto_selector_tests {
             .await;
         assert_eq!(code, 422);
         assert_eq!(arena.header().control_generation, 42);
+    }
+
+    #[tokio::test]
+    async fn devices_traffic_endpoint_merges_monotonic_userspace_counters_and_skips_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg,
+            "node {\n t: 'socks5://127.0.0.1:1080'\n}\ngroup {\n Proxy {}\n}\nrouting {\n fallback: Proxy\n}\n",
+        )
+        .unwrap();
+        let outbound = Arc::new(Core7Outbound::load_from_dae(&cfg, None).unwrap());
+        let arena = Arc::new(unsafe { ArenaView::from_raw(Box::into_raw(Box::new(std::mem::zeroed()))) }.unwrap());
+        arena.set_gw_ip4(Ipv4Addr::new(192, 168, 0, 128));
+        let projection = Arc::new(crate::projection::ProjectionBridge::new(
+            Arc::clone(&arena),
+            dir.path().join("proj.snap"),
+        ));
+        let mut tokens = HashSet::new();
+        tokens.insert("test-token".to_string());
+        let cp = Arc::new(ControlPlane {
+            outbound: Arc::clone(&outbound),
+            bpf: None,
+            arena,
+            started_at: Instant::now(),
+            guardian_tokens: tokens,
+            sessions: RwLock::new(HashMap::new()),
+            idempotency: Default::default(),
+            node_health: RwLock::new(HashMap::new()),
+            quadrant_health: crate::health::SharedQuadrantHealthRegistry::default(),
+            projection,
+            diagnostics: Arc::new(crate::diagnostics::SharedDiagnosticsEngine::new()),
+            protection_policy: RwLock::new(crate::contracts::ProtectionPolicy::default()),
+            operations: RwLock::new(HashMap::new()),
+            history: RwLock::new(VecDeque::with_capacity(16)),
+            runtime_mode: RwLock::new("rule".to_string()),
+            manual_selected: RwLock::new(false),
+            suspended: RwLock::new(false),
+            active_fail_streak: RwLock::new(0),
+            preferred_node_id: RwLock::new(None),
+            preferred_recover_streak: RwLock::new(0),
+            auto_selector: std::sync::Mutex::new(AutoSelector::default()),
+            config_files: Arc::new(ConfigFiles::open(&cfg).unwrap()),
+            config_updates: tokio::sync::Mutex::new(()),
+            provider_fetches: tokio::sync::Semaphore::new(4),
+        });
+
+        let flow = honk_core::routing::ConnectionInfo {
+            src_ip: "192.168.0.28".parse().unwrap(),
+            src_port: 50001,
+            dst_ip: "1.1.1.1".parse().unwrap(),
+            dst_port: 443,
+            protocol: "tcp",
+            mac: Some("4e:fe:51:3e:16:95".into()),
+            dscp: None,
+            process_name: None,
+            domain: None,
+        };
+        let (g1, _s1) = outbound.connections.track(
+            &flow,
+            "Proxy",
+            vec![],
+            "rule",
+            None,
+            crate::datapath::qos_classifier::Binding::new(&flow, None, None),
+        );
+        g1.add_upload(1200);
+        g1.add_download(4800);
+        drop(g1);
+
+        let mut loop_flow = flow.clone();
+        loop_flow.src_ip = "127.0.0.1".parse().unwrap();
+        let (gl, _sl) = outbound.connections.track(
+            &loop_flow,
+            "direct",
+            vec![],
+            "loop",
+            None,
+            crate::datapath::qos_classifier::Binding::new(&loop_flow, None, None),
+        );
+        gl.add_upload(999);
+        drop(gl);
+
+        let (code, body) = cp
+            .handle_request("GET", "/api/v1/devices/traffic", Some("Bearer test-token"), None, "")
+            .await;
+        assert_eq!(code, 200);
+        let devs = body["devices"].as_array().unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0]["ip"], "192.168.0.28");
+        assert_eq!(devs[0]["mac"], "4e:fe:51:3e:16:95");
+        assert_eq!(devs[0]["upload_bytes"], 1200);
+        assert_eq!(devs[0]["download_bytes"], 4800);
     }
 }

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::contracts::FlowQosSummary;
@@ -17,6 +17,29 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const MAX_RECENT_FLOWS: usize = 300;
+const MAX_CLIENT_COUNTERS: usize = 1024;
+
+#[derive(Default)]
+pub struct ClientTrafficCounter {
+    pub upload_bytes: AtomicU64,
+    pub download_bytes: AtomicU64,
+    pub last_seen_unix: AtomicU64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClientTrafficRow {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub active_connections: usize,
+    pub last_seen_unix: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClientTrafficSnapshot {
+    pub by_ip: HashMap<IpAddr, ClientTrafficRow>,
+    pub by_mac: HashMap<String, ClientTrafficRow>,
+    pub ip_to_mac: HashMap<IpAddr, String>,
+}
 
 #[derive(Clone, Serialize)]
 pub struct ConnectionView {
@@ -122,6 +145,9 @@ impl RunningFlow {
 pub struct Connections {
     flows: Mutex<HashMap<Uuid, RunningFlow>>,
     recent: Mutex<VecDeque<ConnectionView>>,
+    client_by_ip: RwLock<HashMap<IpAddr, Arc<ClientTrafficCounter>>>,
+    client_by_mac: RwLock<HashMap<String, Arc<ClientTrafficCounter>>>,
+    client_ip_mac: RwLock<HashMap<IpAddr, String>>,
     pub active: AtomicU64,
     pub active_direct: AtomicU64,
     pub total: AtomicU64,
@@ -137,6 +163,8 @@ pub struct ConnectionGuard<'a> {
     fp_finalized: AtomicBool,
     upload_bytes: Arc<AtomicU64>,
     download_bytes: Arc<AtomicU64>,
+    ip_counter: Option<Arc<ClientTrafficCounter>>,
+    mac_counter: Option<Arc<ClientTrafficCounter>>,
 }
 
 impl ConnectionGuard<'_> {
@@ -144,6 +172,12 @@ impl ConnectionGuard<'_> {
         if n > 0 {
             self.qos.account(n, &self.binding);
             self.upload_bytes.fetch_add(n, Ordering::Relaxed);
+            if let Some(c) = &self.ip_counter {
+                c.upload_bytes.fetch_add(n, Ordering::Relaxed);
+            }
+            if let Some(c) = &self.mac_counter {
+                c.upload_bytes.fetch_add(n, Ordering::Relaxed);
+            }
         }
     }
 
@@ -151,6 +185,12 @@ impl ConnectionGuard<'_> {
         if n > 0 {
             self.qos.account(n, &self.binding);
             self.download_bytes.fetch_add(n, Ordering::Relaxed);
+            if let Some(c) = &self.ip_counter {
+                c.download_bytes.fetch_add(n, Ordering::Relaxed);
+            }
+            if let Some(c) = &self.mac_counter {
+                c.download_bytes.fetch_add(n, Ordering::Relaxed);
+            }
         }
     }
 
@@ -236,6 +276,22 @@ impl Connections {
         let upload_bytes = Arc::new(AtomicU64::new(0));
         let download_bytes = Arc::new(AtomicU64::new(0));
 
+        let ip_counter = self.get_or_create_ip_counter(flow.src_ip, now_unix);
+        let mac_norm = flow
+            .mac
+            .as_deref()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty());
+        let mac_counter = mac_norm
+            .as_deref()
+            .and_then(|m| self.get_or_create_mac_counter(m, now_unix));
+        if let Some(m) = mac_norm.as_deref()
+            && let Ok(mut map) = self.client_ip_mac.write()
+            && (map.len() < MAX_CLIENT_COUNTERS || map.contains_key(&flow.src_ip))
+        {
+            map.insert(flow.src_ip, m.to_string());
+        }
+
         let fp_finalized = fingerprint.l7_proto.is_some()
             && (fingerprint.ja4.is_some() || !matches!(fingerprint.l7_proto, Some("tls")));
         let meta = FlowMeta {
@@ -284,9 +340,115 @@ impl Connections {
                 fp_finalized: AtomicBool::new(fp_finalized),
                 upload_bytes,
                 download_bytes,
+                ip_counter,
+                mac_counter,
             },
             stop,
         )
+    }
+
+    fn get_or_create_ip_counter(
+        &self,
+        ip: IpAddr,
+        now_unix: u64,
+    ) -> Option<Arc<ClientTrafficCounter>> {
+        if let Ok(read) = self.client_by_ip.read()
+            && let Some(c) = read.get(&ip)
+        {
+            c.last_seen_unix.store(now_unix, Ordering::Relaxed);
+            return Some(Arc::clone(c));
+        }
+        let mut write = self.client_by_ip.write().ok()?;
+        if let Some(c) = write.get(&ip) {
+            c.last_seen_unix.store(now_unix, Ordering::Relaxed);
+            return Some(Arc::clone(c));
+        }
+        if write.len() >= MAX_CLIENT_COUNTERS {
+            return None;
+        }
+        let c = Arc::new(ClientTrafficCounter::default());
+        c.last_seen_unix.store(now_unix, Ordering::Relaxed);
+        write.insert(ip, Arc::clone(&c));
+        Some(c)
+    }
+
+    fn get_or_create_mac_counter(
+        &self,
+        mac_low: &str,
+        now_unix: u64,
+    ) -> Option<Arc<ClientTrafficCounter>> {
+        if let Ok(read) = self.client_by_mac.read()
+            && let Some(c) = read.get(mac_low)
+        {
+            c.last_seen_unix.store(now_unix, Ordering::Relaxed);
+            return Some(Arc::clone(c));
+        }
+        let mut write = self.client_by_mac.write().ok()?;
+        if let Some(c) = write.get(mac_low) {
+            c.last_seen_unix.store(now_unix, Ordering::Relaxed);
+            return Some(Arc::clone(c));
+        }
+        if write.len() >= MAX_CLIENT_COUNTERS {
+            return None;
+        }
+        let c = Arc::new(ClientTrafficCounter::default());
+        c.last_seen_unix.store(now_unix, Ordering::Relaxed);
+        write.insert(mac_low.to_string(), Arc::clone(&c));
+        Some(c)
+    }
+
+    pub fn snapshot_client_traffic(&self) -> ClientTrafficSnapshot {
+        let mut by_ip = HashMap::new();
+        if let Ok(map) = self.client_by_ip.read() {
+            for (ip, c) in map.iter() {
+                by_ip.insert(
+                    *ip,
+                    ClientTrafficRow {
+                        upload_bytes: c.upload_bytes.load(Ordering::Relaxed),
+                        download_bytes: c.download_bytes.load(Ordering::Relaxed),
+                        active_connections: 0,
+                        last_seen_unix: c.last_seen_unix.load(Ordering::Relaxed),
+                    },
+                );
+            }
+        }
+        let mut by_mac = HashMap::new();
+        if let Ok(map) = self.client_by_mac.read() {
+            for (mac, c) in map.iter() {
+                by_mac.insert(
+                    mac.clone(),
+                    ClientTrafficRow {
+                        upload_bytes: c.upload_bytes.load(Ordering::Relaxed),
+                        download_bytes: c.download_bytes.load(Ordering::Relaxed),
+                        active_connections: 0,
+                        last_seen_unix: c.last_seen_unix.load(Ordering::Relaxed),
+                    },
+                );
+            }
+        }
+        let mut ip_to_mac = HashMap::new();
+        if let Ok(map) = self.client_ip_mac.read() {
+            ip_to_mac = map.clone();
+        }
+        if let Ok(flows) = self.flows.lock() {
+            for f in flows.values() {
+                if let Some(row) = by_ip.get_mut(&f.meta.src_ip) {
+                    row.active_connections += 1;
+                }
+                if let Some(mac) = f.meta.mac.as_deref() {
+                    let m = mac.trim().to_ascii_lowercase();
+                    if let Some(row) = by_mac.get_mut(&m) {
+                        row.active_connections += 1;
+                    }
+                    ip_to_mac.entry(f.meta.src_ip).or_insert(m);
+                }
+            }
+        }
+        ClientTrafficSnapshot {
+            by_ip,
+            by_mac,
+            ip_to_mac,
+        }
     }
 
     pub fn record_rejected(&self, flow: &ConnectionInfo, outbound: &str, matched_rule: &str) {
@@ -629,5 +791,50 @@ mod tests {
         owner.flows.lock().unwrap().reserve(2048);
         assert!(owner.shrink_idle());
         assert!(owner.flows.lock().unwrap().capacity() <= 512);
+    }
+
+    #[test]
+    fn client_traffic_totals_persist_monotonically_after_300_recent_flows_evict() {
+        let owner = Connections::default();
+        let ip: IpAddr = "192.168.0.28".parse().unwrap();
+        let flow = ConnectionInfo {
+            src_ip: ip,
+            src_port: 40000,
+            dst_ip: "1.1.1.1".parse().unwrap(),
+            dst_port: 443,
+            protocol: "tcp",
+            mac: Some("AA:BB:CC:DD:EE:01".into()),
+            dscp: None,
+            process_name: None,
+            domain: None,
+        };
+        let (guard, _stop) =
+            owner.track(&flow, "Proxy", vec![], "rule", None, Binding::new(&flow, None, None));
+        guard.add_upload(10_240);
+        guard.add_download(40_960);
+        drop(guard);
+
+        for i in 0..320u16 {
+            let mut f = flow.clone();
+            f.src_port = 41000 + i;
+            f.src_ip = "192.168.0.99".parse().unwrap();
+            f.mac = Some("aa:bb:cc:dd:ee:99".into());
+            let (g, _s) =
+                owner.track(&f, "direct", vec![], "evict", None, Binding::new(&f, None, None));
+            g.add_upload(1);
+            drop(g);
+        }
+
+        let snap = owner.snapshot_client_traffic();
+        let by_ip = snap.by_ip.get(&ip).expect("client ip counter retained");
+        assert_eq!(by_ip.upload_bytes, 10_240);
+        assert_eq!(by_ip.download_bytes, 40_960);
+        assert_eq!(by_ip.active_connections, 0);
+        let by_mac = snap
+            .by_mac
+            .get("aa:bb:cc:dd:ee:01")
+            .expect("client mac counter retained");
+        assert_eq!(by_mac.upload_bytes, 10_240);
+        assert_eq!(by_mac.download_bytes, 40_960);
     }
 }

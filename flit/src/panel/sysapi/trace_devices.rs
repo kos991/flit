@@ -86,7 +86,7 @@ pub(in crate::panel) async fn trace_devices(
         .unwrap_or(0);
     const ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
 
-    let ((default_gw_opt, exclude_ips, lan_prefixes), lan_val, conns_res) = tokio::join!(
+    let ((default_gw_opt, exclude_ips, lan_prefixes), lan_val, conns_res, traffic_res) = tokio::join!(
         host::host_network_context(),
         host::lan_devices(),
         panel.request(
@@ -95,7 +95,26 @@ pub(in crate::panel) async fn trace_devices(
             Some(&token),
             None
         ),
+        panel.request(Method::GET, "/api/v1/devices/traffic", Some(&token), None),
     );
+    let mut traffic_by_ip: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut traffic_by_mac: HashMap<String, (u64, u64)> = HashMap::new();
+    if let Ok(tval) = traffic_res.as_ref() {
+        for item in tval["devices"].as_array().into_iter().flatten() {
+            let up = item["upload_bytes"].as_u64().unwrap_or(0);
+            let down = item["download_bytes"].as_u64().unwrap_or(0);
+            if let Some(ip) = item["ip"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let entry = traffic_by_ip.entry(ip.to_ascii_lowercase()).or_insert((0, 0));
+                entry.0 = entry.0.max(up);
+                entry.1 = entry.1.max(down);
+            }
+            if let Some(mac) = item["mac"].as_str().and_then(routing::normalize_mac) {
+                let entry = traffic_by_mac.entry(mac).or_insert((0, 0));
+                entry.0 = entry.0.max(up);
+                entry.1 = entry.1.max(down);
+            }
+        }
+    }
 
     let mut by_key: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut neigh_keys: HashSet<String> = HashSet::new();
@@ -433,6 +452,16 @@ pub(in crate::panel) async fn trace_devices(
         let apps = report.map(|r| r.apps.as_slice()).unwrap_or(&[]);
         let l7_protos = report.map(|r| r.l7_protos.as_slice()).unwrap_or(&[]);
         let ja4_count = report.map(|r| r.ja4_count).unwrap_or(0);
+        let (up_bytes, down_bytes) = {
+            let by_m = (!mac.is_empty()).then(|| traffic_by_mac.get(&mac)).flatten().copied();
+            let by_i = (!ip_conflict).then(|| traffic_by_ip.get(&ip_low)).flatten().copied();
+            match (by_m, by_i) {
+                (Some(a), Some(b)) => (a.0.max(b.0), a.1.max(b.1)),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => (0, 0),
+            }
+        };
         devices.push(json!({
             "ip": ip,
             "mac": mac,
@@ -457,6 +486,8 @@ pub(in crate::panel) async fn trace_devices(
             "active_conns": active_conns,
             "arp_only": !via_gateway,
             "recent_dns_hits": recent_dns,
+            "upload_bytes": up_bytes,
+            "download_bytes": down_bytes,
         }));
     }
 
