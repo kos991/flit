@@ -276,16 +276,28 @@ impl Connections {
         let upload_bytes = Arc::new(AtomicU64::new(0));
         let download_bytes = Arc::new(AtomicU64::new(0));
 
-        let ip_counter = self.get_or_create_ip_counter(flow.src_ip, now_unix);
+        let track_client = !flow.src_ip.is_loopback()
+            && !flow.src_ip.is_unspecified()
+            && !flow.src_ip.is_multicast();
+        let ip_counter = if track_client {
+            self.get_or_create_ip_counter(flow.src_ip, now_unix)
+        } else {
+            None
+        };
         let mac_norm = flow
             .mac
             .as_deref()
             .map(|m| m.trim().to_ascii_lowercase())
             .filter(|m| !m.is_empty());
-        let mac_counter = mac_norm
-            .as_deref()
-            .and_then(|m| self.get_or_create_mac_counter(m, now_unix));
-        if let Some(m) = mac_norm.as_deref()
+        let mac_counter = if track_client {
+            mac_norm
+                .as_deref()
+                .and_then(|m| self.get_or_create_mac_counter(m, now_unix))
+        } else {
+            None
+        };
+        if track_client
+            && let Some(m) = mac_norm.as_deref()
             && let Ok(mut map) = self.client_ip_mac.write()
             && (map.len() < MAX_CLIENT_COUNTERS || map.contains_key(&flow.src_ip))
         {
