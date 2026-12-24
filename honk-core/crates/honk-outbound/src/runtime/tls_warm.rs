@@ -21,17 +21,27 @@ use tokio::time::Instant;
 use super::{CapturedDialAdmission, NodeRuntime};
 use crate::transport_quality::tcp::ObservedTcp;
 
-/// Default resident pre-handshaken TLS stream floor for active direct nodes.
-pub const DEFAULT_TLS_WARM_FLOOR: usize = 4;
+/// Default idle TLS warm-pool floor (created once on warm/switch, never re-dialed while idle).
+pub const DEFAULT_TLS_WARM_IDLE_FLOOR: usize = 2;
+/// Default active TLS warm-pool target during overseas activity windows.
+pub const DEFAULT_TLS_WARM_ACTIVE_FLOOR: usize = 12;
+/// Backward-compatible alias for the active target floor.
+pub const DEFAULT_TLS_WARM_FLOOR: usize = DEFAULT_TLS_WARM_ACTIVE_FLOOR;
 /// Maximum idle age before an unused pre-handshaken TLS socket is evicted.
 pub const DEFAULT_TLS_WARM_TTL: Duration = Duration::from_secs(40);
-/// Minimum idle capacity even when `floor` is small.
+/// Active burst window kept open after each `pop_fresh()` or `hint_replenish()`.
+pub const DEFAULT_TLS_WARM_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum background dials launched per single replenish trigger.
+const MAX_REFILL_BURST: usize = 4;
+/// Maximum concurrent in-flight background replenish dials.
+const MAX_INFLIGHT: usize = 8;
+/// Minimum idle capacity even when `active_floor` is small.
 const MIN_MAX_IDLE: usize = 16;
 /// Backoff applied to background replenishment after a dial failure.
 const REPLENISH_ERROR_BACKOFF: Duration = Duration::from_secs(2);
 
-/// Configured resident TLS warm-pool floor from `FLIT_TLS_WARM_FLOOR` (`0..=16`).
-/// Default is `4`; `0` disables the TLS warm pool entirely.
+/// Configured active TLS warm-pool target from `FLIT_TLS_WARM_FLOOR` (`0..=16`).
+/// Default is `12`; `0` disables the TLS warm pool entirely.
 pub fn tls_warm_floor() -> usize {
     static FLOOR: OnceLock<usize> = OnceLock::new();
     *FLOOR.get_or_init(|| match std::env::var("FLIT_TLS_WARM_FLOOR") {
@@ -39,8 +49,8 @@ pub fn tls_warm_floor() -> usize {
             .trim()
             .parse::<usize>()
             .map(|n| n.min(16))
-            .unwrap_or(DEFAULT_TLS_WARM_FLOOR),
-        Err(_) => DEFAULT_TLS_WARM_FLOOR,
+            .unwrap_or(DEFAULT_TLS_WARM_ACTIVE_FLOOR),
+        Err(_) => DEFAULT_TLS_WARM_ACTIVE_FLOOR,
     })
 }
 
@@ -94,19 +104,27 @@ struct TlsWarmState {
     retained: bool,
     closed: bool,
     rotations: u64,
+    last_activity: Option<Instant>,
     backoff_until: Option<Instant>,
     dial_admission: Option<CapturedDialAdmission>,
     dialer: Option<TlsWarmDialer>,
     task_scope: super::TaskScope,
 }
 
-/// Bounded LIFO pool of pre-handshaken TLS streams scoped to one `NodeRuntime`.
+/// Bounded adaptive LIFO pool of pre-handshaken TLS streams scoped to one `NodeRuntime`.
+///
+/// Stays at `idle_floor` when idle (never re-dialed after TTL expiry), expands to
+/// `active_floor` during the `active_window` after `pop_fresh()` or `hint_replenish()`,
+/// and rate-limits background refill waves via `max_refill_burst` and `max_inflight`.
 pub struct TlsWarmPool {
     self_weak: Weak<Self>,
-    floor: usize,
+    idle_floor: usize,
+    active_floor: usize,
+    active_window: Duration,
     max_idle: usize,
     idle_ttl: Duration,
     max_inflight: usize,
+    max_refill_burst: usize,
     state: parking_lot::Mutex<TlsWarmState>,
 }
 
@@ -114,7 +132,9 @@ impl std::fmt::Debug for TlsWarmPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.state.lock();
         f.debug_struct("TlsWarmPool")
-            .field("floor", &self.floor)
+            .field("idle_floor", &self.idle_floor)
+            .field("active_floor", &self.active_floor)
+            .field("active_window", &self.active_window)
             .field("max_idle", &self.max_idle)
             .field("idle_ttl", &self.idle_ttl)
             .field("idle", &state.idle.len())
@@ -138,42 +158,88 @@ impl Drop for InflightGuard {
 }
 
 impl TlsWarmPool {
-    /// Construct a pool with process default floor, capacity, TTL, and concurrency.
+    /// Construct a pool with process default idle/active watermarks, TTL, and rate limits.
     pub fn new_default() -> Arc<Self> {
-        let floor = tls_warm_floor();
-        Self::with_config(
-            floor,
-            floor.max(MIN_MAX_IDLE),
+        let active_floor = tls_warm_floor();
+        let idle_floor = active_floor.min(DEFAULT_TLS_WARM_IDLE_FLOOR);
+        Self::with_adaptive_config(
+            idle_floor,
+            active_floor,
+            DEFAULT_TLS_WARM_ACTIVE_WINDOW,
+            active_floor.max(MIN_MAX_IDLE),
             DEFAULT_TLS_WARM_TTL,
-            floor.clamp(4, 16),
+            active_floor.clamp(1, MAX_INFLIGHT),
+            MAX_REFILL_BURST,
         )
     }
 
-    /// Construct a pool with explicit sizing parameters (also used by unit tests).
+    /// Construct a pool with explicit sizing parameters (sets `idle_floor = min(floor, 2)`).
     pub fn with_config(
         floor: usize,
         max_idle: usize,
         idle_ttl: Duration,
         max_inflight: usize,
     ) -> Arc<Self> {
+        Self::with_adaptive_config(
+            floor.min(DEFAULT_TLS_WARM_IDLE_FLOOR),
+            floor,
+            DEFAULT_TLS_WARM_ACTIVE_WINDOW,
+            max_idle,
+            idle_ttl,
+            max_inflight,
+            MAX_REFILL_BURST,
+        )
+    }
+
+    /// Construct a pool with explicit dual-watermark and burst-limit parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_adaptive_config(
+        idle_floor: usize,
+        active_floor: usize,
+        active_window: Duration,
+        max_idle: usize,
+        idle_ttl: Duration,
+        max_inflight: usize,
+        max_refill_burst: usize,
+    ) -> Arc<Self> {
+        let active_floor = active_floor.min(16);
+        let idle_floor = idle_floor.min(active_floor);
         Arc::new_cyclic(|self_weak| Self {
             self_weak: self_weak.clone(),
-            floor,
+            idle_floor,
+            active_floor,
+            active_window,
             max_idle: max_idle.max(1),
             idle_ttl,
             max_inflight: max_inflight.max(1),
+            max_refill_burst: max_refill_burst.max(1),
             state: parking_lot::Mutex::new(TlsWarmState {
                 idle: VecDeque::new(),
                 inflight: 0,
                 retained: false,
                 closed: false,
                 rotations: 0,
+                last_activity: None,
                 backoff_until: None,
                 dial_admission: None,
                 dialer: None,
                 task_scope: super::TaskScope::default(),
             }),
         })
+    }
+
+    fn effective_floor_locked(&self, state: &TlsWarmState, now: Instant) -> usize {
+        if self.active_floor == 0 {
+            return 0;
+        }
+        if state
+            .last_activity
+            .is_some_and(|at| now.duration_since(at) < self.active_window)
+        {
+            self.active_floor
+        } else {
+            self.idle_floor
+        }
     }
 
     /// Lazily bind a weak reference to the owning `NodeRuntime` for background dials.
@@ -236,6 +302,7 @@ impl TlsWarmPool {
                 if state.closed {
                     return None;
                 }
+                state.last_activity = Some(now);
                 self.evict_expired_locked(&mut state, now);
                 let Some(entry) = state.idle.pop_back() else {
                     break;
@@ -264,13 +331,13 @@ impl TlsWarmPool {
     }
 
     /// Warm this pool synchronously with at least 1 live pre-handshaken TLS stream,
-    /// then schedule background replenishment up to `floor`.
+    /// then schedule background replenishment up to the current effective watermark.
     pub async fn warm(
         &self,
         runtime: &Arc<NodeRuntime>,
         connect_timeout: Duration,
     ) -> anyhow::Result<()> {
-        if self.floor == 0 {
+        if self.active_floor == 0 {
             return Ok(());
         }
         self.bind_runtime_dialer(runtime, connect_timeout);
@@ -292,10 +359,12 @@ impl TlsWarmPool {
         .await?;
         {
             let mut state = self.state.lock();
-            if !state.closed && state.idle.len() < self.max_idle {
+            let now = Instant::now();
+            let cap = self.effective_floor_locked(&state, now).min(self.max_idle);
+            if !state.closed && state.idle.len() < cap {
                 state.idle.push_back(WarmEntry {
                     stream,
-                    created_at: Instant::now(),
+                    created_at: now,
                 });
                 state.backoff_until = None;
             }
@@ -304,14 +373,15 @@ impl TlsWarmPool {
         Ok(())
     }
 
-    /// Spawn background dials to refill `idle + inflight` up to `floor` while retained.
+    /// Spawn rate-limited background dials to refill `idle + inflight` up to the
+    /// current effective watermark (`idle_floor` or `active_floor` inside `active_window`).
     pub fn maybe_spawn_replenish(&self) {
         let Some(pool_arc) = self.self_weak.upgrade() else {
             return;
         };
         let (need, dialer, admission, scope) = {
             let mut state = self.state.lock();
-            if state.closed || !state.retained || self.floor == 0 {
+            if state.closed || !state.retained || self.active_floor == 0 {
                 return;
             }
             let now = Instant::now();
@@ -322,10 +392,11 @@ impl TlsWarmPool {
             let Some(dialer) = state.dialer.as_ref().map(Arc::clone) else {
                 return;
             };
+            let target = self.effective_floor_locked(&state, now);
             let have = state.idle.len().saturating_add(state.inflight);
-            let deficit = self.floor.saturating_sub(have);
+            let deficit = target.saturating_sub(have);
             let budget = self.max_inflight.saturating_sub(state.inflight);
-            let need = deficit.min(budget);
+            let need = deficit.min(budget).min(self.max_refill_burst);
             if need == 0 {
                 return;
             }
@@ -352,10 +423,12 @@ impl TlsWarmPool {
                 let mut state = pool.state.lock();
                 match result {
                     Ok(stream) => {
-                        if !state.closed && state.retained && state.idle.len() < pool.max_idle {
+                        let now = Instant::now();
+                        let cap = pool.effective_floor_locked(&state, now).min(pool.max_idle);
+                        if !state.closed && state.retained && state.idle.len() < cap {
                             state.idle.push_back(WarmEntry {
                                 stream,
-                                created_at: Instant::now(),
+                                created_at: now,
                             });
                             state.backoff_until = None;
                         }
@@ -390,12 +463,21 @@ impl TlsWarmPool {
         }
     }
 
+    /// Reap expired entries and trim idle sockets above the current effective watermark.
+    /// Never spawns replenishment dials (prevents overnight idle handshake storms).
     pub(super) fn reap_unretained_idle(&self) -> usize {
         let mut state = self.state.lock();
-        let mut reaped = self.evict_expired_locked(&mut state, Instant::now());
+        let now = Instant::now();
+        let mut reaped = self.evict_expired_locked(&mut state, now);
         if !state.retained {
             reaped = reaped.saturating_add(state.idle.len());
             state.idle.clear();
+        } else {
+            let target = self.effective_floor_locked(&state, now);
+            while state.idle.len() > target {
+                state.idle.pop_front();
+                reaped = reaped.saturating_add(1);
+            }
         }
         reaped
     }
@@ -413,12 +495,14 @@ impl TlsWarmPool {
         self.retire();
     }
 
-    /// Snapshot `(floor, live, idle, inflight)`.
+    /// Snapshot `(effective_floor, live, idle, inflight)`.
     pub fn pool_stats(&self) -> (usize, usize, usize, usize) {
         let mut state = self.state.lock();
-        self.evict_expired_locked(&mut state, Instant::now());
+        let now = Instant::now();
+        self.evict_expired_locked(&mut state, now);
+        let target = self.effective_floor_locked(&state, now);
         let idle = state.idle.len();
-        (self.floor, idle, idle, state.inflight)
+        (target, idle, idle, state.inflight)
     }
 
     /// Cumulative expired or dead-probe entries discarded from this pool.
@@ -426,7 +510,15 @@ impl TlsWarmPool {
         self.state.lock().rotations
     }
 
+    /// Mark overseas activity (e.g. OxiDNS projection) and expand pool toward `active_floor`.
     pub(super) fn hint_replenish(&self) {
+        {
+            let mut state = self.state.lock();
+            if state.closed || !state.retained || self.active_floor == 0 {
+                return;
+            }
+            state.last_activity = Some(Instant::now());
+        }
         self.maybe_spawn_replenish();
     }
 
@@ -639,5 +731,86 @@ mod tests {
         let mut xhttp = trojan_tls.clone();
         xhttp.transport_mut().unwrap().transport = "xhttp".into();
         assert!(!is_tls_warm_eligible_with_floor(&xhttp, 4));
+    }
+
+    #[tokio::test]
+    async fn adaptive_floor_expands_on_activity_and_reaps_without_redialing() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cert, key) = test_cert();
+            let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 4, false);
+            let pool = TlsWarmPool::with_adaptive_config(
+                2,
+                12,
+                Duration::from_millis(60),
+                16,
+                Duration::from_secs(40),
+                8,
+                4,
+            );
+            pool.set_warm_retained(true);
+            assert_eq!(pool.pool_stats().0, 2);
+
+            // Hint expands target floor to active_floor (12).
+            pool.hint_replenish();
+            assert_eq!(pool.pool_stats().0, 12);
+
+            // Push 4 idle sockets during active window: reap keeps all 4.
+            for _ in 0..4 {
+                pool.push_idle_for_test(dial_local(port).await, Instant::now());
+            }
+            assert_eq!(pool.reap_unretained_idle(), 0);
+            assert_eq!(pool.pool_stats().2, 4);
+
+            // After active window expires, floor drops to 2 and reap trims 2 without redialing.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(pool.pool_stats().0, 2);
+            assert_eq!(pool.reap_unretained_idle(), 2);
+            let (floor, live, idle, inflight) = pool.pool_stats();
+            assert_eq!((floor, live, idle, inflight), (2, 2, 2, 0));
+            pool.shutdown();
+            server.join().unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn refill_burst_rate_limits_single_trigger() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let gate_wait = Arc::clone(&gate);
+            let pool = TlsWarmPool::with_adaptive_config(
+                2,
+                12,
+                Duration::from_secs(60),
+                16,
+                Duration::from_secs(40),
+                8,
+                4,
+            );
+            {
+                let mut state = pool.state.lock();
+                state.retained = true;
+                state.dialer = Some(Arc::new(move || {
+                    let counter = Arc::clone(&counter);
+                    let gate_wait = Arc::clone(&gate_wait);
+                    Box::pin(async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        gate_wait.notified().await;
+                        anyhow::bail!("cancelled test dial")
+                    })
+                }));
+            }
+            pool.hint_replenish();
+            // Even though deficit is 12, a single trigger launches at most MAX_REFILL_BURST (4).
+            assert_eq!(pool.pool_stats().3, 4);
+            pool.shutdown();
+            gate.notify_waiters();
+            tokio::task::yield_now().await;
+        })
+        .await
+        .expect("test timed out");
     }
 }

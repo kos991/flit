@@ -318,6 +318,7 @@ async fn ws_and_endpoint_ipv6_verify_ip_san_certificate() {
         builder.set_cert_store(store.build());
         builder.set_verify(SslVerifyMode::PEER);
         let connector = TlsConnector {
+            reads: RecordReads::Buffered,
             connector: builder.build(),
             chrome: false,
             alps: false,

@@ -4111,9 +4111,11 @@ routing {
         assert!(trojan_rt.is_tls_warm_active());
         assert!(!plain_rt.is_tls_warm_active());
         assert!(!xhttp_rt.is_tls_warm_active());
+        let expected_idle_floor = honk_outbound::runtime::tls_warm::DEFAULT_TLS_WARM_IDLE_FLOOR
+            .min(honk_outbound::runtime::tls_warm_floor());
         assert_eq!(
             vless_rt.warm_pool_stats(),
-            Some((honk_outbound::runtime::tls_warm_floor(), 0, 0, 0))
+            Some((expected_idle_floor, 0, 0, 0))
         );
 
         let outbound = Core7Outbound {
@@ -4149,7 +4151,7 @@ routing {
             uring_pool: RwLock::new(None),
         };
         let (floor, live, idle, busy, rotations, mode) = outbound.warm_pool_snapshot();
-        assert_eq!(floor, honk_outbound::runtime::tls_warm_floor());
+        assert_eq!(floor, expected_idle_floor);
         assert_eq!((live, idle, busy, rotations), (0, 0, 0, 0));
         assert_eq!(mode, "tls_warm");
     }

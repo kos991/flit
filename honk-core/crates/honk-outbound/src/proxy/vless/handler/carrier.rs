@@ -100,7 +100,7 @@ impl VLessHandler {
         } else {
             let stream: Box<dyn AsyncReadWrite> = match maybe_tls {
                 crate::proxy::transport::MaybeTls::Tls(tls) => {
-                    Box::new(crate::tls::BatchRead::new(tls))
+                    Box::new(crate::tls::BatchRead::relay(tls))
                 }
                 crate::proxy::transport::MaybeTls::Plain(plain) => plain,
             };

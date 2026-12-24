@@ -746,7 +746,7 @@ async fn targeted_h2_and_raw_reality_profiles_negotiate_and_authenticate() {
                             super::reality_connect(client, &config, chrome).await
                         } else {
                             reality_connect_with_key_shares(
-                                client,
+                                crate::tls::RecordReads::Buffered.wrap(client),
                                 &config,
                                 chrome,
                                 hybrid,

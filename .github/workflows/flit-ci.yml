@@ -151,6 +151,8 @@ jobs:
           cargo test --locked --manifest-path honk-core/Cargo.toml \
             -p honk-outbound --features rprx,flow-observation --lib -- \
             tls::tests::tls13_session_resumption_reuses_ticket_and_isolates_policy \
+            tls::record:: \
+            tls::batch_read_tests:: \
             runtime::tls_warm::tests \
             descriptor::tests
           echo "::endgroup::"

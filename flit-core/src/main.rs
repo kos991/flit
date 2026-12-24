@@ -1201,14 +1201,16 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                         sd_notify("WATCHDOG=1");
                         hb_bridge.evict_expired_overrides();
                     }
-                    if n % 60 == 0
-                        && active <= 4
-                        && (saw_peak || total.saturating_sub(last_trimmed_total) >= 500)
-                    {
-                        hb_ob.connections.shrink_idle();
-                        trim_glibc_heap();
-                        saw_peak = false;
-                        last_trimmed_total = total;
+                    if n % 60 == 0 {
+                        hb_ob.current_generation().reap_idle_resources();
+                        if active <= 4
+                            && (saw_peak || total.saturating_sub(last_trimmed_total) >= 500)
+                        {
+                            hb_ob.connections.shrink_idle();
+                            trim_glibc_heap();
+                            saw_peak = false;
+                            last_trimmed_total = total;
+                        }
                     }
                 }
             });

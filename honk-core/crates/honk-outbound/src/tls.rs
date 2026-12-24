@@ -30,8 +30,37 @@ use honk_config::node::{
     Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
 };
 
+mod record;
+pub use record::RecordReader;
+
 /// TLS client stream produced by [`TlsConnector::connect`].
-pub type TlsStream<S> = tokio_boring::SslStream<S>;
+pub type TlsStream<S> = tokio_boring::SslStream<RecordReader<S>>;
+
+// BoringSSL's SSL_CTX_set_read_ahead is a compatibility stub. Coalesce the
+// record header and ciphertext below SSL_read. Vision may lend the raw fd
+// immediately after a record, so even one byte of lookahead would be lost.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RecordReads {
+    Buffered,
+    Exact,
+}
+
+impl RecordReads {
+    pub(crate) fn for_node(node: &Node) -> Self {
+        if node.vless().is_some_and(|v| v.is_vision()) {
+            Self::Exact
+        } else {
+            Self::Buffered
+        }
+    }
+
+    pub(crate) fn wrap<S>(self, stream: S) -> RecordReader<S> {
+        RecordReader::new(stream, self)
+    }
+}
+
+type RelayWrite<S> =
+    fn(&mut S, &mut std::task::Context<'_>, &[u8]) -> std::task::Poll<io::Result<usize>>;
 
 /// Greedy-read wrapper for TLS streams.
 ///
@@ -39,11 +68,21 @@ pub type TlsStream<S> = tokio_boring::SslStream<S>;
 /// a relay loop with a larger buffer would otherwise run a full
 /// read→write iteration per record. Drain the inner stream until the
 /// caller's buffer is full or the inner stream pends, delivering one
-/// batch per wakeup. Writes pass through unchanged.
+/// batch per wakeup. Only established relay streams opt into bulk writes.
 #[derive(Debug)]
 pub struct BatchRead<S> {
     inner: S,
     pending_error: Option<io::Error>,
+    write: Option<RelayWrite<S>>,
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> BatchRead<TlsStream<S>> {
+    pub(crate) fn relay(inner: TlsStream<S>) -> Self {
+        Self {
+            write: Some(record::relay_write),
+            ..Self::new(inner)
+        }
+    }
 }
 
 impl<S> BatchRead<S> {
@@ -51,6 +90,7 @@ impl<S> BatchRead<S> {
         Self {
             inner,
             pending_error: None,
+            write: None,
         }
     }
 }
@@ -102,6 +142,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BatchRead<S> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(write) = self.write {
+            return write(&mut self.inner, cx, buf);
+        }
         std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
@@ -124,6 +167,13 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BatchRead<S> {
         cx: &mut std::task::Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> std::task::Poll<io::Result<usize>> {
+        if self.write.is_some() {
+            let first = bufs
+                .iter()
+                .find(|s| !s.is_empty())
+                .map_or(&[][..], |s| &s[..]);
+            return self.poll_write(cx, first);
+        }
         std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 
@@ -277,6 +327,7 @@ fn format_ticket_scope(skip_verify: bool, chrome: bool, alpn_wire: Option<&[u8]>
 /// fingerprint mode. Clone-cheap (Arc inside); build once per node.
 #[derive(Clone, Debug)]
 pub struct TlsConnector {
+    reads: RecordReads,
     connector: SslConnector,
     chrome: bool,
     alps: bool,
@@ -376,7 +427,7 @@ impl TlsConnector {
             }
             None => (self.configuration(None, Some(ticket_identity))?, false),
         };
-        match tokio_boring::connect(cfg, domain, stream).await {
+        match tokio_boring::connect(cfg, domain, self.reads.wrap(stream)).await {
             Ok(stream) => {
                 if has_ech {
                     tracing::debug!(
@@ -828,6 +879,7 @@ pub fn build_connector(node: &Node) -> anyhow::Result<TlsConnector> {
     })?;
 
     Ok(TlsConnector {
+        reads: RecordReads::for_node(node),
         connector,
         chrome,
         alps,
@@ -864,6 +916,7 @@ pub fn build_dns_connector(
         Ok(builder.build())
     })?;
     Ok(TlsConnector {
+        reads: RecordReads::Buffered,
         connector,
         chrome,
         alps: chrome && alpn_wire.windows(3).any(|proto| proto == b"\x02h2"),

@@ -71,7 +71,7 @@ impl DirectIo for ObservedTcp {
     }
 }
 
-impl DirectIo for tokio_boring::SslStream<ObservedTcp> {
+impl DirectIo for crate::tls::TlsStream<ObservedTcp> {
     const DIRECT_WRITE: bool = true;
 
     fn poll_direct_read(
@@ -79,7 +79,8 @@ impl DirectIo for tokio_boring::SslStream<ObservedTcp> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Option<Poll<io::Result<()>>> {
-        if self.has_buffered_input() {
+        // Drain SSL plaintext first. Any lookahead in RecordReader is already raw.
+        if self.ssl().pending() > 0 {
             return Some(AsyncRead::poll_read(self, cx, buf));
         }
         Some(Pin::new(self.get_mut().get_mut()).poll_read(cx, buf))
@@ -114,7 +115,7 @@ impl DirectIo for tokio_boring::SslStream<ObservedTcp> {
     }
 
     fn has_buffered_input(&self) -> bool {
-        self.ssl().pending() > 0
+        self.ssl().pending() > 0 || !self.get_ref().buffer().is_empty()
     }
 }
 
@@ -775,7 +776,7 @@ impl VisionSplice {
         if !self.stream.raw_ready() {
             return None;
         }
-        Some(self.stream.inner.inner.get_mut().raw_parts())
+        Some(self.stream.inner.inner.get_mut().get_mut().raw_parts())
     }
 
     /// Which directions have switched to Direct: `(uplink, downlink)`.

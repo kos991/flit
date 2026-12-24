@@ -134,7 +134,7 @@ pub(crate) async fn prepare_transport_runtime(
         let (maybe, from_warm) =
             maybe_tls_wrap_concrete_runtime(runtime, None, connect_timeout).await?;
         let boxed: Box<dyn AsyncReadWrite> = match maybe {
-            MaybeTls::Tls(s) => Box::new(crate::tls::BatchRead::new(s)),
+            MaybeTls::Tls(s) => Box::new(crate::tls::BatchRead::relay(s)),
             MaybeTls::Plain(s) => s,
         };
         (boxed, from_warm)
@@ -184,7 +184,7 @@ pub(crate) async fn maybe_tls_wrap(
     connect_timeout: std::time::Duration,
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     match maybe_tls_wrap_concrete(node, tcp, connect_timeout).await? {
-        MaybeTls::Tls(stream) => Ok(Box::new(crate::tls::BatchRead::new(stream))),
+        MaybeTls::Tls(stream) => Ok(Box::new(crate::tls::BatchRead::relay(stream))),
         MaybeTls::Plain(stream) => Ok(stream),
     }
 }
@@ -236,7 +236,7 @@ pub(crate) async fn maybe_tls_wrap_concrete_runtime(
             if let Some(observer) = crate::runtime::flow_observation::current() {
                 observer.publish(
                     crate::runtime::flow_observation::FlowEvent::TransportAttached {
-                        server_addr: stream.get_ref().peer_addr().ok(),
+                        server_addr: stream.get_ref().get_ref().peer_addr().ok(),
                         resolution_location:
                             crate::runtime::flow_observation::ResolutionLocation::Unknown,
                     },
@@ -290,7 +290,11 @@ pub(crate) async fn maybe_tls_wrap_concrete(
             let tcp = ObservedTcp::new(tcp);
             let chrome = crate::tls::chrome_mode();
             let mut tls_stream = match crate::reality::reality_connect_with_key_shares(
-                tcp, &reality, chrome, true, alpn,
+                crate::tls::RecordReads::for_node(node).wrap(tcp),
+                &reality,
+                chrome,
+                true,
+                alpn,
             )
             .await
             {
@@ -313,7 +317,11 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                                 .await?;
                         let tcp = ObservedTcp::new(tcp);
                         crate::reality::reality_connect_with_key_shares(
-                            tcp, &reality, chrome, false, alpn,
+                            crate::tls::RecordReads::for_node(node).wrap(tcp),
+                            &reality,
+                            chrome,
+                            false,
+                            alpn,
                         )
                         .await
                     };
@@ -322,7 +330,7 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                 Err(error) => return Err(error),
             };
             // Xray REALITY omits server ALPN; XHTTP selects H2 after authentication.
-            tls_stream.get_mut().activate();
+            tls_stream.get_mut().get_mut().activate();
             crate::runtime::flow_observation::milestone(
                 crate::runtime::flow_observation::Milestone::TransportReady,
             );
@@ -348,7 +356,7 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                 "XHTTP requires negotiated h2 ALPN"
             );
         }
-        tls_stream.get_mut().activate();
+        tls_stream.get_mut().get_mut().activate();
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );
@@ -381,7 +389,7 @@ pub(crate) async fn wrap_tunnel(
     let stream: Box<dyn AsyncReadWrite> =
         if let Some(reality) = crate::reality::parse_reality_config(node)? {
             let handshake = crate::reality::reality_connect_with_key_shares(
-                carrier,
+                crate::tls::RecordReads::for_node(node).wrap(carrier),
                 &reality,
                 crate::tls::chrome_mode(),
                 options.reality_key_shares,
@@ -392,7 +400,7 @@ pub(crate) async fn wrap_tunnel(
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "REALITY setup timeout")
                 })??;
-            Box::new(crate::tls::BatchRead::new(tls_stream))
+            Box::new(crate::tls::BatchRead::relay(tls_stream))
         } else if tls.enabled {
             let connector = crate::tls::build_connector(node)?;
             let server_name = node.tls_server_name();
@@ -408,7 +416,7 @@ pub(crate) async fn wrap_tunnel(
                     carrier,
                 )
                 .await?;
-            Box::new(crate::tls::BatchRead::new(tls_stream))
+            Box::new(crate::tls::BatchRead::relay(tls_stream))
         } else {
             carrier
         };
