@@ -19,7 +19,7 @@
 ## 3. 约束
 - 运行环境：Linux 7.x、Debian trixie、liburing 2.9（动态链接 `liburing2`，CI 镜像 `rust:1.100.1-trixie` + `liburing-dev`，目标机已装）。可用：`io_uring_setup_buf_ring`（provided buffer ring）、`io_uring_prep_recv_multishot`、`IORING_RECVSEND_BUNDLE`、`SEND_ZC`、`SINGLE_ISSUER|DEFER_TASKRUN`。
 - CI（GitHub Actions 非特权容器）禁止 `io_uring_setup`，相关测试只能 `--skip`；真实 io_uring 测试必须在 128 上跑。
-- 内存预算：io_uring 新增常驻内存 ≤ 16 MiB（按 `mem_mb` 缩放；<1536 MB 机器减半）。注册缓冲会被内核 pin 成常驻，不得再对整块 slab 预先 `memset`。
+- 内存预算：io_uring 新增常驻内存 **总计** ≤ 16 MiB（含数据缓冲、SQ/CQ 环、buf_ring 描述符与元数据；按 `mem_mb` 缩放，<1536 MB 机器减半）。注：非稀疏 `io_uring_register_buffers()` 在注册时会立即 pin 住发送 slab 全部页面（即便用 `mmap` 且不 `memset`）；`io_uring_setup_buf_ring` 的接收缓冲则不提前 `memset` 即可延迟缺页。**（实施方决定，规划方定）**
 - 不引入新依赖（仅 std / tokio / libc / 现有 C shim）。
 - 保留 `FLIT_DISABLE_URING=1` 作为强制关闭开关。
 
@@ -45,7 +45,7 @@
 
 ### 5.3 发送侧（上游 → 客户端）：聚合 + 条件零拷贝 + 满了回退
 - Tokio 任务从上游 TLS 流读取解密数据时，循环读取，直到当前无数据可读或攒满 64 KiB，再整块提交，凑出 ≥16 KiB 的块。
-- 每 shard 一个发送 slab：默认 32 槽 × 64 KiB（=2 MiB/shard，4 shard 共 8 MiB；用 `mmap` 惰性分配，注册为 fixed buffers，不 `memset`）。
+- 每 shard 一个发送 slab：默认 **16 槽 × 64 KiB**（=1 MiB/shard，4 shard 共 **4 MiB**，与接收侧 8 MiB 合计数据缓冲 **12 MiB**，留出 4 MiB 余量给 SQ/CQ 环、buf_ring 描述符与连接元数据，确保总常驻严格 ≤16 MiB；**实施方决定，规划方定**；用 `mmap` 分配、不 `memset`，注册为 fixed buffers 时内核会立即 pin 住该 4 MiB）。
 - 块 ≥16 KiB 且 `SO_ZEROCOPY` 可用 → `SEND_ZC` fixed；否则普通 send。
 - **满了回退**：若该 shard 无空闲发送槽，本块直接用 Tokio `write_all` 写客户端 socket（计数 `uring_fallback_sends`），**绝不排队等待槽位**。同一连接上的 Tokio 写与 uring 写必须严格串行（同一任务内按顺序 await），保证字节序不乱。
 
@@ -57,7 +57,7 @@
 ### 5.5 取消、关闭与安全不变式
 - 保留现有不变式：shard ring 只在自身 OS 线程访问；在途操作持有 dup 的 `Arc<OwnedFd>`；`SEND_ZC` 槽在主 CQE 与所有 `F_NOTIF` 到齐后才释放。
 - 连接结束：取消该连接的 multishot recv，回收其未归还缓冲；半关闭语义与现 `copy_bidirectional_counted` 一致（15 s 半关闭超时保持）。
-- shard 线程 panic 或 ring 初始化失败：池标记不可用，新连接全部走 Tokio 路径（现有 fallback 逻辑保留）。
+- 保持 `flit-core/Cargo.toml` 的 `[profile.release] panic = "abort"` 不变，不改全局崩溃语义；pool 提供运行期 `is_available()`（`AtomicBool`），当启动期 ring 初始化失败或任一 shard 线程遇到**非 panic 致命错误**（如不可恢复的 ring syscall 错误）并退出时置为 `false`，`outbound.rs` 在中继入口检查后直接走 Tokio 路径（替代仅在启动期判断 `uring_pool().is_some()` 的做法）。**（实施方决定，规划方定）**
 
 ### 5.6 可观测
 - 19529 `/stats` 新增（纯用户态，不改 arena ABI）：`uring_enabled`、`uring_shards`、`uring_pbuf_bufs_total`、`uring_pbuf_bufs_inflight`、`uring_pbuf_enobufs`、`uring_fallback_sends`、`uring_active_conns_per_shard`（数组）。保留现有 `uring_zc_*`/`uring_regular_sends`/`uring_rx_bytes`。
