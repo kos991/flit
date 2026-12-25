@@ -40,6 +40,26 @@ const MIN_MAX_IDLE: usize = 16;
 /// Backoff applied to background replenishment after a dial failure.
 const REPLENISH_ERROR_BACKOFF: Duration = Duration::from_secs(2);
 
+tokio::task_local! {
+    /// When `true`, synthetic dials (e.g. health probes) bypass `TlsWarmPool`
+    /// without popping warm sockets, updating `last_activity`, or spawning refills.
+    static BYPASS_TLS_WARM: bool;
+}
+
+/// Run `future` with `TlsWarmPool` bypassed so synthetic probes neither consume
+/// warm sockets nor refresh the pool's `active_window`.
+pub async fn without_pool<F, T>(future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    BYPASS_TLS_WARM.scope(true, future).await
+}
+
+/// Whether the current task is executing inside [`without_pool`].
+pub fn is_bypassed() -> bool {
+    BYPASS_TLS_WARM.try_with(|bypassed| *bypassed).unwrap_or(false)
+}
+
 /// Configured active TLS warm-pool target from `FLIT_TLS_WARM_FLOOR` (`0..=16`).
 /// Default is `12`; `0` disables the TLS warm pool entirely.
 pub fn tls_warm_floor() -> usize {
@@ -294,6 +314,9 @@ impl TlsWarmPool {
     /// Expired entries and sockets failing a zero-blocking `poll_read` liveness probe
     /// are discarded and counted in `rotations`.
     pub fn pop_fresh(&self) -> Option<TlsWarmStream> {
+        if is_bypassed() {
+            return None;
+        }
         let now = Instant::now();
         let mut chosen = None;
         loop {
@@ -809,6 +832,47 @@ mod tests {
             pool.shutdown();
             gate.notify_waiters();
             tokio::task::yield_now().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn without_pool_skips_pop_and_preserves_idle_watermark() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cert, key) = test_cert();
+            let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 2, false);
+            let pool = TlsWarmPool::with_adaptive_config(
+                2,
+                12,
+                Duration::from_secs(60),
+                16,
+                Duration::from_secs(40),
+                8,
+                4,
+            );
+            pool.set_warm_retained(true);
+            for _ in 0..2 {
+                pool.push_idle_for_test(dial_local(port).await, Instant::now());
+            }
+            assert!(!is_bypassed());
+            assert_eq!(pool.pool_stats(), (2, 2, 2, 0));
+
+            without_pool(async {
+                assert!(is_bypassed());
+                assert!(pool.pop_fresh().is_none());
+                assert_eq!(pool.pool_stats(), (2, 2, 2, 0));
+                assert_eq!(pool.rotation_count(), 0);
+            })
+            .await;
+
+            assert!(!is_bypassed());
+            assert!(pool.pop_fresh().is_some());
+            assert_eq!(pool.pool_stats().0, 12);
+            assert_eq!(pool.pool_stats().2, 1);
+
+            pool.shutdown();
+            server.join().unwrap();
         })
         .await
         .expect("test timed out");

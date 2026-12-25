@@ -2625,16 +2625,15 @@ pub(crate) async fn probe_http_target(
             .into_iter()
             .next()
             .ok_or(ProbeFailure::Failed("target_resolution"))?;
-        let proxy = registry
-            .dial_runtime(
-                generation,
-                id,
-                SocketAddr::new(ip, port),
-                Some(host),
-                Duration::from_secs(4),
-            )
-            .await
-            .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
+        let proxy = honk_outbound::runtime::tls_warm::without_pool(registry.dial_runtime(
+            generation,
+            id,
+            SocketAddr::new(ip, port),
+            Some(host),
+            Duration::from_secs(4),
+        ))
+        .await
+        .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
         // TLS SNI, certificate verification and authority all use the probe URL.
         let measurement = validate_routed_http_probe(proxy, &request, HTTP_PROBE_BUDGET)
             .await

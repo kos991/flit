@@ -229,6 +229,7 @@ pub(crate) async fn maybe_tls_wrap_concrete_runtime(
     connect_timeout: std::time::Duration,
 ) -> anyhow::Result<(MaybeTls, bool)> {
     if tcp.is_none()
+        && !crate::runtime::tls_warm::is_bypassed()
         && let Some(pool) = &runtime.tls_warm
     {
         pool.bind_runtime_dialer(runtime, connect_timeout);
