@@ -160,6 +160,10 @@ impl Core7Outbound {
         crate::providers::populate(&mut config).await;
         config.ensure_builtin_nodes();
 
+        let mut expressions =
+            extract_routing_expressions(sources.iter().map(|source| source.content.as_ref()));
+        canonicalize_device_routing_rules(&mut config.routing.rules, &mut expressions);
+
         let direct_id = config
             .nodes
             .iter()
@@ -176,7 +180,7 @@ impl Core7Outbound {
 
         Ok(PreparedGateway {
             router: Arc::new(Router::from_config(&config.routing).context("compile routing rules")?),
-            expressions: extract_routing_expressions(sources.iter().map(|source| source.content.as_ref())),
+            expressions,
             groups: Arc::new(GroupManager::new(&config.groups, &config.nodes)),
             generation: Arc::new(OutboundRuntimeRegistry::build(&config.nodes)?),
             candidates,
@@ -298,15 +302,18 @@ impl Core7Outbound {
 
         let registry = Arc::new(ProxyRegistry::default_resolver()?);
         let generation = Arc::new(OutboundRuntimeRegistry::build(&config.nodes)?);
-        let router = route
-            .then(|| Router::from_config(&config.routing).map(Arc::new))
-            .transpose()?;
-        let rule_expressions = if route {
+        let mut rule_expressions = if route {
             let files = flit_config::ConfigFiles::open(config_path)?.load()?.sources;
             extract_routing_expressions(files.iter().map(|source| source.content.as_ref()))
         } else {
             Vec::new()
         };
+        if route {
+            canonicalize_device_routing_rules(&mut config.routing.rules, &mut rule_expressions);
+        }
+        let router = route
+            .then(|| Router::from_config(&config.routing).map(Arc::new))
+            .transpose()?;
         let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
 
         let mut proxy_server_ips = Vec::new();
@@ -765,6 +772,41 @@ impl Core7Outbound {
             .any(|r| check_outbound(&r.action.outbound))
     }
 
+    /// Cancel active TCP/UDP flows bound to the shared `"Proxy"` selector while
+    /// preserving `direct` and dedicated `G_*` per-device flows.
+    pub fn close_active_proxy_flows(&self) -> usize {
+        self.connections.close_by_outbound("Proxy")
+    }
+
+    /// Re-evaluate active TCP/UDP flows against the newly reloaded `Router` and
+    /// cancel only flows whose target outbound or resolved leaf node changed.
+    pub fn close_stale_flows_after_reload(&self) -> usize {
+        if !self.has_router() {
+            return 0;
+        }
+        self.connections.close_where(|info, old_outbound, old_chain| {
+            let (new_target, _, _) = self.route(info);
+            if !old_outbound.eq_ignore_ascii_case(&new_target) {
+                return true;
+            }
+            let new_low = new_target.to_ascii_lowercase();
+            if matches!(
+                new_low.as_str(),
+                "direct" | "block" | "reject" | "reject_rst" | "reject_icmp"
+            ) || new_low.starts_with("reject(")
+            {
+                return false;
+            }
+            if let Some((_, new_leaf, _)) = self.peek_route_node(&new_target)
+                && let Some(old_leaf) = old_chain.last()
+                && !old_leaf.eq_ignore_ascii_case(&new_leaf)
+            {
+                return true;
+            }
+            false
+        })
+    }
+
     pub fn destroy_node_sockets(&self, bpf: &Core7Bpf, node_id: Uuid) -> usize {
         let cand = self
             .candidate_nodes
@@ -1000,8 +1042,9 @@ pub async fn serve_socks5(
     let listener = TcpListener::bind(listen).await?;
     arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, 150_000);
 
+    let mut last_warn = None;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = crate::accept_tcp_resilient(&listener, "socks5", &mut last_warn).await?;
         let arena = Arc::clone(&arena);
         let outbound = Arc::clone(&outbound);
         tokio::spawn(async move {
@@ -1142,8 +1185,10 @@ pub async fn serve_transparent_sk_lookup(
     let listener = TcpListener::from_std(std_listener)?;
     arena.set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, 150_000);
 
+    let mut last_warn = None;
     loop {
-        let (client, _) = listener.accept().await?;
+        let (client, _) =
+            crate::accept_tcp_resilient(&listener, "sk_lookup tproxy", &mut last_warn).await?;
         let arena = Arc::clone(&arena);
         let outbound = Arc::clone(&outbound);
         tokio::spawn(async move {
@@ -1239,8 +1284,10 @@ pub async fn serve_host_cgroup_tproxy(
     bpf.arena
         .set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, 150_000);
 
+    let mut last_warn = None;
     loop {
-        let (client, peer) = listener.accept().await?;
+        let (client, peer) =
+            crate::accept_tcp_resilient(&listener, "host cgroup tproxy", &mut last_warn).await?;
         let bpf = Arc::clone(&bpf);
         let outbound = Arc::clone(&outbound);
         let cn = Arc::clone(&cn_domains);
@@ -1270,8 +1317,10 @@ pub async fn serve_lan_transparent(
     std_listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(std_listener)?;
 
+    let mut last_warn = None;
     loop {
-        let (client, _) = listener.accept().await?;
+        let (client, _) =
+            crate::accept_tcp_resilient(&listener, "lan transparent", &mut last_warn).await?;
         let Ok(orig_dst) = client.local_addr() else {
             continue;
         };
@@ -1496,9 +1545,12 @@ async fn handle_gateway_tcp(
                     eprintln!(
                         "flit-core data-plane fast-failover: {node_name} failed {streak} dials -> switched to {fb_name}"
                     );
-                    if proxy_tcp_profile() == ProxyTcpProfile::Configured {
+                    if proxy_tcp_profile() == ProxyTcpProfile::Configured
+                        && !outbound.is_node_used_by_non_proxy_group(node_id)
+                    {
                         outbound.destroy_node_sockets(&bpf, node_id);
                     }
+                    outbound.close_active_proxy_flows();
                     let warm_ob = Arc::clone(&outbound);
                     tokio::spawn(async move {
                         warm_ob.warm_carriers_with_retry().await;
@@ -2835,6 +2887,61 @@ async fn run_lan_udp_proxy_session(
     let mut map = sessions.lock().unwrap();
     if map.get(&key).is_some_and(|e| e.session_id == session_id) {
         map.remove(&key);
+    }
+}
+
+fn cached_geosite_cardinalities() -> Option<&'static std::collections::BTreeMap<String, u32>> {
+    static CACHE: std::sync::OnceLock<Option<std::collections::BTreeMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let candidates = [
+                std::env::var_os("DAE_LOCATION_ASSET")
+                    .map(|d| std::path::PathBuf::from(d).join("geosite.dat")),
+                Some(std::path::PathBuf::from("/var/lib/flit/geosite.dat")),
+                Some(std::path::PathBuf::from("/usr/share/flit/geosite.dat")),
+                honk_core::routing::find_geosite_dat(),
+            ];
+            for path in candidates.into_iter().flatten() {
+                if let Ok(tags) = flit_config::app_catalog::list_geosite_tags(&path)
+                    && !tags.is_empty()
+                {
+                    return Some(tags.into_iter().map(|t| (t.tag, t.count)).collect());
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+fn canonicalize_device_routing_rules(
+    rules: &mut Vec<honk_config::routing::RoutingRule>,
+    expressions: &mut Vec<String>,
+) {
+    if rules.len() != expressions.len() || rules.len() <= 1 {
+        return;
+    }
+    let perm = flit_config::app_catalog::canonical_device_rule_permutation(
+        expressions,
+        cached_geosite_cardinalities(),
+    );
+    if perm.iter().enumerate().all(|(i, &p)| i == p) {
+        return;
+    }
+    let mut r_slots: Vec<Option<_>> = rules.drain(..).map(Some).collect();
+    let mut e_slots: Vec<Option<_>> = expressions.drain(..).map(Some).collect();
+    for (new_idx, idx) in perm.into_iter().enumerate() {
+        if let (Some(mut r), Some(e)) = (r_slots[idx].take(), e_slots[idx].take()) {
+            // Keep RoutingRule.priority strictly monotonic with the reordered slice
+            // so Router::from_config's `compiled.sort_by_key(|r| r.priority)` preserves
+            // canonical LPM order and stays 1:1 aligned with `rule_expressions`.
+            r.priority = new_idx as u32;
+            if r.name.starts_with("rule-") {
+                r.name = format!("rule-{new_idx}");
+            }
+            rules.push(r);
+            expressions.push(e);
+        }
     }
 }
 
@@ -4225,5 +4332,115 @@ routing {
         assert_eq!(floor, expected_idle_floor);
         assert_eq!((live, idle, busy, rotations), (0, 0, 0, 0));
         assert_eq!(mode, "tls_warm");
+    }
+
+    #[tokio::test]
+    async fn prepare_gateway_canonicalizes_per_device_domain_rules_and_cuts_only_changed_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        // Write suffix-based device rules in deliberately inverted order (broad google.com + base before specific video.google.com)
+        std::fs::write(
+            &cfg,
+            r#"node {
+    bwg_vless: 'socks5://127.0.0.1:1081'
+    bwg: 'socks5://127.0.0.1:1082'
+}
+group {
+    Proxy {
+        filter: name(bwg_vless, bwg)
+    }
+    G_bwg_vless {
+        filter: name(bwg_vless)
+    }
+    G_bwg {
+        filter: name(bwg)
+    }
+}
+routing {
+    mac('4e:fe:51:3e:16:95') -> Proxy(must)
+    mac('4e:fe:51:3e:16:95') && domain(suffix:google.com) -> G_bwg_vless(must)
+    mac('4e:fe:51:3e:16:95') && domain(suffix:video.google.com) -> G_bwg(must)
+    fallback: Proxy
+}
+"#,
+        )
+        .unwrap();
+
+        let ob = Core7Outbound::load_gateway_config(&cfg, Some("bwg_vless"))
+            .await
+            .unwrap();
+        let yt_like = ConnectionInfo {
+            src_ip: "192.168.0.28".parse().unwrap(),
+            src_port: 52000,
+            dst_ip: "142.250.185.78".parse().unwrap(),
+            dst_port: 443,
+            protocol: "tcp",
+            mac: Some("4e:fe:51:3e:16:95".into()),
+            dscp: None,
+            process_name: None,
+            domain: Some("a.video.google.com".into()),
+        };
+        let search_like = ConnectionInfo {
+            domain: Some("www.google.com".into()),
+            src_port: 52001,
+            ..yt_like.clone()
+        };
+        let (yt_out, yt_expr, _) = ob.route(&yt_like);
+        let (search_out, search_expr, _) = ob.route(&search_like);
+        assert_eq!(yt_out, "G_bwg");
+        assert!(yt_expr.contains("video.google.com"), "unexpected expr: {yt_expr}");
+        assert_eq!(search_out, "G_bwg_vless");
+        assert!(search_expr.contains("suffix:google.com"), "unexpected expr: {search_expr}");
+
+        let (_g1, mut rx_yt) = ob.connections.track(
+            &yt_like,
+            "G_bwg",
+            vec!["G_bwg".into(), "bwg".into()],
+            "video",
+            None,
+            Binding::new(&yt_like, None, None),
+        );
+        let (_g2, mut rx_search) = ob.connections.track(
+            &search_like,
+            "G_bwg_vless",
+            vec!["G_bwg_vless".into(), "bwg_vless".into()],
+            "google",
+            None,
+            Binding::new(&search_like, None, None),
+        );
+
+        // Hot-reload switching video.google.com -> direct while keeping google.com -> G_bwg_vless
+        std::fs::write(
+            &cfg,
+            r#"node {
+    bwg_vless: 'socks5://127.0.0.1:1081'
+    bwg: 'socks5://127.0.0.1:1082'
+}
+group {
+    Proxy {
+        filter: name(bwg_vless, bwg)
+    }
+    G_bwg_vless {
+        filter: name(bwg_vless)
+    }
+    G_bwg {
+        filter: name(bwg)
+    }
+}
+routing {
+    mac('4e:fe:51:3e:16:95') && domain(suffix:google.com) -> G_bwg_vless(must)
+    mac('4e:fe:51:3e:16:95') && domain(suffix:video.google.com) -> direct(must)
+    fallback: Proxy
+}
+"#,
+        )
+        .unwrap();
+        let loaded = flit_config::ConfigFiles::open(&cfg).unwrap().load().unwrap();
+        let prepared = Core7Outbound::prepare_gateway(loaded).await.unwrap();
+        ob.apply_gateway(prepared, None);
+        let closed = ob.close_stale_flows_after_reload();
+        assert_eq!(closed, 1);
+        assert!(rx_yt.try_recv().is_ok(), "changed flow must be cancelled immediately");
+        assert!(rx_search.try_recv().is_err(), "unchanged flow on same device must stay alive");
     }
 }

@@ -842,8 +842,9 @@ pub async fn serve_listener(
         }
     });
 
+    let mut last_warn = None;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = crate::accept_tcp_resilient(&listener, ":9526 projection", &mut last_warn).await?;
         let b = Arc::clone(&bridge);
         tokio::spawn(handle_conn(stream, b));
     }

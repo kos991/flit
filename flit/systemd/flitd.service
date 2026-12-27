@@ -10,6 +10,7 @@ ExecStartPre=/usr/bin/flit network recover
 ExecStart=/usr/bin/flit daemon
 ExecStopPost=-/usr/bin/flit daemon cleanup
 LimitMEMLOCK=infinity
+LimitNOFILE=1048576
 UMask=0077
 Restart=on-failure
 RestartSec=3s

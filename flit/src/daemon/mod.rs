@@ -278,6 +278,40 @@ fn detect_legacy_extras() -> Vec<u8> {
     serde_json::to_vec_pretty(&extras).unwrap_or_else(|_| b"{}".to_vec())
 }
 
+#[cfg(target_os = "linux")]
+fn raise_nofile_rlimit(target: u64) {
+    unsafe {
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) != 0 {
+            return;
+        }
+        let target_rlim = target as libc::rlim_t;
+        let desired_max = cur.rlim_max.max(target_rlim);
+        if cur.rlim_cur < desired_max {
+            let raised = libc::rlimit {
+                rlim_cur: desired_max,
+                rlim_max: desired_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                return;
+            }
+        }
+        if cur.rlim_cur < cur.rlim_max {
+            let fallback = libc::rlimit {
+                rlim_cur: cur.rlim_max,
+                rlim_max: cur.rlim_max,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &fallback);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_nofile_rlimit(_target: u64) {}
+
 pub fn run(args: &[String]) -> Result<()> {
     match args {
         [sub] if sub == "cleanup" => {
@@ -287,6 +321,8 @@ pub fn run(args: &[String]) -> Result<()> {
         [] => {}
         _ => bail!("usage: flit daemon [cleanup]"),
     }
+
+    raise_nofile_rlimit(1_048_576);
 
     let root_key = decode_zeroizing(OBF_ROOT_MATERIAL);
     let machine_id = host_machine_id().context("resolve host machine-id")?;

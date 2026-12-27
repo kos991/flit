@@ -60,6 +60,7 @@ pub async fn serve_uds_listener(
     listener: UnixListener,
     bridge: Arc<ProjectionBridge>,
 ) -> anyhow::Result<()> {
+    let mut last_warn: Option<std::time::Instant> = None;
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
@@ -68,10 +69,23 @@ pub async fn serve_uds_listener(
                     handle_uds_conn(stream, bridge).await;
                 });
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(err).context("accept projection UDS connection");
-            }
+            Err(err) => match crate::classify_accept_error(&err) {
+                crate::AcceptErrorAction::RetryImmediate => continue,
+                crate::AcceptErrorAction::Backoff(delay) => {
+                    let now = std::time::Instant::now();
+                    if last_warn.is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(5)) {
+                        eprintln!(
+                            "flit-core projection UDS transient accept err (backoff {}ms): {err}",
+                            delay.as_millis()
+                        );
+                        last_warn = Some(now);
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                crate::AcceptErrorAction::Fatal => {
+                    return Err(err).context("accept projection UDS connection");
+                }
+            },
         }
     }
 }

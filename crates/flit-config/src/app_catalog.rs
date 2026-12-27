@@ -616,6 +616,328 @@ pub fn list_geosite_tags(path: &Path) -> Result<Vec<GeositeTagInfo>> {
     Ok(parse_geosite_tags_bytes(&data))
 }
 
+fn default_geosite_cardinality(tag: &str) -> Option<u32> {
+    Some(match tag {
+        "abema" => 21,
+        "adobe" => 260,
+        "airbnb" => 83,
+        "alibaba" => 468,
+        "amazon" => 250,
+        "anthropic" => 21,
+        "apple" => 1673,
+        "aws" => 80,
+        "azure" => 154,
+        "bahamut" => 5,
+        "baidu" => 132,
+        "bilibili" => 53,
+        "binance" => 45,
+        "bitwarden" => 5,
+        "blizzard" => 25,
+        "bloomberg" => 61,
+        "bluesky" => 3,
+        "bybit" => 22,
+        "canva" => 6,
+        "category-ai-!cn" => 228,
+        "category-cryptocurrency" => 247,
+        "category-dev" => 701,
+        "category-emby" => 83,
+        "category-games-!cn" => 887,
+        "category-porn" => 6661,
+        "category-scholar-!cn" => 466,
+        "category-speedtest" => 329,
+        "cloudflare" => 76,
+        "cn" => 109_489,
+        "cursor" => 5,
+        "deepseek" => 2,
+        "discord" => 28,
+        "disney" => 225,
+        "dmm" => 18,
+        "docker" => 6,
+        "douyin" => 71,
+        "dropbox" => 25,
+        "ea" => 165,
+        "ebay" => 363,
+        "elevenlabs" => 3,
+        "epicgames" => 33,
+        "facebook" => 397,
+        "feishu" => 43,
+        "figma" => 1,
+        "github" => 66,
+        "github-copilot" => 7,
+        "gitlab" => 5,
+        "google" => 1081,
+        "google-gemini" => 50,
+        "hbo" => 65,
+        "hoyoverse" => 9,
+        "huggingface" => 3,
+        "hulu" => 48,
+        "icloud" => 53,
+        "instagram" => 74,
+        "iqiyi" => 20,
+        "jd" => 255,
+        "jetbrains" => 24,
+        "kuaishou" => 40,
+        "line" => 20,
+        "linkedin" => 12,
+        "manus" => 2,
+        "meituan" => 19,
+        "microsoft" => 762,
+        "netease" => 55,
+        "netflix" => 28,
+        "niconico" => 10,
+        "nintendo" => 124,
+        "notion" => 7,
+        "now" => 6,
+        "npmjs" => 3,
+        "okx" => 10,
+        "onedrive" => 11,
+        "openai" => 29,
+        "paypal" => 245,
+        "perplexity" => 5,
+        "pinduoduo" => 7,
+        "pinterest" => 52,
+        "pixiv" => 11,
+        "playstation" => 5,
+        "plex" => 4,
+        "poe" => 2,
+        "primevideo" => 24,
+        "reddit" => 12,
+        "riot" => 54,
+        "roblox" => 51,
+        "shopee" => 21,
+        "signal" => 8,
+        "slack" => 11,
+        "sony" => 120,
+        "spotify" => 28,
+        "steam" => 61,
+        "stripe" => 8,
+        "supercell" => 23,
+        "tailscale" => 3,
+        "telegram" => 21,
+        "tencent" => 689,
+        "threads" => 2,
+        "tiktok" => 40,
+        "tvb" => 14,
+        "twitch" => 35,
+        "ubisoft" => 31,
+        "vercel" => 27,
+        "viu" => 7,
+        "whatsapp" => 11,
+        "windsurf" => 4,
+        "wise" => 2,
+        "x" => 28,
+        "xai" => 5,
+        "xbox" => 42,
+        "xiaohongshu" => 12,
+        "youtube" => 178,
+        "zhihu" => 6,
+        _ => return None,
+    })
+}
+
+fn is_aggregate_geosite_tag(tag: &str) -> bool {
+    tag == "cn"
+        || tag == "private"
+        || tag.starts_with("category-")
+        || tag.starts_with("geolocation-")
+        || tag.starts_with("tld-")
+}
+
+fn lookup_geosite_cardinality(tag: &str, dynamic_counts: Option<&BTreeMap<String, u32>>) -> u32 {
+    if let Some(c) = dynamic_counts.and_then(|m| m.get(tag)).copied().filter(|&c| c > 0) {
+        return c;
+    }
+    if let Some(c) = default_geosite_cardinality(tag) {
+        return c;
+    }
+    if is_aggregate_geosite_tag(tag) {
+        50_000
+    } else {
+        500
+    }
+}
+
+fn is_valid_colon_mac(s: &str) -> bool {
+    if s.len() != 17 {
+        return false;
+    }
+    for (i, b) in s.bytes().enumerate() {
+        if i % 3 == 2 {
+            if b != b':' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn strip_call<'a>(s: &'a str, fn_name: &str) -> Option<&'a str> {
+    let s = s.trim();
+    if s.len() <= fn_name.len() + 2 || !s.ends_with(')') {
+        return None;
+    }
+    let head = &s[..fn_name.len()];
+    if !head.eq_ignore_ascii_case(fn_name) {
+        return None;
+    }
+    let rest = s[fn_name.len()..s.len() - 1].trim_start();
+    let inner = rest.strip_prefix('(')?.trim();
+    if inner.is_empty() || inner.contains('(') || inner.contains(')') {
+        return None;
+    }
+    Some(inner)
+}
+
+fn parse_simple_device_intent(
+    expr: &str,
+    dynamic_counts: Option<&BTreeMap<String, u32>>,
+) -> Option<(String, (u8, i64))> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed.contains('!') {
+        return None;
+    }
+    let mut parts = trimmed.split("&&");
+    let first = parts.next()?.trim();
+    let second = parts.next().map(str::trim);
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let dev_id = if let Some(inner) = strip_call(first, "mac") {
+        if inner.contains(',') {
+            return None;
+        }
+        let unquoted = inner.trim_matches(|c| c == '\'' || c == '"').trim().to_ascii_lowercase();
+        if !is_valid_colon_mac(&unquoted) {
+            return None;
+        }
+        format!("mac:{unquoted}")
+    } else if let Some(inner) = strip_call(first, "sip") {
+        if inner.contains(',') {
+            return None;
+        }
+        let unquoted = inner.trim_matches(|c| c == '\'' || c == '"').trim();
+        let ip: std::net::IpAddr = unquoted.parse().ok()?;
+        format!("ip:{}", ip.to_string().to_ascii_lowercase())
+    } else {
+        return None;
+    };
+
+    let Some(pred) = second else {
+        return Some((dev_id, (4, i64::MAX)));
+    };
+
+    if let Some(inner) = strip_call(pred, "domain") {
+        let terms: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if terms.is_empty() || terms.iter().any(|t| t.is_empty()) {
+            return None;
+        }
+        let all_geosite = terms
+            .iter()
+            .all(|t| t.len() > 8 && t[..8].eq_ignore_ascii_case("geosite:"));
+        if all_geosite {
+            let mut has_agg = false;
+            let mut max_count = 0u32;
+            for t in &terms {
+                let tag = t[8..].trim().to_ascii_lowercase();
+                if tag.is_empty() {
+                    return None;
+                }
+                if is_aggregate_geosite_tag(&tag) {
+                    has_agg = true;
+                }
+                max_count = max_count.max(lookup_geosite_cardinality(&tag, dynamic_counts));
+            }
+            let tier = if has_agg { 2 } else { 1 };
+            return Some((dev_id, (tier, i64::from(max_count))));
+        }
+        let any_geosite = terms
+            .iter()
+            .any(|t| t.len() >= 8 && t[..8].eq_ignore_ascii_case("geosite:"));
+        if any_geosite {
+            return None;
+        }
+        let mut best_score = i64::MAX;
+        for t in &terms {
+            let low = t.to_ascii_lowercase();
+            let (bonus, body) = if let Some(rest) = low.strip_prefix("full:") {
+                (-1_000_000i64, rest.trim())
+            } else if let Some(rest) = low.strip_prefix("suffix:") {
+                (0i64, rest.trim())
+            } else if let Some(rest) = low.strip_prefix("keyword:") {
+                (100_000i64, rest.trim())
+            } else {
+                (0i64, low.as_str())
+            };
+            if body.is_empty() {
+                return None;
+            }
+            let labels = body.split('.').count() as i64;
+            let score = bonus - labels * 1000 - (body.len() as i64);
+            best_score = best_score.min(score);
+        }
+        return Some((dev_id, (0, best_score)));
+    }
+
+    if let Some(inner) = strip_call(pred, "dip") {
+        let terms: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if terms.is_empty() || terms.iter().any(|t| t.is_empty()) {
+            return None;
+        }
+        let all_geoip = terms
+            .iter()
+            .all(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case("geoip:"));
+        if !all_geoip {
+            return None;
+        }
+        let mut max_score = 0i64;
+        for t in &terms {
+            let tag = t[6..].trim().to_ascii_lowercase();
+            let s = match tag.as_str() {
+                "telegram" => 21,
+                "netflix" | "twitter" => 28,
+                "facebook" => 397,
+                _ => 1000,
+            };
+            max_score = max_score.max(s);
+        }
+        return Some((dev_id, (3, max_score)));
+    }
+
+    None
+}
+
+/// Compute an index permutation `0..expressions.len()` that canonicalizes same-device
+/// declarative rules by cardinality specificity while leaving non-device and compound rules in place.
+pub fn canonical_device_rule_permutation(
+    expressions: &[String],
+    dynamic_counts: Option<&BTreeMap<String, u32>>,
+) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..expressions.len()).collect();
+    if expressions.len() <= 1 {
+        return perm;
+    }
+    let mut buckets: BTreeMap<String, Vec<(usize, u8, i64)>> = BTreeMap::new();
+    for (idx, expr) in expressions.iter().enumerate() {
+        if let Some((dev_id, (tier, score))) = parse_simple_device_intent(expr, dynamic_counts) {
+            buckets.entry(dev_id).or_default().push((idx, tier, score));
+        }
+    }
+    for mut bucket in buckets.into_values() {
+        if bucket.len() <= 1 {
+            continue;
+        }
+        let slots: Vec<usize> = bucket.iter().map(|&(idx, _, _)| idx).collect();
+        bucket.sort_by_key(|&(idx, tier, score)| (tier, score, idx));
+        for (slot, (orig_idx, _, _)) in slots.into_iter().zip(bucket.into_iter()) {
+            perm[slot] = orig_idx;
+        }
+    }
+    perm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +1045,43 @@ mod tests {
         assert!(parse_geosite_tags_bytes(&[]).is_empty());
         let _ = parse_geosite_tags_bytes(&raw[..raw.len() / 2]);
         let _ = parse_geosite_tags_bytes(&[0xff, 0xff, 0xff, 0x01, 0x0a, 0x7f]);
+    }
+
+    #[test]
+    fn canonical_device_rule_permutation_orders_subsets_aggregates_geoip_and_base() {
+        // Exact live 192.168.0.138 layout + multi-tier hierarchy + compound non-intent rule untouched
+        let exprs: Vec<String> = vec![
+            "l4proto(udp) && dport(443)".into(),
+            "mac('4e:fe:51:3e:16:95')",
+            "mac('4e:fe:51:3e:16:95') && dip(geoip:twitter)",
+            "mac('4e:fe:51:3e:16:95') && domain(geosite:category-dev)",
+            "mac('4e:fe:51:3e:16:95') && domain(geosite:google)",
+            "mac('4e:fe:51:3e:16:95') && domain(geosite:youtube)",
+            "mac('4e:fe:51:3e:16:95') && domain(geosite:x)",
+            "mac('4e:fe:51:3e:16:95') && domain(suffix:emby.myhome.com)",
+            "mac('4e:fe:51:3e:16:95') && domain(geosite:netflix) && dport(443)".into(),
+            "dip(geoip:cn)".into(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let perm = canonical_device_rule_permutation(&exprs, None);
+        let reordered: Vec<&str> = perm.iter().map(|&i| exprs[i].as_str()).collect();
+        assert_eq!(
+            reordered,
+            vec![
+                "l4proto(udp) && dport(443)",
+                "mac('4e:fe:51:3e:16:95') && domain(suffix:emby.myhome.com)",
+                "mac('4e:fe:51:3e:16:95') && domain(geosite:x)",
+                "mac('4e:fe:51:3e:16:95') && domain(geosite:youtube)",
+                "mac('4e:fe:51:3e:16:95') && domain(geosite:google)",
+                "mac('4e:fe:51:3e:16:95') && domain(geosite:category-dev)",
+                "mac('4e:fe:51:3e:16:95') && dip(geoip:twitter)",
+                "mac('4e:fe:51:3e:16:95')",
+                "mac('4e:fe:51:3e:16:95') && domain(geosite:netflix) && dport(443)",
+                "dip(geoip:cn)",
+            ]
+        );
     }
 }

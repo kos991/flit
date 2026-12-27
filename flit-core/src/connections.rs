@@ -87,6 +87,7 @@ struct FlowMeta {
     dst_port: u16,
     domain: Option<String>,
     mac: Option<String>,
+    dscp: Option<u8>,
     network: &'static str,
     outbound: String,
     chain: Vec<String>,
@@ -334,6 +335,7 @@ impl Connections {
             dst_port: flow.dst_port,
             domain: flow.domain.clone(),
             mac: flow.mac.clone(),
+            dscp: flow.dscp,
             network: flow.protocol,
             outbound: outbound.to_string(),
             chain,
@@ -577,6 +579,56 @@ impl Connections {
                 src_ok || mac_ok
             };
             if matched && let Some(cancel) = flow.cancel.take() {
+                let _ = cancel.send(());
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Cancel all active flows using a logical outbound target (e.g. `"Proxy"`),
+    /// leaving `direct` and dedicated `G_*` per-device flows untouched.
+    pub fn close_by_outbound(&self, target_outbound: &str) -> usize {
+        let mut flows = self.flows.lock().unwrap();
+        let mut closed = 0usize;
+        for flow in flows.values_mut() {
+            if flow.meta.outbound.eq_ignore_ascii_case(target_outbound)
+                && let Some(cancel) = flow.cancel.take()
+            {
+                let _ = cancel.send(());
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Re-evaluate every active TCP/UDP flow against a predicate receiving
+    /// `(reconstructed_connection_info, current_outbound, current_chain)` and
+    /// cancel only flows whose effective route changed.
+    pub fn close_where(
+        &self,
+        mut should_close: impl FnMut(&ConnectionInfo, &str, &[String]) -> bool,
+    ) -> usize {
+        let mut flows = self.flows.lock().unwrap();
+        let mut closed = 0usize;
+        for flow in flows.values_mut() {
+            if flow.cancel.is_none() {
+                continue;
+            }
+            let info = ConnectionInfo {
+                domain: flow.meta.domain.clone(),
+                dst_ip: flow.meta.dst_ip,
+                dst_port: flow.meta.dst_port,
+                src_ip: flow.meta.src_ip,
+                src_port: flow.meta.src_port,
+                protocol: flow.meta.network,
+                process_name: flow.meta.process.clone(),
+                mac: flow.meta.mac.clone(),
+                dscp: flow.meta.dscp,
+            };
+            if should_close(&info, &flow.meta.outbound, &flow.meta.chain)
+                && let Some(cancel) = flow.cancel.take()
+            {
                 let _ = cancel.send(());
                 closed += 1;
             }
@@ -952,5 +1004,70 @@ mod tests {
         assert_eq!(snap.by_mac.get("aa:bb:cc:dd:ee:0a").unwrap().upload_bytes, 9999);
         assert_eq!(snap.by_mac.get("aa:bb:cc:dd:ee:0b").unwrap().upload_bytes, 200);
         assert_eq!(snap.ip_to_mac.get(&ip).map(String::as_str), Some("aa:bb:cc:dd:ee:0b"));
+    }
+
+    #[test]
+    fn close_by_outbound_and_close_where_selectively_cancel_only_changed_flows() {
+        let owner = Connections::default();
+        let base_flow = ConnectionInfo {
+            src_ip: "192.168.0.28".parse().unwrap(),
+            src_port: 51000,
+            dst_ip: "142.250.185.78".parse().unwrap(),
+            dst_port: 443,
+            protocol: "tcp",
+            mac: Some("4e:fe:51:3e:16:95".into()),
+            dscp: None,
+            process_name: None,
+            domain: Some("www.youtube.com".into()),
+        };
+        let mut x_flow = base_flow.clone();
+        x_flow.src_port = 51001;
+        x_flow.domain = Some("x.com".into());
+
+        let mut proxy_flow = base_flow.clone();
+        proxy_flow.src_port = 51002;
+        proxy_flow.domain = Some("openai.com".into());
+
+        let (_g_yt, mut rx_yt) = owner.track(
+            &base_flow,
+            "G_bwg_vless",
+            vec!["G_bwg_vless".into(), "bwg_vless".into()],
+            "yt",
+            None,
+            Binding::new(&base_flow, None, None),
+        );
+        let (_g_x, mut rx_x) = owner.track(
+            &x_flow,
+            "G_bwg_vless",
+            vec!["G_bwg_vless".into(), "bwg_vless".into()],
+            "x",
+            None,
+            Binding::new(&x_flow, None, None),
+        );
+        let (_g_prx, mut rx_prx) = owner.track(
+            &proxy_flow,
+            "Proxy",
+            vec!["Proxy".into(), "bwg_vless".into()],
+            "fallback",
+            None,
+            Binding::new(&proxy_flow, None, None),
+        );
+
+        assert_eq!(owner.close_by_outbound("Proxy"), 1);
+        assert!(rx_prx.try_recv().is_ok());
+        assert!(rx_yt.try_recv().is_err());
+        assert!(rx_x.try_recv().is_err());
+
+        let closed = owner.close_where(|info, old_out, _| {
+            let new_out = if info.domain.as_deref() == Some("www.youtube.com") {
+                "G_bwg"
+            } else {
+                "G_bwg_vless"
+            };
+            !old_out.eq_ignore_ascii_case(new_out)
+        });
+        assert_eq!(closed, 1);
+        assert!(rx_yt.try_recv().is_ok());
+        assert!(rx_x.try_recv().is_err());
     }
 }

@@ -523,7 +523,92 @@ fn trim_glibc_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_glibc_heap() {}
 
+#[cfg(unix)]
+fn raise_nofile_rlimit(target: u64) {
+    unsafe {
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) != 0 {
+            return;
+        }
+        let target_rlim = target as libc::rlim_t;
+        let desired_max = cur.rlim_max.max(target_rlim);
+        if cur.rlim_cur < desired_max {
+            let raised = libc::rlimit {
+                rlim_cur: desired_max,
+                rlim_max: desired_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                return;
+            }
+        }
+        if cur.rlim_cur < cur.rlim_max {
+            let fallback = libc::rlimit {
+                rlim_cur: cur.rlim_max,
+                rlim_max: cur.rlim_max,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &fallback);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_nofile_rlimit(_target: u64) {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorAction {
+    RetryImmediate,
+    Backoff(Duration),
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EBADF | libc::EINVAL)) {
+        return AcceptErrorAction::Fatal;
+    }
+    match err.kind() {
+        std::io::ErrorKind::Interrupted
+        | std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::TimedOut => AcceptErrorAction::RetryImmediate,
+        std::io::ErrorKind::InvalidInput => AcceptErrorAction::Fatal,
+        _ => AcceptErrorAction::Backoff(Duration::from_millis(50)),
+    }
+}
+
+pub(crate) async fn accept_tcp_resilient(
+    listener: &tokio::net::TcpListener,
+    label: &str,
+    last_warn: &mut Option<Instant>,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    loop {
+        match listener.accept().await {
+            Ok(pair) => return Ok(pair),
+            Err(err) => match classify_accept_error(&err) {
+                AcceptErrorAction::RetryImmediate => continue,
+                AcceptErrorAction::Backoff(delay) => {
+                    let now = Instant::now();
+                    if last_warn.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5)) {
+                        eprintln!(
+                            "flit-core {label} transient accept err (backoff {}ms): {err}",
+                            delay.as_millis()
+                        );
+                        *last_warn = Some(now);
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                AcceptErrorAction::Fatal => return Err(err),
+            },
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    raise_nofile_rlimit(1_048_576);
     let (workers, cpus, mem_mb) = resolve_worker_threads();
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -850,7 +935,8 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             tokio::spawn(async move {
                 if let Ok(slis) = tokio::net::TcpListener::bind("127.0.0.1:19529").await {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    while let Ok((mut s, _)) = slis.accept().await {
+                    let mut last_warn = None;
+                    while let Ok((mut s, _)) = accept_tcp_resilient(&slis, ":19529 stats", &mut last_warn).await {
                         let mut req_buf = [0u8; 2048];
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(250),
@@ -1221,7 +1307,8 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             tokio::spawn(async move {
                 if let Ok(slis) = tokio::net::TcpListener::bind("127.0.0.1:19529").await {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    while let Ok((mut s, _)) = slis.accept().await {
+                    let mut last_warn = None;
+                    while let Ok((mut s, _)) = accept_tcp_resilient(&slis, ":19529 stats", &mut last_warn).await {
                         let mut req_buf = [0u8; 2048];
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(250),
@@ -2076,5 +2163,36 @@ mod topology_icmp_gate_tests {
         assert!(topology_icmp_gate_enabled(
             r#"{"mode":"transit_pbr","icmp_gate_on_unhealthy":true}"#
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_accept_error_treats_emfile_and_enfile_as_backoff_and_ebadf_as_fatal() {
+        use crate::{AcceptErrorAction, classify_accept_error, raise_nofile_rlimit};
+        use std::time::Duration;
+
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EMFILE)),
+            AcceptErrorAction::Backoff(Duration::from_millis(50))
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::ENFILE)),
+            AcceptErrorAction::Backoff(Duration::from_millis(50))
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::ECONNABORTED)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EBADF)),
+            AcceptErrorAction::Fatal
+        );
+
+        raise_nofile_rlimit(65_536);
+        unsafe {
+            let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur), 0);
+            assert!(cur.rlim_cur >= cur.rlim_max.min(65_536));
+        }
     }
 }

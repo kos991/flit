@@ -61,15 +61,13 @@ test('catalog exports 112 verified granularServices across 8 serviceGroups inclu
     assert.ok(s.geosite && /^[\w@.!:-]+$/.test(s.geosite), `invalid geosite for ${s.key}: ${s.geosite}`)
   }
 
-  // Verified GeoIP dual-stack platforms
+  // Verified GeoIP dual-stack platforms (only dedicated non-CDN ASNs; shared public CDNs google/cloudflare must NOT bind geoip)
   const geoipKeys = granularServices.filter((s) => s.geoip).map((s) => [s.key, s.geoip])
   assert.deepEqual(geoipKeys, [
     ['netflix', 'netflix'],
     ['telegram', 'telegram'],
     ['x', 'twitter'],
     ['facebook', 'facebook'],
-    ['google', 'google'],
-    ['cloudflare', 'cloudflare'],
   ])
 
   // Verified official aggregate packs including `!cn`
@@ -180,7 +178,7 @@ test('changing or cancelling one service preserves all other services and device
   assert.equal(removed.length, next.length - 2)
 })
 
-test('multi-geosite service (playstation + sony) and !cn aggregate pack add, update, and remove cleanly', () => {
+test('multi-geosite service (playstation + sony) and !cn aggregate pack add, update, and remove cleanly with individual before aggregate', () => {
   let rules = [rule('', 'direct')]
   rules = updateDeviceService(rules, mac, 'playstation', 'G_HK')
   rules = updateDeviceService(rules, mac, 'ai_all', 'G_US')
@@ -188,9 +186,9 @@ test('multi-geosite service (playstation + sony) and !cn aggregate pack add, upd
   assert.deepEqual(
     rules.map((r) => [r.expr, r.outbound]),
     [
-      [`mac('${mac}') && domain(geosite:category-ai-!cn)`, 'G_US'],
       [`mac('${mac}') && domain(geosite:playstation)`, 'G_HK'],
       [`mac('${mac}') && domain(geosite:sony)`, 'G_HK'],
+      [`mac('${mac}') && domain(geosite:category-ai-!cn)`, 'G_US'],
       [`mac('${mac}')`, 'direct'],
     ]
   )
@@ -213,8 +211,8 @@ test('extractDeviceCustomRules and updateDeviceCustomRule manage arbitrary geosi
   assert.deepEqual(
     extractDeviceCustomRules(rules, mac),
     [
-      { id: 'geosite:oracle', type: 'geosite', value: 'oracle', outbound: 'G_JP' },
       { id: 'suffix:emby.myhome.com', type: 'suffix', value: 'emby.myhome.com', outbound: 'direct' },
+      { id: 'geosite:oracle', type: 'geosite', value: 'oracle', outbound: 'G_JP' },
     ]
   )
   // Base rule remains strictly last
@@ -235,7 +233,7 @@ test('extractDeviceCustomRules and updateDeviceCustomRule manage arbitrary geosi
   assert.equal(rules.at(-1).expr, `mac('${mac}')`)
 })
 
-test('dual geosite + geoip services (telegram and x) add, update, remove and keep base last', () => {
+test('dual geosite + geoip services (telegram and x) keep all domain rules above dip(geoip:*) fallback and base last', () => {
   let rules = [rule('', 'direct')]
   rules = updateDeviceService(rules, mac, 'telegram', 'G_SG')
   rules = updateDeviceService(rules, mac, 'x', 'G_JP')
@@ -243,23 +241,23 @@ test('dual geosite + geoip services (telegram and x) add, update, remove and kee
   assert.deepEqual(
     rules.map((r) => [r.expr, r.outbound, r.must]),
     [
-      [`mac('${mac}') && domain(geosite:x)`, 'G_JP', true],
-      [`mac('${mac}') && dip(geoip:twitter)`, 'G_JP', true],
       [`mac('${mac}') && domain(geosite:telegram)`, 'G_SG', true],
+      [`mac('${mac}') && domain(geosite:x)`, 'G_JP', true],
       [`mac('${mac}') && dip(geoip:telegram)`, 'G_SG', true],
+      [`mac('${mac}') && dip(geoip:twitter)`, 'G_JP', true],
       [`mac('${mac}')`, 'direct', true],
     ]
   )
 
-  // Update telegram outbound while preserving x and base ordering
+  // Update telegram outbound while keeping domain rules above geoip rules and base last
   rules = updateDeviceService(rules, mac, 'telegram', 'G_US')
   assert.deepEqual(
     rules.map((r) => [r.expr, r.outbound]),
     [
-      [`mac('${mac}') && domain(geosite:x)`, 'G_JP'],
-      [`mac('${mac}') && dip(geoip:twitter)`, 'G_JP'],
       [`mac('${mac}') && domain(geosite:telegram)`, 'G_US'],
+      [`mac('${mac}') && domain(geosite:x)`, 'G_JP'],
       [`mac('${mac}') && dip(geoip:telegram)`, 'G_US'],
+      [`mac('${mac}') && dip(geoip:twitter)`, 'G_JP'],
       [`mac('${mac}')`, 'direct'],
     ]
   )
@@ -359,8 +357,8 @@ test('parseDeviceRule and updateDeviceService support IP (sip) devices alongside
     [
       [`mac('${mac}')`, 'direct'],
       [`sip('${ip}') && domain(geosite:telegram)`, 'G_SG'],
-      [`sip('${ip}') && dip(geoip:telegram)`, 'G_SG'],
       [`sip('${ip}') && domain(geosite:netflix)`, 'G_TW'],
+      [`sip('${ip}') && dip(geoip:telegram)`, 'G_SG'],
       [`sip('${ip}') && dip(geoip:netflix)`, 'G_TW'],
       [`sip('${ip}')`, 'Proxy'],
     ]
@@ -551,4 +549,66 @@ routing {
 
   const reparsed = parseRoutingDae(regenerated)
   assert.deepEqual(reparsed, parsed)
+})
+
+test('cardinality LPM ordering heals inverted google/youtube, copilot/github/dev_all/microsoft, and cleans legacy CDN geoip', () => {
+  // Exact live 192.168.0.138 regression: google was written above youtube -> updating youtube MUST rank youtube (178) above google (1081)
+  const inverted138 = [
+    { expr: 'l4proto(udp) && dport(443)', outbound: 'direct', must: true },
+    { expr: `mac('${mac}') && domain(geosite:x)`, outbound: 'G_bwg_vless', must: true },
+    { expr: `mac('${mac}') && dip(geoip:twitter)`, outbound: 'G_bwg_vless', must: true },
+    { expr: `mac('${mac}') && domain(geosite:douyin)`, outbound: 'direct', must: true },
+    { expr: `mac('${mac}') && domain(geosite:google)`, outbound: 'G_bwg_vless', must: true },
+    { expr: `mac('${mac}') && dip(geoip:google)`, outbound: 'G_bwg_vless', must: true },
+    { expr: `mac('${mac}') && domain(geosite:youtube)`, outbound: 'G_bwg', must: true },
+  ]
+  let fixed = updateDeviceService(inverted138, mac, 'youtube', 'G_bwg')
+  // Update google too so legacy dip(geoip:google) is cleaned up
+  fixed = updateDeviceService(fixed, mac, 'google', 'G_bwg_vless')
+
+  const exprs = fixed.map((r) => r.expr)
+  const idxYoutube = exprs.indexOf(`mac('${mac}') && domain(geosite:youtube)`)
+  const idxGoogle = exprs.indexOf(`mac('${mac}') && domain(geosite:google)`)
+  const idxTwitterIp = exprs.indexOf(`mac('${mac}') && dip(geoip:twitter)`)
+  assert.ok(idxYoutube >= 0 && idxGoogle >= 0)
+  assert.ok(idxYoutube < idxGoogle, `youtube (${idxYoutube}) must precede google (${idxGoogle})`)
+  assert.ok(idxGoogle < idxTwitterIp, `all domain rules (${idxGoogle}) must precede dip(geoip:*) (${idxTwitterIp})`)
+  assert.equal(exprs.includes(`mac('${mac}') && dip(geoip:google)`), false, 'legacy dip(geoip:google) must be stripped')
+
+  // Multi-tier hierarchy regardless of click order: base -> microsoft -> dev_all -> github -> copilot -> custom suffix
+  let chain = []
+  chain = updateDeviceService(chain, mac, 'base', 'Proxy')
+  chain = updateDeviceService(chain, mac, 'microsoft', 'G_US')
+  chain = updateDeviceService(chain, mac, 'dev_all', 'G_SG')
+  chain = updateDeviceService(chain, mac, 'github', 'G_JP')
+  chain = updateDeviceService(chain, mac, 'copilot', 'G_TW')
+  chain = updateDeviceCustomRule(chain, mac, { type: 'suffix', value: 'emby.myhome.com' }, 'direct')
+
+  assert.deepEqual(
+    chain.map((r) => [r.expr, r.outbound]),
+    [
+      [`mac('${mac}') && domain(suffix:emby.myhome.com)`, 'direct'],
+      [`mac('${mac}') && domain(geosite:github-copilot)`, 'G_TW'],
+      [`mac('${mac}') && domain(geosite:github)`, 'G_JP'],
+      [`mac('${mac}') && domain(geosite:microsoft)`, 'G_US'],
+      [`mac('${mac}') && domain(geosite:category-dev)`, 'G_SG'],
+      [`mac('${mac}')`, 'Proxy'],
+    ]
+  )
+
+  // Dynamic tagCounts from /sys/geodata/tags orders arbitrary custom geosite tags by real cardinality
+  let custom = [
+    { expr: `mac('${mac}') && domain(geosite:vendor-huge)`, outbound: 'G_US', must: true },
+    { expr: `mac('${mac}') && domain(geosite:vendor-tiny)`, outbound: 'G_HK', must: true },
+  ]
+  const sortedCustom = enforceProtectionRuleOrder(custom, {
+    tagCounts: { 'vendor-huge': 900, 'vendor-tiny': 4 },
+  })
+  assert.deepEqual(
+    sortedCustom.map((r) => r.expr),
+    [
+      `mac('${mac}') && domain(geosite:vendor-tiny)`,
+      `mac('${mac}') && domain(geosite:vendor-huge)`,
+    ]
+  )
 })

@@ -156,8 +156,20 @@ pub async fn serve(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else {
-                    continue;
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if !matches!(
+                            err.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                        ) {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        continue;
+                    }
                 };
                 let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
                     drop(stream);

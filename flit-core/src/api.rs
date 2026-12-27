@@ -145,12 +145,18 @@ struct AutoSelector {
     better_candidate: Option<(Uuid, u32)>,
     last_switch: Option<Instant>,
     l7_backoff_until: HashMap<Uuid, Instant>,
+    pinned_failover_count: u32,
+    last_pinned_failover: Option<Instant>,
 }
 
 impl AutoSelector {
     const EWMA_ALPHA: f64 = 0.3;
     const QUALITY_SWITCH_COOLDOWN: Duration = Duration::from_secs(60);
     const L7_REJECT_BACKOFF: Duration = Duration::from_secs(300);
+    const PINNED_RECOVER_BASE_COOLDOWN: Duration = Duration::from_secs(60);
+    const PINNED_RECOVER_MID_COOLDOWN: Duration = Duration::from_secs(180);
+    const PINNED_RECOVER_MAX_COOLDOWN: Duration = Duration::from_secs(300);
+    const PINNED_FLAP_WINDOW: Duration = Duration::from_secs(900);
     const DEGRADED_L7_MS: u64 = 800;
     const MIN_IMPROVEMENT_MS: f64 = 40.0;
     const MAX_RELATIVE_RATIO: f64 = 0.75;
@@ -282,10 +288,50 @@ impl AutoSelector {
         self.better_candidate = None;
     }
 
+    fn record_pinned_failover(&mut self, failed_pref_id: Uuid, now: Instant) {
+        if self
+            .last_pinned_failover
+            .is_some_and(|t| now.saturating_duration_since(t) <= Self::PINNED_FLAP_WINDOW)
+        {
+            self.pinned_failover_count = self.pinned_failover_count.saturating_add(1);
+        } else {
+            self.pinned_failover_count = 1;
+        }
+        self.last_pinned_failover = Some(now);
+        self.record_l7_reject(failed_pref_id, now);
+    }
+
+    fn pinned_recover_cooldown(&self) -> Duration {
+        match self.pinned_failover_count {
+            0 | 1 => Self::PINNED_RECOVER_BASE_COOLDOWN,
+            2 => Self::PINNED_RECOVER_MID_COOLDOWN,
+            _ => Self::PINNED_RECOVER_MAX_COOLDOWN,
+        }
+    }
+
+    fn can_attempt_pinned_recovery(&self, now: Instant) -> bool {
+        let cooldown = self.pinned_recover_cooldown();
+        if self
+            .last_pinned_failover
+            .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+        {
+            return false;
+        }
+        if self
+            .last_switch
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::PINNED_RECOVER_BASE_COOLDOWN)
+        {
+            return false;
+        }
+        true
+    }
+
     fn reset_transient(&mut self) {
         self.better_candidate = None;
         self.l7_backoff_until.clear();
         self.last_switch = None;
+        self.pinned_failover_count = 0;
+        self.last_pinned_failover = None;
     }
 
     fn ranked_healthy_ids(
@@ -476,13 +522,18 @@ impl ControlPlane {
     pub(crate) fn on_dataplane_failover(&self, old_id: Uuid, new_id: Uuid) {
         *self.active_fail_streak.write().unwrap() = 0;
         *self.preferred_recover_streak.write().unwrap() = 0;
-        if !*self.manual_selected.read().unwrap() {
+        let manual = *self.manual_selected.read().unwrap();
+        if !manual {
             *self.preferred_node_id.write().unwrap() = Some(new_id);
         }
         let now = Instant::now();
         let mut sel = self.auto_selector.lock().unwrap();
         sel.record_switch(now);
-        sel.record_l7_reject(old_id, now);
+        if manual && *self.preferred_node_id.read().unwrap() == Some(old_id) {
+            sel.record_pinned_failover(old_id, now);
+        } else {
+            sel.record_l7_reject(old_id, now);
+        }
     }
 
     pub fn start_health_prober(self: &Arc<Self>) {
@@ -639,37 +690,51 @@ impl ControlPlane {
                     && pref_id != active_id
                     && candidates.iter().any(|(id, ..)| *id == pref_id)
                 {
-                    let pref_alive = results
-                        .iter()
-                        .find(|(id, _)| *id == pref_id)
-                        .is_some_and(|(_, nh)| nh.alive);
-                    let ready = {
-                        let mut streak = self.preferred_recover_streak.write().unwrap();
-                        let (next, ready) = next_pinned_recover_streak(*streak, pref_alive);
-                        *streak = next;
-                        ready
-                    };
-                    if ready {
-                        let l7 = probe_http_target(
-                            Arc::clone(&self.outbound.registry),
-                            self.outbound.current_generation(),
-                            pref_id,
-                        )
-                        .await;
-                        let l7_alive = l7.alive;
-                        let l7_ms = l7.latency_ms.unwrap_or(0);
-                        self.node_health.write().unwrap().insert(pref_id, l7);
-                        if l7_alive {
-                            let reason = format!("pinned_recovery l7={l7_ms}ms");
-                            self.apply_auto_switch(
-                                active_id,
-                                &active_name,
+                    let cooldown_ok = self
+                        .auto_selector
+                        .lock()
+                        .unwrap()
+                        .can_attempt_pinned_recovery(Instant::now());
+                    if !cooldown_ok {
+                        *self.preferred_recover_streak.write().unwrap() = 0;
+                    } else {
+                        let pref_alive = results
+                            .iter()
+                            .find(|(id, _)| *id == pref_id)
+                            .is_some_and(|(_, nh)| nh.alive);
+                        let ready = {
+                            let mut streak = self.preferred_recover_streak.write().unwrap();
+                            let (next, ready) = next_pinned_recover_streak(*streak, pref_alive);
+                            *streak = next;
+                            ready
+                        };
+                        if ready {
+                            let l7 = probe_http_target(
+                                Arc::clone(&self.outbound.registry),
+                                self.outbound.current_generation(),
                                 pref_id,
-                                &reason,
-                                false,
-                            );
-                        } else {
-                            *self.preferred_recover_streak.write().unwrap() = 0;
+                            )
+                            .await;
+                            let l7_alive = l7.alive;
+                            let l7_ms = l7.latency_ms.unwrap_or(0);
+                            self.node_health.write().unwrap().insert(pref_id, l7);
+                            if l7_alive {
+                                let reason = format!("pinned_recovery l7={l7_ms}ms");
+                                self.apply_auto_switch(
+                                    active_id,
+                                    &active_name,
+                                    pref_id,
+                                    &reason,
+                                    false,
+                                    false,
+                                );
+                            } else {
+                                *self.preferred_recover_streak.write().unwrap() = 0;
+                                self.auto_selector
+                                    .lock()
+                                    .unwrap()
+                                    .record_pinned_failover(pref_id, Instant::now());
+                            }
                         }
                     }
                 } else {
@@ -722,7 +787,15 @@ impl ControlPlane {
                         cand_id,
                         &reason,
                         !manual,
+                        true,
                     ) {
+                        let now = Instant::now();
+                        let mut sel = self.auto_selector.lock().unwrap();
+                        if manual && pref_if_manual == Some(active_id) {
+                            sel.record_pinned_failover(active_id, now);
+                        } else {
+                            sel.record_l7_reject(active_id, now);
+                        }
                         break;
                     }
                 }
@@ -737,6 +810,7 @@ impl ControlPlane {
         cand_id: Uuid,
         reason: &str,
         update_preferred: bool,
+        flush_proxy_flows: bool,
     ) -> bool {
         if self.outbound.active_node().0 != old_id {
             return false;
@@ -761,6 +835,9 @@ impl ControlPlane {
             && let Some(ref bpf) = self.bpf
         {
             self.outbound.destroy_node_sockets(bpf, old_id);
+        }
+        if flush_proxy_flows {
+            self.outbound.close_active_proxy_flows();
         }
         let ob = Arc::clone(&self.outbound);
         tokio::spawn(async move {
@@ -799,7 +876,23 @@ impl ControlPlane {
                 Some(act) => format!("min_moving_avg l7={cand_ms}ms vs {act}ms"),
                 None => format!("min_moving_avg l7={cand_ms}ms after active failure"),
             };
-            return self.apply_auto_switch(active_id, active_name, cand_id, &reason, true);
+            let active_degraded = active_l7_failed_once
+                || active_l7_ms.is_some_and(|ms| ms >= AutoSelector::DEGRADED_L7_MS);
+            let switched = self.apply_auto_switch(
+                active_id,
+                active_name,
+                cand_id,
+                &reason,
+                true,
+                active_l7_failed_once,
+            );
+            if switched && active_degraded {
+                self.auto_selector
+                    .lock()
+                    .unwrap()
+                    .record_l7_reject(active_id, Instant::now());
+            }
+            return switched;
         }
         self.auto_selector
             .lock()
@@ -1257,6 +1350,11 @@ impl ControlPlane {
         let mut health = self.node_health.write().unwrap();
         for (id, _, _, _, _) in candidates {
             health.entry(id).or_insert_with(|| NodeHealth::pending(id == active_id));
+        }
+        drop(health);
+        let closed = self.outbound.close_stale_flows_after_reload();
+        if closed > 0 {
+            eprintln!("flit-core cut over {closed} active flow(s) whose route changed on reload");
         }
         let outbound = Arc::clone(&self.outbound);
         tokio::spawn(async move { outbound.warm_carriers_with_retry().await; });
@@ -2378,11 +2476,13 @@ impl ControlPlane {
                     *self.preferred_node_id.write().unwrap() = Some(id);
                     *self.preferred_recover_streak.write().unwrap() = 0;
                     self.auto_selector.lock().unwrap().reset_transient();
-                    if id != old_id
-                        && !self.outbound.is_node_used_by_non_proxy_group(old_id)
-                        && let Some(ref bpf) = self.bpf
-                    {
-                        self.outbound.destroy_node_sockets(bpf, old_id);
+                    if id != old_id {
+                        if !self.outbound.is_node_used_by_non_proxy_group(old_id)
+                            && let Some(ref bpf) = self.bpf
+                        {
+                            self.outbound.destroy_node_sockets(bpf, old_id);
+                        }
+                        self.outbound.close_active_proxy_flows();
                     }
                     let ob = Arc::clone(&self.outbound);
                     tokio::spawn(async move {
@@ -2851,8 +2951,10 @@ fn read_self_rss_bytes() -> u64 {
 
 pub async fn serve(listen: SocketAddr, cp: Arc<ControlPlane>) -> Result<()> {
     let listener = TcpListener::bind(listen).await?;
+    let mut last_warn = None;
     loop {
-        let (mut stream, _) = listener.accept().await?;
+        let (mut stream, _) =
+            crate::accept_tcp_resilient(&listener, ":9527 control-plane", &mut last_warn).await?;
         let cp = Arc::clone(&cp);
         tokio::spawn(async move {
             let mut raw = Vec::with_capacity(4096);
@@ -4032,5 +4134,38 @@ mod auto_selector_tests {
         assert_eq!(devs[0]["mac"], "4e:fe:51:3e:16:95");
         assert_eq!(devs[0]["upload_bytes"], 1200);
         assert_eq!(devs[0]["download_bytes"], 4800);
+    }
+
+    #[test]
+    fn pinned_recovery_enforces_progressive_hold_down_cooldown_and_resets_on_manual_pick() {
+        let mut sel = AutoSelector::default();
+        let pinned = Uuid::from_u128(11);
+        let t0 = Instant::now();
+
+        // First pinned failover arms a 60s hold-down before pinned_recovery may start counting.
+        sel.record_switch(t0);
+        sel.record_pinned_failover(pinned, t0);
+        assert!(!sel.can_attempt_pinned_recovery(t0 + Duration::from_secs(18)));
+        assert!(!sel.can_attempt_pinned_recovery(t0 + Duration::from_secs(59)));
+        assert!(sel.can_attempt_pinned_recovery(t0 + Duration::from_secs(60)));
+
+        // Second pinned failover within 15m escalates hold-down to 180s.
+        let t1 = t0 + Duration::from_secs(90);
+        sel.record_switch(t1);
+        sel.record_pinned_failover(pinned, t1);
+        assert!(!sel.can_attempt_pinned_recovery(t1 + Duration::from_secs(120)));
+        assert!(sel.can_attempt_pinned_recovery(t1 + Duration::from_secs(180)));
+
+        // Third pinned failover within 15m escalates hold-down to 300s.
+        let t2 = t1 + Duration::from_secs(200);
+        sel.record_switch(t2);
+        sel.record_pinned_failover(pinned, t2);
+        assert!(!sel.can_attempt_pinned_recovery(t2 + Duration::from_secs(299)));
+        assert!(sel.can_attempt_pinned_recovery(t2 + Duration::from_secs(300)));
+
+        // Explicit manual user selection clears transient flap penalties immediately.
+        sel.reset_transient();
+        assert_eq!(sel.pinned_failover_count, 0);
+        assert!(sel.can_attempt_pinned_recovery(t2 + Duration::from_secs(1)));
     }
 }

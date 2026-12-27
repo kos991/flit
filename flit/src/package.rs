@@ -270,6 +270,10 @@ mod tests {
                 .iter()
                 .any(|path| path.ends_with("usr/lib/systemd/system/flitd.service"))
         );
+        assert!(
+            include_str!("../systemd/flitd.service").contains("LimitNOFILE=1048576"),
+            "flitd.service must raise LimitNOFILE to prevent EMFILE projection/TPROXY outages"
+        );
         for forbidden in [
             "flit-panel.service",
             "flit-core.service",

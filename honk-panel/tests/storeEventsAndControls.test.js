@@ -368,3 +368,30 @@ test('multi-protocol probe helpers build exact options and format protocol-speci
     env.restore()
   }
 })
+
+test('store.flushConnections forwards both src and mac (or mac-only when IPv4 is unknown) to DELETE /api/v1/connections', async () => {
+  const env = installMockEnv((url, init) => {
+    if (url.includes('/api/v1/connections') && init.method === 'DELETE') {
+      return { status: 200, body: { closed: 3, ok: true } }
+    }
+    return { status: 200, body: { tcp: [], udp: [] } }
+  })
+  try {
+    const store = useDataStore()
+    const both = await store.flushConnections({ src: '192.168.0.28', mac: '4E:FE:51:3E:16:95' })
+    assert.equal(both.closed, 3)
+    const delBoth = env.calls.find((c) => c.init.method === 'DELETE')
+    assert.ok(delBoth)
+    assert.ok(delBoth.url.includes('src=192.168.0.28'), delBoth.url)
+    assert.ok(delBoth.url.includes('mac=4e%3Afe%3A51%3E%3A16%3A95') || delBoth.url.toLowerCase().includes('mac=4e%3afe%3a51%3a3e%3a16%3a95'), delBoth.url)
+
+    env.calls.length = 0
+    const macOnly = await store.flushConnections({ mac: '4e:fe:51:3e:16:95' })
+    assert.equal(macOnly.closed, 3)
+    const delMac = env.calls.find((c) => c.init.method === 'DELETE')
+    assert.ok(delMac, 'mac-only flush must still call DELETE /api/v1/connections')
+    assert.ok(delMac.url.toLowerCase().includes('mac=4e%3afe%3a51%3a3e%3a16%3a95'), delMac.url)
+  } finally {
+    env.restore()
+  }
+})

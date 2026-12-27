@@ -235,7 +235,11 @@ async function switchMode(modeKey) {
       nextFallback = defaultProxy
     }
 
-    const newContent = generateRoutingDae(enforceProtectionRuleOrder(nextRules), nextFallback, cur.header)
+    const newContent = generateRoutingDae(
+      enforceProtectionRuleOrder(nextRules, { tagCounts: geodataTags.value }),
+      nextFallback,
+      cur.header
+    )
     await validateRoutingContent(newContent)
     const res = await api.writeConfigSource(routingSource.value.id, newContent, '*')
     await waitForSave(res, api.waitOperation)
@@ -1072,7 +1076,11 @@ const configuredDevices = computed(() => {
     let matchedSvc = false
     for (const svc of granularServices) {
       const svcTags = [svc.geosite, ...(svc.extraGeosites || [])]
-      if (dr.tags.some((t) => svcTags.includes(t)) || (svc.geoip && dr.geoips.includes(svc.geoip))) {
+      if (
+        dr.tags.some((t) => svcTags.includes(t)) ||
+        (svc.geoip && dr.geoips.includes(svc.geoip)) ||
+        (svc.legacyGeoip && dr.geoips.includes(svc.legacyGeoip))
+      ) {
         map[id].services[svc.key] ??= r.outbound
         matchedSvc = true
       }
@@ -1256,6 +1264,22 @@ function resolveDeviceLiveIp(devId) {
   return ''
 }
 
+function resolveDeviceLiveMac(devId) {
+  const raw = String(devId || '').trim()
+  if (!raw) return ''
+  if (raw.toLowerCase().startsWith('mac:')) {
+    const m = raw.slice(4).trim().toLowerCase()
+    return isValidMac(m) ? m : ''
+  }
+  if (isValidMac(raw)) return raw.toLowerCase()
+  const ip = raw.toLowerCase().startsWith('ip:') ? raw.slice(3).trim().toLowerCase() : raw.toLowerCase()
+  const fromCfg = configuredDevices.value.find((d) => d.id === raw || d.ip?.toLowerCase() === ip)
+  if (fromCfg?.mac && isValidMac(fromCfg.mac)) return fromCfg.mac.toLowerCase()
+  const fromLan = lanDevices.value.find((d) => d.ip?.toLowerCase() === ip)
+  if (fromLan?.mac && isValidMac(fromLan.mac)) return fromLan.mac.toLowerCase()
+  return ''
+}
+
 function formatCutoverSuffix(flushed) {
   const closed = Number(flushed?.closed) || 0
   return closed > 0 ? ` · 秒切刷新 ${closed} 条旧连接` : ' · 已即时生效'
@@ -1267,7 +1291,7 @@ async function writeRoutingRules(
   header,
   { validate = false, enforceOrder = true, flushDeviceId = '', flushAll = false } = {}
 ) {
-  const ordered = enforceOrder ? enforceProtectionRuleOrder(rules) : rules
+  const ordered = enforceOrder ? enforceProtectionRuleOrder(rules, { tagCounts: geodataTags.value }) : rules
   const newContent = generateRoutingDae(ordered, fallback, header)
   if (validate) await validateRoutingContent(newContent)
   const res = await api.writeConfigSource(routingSource.value.id, newContent, '*')
@@ -1275,7 +1299,8 @@ async function writeRoutingRules(
   let flushed = { closed: 0, skipped: 0 }
   if (flushDeviceId) {
     const devIp = resolveDeviceLiveIp(flushDeviceId)
-    if (devIp) flushed = await data.flushConnections({ src: devIp })
+    const devMac = resolveDeviceLiveMac(flushDeviceId)
+    if (devIp || devMac) flushed = await data.flushConnections({ src: devIp, mac: devMac })
   } else if (flushAll) {
     flushed = await data.flushConnections({ all: true })
   }

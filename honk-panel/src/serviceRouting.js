@@ -78,10 +78,10 @@ export const granularServices = [
   // dev (13: 1 aggregate + 12 individual)
   { key: 'dev_all', name: '全部开发平台', shortName: '全部开发平台', icon: '✦', group: 'dev', geosite: 'category-dev', aggregate: true, countHint: 701 },
   { key: 'github', name: 'GitHub', shortName: 'GitHub', icon: '🐙', group: 'dev', geosite: 'github' },
-  { key: 'google', name: 'Google 服务', shortName: 'Google', icon: '🔍', group: 'dev', geosite: 'google', geoip: 'google' },
+  { key: 'google', name: 'Google 服务', shortName: 'Google', icon: '🔍', group: 'dev', geosite: 'google', legacyGeoip: 'google' },
   { key: 'docker', name: 'Docker', shortName: 'Docker', icon: '🐳', group: 'dev', geosite: 'docker' },
   { key: 'huggingface', name: 'Hugging Face', shortName: 'HuggingFace', icon: '🤗', group: 'dev', geosite: 'huggingface' },
-  { key: 'cloudflare', name: 'Cloudflare', shortName: 'Cloudflare', icon: '☁️', group: 'dev', geosite: 'cloudflare', geoip: 'cloudflare' },
+  { key: 'cloudflare', name: 'Cloudflare', shortName: 'Cloudflare', icon: '☁️', group: 'dev', geosite: 'cloudflare', legacyGeoip: 'cloudflare' },
   { key: 'aws', name: 'AWS', shortName: 'AWS', icon: '☁️', group: 'dev', geosite: 'aws' },
   { key: 'azure', name: 'Microsoft Azure', shortName: 'Azure', icon: '☁️', group: 'dev', geosite: 'azure' },
   { key: 'vercel', name: 'Vercel', shortName: 'Vercel', icon: '▲', group: 'dev', geosite: 'vercel' },
@@ -136,6 +136,136 @@ export const granularServices = [
 export const CURATED_GEOSITE_TAGS = new Set(
   granularServices.flatMap((s) => [s.geosite, ...(s.extraGeosites || [])])
 )
+
+const AGGREGATE_GEOSITE_TAGS = new Set(
+  granularServices.filter((s) => s.aggregate).flatMap((s) => [s.geosite, ...(s.extraGeosites || [])])
+)
+
+// Shipped /var/lib/flit/geosite.dat domain counts for deterministic LPM-like specificity ordering
+// (subsets always have strictly smaller cardinality than supersets, e.g. youtube 178 < google 1081).
+const DEFAULT_GEOSITE_COUNTS = Object.freeze({
+  abema: 21, adobe: 260, airbnb: 83, alibaba: 468, amazon: 250, anthropic: 21, apple: 1673,
+  aws: 80, azure: 154, bahamut: 5, baidu: 132, bilibili: 53, binance: 45, bitwarden: 5,
+  blizzard: 25, bloomberg: 61, bluesky: 3, bybit: 22, canva: 6, 'category-ai-!cn': 228,
+  'category-cryptocurrency': 247, 'category-dev': 701, 'category-emby': 83,
+  'category-games-!cn': 887, 'category-porn': 6661, 'category-scholar-!cn': 466,
+  'category-speedtest': 329, cloudflare: 76, cn: 109489, cursor: 5, deepseek: 2, discord: 28,
+  disney: 225, dmm: 18, docker: 6, douyin: 71, dropbox: 25, ea: 165, ebay: 363, elevenlabs: 3,
+  epicgames: 33, facebook: 397, feishu: 43, figma: 1, github: 66, 'github-copilot': 7,
+  gitlab: 5, google: 1081, 'google-gemini': 50, hbo: 65, hoyoverse: 9, huggingface: 3,
+  hulu: 48, icloud: 53, instagram: 74, iqiyi: 20, jd: 255, jetbrains: 24, kuaishou: 40,
+  line: 20, linkedin: 12, manus: 2, meituan: 19, microsoft: 762, netease: 55, netflix: 28,
+  niconico: 10, nintendo: 124, notion: 7, now: 6, npmjs: 3, okx: 10, onedrive: 11, openai: 29,
+  paypal: 245, perplexity: 5, pinduoduo: 7, pinterest: 52, pixiv: 11, playstation: 5, plex: 4,
+  poe: 2, primevideo: 24, reddit: 12, riot: 54, roblox: 51, shopee: 21, signal: 8, slack: 11,
+  sony: 120, spotify: 28, steam: 61, stripe: 8, supercell: 23, tailscale: 3, telegram: 21,
+  tencent: 689, threads: 2, tiktok: 40, tvb: 14, twitch: 35, ubisoft: 31, vercel: 27, viu: 7,
+  whatsapp: 11, windsurf: 4, wise: 2, x: 28, xai: 5, xbox: 42, xiaohongshu: 12, youtube: 178,
+  zhihu: 6,
+})
+
+const DEFAULT_GEOIP_SCORES = Object.freeze({
+  telegram: 21,
+  netflix: 28,
+  twitter: 28,
+  facebook: 397,
+})
+
+function isAggregateGeositeTag(tag) {
+  const t = String(tag || '').trim().toLowerCase()
+  if (!t) return false
+  return (
+    AGGREGATE_GEOSITE_TAGS.has(t) ||
+    t === 'cn' ||
+    t === 'private' ||
+    t.startsWith('category-') ||
+    t.startsWith('geolocation-') ||
+    t.startsWith('tld-')
+  )
+}
+
+function buildTagCountLookup(tagCounts) {
+  if (!tagCounts) return null
+  if (tagCounts instanceof Map) return tagCounts
+  const map = new Map()
+  if (Array.isArray(tagCounts)) {
+    for (const item of tagCounts) {
+      const k = String(item?.tag || '').trim().toLowerCase()
+      const c = Number(item?.count)
+      if (k && Number.isFinite(c) && c > 0) map.set(k, c)
+    }
+  } else if (typeof tagCounts === 'object') {
+    for (const [rawK, rawV] of Object.entries(tagCounts)) {
+      const k = String(rawK || '').trim().toLowerCase()
+      const c = Number(rawV)
+      if (k && Number.isFinite(c) && c > 0) map.set(k, c)
+    }
+  }
+  return map.size > 0 ? map : null
+}
+
+function lookupGeositeCardinality(tag, countMap) {
+  const t = String(tag || '').trim().toLowerCase()
+  if (countMap && countMap.has(t)) return countMap.get(t)
+  if (Object.prototype.hasOwnProperty.call(DEFAULT_GEOSITE_COUNTS, t)) {
+    return DEFAULT_GEOSITE_COUNTS[t]
+  }
+  return isAggregateGeositeTag(t) ? 50000 : 500
+}
+
+function deviceRuleSpecificityRank(parsed, countMap) {
+  if (!parsed || isDeviceBaseParsed(parsed)) {
+    return { tier: 4, score: Number.MAX_SAFE_INTEGER }
+  }
+  if (parsed.suffixes.length > 0) {
+    const minLabels = Math.min(...parsed.suffixes.map((s) => s.split('.').length))
+    const minLen = Math.min(...parsed.suffixes.map((s) => s.length))
+    return { tier: 0, score: -minLabels * 1000 - minLen }
+  }
+  if (parsed.tags.length > 0) {
+    const hasAgg = parsed.tags.some(isAggregateGeositeTag)
+    const maxCount = Math.max(...parsed.tags.map((t) => lookupGeositeCardinality(t, countMap)))
+    return { tier: hasAgg ? 2 : 1, score: maxCount }
+  }
+  if (parsed.geoips.length > 0) {
+    const maxScore = Math.max(
+      ...parsed.geoips.map((g) => {
+        const low = String(g || '').trim().toLowerCase()
+        return DEFAULT_GEOIP_SCORES[low] ?? 1000
+      })
+    )
+    return { tier: 3, score: maxScore }
+  }
+  return { tier: 4, score: Number.MAX_SAFE_INTEGER }
+}
+
+export function sortDeviceRulesBySpecificity(rules, tagCounts = null) {
+  if (!Array.isArray(rules) || rules.length <= 1) return Array.isArray(rules) ? [...rules] : []
+  const out = [...rules]
+  const countMap = buildTagCountLookup(tagCounts)
+  const slotsByDevice = new Map()
+  for (let i = 0; i < out.length; i += 1) {
+    const parsed = parseDeviceRule(out[i]?.expr)
+    const devId = deviceRuleId(parsed)
+    if (!devId) continue
+    let bucket = slotsByDevice.get(devId)
+    if (!bucket) {
+      bucket = []
+      slotsByDevice.set(devId, bucket)
+    }
+    const { tier, score } = deviceRuleSpecificityRank(parsed, countMap)
+    bucket.push({ idx: i, rule: out[i], tier, score })
+  }
+  for (const bucket of slotsByDevice.values()) {
+    if (bucket.length <= 1) continue
+    const indices = bucket.map((b) => b.idx)
+    bucket.sort((a, b) => a.tier - b.tier || a.score - b.score || a.idx - b.idx)
+    for (let j = 0; j < indices.length; j += 1) {
+      out[indices[j]] = bucket[j].rule
+    }
+  }
+  return out
+}
 
 export const createServiceForm = () => Object.fromEntries([
   ...granularServices.map((s) => [s.key, 'none']), ['base', 'none'],
@@ -299,7 +429,7 @@ export function isTopProtectionRule(rule) {
  * 保证所有系统/双核置顶保护规则始终位于设备规则和普通分流规则之前，
  * 即使历史配置出现乱序，下次保存也会自动纠偏。
  */
-export function enforceProtectionRuleOrder(rules) {
+export function enforceProtectionRuleOrder(rules, options = {}) {
   if (!Array.isArray(rules) || rules.length <= 1) return Array.isArray(rules) ? [...rules] : []
   const top = []
   const rest = []
@@ -307,7 +437,7 @@ export function enforceProtectionRuleOrder(rules) {
     if (isTopProtectionRule(r)) top.push(r)
     else rest.push(r)
   }
-  return [...top, ...rest]
+  return [...top, ...sortDeviceRulesBySpecificity(rest, options?.tagCounts)]
 }
 
 /**
@@ -366,7 +496,8 @@ export function updateDeviceService(rules, targetOrId, serviceKey, outbound) {
     if (serviceKey === 'base') return isDeviceBaseParsed(d)
     return (
       (d.tags.length === 1 && svcTags.includes(d.tags[0])) ||
-      (Boolean(svc.geoip) && d.geoips.length === 1 && d.geoips[0] === svc.geoip)
+      (Boolean(svc.geoip) && d.geoips.length === 1 && d.geoips[0] === svc.geoip) ||
+      (Boolean(svc.legacyGeoip) && d.geoips.length === 1 && d.geoips[0] === svc.legacyGeoip)
     )
   }
   let index = next.findIndex(isTarget)
@@ -374,8 +505,8 @@ export function updateDeviceService(rules, targetOrId, serviceKey, outbound) {
   next = next.filter((r) => !isTarget(r))
   if (outbound !== 'none') {
     if (index < 0) {
-      index = next.findIndex((r) => deviceRuleId(parseDeviceRule(r.expr)) === target.id)
-      if (index < 0) index = findDeviceInsertIndex(next)
+      const lastDevIdx = next.findLastIndex((r) => deviceRuleId(parseDeviceRule(r.expr)) === target.id)
+      index = lastDevIdx >= 0 ? lastDevIdx + 1 : findDeviceInsertIndex(next)
     }
     const must = previous?.must ?? true
     if (serviceKey === 'base') {
@@ -456,8 +587,8 @@ export function updateDeviceCustomRule(rules, targetOrId, { type, value } = {}, 
   next = next.filter((r) => !isTarget(r))
   if (outbound !== 'none') {
     if (index < 0) {
-      index = next.findIndex((r) => deviceRuleId(parseDeviceRule(r.expr)) === target.id)
-      if (index < 0) index = findDeviceInsertIndex(next)
+      const lastDevIdx = next.findLastIndex((r) => deviceRuleId(parseDeviceRule(r.expr)) === target.id)
+      index = lastDevIdx >= 0 ? lastDevIdx + 1 : findDeviceInsertIndex(next)
     }
     const must = previous?.must ?? true
     next.splice(index, 0, {

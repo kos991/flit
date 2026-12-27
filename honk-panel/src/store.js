@@ -909,12 +909,14 @@ export const useDataStore = defineStore('data', {
       await this.refreshConnections().catch(() => {})
       return res
     },
-    async flushConnections({ src = '', type = '', all = false } = {}) {
+    async flushConnections({ src = '', mac = '', type = '', all = false } = {}) {
       const params = {}
       const cleanSrc = String(src || '').trim()
+      const cleanMac = String(mac || '').trim().toLowerCase()
       const cleanType = String(type || '').trim().toLowerCase()
       if (cleanSrc) params.src = cleanSrc
-      else if (all) params.all = 'true'
+      if (cleanMac) params.mac = cleanMac
+      if (!cleanSrc && !cleanMac && all) params.all = 'true'
       if (cleanType === 'tcp' || cleanType === 'udp') params.type = cleanType
       if (!Object.keys(params).length) return { closed: 0, skipped: 0 }
       try {
