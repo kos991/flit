@@ -346,6 +346,7 @@ impl Drop for ObservedSessionOpen {
 }
 
 /// How a protocol open failed, for the pool's retry decision.
+#[derive(Debug)]
 pub enum OpenError {
     /// The session died mid-open: retire it; the pool may retry once on
     /// a fresh session (SYN/first frame was not committed yet — retrying
