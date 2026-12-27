@@ -738,7 +738,7 @@ impl Core7Outbound {
         let Some(router) = router_opt else {
             return false;
         };
-        let mut check_outbound = |outbound: &str| -> bool {
+        let check_outbound = |outbound: &str| -> bool {
             let low = outbound.to_ascii_lowercase();
             if matches!(
                 low.as_str(),

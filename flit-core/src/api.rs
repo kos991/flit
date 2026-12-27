@@ -2703,7 +2703,7 @@ pub(crate) async fn probe_http_target(
         let measurement = validate_routed_http_probe(proxy, &request, HTTP_PROBE_BUDGET)
             .await
             .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
-        if let Some(guard) = ephemeral_guard {
+        if let Some(mut guard) = ephemeral_guard {
             let _ = guard.close().await;
         }
         Ok(measurement.latency)
