@@ -276,3 +276,87 @@ test('computeAppOccupancy prefers app_id icon_key over shared service_key alias'
   assert.equal(wechat.icon_key, 'wechat')
   assert.equal(taobao.icon_key, 'taobao')
 })
+
+test('computeAppOccupancy ranks live throughput apps above 6 idle high-byte background apps in top-6 dock', () => {
+  const nowMs = 1_700_000_000_000
+  const apps = [
+    { app_id: 'icloud', app_name: 'iCloud', active_conns: 1, bytes: 90_000_000, last_seen_ms: nowMs - 600_000, service_key: 'icloud' },
+    { app_id: 'apple', app_name: 'Apple', active_conns: 2, bytes: 80_000_000, last_seen_ms: nowMs - 600_000, service_key: 'apple' },
+    { app_id: 'douyin', app_name: '抖音', active_conns: 1, bytes: 70_000_000, last_seen_ms: nowMs - 500_000, service_key: 'douyin' },
+    { app_id: 'taobao', app_name: '淘宝', active_conns: 1, bytes: 60_000_000, last_seen_ms: nowMs - 500_000, service_key: 'alibaba' },
+    { app_id: 'xiaohongshu', app_name: '小红书', active_conns: 1, bytes: 50_000_000, last_seen_ms: nowMs - 400_000, service_key: 'xiaohongshu' },
+    { app_id: 'qq', app_name: 'QQ', active_conns: 1, bytes: 40_000_000, last_seen_ms: nowMs - 400_000, service_key: 'tencent' },
+    // Newly opened foreground apps with small cumulative bytes so far, but active real-time traffic!
+    { app_id: 'x', app_name: 'X', active_conns: 2, bytes: 180_000, last_seen_ms: nowMs - 2_000, service_key: 'x' },
+    { app_id: 'hongguo', app_name: '红果短剧', active_conns: 2, bytes: 320_000, last_seen_ms: nowMs - 1_000, service_key: 'hongguo' },
+  ]
+  const appWaves = {
+    icloud: { upBps: 0, downBps: 0, histU: [0, 0, 0], histD: [0, 0, 0], live: true },
+    apple: { upBps: 0, downBps: 0, histU: [0, 0, 0], histD: [0, 0, 0], live: true },
+    douyin: { upBps: 0, downBps: 0, histU: [0, 0, 0], histD: [0, 0, 0], live: true },
+    taobao: { upBps: 0, downBps: 0, histU: [0, 0, 0], histD: [0, 0, 0], live: true },
+    xiaohongshu: { upBps: 0, downBps: 0, histU: [0, 0, 0], histD: [0, 0, 0], live: true },
+    qq: { upBps: 0, downBps: 0, histU: [0, 0, 0], histD: [0, 0, 0], live: true },
+    x: { upBps: 40_000, downBps: 1_800_000, histU: [0, 10_000, 40_000], histD: [0, 600_000, 1_800_000], live: true },
+    hongguo: { upBps: 60_000, downBps: 4_200_000, histU: [0, 20_000, 60_000], histD: [0, 1_500_000, 4_200_000], live: true },
+  }
+
+  const occ = computeAppOccupancy(apps, { maxLegend: 6, appWaves, nowMs })
+  const top6 = occ.items.slice(0, 6).map((i) => i.app_id)
+  assert.equal(top6[0], 'hongguo', `expected hongguo (4.26MB/s) at #1, got ${top6.join(',')}`)
+  assert.equal(top6[1], 'x', `expected x (1.84MB/s) at #2, got ${top6.join(',')}`)
+  assert.equal(top6.length, 6, 'Live dock stays strictly 6 icons single-row')
+  assert.equal(occ.items[0].icon_key, 'hongguo')
+})
+
+test('sampleAppWaves tracks per-connection real-time deltas even when historical closed bytes are much larger', () => {
+  const t0 = 1_700_000_000_000
+  // App has 25 MB of historical closed-connection bytes from /sys/trace/devices,
+  // while active connection c1 currently has only 100 KB and grows to 700 KB (+600 KB in 1.5s),
+  // plus a brand-new connection c2 opens during the interval and transfers 300 KB.
+  const appsSnap = [
+    { app_id: 'x', service_key: 'x', upload_bytes: 2_000_000, download_bytes: 25_000_000, bytes: 27_000_000, active_conns: 1 },
+  ]
+  const s1 = sampleAppWaves(
+    {},
+    appsSnap,
+    t0,
+    {
+      connections: [
+        { id: 'c1', app_id: 'x', upload_bytes: 10_000, download_bytes: 100_000, opened_at_unix: Math.floor((t0 - 10_000) / 1000) },
+      ],
+    },
+  )
+  assert.equal(s1.waves.x.downBps, 0)
+
+  const s2 = sampleAppWaves(
+    s1,
+    appsSnap, // Even before /sys/trace/devices refreshes its 25 MB summary!
+    t0 + 1500,
+    {
+      connections: [
+        { id: 'c1', app_id: 'x', upload_bytes: 25_000, download_bytes: 700_000, opened_at_unix: Math.floor((t0 - 10_000) / 1000) },
+        { id: 'c2', app_id: 'x', upload_bytes: 15_000, download_bytes: 300_000, opened_at_unix: Math.floor((t0 + 500) / 1000) },
+      ],
+    },
+  )
+  // c1 grew +600,000 down / +15,000 up; c2 opened in-window with +300,000 down / +15,000 up -> total 900,000 down / 30,000 up over 1.5s = 600,000 B/s down, 20,000 B/s up
+  assert.equal(s2.waves.x.downBps, 600_000)
+  assert.equal(s2.waves.x.upBps, 20_000)
+
+  // When c1/c2 close and delayed /sys/trace/devices summary oscillates 25MB -> 26MB with 0 active conns, no phantom echo spike occurs
+  const s3 = sampleAppWaves(
+    s2,
+    [{ app_id: 'x', service_key: 'x', upload_bytes: 2_000_000, download_bytes: 25_000_000, bytes: 27_000_000, active_conns: 0 }],
+    t0 + 3000,
+    { connections: [] },
+  )
+  const s4 = sampleAppWaves(
+    s3,
+    [{ app_id: 'x', service_key: 'x', upload_bytes: 2_040_000, download_bytes: 26_000_000, bytes: 28_040_000, active_conns: 0 }],
+    t0 + 4500,
+    { connections: [] },
+  )
+  assert.equal(s3.waves.x.downBps, 0)
+  assert.equal(s4.waves.x.downBps, 0)
+})

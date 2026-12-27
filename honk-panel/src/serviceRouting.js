@@ -115,11 +115,12 @@ export const granularServices = [
   { key: 'airbnb', name: 'Airbnb', shortName: 'Airbnb', icon: '🏠', group: 'finance', geosite: 'airbnb' },
   { key: 'speedtest', name: 'Speedtest 测速', shortName: 'Speedtest', icon: '⏱️', group: 'finance', geosite: 'category-speedtest' },
   { key: 'bloomberg', name: 'Bloomberg', shortName: 'Bloomberg', icon: '📈', group: 'finance', geosite: 'bloomberg' },
-  // cn (15: 1 aggregate + 14 individual)
+  // cn (16: 1 aggregate + 15 individual)
   { key: 'cn_all', name: '全部国内域名', shortName: '全部国内域名', icon: '🇨🇳', group: 'cn', geosite: 'cn', aggregate: true, countHint: 109489 },
   { key: 'tencent', name: '腾讯 (微信/QQ)', shortName: '腾讯/微信', icon: '💬', group: 'cn', geosite: 'tencent' },
   { key: 'alibaba', name: '阿里 (淘宝/支付宝)', shortName: '阿里/淘宝', icon: '🛒', group: 'cn', geosite: 'alibaba' },
   { key: 'douyin', name: '抖音', shortName: '抖音', icon: '🎵', group: 'cn', geosite: 'douyin' },
+  { key: 'hongguo', name: '红果免费短剧', shortName: '红果短剧', icon: '🎬', group: 'cn', geosite: 'fqnovel' },
   { key: 'bilibili', name: 'B站 (Bilibili)', shortName: 'B站', icon: '📺', group: 'cn', geosite: 'bilibili' },
   { key: 'xiaohongshu', name: '小红书', shortName: '小红书', icon: '📕', group: 'cn', geosite: 'xiaohongshu' },
   { key: 'jd', name: '京东', shortName: '京东', icon: '🐶', group: 'cn', geosite: 'jd' },
@@ -151,7 +152,7 @@ const DEFAULT_GEOSITE_COUNTS = Object.freeze({
   'category-games-!cn': 887, 'category-porn': 6661, 'category-scholar-!cn': 466,
   'category-speedtest': 329, cloudflare: 76, cn: 109489, cursor: 5, deepseek: 2, discord: 28,
   disney: 225, dmm: 18, docker: 6, douyin: 71, dropbox: 25, ea: 165, ebay: 363, elevenlabs: 3,
-  epicgames: 33, facebook: 397, feishu: 43, figma: 1, github: 66, 'github-copilot': 7,
+  epicgames: 33, facebook: 397, feishu: 43, figma: 1, fqnovel: 47, github: 66, 'github-copilot': 7,
   gitlab: 5, google: 1081, 'google-gemini': 50, hbo: 65, hoyoverse: 9, huggingface: 3,
   hulu: 48, icloud: 53, instagram: 74, iqiyi: 20, jd: 255, jetbrains: 24, kuaishou: 40,
   line: 20, linkedin: 12, manus: 2, meituan: 19, microsoft: 762, netease: 55, netflix: 28,

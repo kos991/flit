@@ -33,6 +33,7 @@ const APP_PALETTE = {
   taobao: '#f97316',
   alibaba: '#ff5000',
   douyin: '#ec4899',
+  hongguo: '#f43f5e',
   steam: '#38bdf8',
   cloudflare: '#f59e0b',
   twitch: '#9146ff',
@@ -97,7 +98,7 @@ export const KNOWN_ICON_KEYS = new Set([
   'aws', 'azure', 'vercel', 'gitlab', 'jetbrains', 'npmjs', 'tailscale',
   'icloud', 'microsoft', 'onedrive', 'notion', 'figma', 'dropbox', 'adobe', 'canva', 'bitwarden',
   'binance', 'okx', 'bybit', 'paypal', 'stripe', 'wise', 'amazon', 'ebay', 'shopee', 'airbnb', 'speedtest', 'bloomberg',
-  'xiaohongshu', 'jd', 'pinduoduo', 'meituan', 'zhihu', 'iqiyi', 'netease', 'baidu', 'kuaishou', 'feishu',
+  'xiaohongshu', 'jd', 'pinduoduo', 'meituan', 'zhihu', 'iqiyi', 'netease', 'baidu', 'kuaishou', 'feishu', 'hongguo',
 ])
 
 export function shouldShowIpMeta(label, ip) {
@@ -120,8 +121,39 @@ export function getAppColor(appOrKey) {
   return FALLBACK_PALETTE[hash % FALLBACK_PALETTE.length]
 }
 
+function resolveWaveForApp(app, appWaves) {
+  if (!app || !appWaves || typeof appWaves !== 'object') return null
+  const appId = String(app.app_id || app.id || '').trim().toLowerCase()
+  if (appId && appWaves[appId]) return appWaves[appId]
+  const svcKey = String(app.service_key || '').trim().toLowerCase()
+  if (svcKey && appWaves[svcKey]) return appWaves[svcKey]
+  return null
+}
+
+function computeRecentWaveScore(wave) {
+  if (!wave) return 0
+  const histU = Array.isArray(wave.histU) ? wave.histU : []
+  const histD = Array.isArray(wave.histD) ? wave.histD : []
+  const len = Math.max(histU.length, histD.length)
+  if (!len) return 0
+  let best = 0
+  // Weight newer samples higher so recently active foreground apps stay ahead of older bursts
+  for (let i = 0; i < len; i += 1) {
+    const u = Math.max(0, Number(histU[i]) || 0)
+    const d = Math.max(0, Number(histD[i]) || 0)
+    const sum = u + d
+    if (sum <= 0) continue
+    const decay = 0.35 + (0.65 * ((i + 1) / len))
+    const scored = sum * decay
+    if (scored > best) best = scored
+  }
+  return Math.round(best)
+}
+
 export function computeAppOccupancy(apps = [], options = {}) {
   const maxLegend = Math.max(1, Number(options.maxLegend) || 5)
+  const appWaves = options?.appWaves && typeof options.appWaves === 'object' ? options.appWaves : null
+  const nowMs = Number.isFinite(Number(options?.nowMs)) ? Number(options.nowMs) : Date.now()
   const list = Array.isArray(apps) ? apps.filter(Boolean) : []
   if (!list.length) {
     return {
@@ -145,6 +177,7 @@ export function computeAppOccupancy(apps = [], options = {}) {
   }
 
   const mode = totalBytes > 0 ? 'bytes' : 'activity'
+  const RECENT_WINDOW_MS = 60_000
   const weighted = list.map((app) => {
     let weight = 0
     if (mode === 'bytes') {
@@ -155,11 +188,20 @@ export function computeAppOccupancy(apps = [], options = {}) {
       const dns = Math.max(0, Number(app.dns_hits) || 0)
       weight = (active * 12) + (total * 3) + dns || 1
     }
-    return { app, weight }
+    const wave = resolveWaveForApp(app, appWaves)
+    const liveRate = wave ? Math.max(0, (Number(wave.upBps) || 0) + (Number(wave.downBps) || 0)) : 0
+    const recentWaveScore = computeRecentWaveScore(wave)
+    const lastSeenMs = Math.max(0, Number(app.last_seen_ms) || 0)
+    const isFreshlySeen = appWaves && lastSeenMs > 0 && (nowMs - lastSeenMs) <= RECENT_WINDOW_MS ? 1 : 0
+    return { app, weight, liveRate, recentWaveScore, lastSeenMs, isFreshlySeen }
   })
 
   weighted.sort(
     (a, b) =>
+      b.liveRate - a.liveRate ||
+      b.recentWaveScore - a.recentWaveScore ||
+      b.isFreshlySeen - a.isFreshlySeen ||
+      (a.isFreshlySeen ? b.lastSeenMs - a.lastSeenMs : 0) ||
       Number((b.app.active_conns || 0) > 0) - Number((a.app.active_conns || 0) > 0) ||
       b.weight - a.weight ||
       (Number(b.app.bytes) || 0) - (Number(a.app.bytes) || 0) ||
@@ -168,7 +210,7 @@ export function computeAppOccupancy(apps = [], options = {}) {
 
   const totalWeight = weighted.reduce((acc, entry) => acc + entry.weight, 0) || 1
 
-  const items = weighted.map(({ app, weight }) => {
+  const items = weighted.map(({ app, weight, liveRate, recentWaveScore }) => {
     const pct = totalWeight > 0
       ? Math.round(((weight / totalWeight) * 100) * 10) / 10
       : 0
@@ -182,6 +224,8 @@ export function computeAppOccupancy(apps = [], options = {}) {
       color: getAppColor(app),
       icon_key,
       weight,
+      liveRate,
+      recentWaveScore,
       pct,
       mode,
     }
@@ -428,13 +472,18 @@ export const APP_WAVE_WINDOW = 12
 export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), options = {}) {
   const windowSize = Math.max(4, Math.floor(Number(options.windowSize) || APP_WAVE_WINDOW))
   const prevSnapshots = prevState?.snapshots && typeof prevState.snapshots === 'object' ? prevState.snapshots : {}
+  const prevConnSnapshots = prevState?.connSnapshots && typeof prevState.connSnapshots === 'object' ? prevState.connSnapshots : null
+  const prevTsMs = Number.isFinite(Number(prevState?.tsMs)) ? Number(prevState.tsMs) : null
   const prevWaves = prevState?.waves && typeof prevState.waves === 'object' ? prevState.waves : {}
+  const hasConnsOption = Array.isArray(options?.connections)
 
+  const svcKeyByAppId = new Map()
   const byKey = new Map()
   for (const app of Array.isArray(apps) ? apps : []) {
     if (!app) continue
     const appId = String(app.app_id || app.id || '').trim().toLowerCase()
     const svcKey = String(app.service_key || '').trim().toLowerCase()
+    if (appId && svcKey && svcKey !== appId) svcKeyByAppId.set(appId, svcKey)
     const keys = []
     if (appId) keys.push(appId)
     if (svcKey && svcKey !== appId) keys.push(svcKey)
@@ -459,23 +508,80 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
     }
   }
 
+  // Track exact per-connection byte deltas so closed historical totals never mask live connection growth
+  const nextConnSnapshots = {}
+  const connDeltasByKey = new Map()
+  const connObservedKeys = new Set()
+  if (hasConnsOption) {
+    for (const c of options.connections) {
+      if (!c || (c.state && String(c.state).toLowerCase() !== 'active')) continue
+      const connId = String(c.id || c.connection_id || '').trim()
+      const appId = String(c.app_id || '').trim().toLowerCase()
+      if (!connId || !appId) continue
+      const up = Math.max(0, Number(c.upload_bytes) || 0)
+      const down = Math.max(0, Number(c.download_bytes) || 0)
+      nextConnSnapshots[connId] = { up, down, appId }
+
+      const svcKey = String(c.service_key || svcKeyByAppId.get(appId) || '').trim().toLowerCase()
+      const keys = [appId]
+      if (svcKey && svcKey !== appId) keys.push(svcKey)
+      for (const k of keys) connObservedKeys.add(k)
+
+      if (prevConnSnapshots && prevTsMs !== null) {
+        const prevC = prevConnSnapshots[connId]
+        let dUp = 0
+        let dDown = 0
+        if (prevC) {
+          if (up > prevC.up) dUp = up - prevC.up
+          if (down > prevC.down) dDown = down - prevC.down
+        } else {
+          const openedMs = (Number(c.opened_at_unix) || 0) * 1000
+          if (openedMs >= prevTsMs - 1000) {
+            dUp = up
+            dDown = down
+          }
+        }
+        if (dUp > 0 || dDown > 0) {
+          for (const k of keys) {
+            const curD = connDeltasByKey.get(k)
+            if (curD) {
+              curD.dUp += dUp
+              curD.dDown += dDown
+            } else {
+              connDeltasByKey.set(k, { dUp, dDown })
+            }
+          }
+        }
+      }
+    }
+  }
+
   const nextSnapshots = {}
   const nextWaves = {}
-  const allKeys = new Set([...Object.keys(prevWaves), ...byKey.keys()])
+  const allKeys = new Set([...Object.keys(prevWaves), ...byKey.keys(), ...connObservedKeys])
 
   for (const key of allKeys) {
     const cur = byKey.get(key)
     const prevSnap = prevSnapshots[key]
     const prevWave = prevWaves[key]
-    if (!cur && (!prevWave || !prevWave.live)) continue
+    if (!cur && !connObservedKeys.has(key) && (!prevWave || !prevWave.live)) continue
 
     const curUp = cur ? cur.upBytes : 0
     const curDown = cur ? cur.downBytes : 0
-    const activeConns = cur ? cur.activeConns : 0
+    const activeConns = cur ? cur.activeConns : (connObservedKeys.has(key) ? 1 : 0)
 
     let upBps = 0
     let downBps = 0
-    if (cur && prevSnap && Number.isFinite(prevSnap.tsMs)) {
+    if (hasConnsOption) {
+      if (prevConnSnapshots && prevTsMs !== null) {
+        const dtSec = Math.max(0.5, (nowMs - prevTsMs) / 1000)
+        const cd = connDeltasByKey.get(key)
+        if (cd) {
+          if (cd.dUp > 0) upBps = Math.round(cd.dUp / dtSec)
+          if (cd.dDown > 0) downBps = Math.round(cd.dDown / dtSec)
+        }
+      }
+    } else if (cur && prevSnap && Number.isFinite(prevSnap.tsMs)) {
       const dtSec = Math.max(0.5, (nowMs - prevSnap.tsMs) / 1000)
       const dUp = curUp - prevSnap.upBytes
       const dDown = curDown - prevSnap.downBytes
@@ -506,5 +612,10 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
     }
   }
 
-  return { snapshots: nextSnapshots, waves: nextWaves }
+  return {
+    tsMs: nowMs,
+    snapshots: nextSnapshots,
+    connSnapshots: hasConnsOption ? nextConnSnapshots : prevConnSnapshots,
+    waves: nextWaves,
+  }
 }

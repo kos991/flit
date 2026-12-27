@@ -537,7 +537,7 @@ const liveAppsByKey = computed(() => {
     const key = mac || ip
     let devEntry = out.get(key)
     if (!devEntry) {
-      devEntry = { apps: new Map(), l7Protos: new Set(), ja4Set: new Set() }
+      devEntry = { apps: new Map(), l7Protos: new Set(), ja4Set: new Set(), connections: [] }
       out.set(key, devEntry)
     }
     const l7 = String(c?.l7_proto || '').trim().toUpperCase()
@@ -546,6 +546,7 @@ const liveAppsByKey = computed(() => {
     if (ja4) devEntry.ja4Set.add(ja4)
     const appId = String(c?.app_id || '').trim()
     if (!appId) continue
+    devEntry.connections.push(c)
     let app = devEntry.apps.get(appId)
     if (!app) {
       app = {
@@ -677,12 +678,13 @@ function sampleAllDeviceAppWaves(devs = lanDevices.value) {
   let changed = false
   const handled = new Set()
 
-  const sampleFor = (key, apps) => {
+  const sampleFor = (key, apps, liveConns = null) => {
     if (!key || handled.has(key)) return
     handled.add(key)
     const prev = appWaveStateByDevice.get(key)
-    if (!prev && (!apps || !apps.length)) return
-    const res = sampleAppWaves(prev || {}, apps || [], now)
+    if (!prev && (!apps || !apps.length) && (!liveConns || !liveConns.length)) return
+    const opts = Array.isArray(liveConns) ? { connections: liveConns } : {}
+    const res = sampleAppWaves(prev || {}, apps || [], now, opts)
     appWaveStateByDevice.set(key, res)
     next[key] = res.waves
     changed = true
@@ -693,14 +695,18 @@ function sampleAllDeviceAppWaves(devs = lanDevices.value) {
     const mac = normalizeMacKey(d?.mac)
     const key = deviceKeyFor(mac, ip)
     if (!key) continue
+    const isConflict = Boolean(d?.ip_conflict) || (ip && conflictingIpSet.value.has(ip))
+    const liveEntry =
+      (mac && liveAppsByKey.value.get(mac)) ||
+      (!isConflict && ip ? liveAppsByKey.value.get(ip) : null)
     const fp = mergeDeviceApps(d, ip, mac)
-    sampleFor(key, fp.apps)
+    sampleFor(key, fp.apps, liveEntry?.connections || [])
   }
 
-  for (const [key] of liveAppsByKey.value.entries()) {
+  for (const [key, liveEntry] of liveAppsByKey.value.entries()) {
     if (handled.has(key)) continue
     const fp = mergeDeviceApps(null, key.includes(':') ? '' : key, key.includes(':') ? key : '')
-    sampleFor(key, fp.apps)
+    sampleFor(key, fp.apps, liveEntry?.connections || [])
   }
 
   if (changed) appWavesByDevice.value = next
@@ -795,8 +801,8 @@ function deviceWave(ip, mac = '', stats = null) {
   }
 }
 
-function deviceOccupancy(apps) {
-  return computeAppOccupancy(apps, { maxLegend: 5 })
+function deviceOccupancy(apps, appWaves = null) {
+  return computeAppOccupancy(apps, { maxLegend: 5, appWaves })
 }
 
 const clientTrafficByIp = computed(() => {
@@ -998,8 +1004,11 @@ async function loadDeviceTraffic() {
   if (activeTrafficLoad || typeof api.getDeviceTraffic !== 'function') return activeTrafficLoad
   activeTrafficLoad = (async () => {
     try {
-      const res = await api.getDeviceTraffic()
-      mergeMonotonicTrafficRows(res?.devices)
+      const tasks = [api.getDeviceTraffic().then((res) => mergeMonotonicTrafficRows(res?.devices))]
+      if (typeof data.refreshConnections === 'function') {
+        tasks.push(data.refreshConnections())
+      }
+      await Promise.allSettled(tasks)
     } catch {
       // Fall back silently to /sys/trace/devices & active connection totals.
     } finally {
@@ -1101,7 +1110,7 @@ const configuredDevices = computed(() => {
       }
     })
     const customRules = extractDeviceCustomRules(parsedRouting.value.rules, dev.id)
-    const occupancy = deviceOccupancy(dev.apps)
+    const occupancy = deviceOccupancy(dev.apps, appWavesForDevice(dev))
     return {
       ...dev,
       serviceEntries: entries,
@@ -1141,7 +1150,8 @@ const allUnconfiguredLanDevices = computed(() => {
     const backendActiveConns = Number(d?.active_conns || 0)
     if (backendActiveConns > stats.activeConns) stats.activeConns = backendActiveConns
     const viaGateway = Boolean(d?.online ?? d?.via_gateway) || stats.activeConns > 0
-    const occupancy = deviceOccupancy(fp.apps)
+    const devWaves = appWavesByDevice.value[deviceKeyFor(m, ip)] || null
+    const occupancy = deviceOccupancy(fp.apps, devWaves)
     list.push({
       id,
       kind: m ? 'mac' : 'ip',

@@ -841,7 +841,7 @@ export const useDataStore = defineStore('data', {
       return this.runtimeSettings
     },
     async refreshConnections() {
-      const d = await api.connections({ limit: '60' })
+      const d = await api.connections({ limit: '300' })
       this.connections = [...(d?.tcp || []), ...(d?.udp || [])]
     },
     async refreshAll() {

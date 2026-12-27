@@ -213,7 +213,10 @@ function choosePickerOption(val) {
 
 /* ===================== 实时应用 Dock & 微频谱 ===================== */
 const appOccupancy = computed(() =>
-  computeAppOccupancy(props.device?.apps || [], { maxLegend: 6 }),
+  computeAppOccupancy(props.device?.apps || [], {
+    maxLegend: 6,
+    appWaves: props.appWaves,
+  }),
 )
 
 const dockApps = computed(() => appOccupancy.value.items.slice(0, 6))

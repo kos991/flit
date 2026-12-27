@@ -346,7 +346,7 @@ fn ipv4_in_cidr(ip: Ipv4Addr, net: [u8; 4], prefix: u8) -> bool {
 }
 
 fn is_telegram_ip(ip: IpAddr) -> bool {
-    let IpAddr::V4(v4) = ip else {
+    let IpAddr::V4(v4) = ip.to_canonical() else {
         return false;
     };
     const CIDRS: &[([u8; 4], u8)] = &[
@@ -361,6 +361,42 @@ fn is_telegram_ip(ip: IpAddr) -> bool {
         ([185, 76, 151, 0], 24),
     ];
     CIDRS.iter().any(|(net, prefix)| ipv4_in_cidr(v4, *net, *prefix))
+}
+
+fn is_twitter_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            // Exact dedicated Twitter/X ASN blocks from shipped geoip.dat (`geoip:twitter`)
+            const CIDRS: &[([u8; 4], u8)] = &[
+                ([8, 25, 194, 0], 23),
+                ([8, 25, 196, 0], 23),
+                ([64, 63, 0, 0], 18),
+                ([69, 12, 56, 0], 21),
+                ([103, 252, 112, 0], 22),
+                ([104, 244, 41, 0], 24),
+                ([104, 244, 42, 0], 24),
+                ([104, 244, 44, 0], 22),
+                ([185, 45, 4, 0], 22),
+                ([188, 64, 224, 0], 21),
+                ([192, 48, 236, 0], 23),
+                ([192, 133, 76, 0], 22),
+                ([199, 16, 156, 0], 22),
+                ([199, 59, 148, 0], 22),
+                ([199, 96, 56, 0], 23),
+                ([202, 160, 128, 0], 22),
+                ([209, 237, 208, 0], 24),
+            ];
+            CIDRS.iter().any(|(net, prefix)| ipv4_in_cidr(v4, *net, *prefix))
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // 2400:6680:f000::/36, 2606:1f80:f000::/36, 2a04:9d40:f000::/36
+            matches!(
+                (seg[0], seg[1], seg[2] & 0xf000),
+                (0x2400, 0x6680, 0xf000) | (0x2606, 0x1f80, 0xf000) | (0x2a04, 0x9d40, 0xf000)
+            )
+        }
+    }
 }
 
 fn is_quic_initial_or_long(buf: &[u8]) -> bool {
@@ -444,6 +480,14 @@ pub fn inspect_tcp(
         return fp;
     }
 
+    if is_twitter_ip(dst_ip) {
+        fp.app_id = Some("x");
+        fp.app_name = Some("X");
+        fp.app_category = Some("social");
+        fp.app_evidence = Some("ip_cidr");
+        return fp;
+    }
+
     match fp.l7_proto {
         Some("ssh") => {
             fp.app_id = Some("ssh");
@@ -502,6 +546,14 @@ pub fn inspect_udp(
         fp.l7_proto = fp.l7_proto.or(Some("mtproto"));
         fp.app_id = Some("telegram");
         fp.app_name = Some("Telegram");
+        fp.app_category = Some("social");
+        fp.app_evidence = Some("ip_cidr");
+        return fp;
+    }
+
+    if is_twitter_ip(dst_ip) {
+        fp.app_id = Some("x");
+        fp.app_name = Some("X");
         fp.app_category = Some("social");
         fp.app_evidence = Some("ip_cidr");
         return fp;
@@ -673,6 +725,16 @@ mod tests {
         assert_eq!(mtp.app_id, Some("telegram"));
         assert_eq!(mtp.app_evidence, Some("ip_cidr"));
 
+        let x_quic = inspect_udp(
+            &[0xc0u8, 0x00, 0x00, 0x00, 0x01, 0x08, 0x01],
+            None,
+            IpAddr::V4(Ipv4Addr::new(104, 244, 42, 129)),
+            443,
+        );
+        assert_eq!(x_quic.l7_proto, Some("quic"));
+        assert_eq!(x_quic.app_id, Some("x"));
+        assert_eq!(x_quic.app_evidence, Some("ip_cidr"));
+
         let quic = [0xc0u8, 0x00, 0x00, 0x00, 0x01, 0x08, 0x01];
         let qfp = inspect_udp(
             &quic,
@@ -703,6 +765,8 @@ mod tests {
         assert_eq!(classify_domain("sub.bilibili.com").map(|a| a.id), Some("bilibili"));
         assert_eq!(classify_domain("szshort.weixin.qq.com").map(|a| a.id), Some("wechat"));
         assert_eq!(classify_domain("v3-dy.douyinvod.com").map(|a| a.id), Some("douyin"));
+        assert_eq!(classify_domain("v3-vod.fqnovelvod.com").map(|a| a.id), Some("hongguo"));
+        assert_eq!(classify_domain("reading.snssdk.com").map(|a| a.id), Some("hongguo"));
         assert_eq!(classify_domain("store.steampowered.com").map(|a| a.id), Some("steam"));
     }
 }

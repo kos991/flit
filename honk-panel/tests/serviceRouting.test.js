@@ -40,12 +40,12 @@ const ipRule = (geoips, outbound = 'G_HK', must = true) => ({
 })
 const scenario = { exprs: ['domain(geosite:netflix)'] }
 
-test('catalog exports 112 verified granularServices across 8 serviceGroups including aggregates and GeoIP bindings', () => {
+test('catalog exports 113 verified granularServices across 8 serviceGroups including aggregates, 红果短剧 and GeoIP bindings', () => {
   assert.deepEqual(
     serviceGroups.map((g) => g.key),
     ['media', 'ai', 'social', 'game', 'dev', 'office', 'finance', 'cn']
   )
-  assert.equal(granularServices.length, 112)
+  assert.equal(granularServices.length, 113)
   assert.equal(granularServices.filter((s) => s.group === 'media').length, 20)
   assert.equal(granularServices.filter((s) => s.group === 'ai').length, 13)
   assert.equal(granularServices.filter((s) => s.group === 'social').length, 14)
@@ -53,10 +53,13 @@ test('catalog exports 112 verified granularServices across 8 serviceGroups inclu
   assert.equal(granularServices.filter((s) => s.group === 'dev').length, 13)
   assert.equal(granularServices.filter((s) => s.group === 'office').length, 10)
   assert.equal(granularServices.filter((s) => s.group === 'finance').length, 14)
-  assert.equal(granularServices.filter((s) => s.group === 'cn').length, 15)
+  assert.equal(granularServices.filter((s) => s.group === 'cn').length, 16)
 
   // Key uniqueness and non-empty geosite tags
-  assert.equal(new Set(granularServices.map((s) => s.key)).size, 112)
+  assert.equal(new Set(granularServices.map((s) => s.key)).size, 113)
+  const hg = granularServices.find((s) => s.key === 'hongguo')
+  assert.ok(hg, 'expected hongguo service entry')
+  assert.equal(hg.geosite, 'fqnovel')
   for (const s of granularServices) {
     assert.ok(s.geosite && /^[\w@.!:-]+$/.test(s.geosite), `invalid geosite for ${s.key}: ${s.geosite}`)
   }

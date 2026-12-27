@@ -333,12 +333,12 @@ pub(super) fn aggregate_device_apps(
             (b.active_conns > 0)
                 .cmp(&(a.active_conns > 0))
                 .then_with(|| (b.conns > 0).cmp(&(a.conns > 0)))
-                .then_with(|| b.bytes.cmp(&a.bytes))
                 .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                .then_with(|| b.bytes.cmp(&a.bytes))
                 .then_with(|| b.dns_hits.cmp(&a.dns_hits))
                 .then_with(|| a.app_id.cmp(&b.app_id))
         });
-        apps.truncate(12);
+        apps.truncate(24);
 
         out.insert(
             key,
@@ -410,7 +410,7 @@ mod tests {
             json!({ "client_ip": "192.168.0.28", "domain": "www.youtube.com" }),
             json!({ "client_ip": "127.0.0.1", "domain": "www.baidu.com" }),
         ];
-        // Add 13 distinct apps in DNS to test top-12 truncation
+        // Add 24 distinct apps in DNS (plus youtube/telegram/wechat = 27 total) to test top-24 candidate cap
         for dom in [
             "netflix.com",
             "spotify.com",
@@ -422,9 +422,20 @@ mod tests {
             "github.com",
             "bilibili.com",
             "douyin.com",
+            "fqnovel.com",
             "taobao.com",
             "jd.com",
             "baidu.com",
+            "xiaohongshu.com",
+            "zhihu.com",
+            "kuaishou.com",
+            "feishu.cn",
+            "meituan.com",
+            "pinduoduo.com",
+            "iqiyi.com",
+            "music.163.com",
+            "notion.so",
+            "figma.com",
         ] {
             dns.push(json!({ "client_ip": "192.168.0.28", "domain": dom }));
         }
@@ -432,7 +443,7 @@ mod tests {
         let map = aggregate_device_apps(&conns, &dns, &HashMap::new(), &HashSet::new());
         assert!(!map.contains_key("127.0.0.1"));
         let dev = &map["192.168.0.28"];
-        assert_eq!(dev.apps.len(), 12);
+        assert_eq!(dev.apps.len(), 24);
         assert_eq!(dev.ja4_count, 1);
         assert!(dev.l7_protos.contains(&"TLS".to_string()));
         assert!(dev.l7_protos.contains(&"MTPROTO".to_string()));
