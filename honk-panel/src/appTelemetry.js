@@ -172,8 +172,11 @@ export function computeAppOccupancy(apps = [], options = {}) {
     const pct = totalWeight > 0
       ? Math.round(((weight / totalWeight) * 100) * 10) / 10
       : 0
-    const rawIconKey = String(app.service_key || app.app_id || app.id || '').trim().toLowerCase()
-    const icon_key = KNOWN_ICON_KEYS.has(rawIconKey) ? rawIconKey : null
+    const appIdKey = String(app.app_id || app.id || '').trim().toLowerCase()
+    const svcKey = String(app.service_key || '').trim().toLowerCase()
+    const icon_key = KNOWN_ICON_KEYS.has(appIdKey)
+      ? appIdKey
+      : (KNOWN_ICON_KEYS.has(svcKey) ? svcKey : null)
     return {
       ...app,
       color: getAppColor(app),

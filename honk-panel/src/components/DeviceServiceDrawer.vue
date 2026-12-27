@@ -40,7 +40,7 @@ const NODE_DOT_PALETTE = ['#38bdf8', '#a78bfa', '#60a5fa', '#f59e0b', '#2dd4bf',
 const DOMAIN_INPUT_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i
 
 const activeGroup = ref('media')
-const showConfigured = ref(false)
+const showCatalog = ref(false)
 const query = ref('')
 const suggestOpen = ref(false)
 const hoveredAppKey = ref('')
@@ -87,7 +87,7 @@ watch(
       closePicker()
       query.value = ''
       suggestOpen.value = false
-      showConfigured.value = false
+      showCatalog.value = false
       hoveredAppKey.value = ''
       // 仅首次打开或切换设备时定位到首个已配置分类，实时轮询绝不重置当前页签
       const svcs = props.device?.services || {}
@@ -399,6 +399,7 @@ const hasAnyRule = computed(() => {
 
 /* ===================== 搜索 / 1,568 联想 / 8 分类浏览 ===================== */
 const trimmedQuery = computed(() => query.value.trim().toLowerCase())
+const isCatalogVisible = computed(() => showCatalog.value || trimmedQuery.value.length > 0)
 
 function groupConfiguredCount(groupKey) {
   const svcs = props.device?.services || {}
@@ -568,7 +569,6 @@ function openCustomPicker(type, value, anchorEl) {
 }
 
 function onOmniInput() {
-  if (showConfigured.value && query.value.trim()) showConfigured.value = false
   suggestOpen.value = query.value.trim().length > 0
 }
 
@@ -607,15 +607,21 @@ function onOmniEnter() {
 
 function selectCategory(key) {
   activeGroup.value = key
-  showConfigured.value = false
+  showCatalog.value = true
   query.value = ''
   suggestOpen.value = false
   closePicker()
 }
 
-function toggleConfiguredView() {
-  showConfigured.value = !showConfigured.value
-  suggestOpen.value = false
+function toggleCatalogView() {
+  if (isCatalogVisible.value) {
+    showCatalog.value = false
+    query.value = ''
+    suggestOpen.value = false
+  } else {
+    showCatalog.value = true
+    suggestOpen.value = false
+  }
   closePicker()
 }
 
@@ -729,15 +735,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="open && device" class="dsd-backdrop" @click="$emit('close')"></div>
-  <transition name="dsd-slide">
-    <aside
-      v-if="open && device"
-      class="dsd-drawer"
-      role="dialog"
-      aria-modal="true"
-      aria-label="设备平台分流配置"
-    >
+  <Teleport to="body">
+    <div v-if="open && device" class="dsd-backdrop" @click="$emit('close')"></div>
+    <transition name="dsd-slide">
+      <aside
+        v-if="open && device"
+        class="dsd-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="设备平台分流配置"
+      >
       <!-- 1. 精致单行顶栏 -->
       <header class="dsd-head">
         <div class="dsd-head-left">
@@ -842,7 +849,7 @@ onBeforeUnmount(() => {
             @click.stop="onDockClick(app, $event)"
           >
             <span class="dsd-ico-wrap" :class="{ dimmed: !isAppLive(app) }">
-              <ServiceIcon :name="app.icon_key || app.service_key || app.app_id || app.id" :size="22" />
+              <ServiceIcon :name="app.icon_key || app.app_id || app.service_key || app.id" :size="22" />
             </span>
 
             <!-- 12 柱双向微频谱（上蓝 ↑ / 下绿 ↓） -->
@@ -896,7 +903,7 @@ onBeforeUnmount(() => {
       <!-- 无识别应用时的极简实时流量条 -->
       <section v-else class="dsd-live-dock quiet">
         <div class="dsd-dock-head">
-          <span class="dsd-dock-title">暂无识别应用 · 点击下方图标预设分流</span>
+          <span class="dsd-dock-title">暂无识别应用 · 点「全部平台」或搜索添加分流</span>
           <span v-if="wave" class="dsd-dock-readout mono">
             <span class="up">↑ {{ wave.upRateCompact }}</span>
             <span class="down">↓ {{ wave.downRateCompact }}</span>
@@ -936,11 +943,11 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="dsd-cfg-toggle"
-            :class="{ active: showConfigured }"
-            @click="toggleConfiguredView"
+            :class="{ active: isCatalogVisible }"
+            @click="toggleCatalogView"
           >
-            <span>已配</span>
-            <span class="mono">{{ totalConfiguredCount }}</span>
+            <span v-if="isCatalogVisible">收起 ▴</span>
+            <span v-else>全部平台 ▾</span>
           </button>
 
           <!-- 1,568 geosite & 自定义域名联想浮层 -->
@@ -964,7 +971,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 单行 8 等分无框细下划线分类 -->
-        <div v-if="!showConfigured" class="dsd-cat-tabs" role="tablist">
+        <div v-if="isCatalogVisible" class="dsd-cat-tabs" role="tablist">
           <button
             v-for="g in serviceGroups"
             :key="g.key"
@@ -980,7 +987,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 视图 A：聚合捷径 + 5 列对称原厂图标墙 -->
-        <div v-if="!showConfigured" class="dsd-browse-panel">
+        <div v-if="isCatalogVisible" class="dsd-browse-panel">
           <div v-if="browseData.aggregates.length || !trimmedQuery" class="dsd-agg-row">
             <div class="dsd-agg-pills">
               <button
@@ -1095,7 +1102,7 @@ onBeforeUnmount(() => {
         <div v-else class="dsd-cfg-panel thin-scroll">
           <template v-if="configuredRows.length">
             <div class="dsd-cfg-head">
-              <span>生效规则 ({{ configuredRows.length }})</span>
+              <span>已配规则 ({{ configuredRows.length }})</span>
               <button
                 type="button"
                 class="dsd-cfg-clear-all"
@@ -1139,7 +1146,7 @@ onBeforeUnmount(() => {
             </div>
           </template>
           <div v-else class="dsd-cfg-empty">
-            当前无专属分流，全部跟随设备默认策略
+            当前无专属分流 · 点上方应用图标或「全部平台」添加
           </div>
         </div>
       </div>
@@ -1161,7 +1168,8 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </aside>
-  </transition>
+    </transition>
+  </Teleport>
 
   <!-- 磨砂玻璃上下文出口浮选菜单（Teleport 避免溢出裁切） -->
   <Teleport to="body">
@@ -1218,7 +1226,8 @@ onBeforeUnmount(() => {
   position: fixed;
   top: 12px;
   right: 12px;
-  bottom: 12px;
+  bottom: auto;
+  max-height: calc(100vh - 24px);
   width: 500px;
   max-width: calc(100vw - 24px);
   z-index: 950;
@@ -1824,6 +1833,7 @@ onBeforeUnmount(() => {
 .dsd-svc-grid {
   flex: 1 1 auto;
   min-height: 0;
+  max-height: 320px;
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -1887,6 +1897,7 @@ onBeforeUnmount(() => {
 .dsd-cfg-panel {
   flex: 1 1 auto;
   min-height: 0;
+  max-height: 300px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -2024,7 +2035,7 @@ onBeforeUnmount(() => {
 }
 
 .dsd-cfg-empty {
-  padding: 40px 12px;
+  padding: 18px 12px;
   text-align: center;
   font-size: 12px;
   color: var(--ink-3);
@@ -2109,7 +2120,7 @@ onBeforeUnmount(() => {
     bottom: 0;
     width: 100vw;
     max-width: 100vw;
-    max-height: 90dvh;
+    max-height: 88dvh;
     border-radius: 16px 16px 0 0;
     border-bottom: 0;
     padding-bottom: env(safe-area-inset-bottom);

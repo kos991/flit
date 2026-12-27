@@ -86,11 +86,11 @@ const EXTRA_ICONS = {
   crypto_all: svgUri('<rect width="64" height="64" rx="14" fill="#D97706"/><text x="32" y="43" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="900" font-size="32">₿</text>'),
   scholar_all: svgUri('<rect width="64" height="64" rx="14" fill="#0D9488"/><path fill="#fff" d="M32 18L12 28l20 10 20-10-20-10zm-12 15v9c0 3 5.4 6 12 6s12-3 12-6v-9l-12 6-12-6z"/>'),
   cn_all: svgUri('<rect width="64" height="64" rx="14" fill="#DC2626"/><text x="32" y="42" text-anchor="middle" fill="#fff" font-family="sans-serif" font-weight="800" font-size="28">中</text>'),
+  qq: svgUri('<rect width="64" height="64" rx="14" fill="#12B7F5"/><path fill="#1E293B" d="M32 10c-8 0-13 6.2-13 14.5 0 2.6.2 4.8.4 6.6-2.5 2.4-4.7 6.8-4.7 10.7 0 2.2.8 3.5 1.8 3.5 1.2 0 2.6-2 3.5-4.3.7 2.8 2 5.3 4.1 7.1-2.6.8-4.5 2.2-4.5 3.6 0 1.8 2.8 2.9 6.6 2.9 2.4 0 4.5-.5 5.8-1.3 1.3.8 3.4 1.3 5.8 1.3 3.8 0 6.6-1.1 6.6-2.9 0-1.4-1.9-2.8-4.5-3.6 2.1-1.8 3.4-4.3 4.1-7.1.9 2.3 2.3 4.3 3.5 4.3 1 0 1.8-1.3 1.8-3.5 0-3.9-2.2-8.3-4.7-10.7.2-1.8.4-4 .4-6.6C45 16.2 40 10 32 10z"/><ellipse cx="32" cy="40.5" rx="9.5" ry="9" fill="#FFFFFF"/><ellipse cx="27.2" cy="24.5" rx="2.7" ry="3.8" fill="#FFFFFF"/><ellipse cx="36.8" cy="24.5" rx="2.7" ry="3.8" fill="#FFFFFF"/><circle cx="27.6" cy="25" r="1.4" fill="#1E293B"/><circle cx="36.4" cy="25" r="1.4" fill="#1E293B"/><path fill="#F59E0B" d="M25 29.8c2.2-1.7 11.8-1.7 14 0-1.2 2.4-4.2 3.5-7 3.5s-5.8-1.1-7-3.5z"/><path fill="#EF4444" d="M20.2 33.2c3.8 2.2 19.8 2.2 23.6 0l1.2 3.2c-4.4 2.2-21.6 2.2-26 0z"/><path fill="#EF4444" d="M22.5 35.8l4.8 1.1-1.4 6.6-4.2-1.2z"/>'),
 }
 
 const ICON_ALIASES = {
   tencent: 'wechat',
-  qq: 'wechat',
   alibaba: 'taobao',
   alipay: 'taobao',
   grok: 'xai',

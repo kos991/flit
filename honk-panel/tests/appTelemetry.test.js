@@ -261,3 +261,18 @@ test('sampleAppWaves computes directional rates and safely clamps counter resets
   assert.equal(s4.waves.steam.upBps, 1000)
   assert.equal(s4.waves.steam.downBps, 4000)
 })
+
+test('computeAppOccupancy prefers app_id icon_key over shared service_key alias', () => {
+  const occ = computeAppOccupancy([
+    { app_id: 'qq', app_name: 'QQ', service_key: 'tencent', active_conns: 1, bytes: 100 },
+    { app_id: 'wechat', app_name: '微信', service_key: 'tencent', active_conns: 1, bytes: 80 },
+    { app_id: 'taobao', app_name: '淘宝', service_key: 'alibaba', active_conns: 0, bytes: 60 },
+  ])
+  const qq = occ.items.find((i) => i.app_id === 'qq')
+  const wechat = occ.items.find((i) => i.app_id === 'wechat')
+  const taobao = occ.items.find((i) => i.app_id === 'taobao')
+  assert.equal(qq.icon_key, 'qq')
+  assert.equal(qq.service_key, 'tencent')
+  assert.equal(wechat.icon_key, 'wechat')
+  assert.equal(taobao.icon_key, 'taobao')
+})
