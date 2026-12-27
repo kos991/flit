@@ -135,7 +135,8 @@ impl ManagedSession for VlessMuxSession {
             != SessionState::Closed as u8
         {
             self.capacity.close();
-            if let Some(driver) = self.driver.lock().take() {
+            let driver = self.driver.lock().take();
+            if let Some(driver) = driver {
                 driver.abort();
             }
             if let Some(notify) = self.capacity_notify.get() {

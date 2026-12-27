@@ -279,7 +279,7 @@ async fn vmess_cool_multiplexes_multiple_tcp_streams_over_single_carrier() {
 }
 
 #[test]
-fn loss_tolerant_profile_enables_vmess_concurrency_one_and_udp_without_changing_configured() {
+fn loss_tolerant_profile_respects_vmess_multiplex_config() {
     use crate::util::ProxyTcpProfile;
     use honk_config::node::{StreamTransportOptions, VlessUdpMux, VmessUdpPath};
 
@@ -288,6 +288,14 @@ fn loss_tolerant_profile_enables_vmess_concurrency_one_and_udp_without_changing_
         ..Default::default()
     };
     let bwg_like = VmessConfig::default();
+    let bwg_ws_like = VmessConfig {
+        transport: StreamTransportOptions {
+            transport: "ws".into(),
+            ..Default::default()
+        },
+        multiplex: VlessMultiplex::Off,
+        ..Default::default()
+    };
     let reject_443 = VmessConfig {
         multiplex: VlessMultiplex::Xray {
             tcp: std::num::NonZeroU16::new(8),
@@ -312,14 +320,19 @@ fn loss_tolerant_profile_enables_vmess_concurrency_one_and_udp_without_changing_
     assert_eq!(ProxyTcpProfile::Configured.vmess_cool_idle_timeout(), Duration::from_secs(180));
 
     assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&dmit_like), Some(1));
-    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&bwg_like), Some(1));
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&bwg_like), None);
+    assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&bwg_ws_like), None);
     assert_eq!(
         ProxyTcpProfile::LossTolerant.vmess_udp_path(&dmit_like, 443),
         Some(VmessUdpPath::CoolShared)
     );
     assert_eq!(
         ProxyTcpProfile::LossTolerant.vmess_udp_path(&bwg_like, 443),
-        Some(VmessUdpPath::CoolShared)
+        None
+    );
+    assert_eq!(
+        ProxyTcpProfile::LossTolerant.vmess_udp_path(&bwg_ws_like, 443),
+        None
     );
     assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_path(&reject_443, 443), None);
     assert_eq!(

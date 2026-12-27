@@ -103,7 +103,17 @@ impl ProxyTcpProfile {
                 | VlessMultiplex::H2 { .. }
                 | VlessMultiplex::Xray { tcp: None, .. } => None,
             },
-            Self::LossTolerant => (!config.transport.is_xhttp()).then_some(1),
+            Self::LossTolerant => {
+                if config.transport.is_xhttp() {
+                    return None;
+                }
+                match config.multiplex {
+                    VlessMultiplex::Xray { tcp: Some(_), .. } => Some(1),
+                    VlessMultiplex::Off
+                    | VlessMultiplex::H2 { .. }
+                    | VlessMultiplex::Xray { tcp: None, .. } => None,
+                }
+            }
         }
     }
 
@@ -125,28 +135,13 @@ impl ProxyTcpProfile {
         config: &honk_config::node::VmessConfig,
         port: u16,
     ) -> Option<honk_config::node::VmessUdpPath> {
-        use honk_config::node::{Udp443Policy, VlessMultiplex, VmessUdpPath};
         match self {
             Self::Configured => config.udp_path(port),
             Self::LossTolerant => {
-                if let Some(path) = config.udp_path(port) {
-                    return Some(path);
-                }
-                if config.transport.is_xhttp() || !config.network_allows_udp() {
+                if config.transport.is_xhttp() {
                     return None;
                 }
-                if port == 443
-                    && matches!(
-                        config.multiplex,
-                        VlessMultiplex::Xray {
-                            udp443: Udp443Policy::Reject,
-                            ..
-                        }
-                    )
-                {
-                    return None;
-                }
-                Some(VmessUdpPath::CoolShared)
+                config.udp_path(port)
             }
         }
     }
@@ -579,12 +574,23 @@ mod tcp_profile_tests {
             ..Default::default()
         };
         let bwg_like = VmessConfig::default();
+        let bwg_ws_like = VmessConfig {
+            transport: StreamTransportOptions {
+                transport: "ws".to_owned(),
+                ..Default::default()
+            },
+            multiplex: VlessMultiplex::Off,
+            ..Default::default()
+        };
         assert_eq!(ProxyTcpProfile::Configured.vmess_tcp_mux_concurrency(&dmit_like), Some(8));
         assert_eq!(ProxyTcpProfile::Configured.vmess_tcp_mux_concurrency(&bwg_like), None);
         assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&dmit_like), Some(1));
-        assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&bwg_like), Some(1));
+        assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&bwg_like), None);
+        assert_eq!(ProxyTcpProfile::LossTolerant.vmess_tcp_mux_concurrency(&bwg_ws_like), None);
         assert_eq!(ProxyTcpProfile::Configured.vmess_udp_path(&bwg_like, 443), None);
-        assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_path(&bwg_like, 443), Some(VmessUdpPath::CoolShared));
+        assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_path(&bwg_like, 443), None);
+        assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_path(&bwg_ws_like, 443), None);
+        assert_eq!(ProxyTcpProfile::LossTolerant.vmess_udp_path(&dmit_like, 443), Some(VmessUdpPath::CoolShared));
         assert_eq!(ProxyTcpProfile::LossTolerant.vmess_cool_idle_timeout(), Duration::from_secs(40));
     }
 }

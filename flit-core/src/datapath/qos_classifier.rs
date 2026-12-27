@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-const DEFAULT_BULK_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_BULK_BYTES: u64 = 64 * 1024 * 1024;
 static BULK_BYTES: LazyLock<u64> = LazyLock::new(|| {
     std::env::var("FLIT_QOS_BULK_BYTES")
         .ok()

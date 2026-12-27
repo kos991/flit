@@ -342,11 +342,17 @@ impl Drop for ChildCancellationGuard {
 impl VlessCoolSession {
     fn install_task(&self, task: Option<tokio::task::AbortHandle>) {
         let Some(task) = task else { return };
-        let mut tasks = self.tasks.lock();
-        if self.is_closed() {
+        let rejected = {
+            let mut tasks = self.tasks.lock();
+            if self.state.load(Ordering::Acquire) == SessionState::Closed as u8 {
+                Some(task)
+            } else {
+                tasks.push(task);
+                None
+            }
+        };
+        if let Some(task) = rejected {
             task.abort();
-        } else {
-            tasks.push(task);
         }
     }
 
@@ -421,7 +427,8 @@ impl VlessCoolSession {
         for child in children.values() {
             child.set_failure(failure.clone());
         }
-        for task in self.tasks.lock().drain(..) {
+        let tasks = std::mem::take(&mut *self.tasks.lock());
+        for task in tasks {
             task.abort();
         }
         if let Some(notify) = self.capacity_notify.get() {
@@ -948,8 +955,23 @@ impl MuxSession for VlessCoolSession {
 mod tests;
 
 #[cfg(test)]
+static CARRIER_CHECKER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+struct CarrierCheckerReset;
+
+#[cfg(test)]
+impl Drop for CarrierCheckerReset {
+    fn drop(&mut self) {
+        crate::runtime::clear_carrier_degraded_checker();
+    }
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn carrier_cookie_degradation_transitions_cool_session_to_draining() {
+    let _guard = CARRIER_CHECKER_TEST_LOCK.lock().await;
+    let _reset = CarrierCheckerReset;
     crate::runtime::clear_carrier_degraded_checker();
     let (client, _server) = tokio::io::duplex(4096);
     let session = crate::runtime::capture_carrier_cookie(async move {
@@ -966,5 +988,26 @@ async fn carrier_cookie_degradation_transitions_cool_session_to_draining() {
     assert!(session.try_reserve().is_none());
     drop(_permit);
     assert_eq!(session.state(), SessionState::Closed);
-    crate::runtime::clear_carrier_degraded_checker();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn install_task_does_not_deadlock_when_carrier_cookie_already_degraded() {
+    let _guard = CARRIER_CHECKER_TEST_LOCK.lock().await;
+    let _reset = CarrierCheckerReset;
+    crate::runtime::set_carrier_degraded_checker(Arc::new(|c| c == 0xDEAD));
+    let (client, _server) = tokio::io::duplex(4096);
+    let session = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::runtime::capture_carrier_cookie(async move {
+            crate::runtime::set_captured_carrier_cookie_for_test(0xDEAD);
+            let session = connect(Box::new(client), 1);
+            let (_tx, rx) = oneshot::channel();
+            session.drain_on(rx);
+            session
+        }),
+    )
+    .await
+    .expect("install_task must not self-deadlock on degraded carrier cookie");
+    assert_eq!(session.state(), SessionState::Closed);
 }

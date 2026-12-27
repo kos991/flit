@@ -232,7 +232,8 @@ impl ManagedSession for XhttpSession {
         self.state
             .store(TerminalState::Closed as u8, Ordering::Release);
         self.capacity.close();
-        if let Some(driver) = self.driver.lock().take() {
+        let driver = self.driver.lock().take();
+        if let Some(driver) = driver {
             driver.abort();
         }
         self.wake();

@@ -353,48 +353,37 @@ fn needs_root_delete_before_replace(
     root_owned && current_kind != Some(target_kind)
 }
 
-fn replace_cake(interface: &str, rate: u32, direction: &str, fairness: &str) -> Result<()> {
-    let rate_str = format!("{rate}kbit");
+fn cake_replace_args(interface: &str, rate: u32, direction: &str, fairness: &str) -> Vec<String> {
+    let mut args = vec![
+        "qdisc".to_owned(),
+        "replace".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "root".to_owned(),
+        "handle".to_owned(),
+        HANDLE.to_owned(),
+        "cake".to_owned(),
+    ];
     if rate > 0 {
-        command(
-            "tc",
-            &[
-                "qdisc",
-                "replace",
-                "dev",
-                interface,
-                "root",
-                "handle",
-                HANDLE,
-                "cake",
-                "bandwidth",
-                &rate_str,
-                "diffserv4",
-                fairness,
-                direction,
-                "no-ack-filter",
-            ],
-        )?;
+        args.push("bandwidth".to_owned());
+        args.push(format!("{rate}kbit"));
     } else {
-        command(
-            "tc",
-            &[
-                "qdisc",
-                "replace",
-                "dev",
-                interface,
-                "root",
-                "handle",
-                HANDLE,
-                "cake",
-                "unlimited",
-                "diffserv4",
-                fairness,
-                direction,
-                "no-ack-filter",
-            ],
-        )?;
+        args.push("unlimited".to_owned());
     }
+    args.push("diffserv4".to_owned());
+    args.push(fairness.to_owned());
+    args.push(direction.to_owned());
+    if direction == "egress" {
+        args.push("wash".to_owned());
+    }
+    args.push("no-ack-filter".to_owned());
+    args
+}
+
+fn replace_cake(interface: &str, rate: u32, direction: &str, fairness: &str) -> Result<()> {
+    let args = cake_replace_args(interface, rate, direction, fairness);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    command("tc", &refs)?;
     Ok(())
 }
 
@@ -468,8 +457,27 @@ pub fn parse_cake_qdisc_stats(raw: &[Value]) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CORE7_QDISC_ID, needs_root_delete_before_replace, parse_cake_qdisc_stats};
+    use super::{
+        CORE7_QDISC_ID, cake_replace_args, needs_root_delete_before_replace, parse_cake_qdisc_stats,
+    };
     use serde_json::json;
+
+    #[test]
+    fn cake_replace_args_washes_egress_only() {
+        let egress_unlim = cake_replace_args("ens192", 0, "egress", "dual-srchost");
+        assert!(egress_unlim.contains(&"diffserv4".to_owned()));
+        assert!(egress_unlim.contains(&"unlimited".to_owned()));
+        assert!(egress_unlim.contains(&"wash".to_owned()));
+
+        let egress_shaped = cake_replace_args("ens192", 50000, "egress", "dual-srchost");
+        assert!(egress_shaped.contains(&"diffserv4".to_owned()));
+        assert!(egress_shaped.contains(&"50000kbit".to_owned()));
+        assert!(egress_shaped.contains(&"wash".to_owned()));
+
+        let ingress = cake_replace_args("flifb-2", 50000, "ingress", "dual-dsthost");
+        assert!(ingress.contains(&"diffserv4".to_owned()));
+        assert!(!ingress.contains(&"wash".to_owned()));
+    }
 
     #[test]
     fn needs_root_delete_only_on_owned_kind_change() {
