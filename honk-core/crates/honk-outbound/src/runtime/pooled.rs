@@ -70,7 +70,9 @@ impl PooledLifecycle for super::VlessRuntime {
     fn is_warm_or_stateless_for(&self, requirement: crate::proxy::WarmRequirement) -> bool {
         self.is_warm_or_stateless_for(requirement)
     }
-    fn bind_dial_admission(&self, _: &CapturedDialAdmission) {}
+    fn bind_dial_admission(&self, admission: &CapturedDialAdmission) {
+        self.bind_dial_admission(admission);
+    }
     fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
         self.warm_pool_stats()
     }
@@ -102,7 +104,9 @@ impl PooledLifecycle for super::VmessRuntime {
     fn is_warm_or_stateless_for(&self, requirement: crate::proxy::WarmRequirement) -> bool {
         self.is_warm_or_stateless_for(requirement)
     }
-    fn bind_dial_admission(&self, _: &CapturedDialAdmission) {}
+    fn bind_dial_admission(&self, admission: &CapturedDialAdmission) {
+        self.bind_dial_admission(admission);
+    }
     fn warm_pool_stats(&self) -> Option<(usize, usize, usize, usize)> {
         self.warm_pool_stats()
     }

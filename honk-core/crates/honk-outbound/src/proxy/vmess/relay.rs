@@ -25,11 +25,13 @@ pub(super) async fn run(
     let (mut client_read, mut client_write) = tokio::io::split(client);
 
     let upload = async {
-        if fence.is_some() {
-            server_write.write_all(&header_wire).await?;
-            server_write.flush().await?;
-        } else {
-            transport::write_request(&mut server_write, &header_wire).await?;
+        if !header_wire.is_empty() {
+            if fence.is_some() {
+                server_write.write_all(&header_wire).await?;
+                server_write.flush().await?;
+            } else {
+                transport::write_request(&mut server_write, &header_wire).await?;
+            }
         }
 
         let mut body =

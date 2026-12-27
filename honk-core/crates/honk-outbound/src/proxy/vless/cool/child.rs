@@ -214,12 +214,20 @@ impl AsyncWrite for VlessCoolStream {
                 let session = Arc::clone(&self.session);
                 let id = self.id;
                 self.operation = Some(StreamOperation::Shutdown(Box::pin(async move {
-                    let result = writer
-                        .send(end_frame(id), true)
+                    // Mark `ending_ids` atomically upon writer-queue admission so a cancelled
+                    // pre-admission shutdown still falls back to Drop -> schedule_end(id),
+                    // while leaving the child sink alive to drain in-flight downlink frames
+                    // until peer STATUS_END or stream Drop (half-close preservation).
+                    if session.ending_ids.lock().contains(&id) {
+                        return writer.flush().await;
+                    }
+                    let admitted = AtomicBool::new(false);
+                    writer
+                        .send_with_admission(end_frame(id), true, &admitted, || {
+                            session.ending_ids.lock().insert(id);
+                        })
                         .await
-                        .map_err(|error| error.failure.io());
-                    session.remove_child(id);
-                    result
+                        .map_err(|error| error.failure.io())
                 })));
             }
             let shutdown_pending = matches!(self.operation, Some(StreamOperation::Shutdown(_)));
@@ -266,6 +274,7 @@ pub(super) async fn open_tcp(
     let (tx, rx) = mpsc::channel(TCP_QUEUE_CAPACITY);
     let failure = Arc::new(Mutex::new(None));
     let ended = Arc::new(AtomicBool::new(false));
+    let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     session
         .insert_child(
             id,
@@ -273,6 +282,7 @@ pub(super) async fn open_tcp(
                 tx,
                 failure: Arc::clone(&failure),
                 ended: Arc::clone(&ended),
+                queued_bytes,
             },
         )
         .map_err(|error| OpenError::Session(anyhow::Error::new(error)))?;
@@ -280,11 +290,10 @@ pub(super) async fn open_tcp(
     if let Err(error) = session.writer.send(frame, true).await {
         session.fail_child(id, error.failure.clone());
         cancellation.disarm();
-        return Err(if error.committed {
-            OpenError::Refused(anyhow::Error::new(error.failure.io()))
-        } else {
-            OpenError::Session(anyhow::Error::new(error.failure.io()))
-        });
+        // STATUS_NEW carries only the target address (zero application payload),
+        // so any carrier write/flush failure during open is safely retryable on a
+        // fresh session rather than surfaced as a non-retryable Refused error.
+        return Err(OpenError::Session(anyhow::Error::new(error.failure.io())));
     }
     if let Some(observer) = crate::runtime::flow_observation::current() {
         observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
@@ -408,7 +417,10 @@ impl VlessXudpTransport {
     /// Whether a serialized source sender may retry after an interrupted send.
     pub async fn source_send_usable(&self) -> bool {
         let state = self.write.lock().await;
-        !state.poisoned && self.failure.lock().is_none() && !self.ended.load(Ordering::Acquire)
+        !state.poisoned
+            && self.failure.lock().is_none()
+            && self.writer.failure.get().is_none()
+            && !self.ended.load(Ordering::Acquire)
     }
 
     /// Send to a view's actual target. The first queue-admitted datagram binds

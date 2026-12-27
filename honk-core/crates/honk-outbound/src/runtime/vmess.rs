@@ -184,6 +184,15 @@ impl VmessRuntime {
         }
     }
 
+    pub(super) fn bind_dial_admission(&self, admission: &super::CapturedDialAdmission) {
+        if let Some(pool) = &self.shared_cool {
+            pool.set_dial_admission(admission.clone());
+        }
+        if let Some(pool) = &self.separate_cool {
+            pool.set_dial_admission(admission.clone());
+        }
+    }
+
     pub(super) fn is_warm_or_stateless_for(&self, requirement: WarmRequirement) -> bool {
         let kind = match requirement {
             WarmRequirement::Session => self.tcp_warm,

@@ -234,6 +234,18 @@ impl VlessRuntime {
         }
     }
 
+    pub(super) fn bind_dial_admission(&self, admission: &super::CapturedDialAdmission) {
+        if let Some(pool) = &self.h2 {
+            pool.set_dial_admission(admission.clone());
+        }
+        if let Some(pool) = &self.shared_cool {
+            pool.set_dial_admission(admission.clone());
+        }
+        if let Some(pool) = &self.separate_cool {
+            pool.set_dial_admission(admission.clone());
+        }
+    }
+
     pub(super) fn live_session_count(&self) -> usize {
         self.h2
             .iter()

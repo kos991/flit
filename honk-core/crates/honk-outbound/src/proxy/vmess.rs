@@ -451,6 +451,9 @@ impl AsyncWrite for VmessStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Some(error) = self.relay_error() {
+            return Poll::Ready(Err(error));
+        }
         if let Some(flush) = &mut self.uot_flush {
             return flush
                 .poll(cx)

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use honk_config::node::{Node, VlessMultiplex, VlessUdpMux};
 
+use tokio::io::AsyncWriteExt;
+
 use super::{CMD_MUX, NonceDrain, Session, VmessHandler, VmessStream, uuid};
 use crate::proxy::vless::cool::{self, VlessCoolPool, VlessCoolSession};
 use crate::proxy::{
@@ -54,13 +56,22 @@ impl VmessHandler {
     ) -> anyhow::Result<(Arc<VlessCoolSession>, transport::TransportPreparation)> {
         runtime
             .scope_tasks(Box::pin(crate::runtime::capture_carrier_cookie(async {
-                let header = Self::mux_header(&runtime.node)?;
-                let (carrier, preparation) = crate::runtime::tls_warm::without_pool(
+                let (header_wire, vmess_session) = Self::mux_header(&runtime.node)?;
+                let (mut carrier, preparation) = crate::runtime::tls_warm::without_pool(
                     transport::prepare_transport(&runtime.node, Some(&runtime), None, timeout),
                 )
                 .await?;
+                // Synchronously write and flush the VMess CMD_MUX header before publishing
+                // the carrier into SessionPool so half-dead transports fail during dial.
+                tokio::time::timeout(timeout, async {
+                    carrier.write_all(&header_wire).await?;
+                    carrier.flush().await
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("VMess Mux.Cool header write timed out"))??;
                 let (drain_tx, drain_rx) = NonceDrain::channel();
-                let stream = VmessStream::start_mux(carrier, header, drain_tx)?;
+                let stream =
+                    VmessStream::start_mux(carrier, (Vec::new(), vmess_session), drain_tx)?;
                 let session = cool::connect(Box::new(stream), active_limit);
                 session.drain_on(drain_rx);
                 Ok((session, preparation))
@@ -87,6 +98,14 @@ impl VmessHandler {
     ) -> anyhow::Result<ProxyStream> {
         let pool = runtime.vmess_shared_cool_pool()?;
         let active_limit = Self::cool_limit(&runtime.node, false)?;
+        if !runtime.is_ephemeral() {
+            let janitor_runtime = Arc::clone(&runtime);
+            let idle_timeout = crate::util::proxy_tcp_profile().vmess_cool_idle_timeout();
+            pool.ensure_janitor(0, idle_timeout, move || {
+                let rt = Arc::clone(&janitor_runtime);
+                async move { Self::dial_cool_session(rt, active_limit, connect_timeout).await }
+            });
+        }
         let dial_runtime = Arc::clone(&runtime);
         let domain = target_domain.map(str::to_string);
         let stream = pool

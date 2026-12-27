@@ -400,6 +400,14 @@ impl VLessHandler {
     ) -> anyhow::Result<ProxyStream> {
         let pool = runtime.vless_shared_cool_pool()?;
         let active_limit = Self::cool_limit(&runtime.node, false)?;
+        if !runtime.is_ephemeral() {
+            let janitor_runtime = Arc::clone(&runtime);
+            let idle_timeout = crate::util::proxy_tcp_profile().vless_cool_idle_timeout();
+            pool.ensure_janitor(0, idle_timeout, move || {
+                let rt = Arc::clone(&janitor_runtime);
+                async move { Self::dial_cool_session(rt, active_limit, connect_timeout).await }
+            });
+        }
         let dial_runtime = Arc::clone(&runtime);
         let domain = target_domain.map(str::to_string);
         let stream = pool

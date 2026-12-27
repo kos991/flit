@@ -137,6 +137,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             return;
         }
         let mut interval = tokio::time::interval(self.config.janitor_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
         const MAX_IDLE_ROTATE_PER_PASS: usize = 2;
         // Zero-stream streak start for sessions that keep no idle clock,
@@ -358,15 +359,26 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                             drop(s);
                         }
                     } else {
-                        let futs = (0..deficit).map(|_| {
-                            let prewarm = prewarm.clone();
-                            let admission = admission.clone();
-                            async move { admission.scope(prewarm()).await }
-                        });
-                        for res in futures_util::future::join_all(futs).await {
-                            if let Ok(s) = res {
-                                self.deposit_warm(s);
+                        let guard = self.reserve_background_dials(deficit);
+                        if guard.granted() > 0 {
+                            let futs = (0..guard.granted()).map(|_| {
+                                let prewarm = prewarm.clone();
+                                let admission = admission.clone();
+                                async move { admission.scope(prewarm()).await }
+                            });
+                            let mut ok = 0usize;
+                            let mut had_error = false;
+                            for res in futures_util::future::join_all(futs).await {
+                                match res {
+                                    Ok(s) => {
+                                        if self.deposit_warm_if_floor(s) {
+                                            ok += 1;
+                                        }
+                                    }
+                                    Err(_) => had_error = true,
+                                }
                             }
+                            guard.finish(ok, had_error);
                         }
                     }
                 }

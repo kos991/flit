@@ -600,11 +600,20 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     }
 
     fn occupied_slots(pool: &KeyPool<S>) -> usize {
+        let provisional_active = pool
+            .provisional
+            .values()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_none_or(|session| session.state() == SessionState::Active)
+            })
+            .count();
         pool.sessions
             .iter()
             .filter(|session| session.state() == SessionState::Active)
             .count()
-            .saturating_add(pool.provisional.len())
+            .saturating_add(provisional_active)
             .saturating_add(pool.concurrent_dials)
     }
 
@@ -857,12 +866,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 false
             } else {
                 pool.sessions.retain(|s| !s.is_closed());
-                let active = pool
+                let occupied = pool
                     .sessions
                     .iter()
                     .filter(|s| s.state() == SessionState::Active)
-                    .count();
-                if active >= self.config.max_sessions {
+                    .count()
+                    .saturating_add(usize::from(pool.dial_done.is_some()));
+                if occupied >= self.config.max_sessions {
                     false
                 } else {
                     session.bind_capacity_notify(Arc::clone(&self.capacity_notify));
@@ -1065,27 +1075,26 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                 _ = task_shutdown_rx.changed() => None,
                             }
                         };
-                        let signal = {
+                        let (signal, lost_session) = {
                             let mut pool = task_pool.lock();
                             if PoolState::from(task_state.load(Ordering::Acquire))
                                 != PoolState::Running
                             {
-                                if let Some(Ok(Ok(session))) = &result {
-                                    // A completion that lost the terminal race is never
-                                    // published: protocol-owned tasks may retain its Arc.
-                                    session.close();
-                                }
+                                let lost = match result {
+                                    Some(Ok(Ok(session))) => Some(session),
+                                    _ => None,
+                                };
                                 if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
                                     pool.dial_done = None;
                                 }
                                 guard.armed = false;
-                                DialSignal::Closed
+                                (DialSignal::Closed, lost)
                             } else {
                                 if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
                                     pool.dial_done = None;
                                 }
                                 guard.armed = false;
-                                match result.expect("running pool cannot receive shutdown") {
+                                let sig = match result.expect("running pool cannot receive shutdown") {
                                     Ok(Ok(session)) if session.is_closed() => {
                                         let backoff = Self::record_dial_failure(&mut pool, &config);
                                         DialSignal::Failed(crate::SharedError::new(anyhow!(
@@ -1136,9 +1145,15 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                             config.dial_backoff
                                         )))
                                     }
-                                }
+                                };
+                                (sig, None)
                             }
                         };
+                        if let Some(session) = lost_session {
+                            // A completion that lost the terminal race is never
+                            // published: close outside the pool lock.
+                            session.close();
+                        }
                         let _ = done.send(signal);
                         capacity_notify.notify_waiters();
                     }));
@@ -1246,9 +1261,12 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     (Step::Closed, false)
                 } else {
                     pool.sessions.retain(|s| !s.is_closed());
+                    // Prefer the most recently pushed/used idle carrier (LIFO) so excess
+                    // burst carriers at the front age out and get reaped by the janitor.
                     let candidate = pool
                         .sessions
                         .iter()
+                        .rev()
                         .filter(|s| {
                             s.state() == SessionState::Active
                                 && s.active_streams() < self.config.max_streams_per_session
@@ -1350,23 +1368,27 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         res = std::panic::AssertUnwindSafe(dial_fut).catch_unwind() => Some(res),
                         _ = shutdown_rx.changed() => None,
                     };
-                    let res = {
+                    let (res, close_outside) = {
                         let mut pool = self.pool.lock();
                         pool.concurrent_dials = pool.concurrent_dials.saturating_sub(1);
                         guard.armed = false;
                         if self.state() != PoolState::Running || outcome.is_none() {
-                            if let Some(Ok(Ok(session))) = outcome {
-                                session.close();
-                            }
-                            Err(Self::pool_closed_err())
+                            let lost = match outcome {
+                                Some(Ok(Ok(session))) => Some(session),
+                                _ => None,
+                            };
+                            (Err(Self::pool_closed_err()), lost)
                         } else {
                             match outcome.expect("checked Some above") {
                                 Ok(Ok(session)) if session.is_closed() => {
                                     let backoff = Self::record_dial_failure(&mut pool, &self.config);
-                                    Err(anyhow!(
-                                        "session established but immediately unusable (backoff {backoff:?})"
+                                    (
+                                        Err(anyhow!(
+                                            "session established but immediately unusable (backoff {backoff:?})"
+                                        )
+                                        .context("session dial failed")),
+                                        None,
                                     )
-                                    .context("session dial failed"))
                                 }
                                 Ok(Ok(session)) => {
                                     session.bind_capacity_notify(Arc::clone(&self.capacity_notify));
@@ -1374,17 +1396,22 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                         pool.dial_failures = 0;
                                         pool.next_dial_at = None;
                                         pool.sessions.push(Arc::clone(&session));
-                                        Ok(ReservedOffer::Reserved(session, permit, Some(
-                                            crate::runtime::flow_observation::SessionEvent::CarrierNewDial,
-                                        )))
+                                        (
+                                            Ok(ReservedOffer::Reserved(session, permit, Some(
+                                                crate::runtime::flow_observation::SessionEvent::CarrierNewDial,
+                                            ))),
+                                            None,
+                                        )
                                     } else {
-                                        session.close();
                                         let backoff =
                                             Self::record_dial_failure(&mut pool, &self.config);
-                                        Err(anyhow!(
-                                            "session established but immediately unusable (backoff {backoff:?})"
+                                        (
+                                            Err(anyhow!(
+                                                "session established but immediately unusable (backoff {backoff:?})"
+                                            )
+                                            .context("session dial failed")),
+                                            Some(session),
                                         )
-                                        .context("session dial failed"))
                                     }
                                 }
                                 Ok(Err(e)) => {
@@ -1402,22 +1429,28 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                             )
                                         },
                                     );
-                                    Err(e.context(context).context("session dial failed"))
+                                    (Err(e.context(context).context("session dial failed")), None)
                                 }
                                 Err(_panic) => {
                                     tracing::error!("session dial panicked");
                                     pool.dial_failures += 1;
                                     pool.next_dial_at =
                                         Some(Instant::now() + self.config.dial_backoff);
-                                    Err(anyhow!(
-                                        "session dial panicked (backoff {:?})",
-                                        self.config.dial_backoff
+                                    (
+                                        Err(anyhow!(
+                                            "session dial panicked (backoff {:?})",
+                                            self.config.dial_backoff
+                                        )
+                                        .context("session dial failed")),
+                                        None,
                                     )
-                                    .context("session dial failed"))
                                 }
                             }
                         }
                     };
+                    if let Some(session) = close_outside {
+                        session.close();
+                    }
                     self.capacity_notify.notify_waiters();
                     return res;
                 }

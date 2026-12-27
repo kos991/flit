@@ -50,6 +50,15 @@ const WRITER_QUEUE_CAPACITY: usize = 256;
 const TCP_QUEUE_CAPACITY: usize = 2048;
 const UDP_QUEUE_CAPACITY: usize = 64;
 const WRITER_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const WRITER_IO_TIMEOUT_LOSS_TOLERANT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_COOL_SESSIONS_PER_POOL: usize = 64;
+
+fn writer_io_timeout() -> std::time::Duration {
+    match crate::util::proxy_tcp_profile() {
+        crate::util::ProxyTcpProfile::Configured => WRITER_IO_TIMEOUT,
+        crate::util::ProxyTcpProfile::LossTolerant => WRITER_IO_TIMEOUT_LOSS_TOLERANT,
+    }
+}
 const RECEIVE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 // Sibling-protection backpressure wait when multiple logical streams share one carrier;
 // a sole stream on a carrier waits naturally on TCP flow control without being killed.
@@ -66,9 +75,9 @@ pub(crate) fn session_pool_config(max_streams_per_session: usize) -> SessionPool
         SessionPoolConfig::default().janitor_interval
     };
     SessionPoolConfig {
-        // Node-local rollover stays adaptive; stagger graceful carrier rotation at ~4m (±10%)
-        // so idle/long-lived carriers refresh cleanly before remote server idle timeouts hit.
-        max_sessions: usize::MAX,
+        // Bound per-pool physical carriers to prevent unbounded FD/slot growth under bursts;
+        // stagger graceful carrier rotation at ~4m (±10%) before server idle timeouts hit.
+        max_sessions: MAX_COOL_SESSIONS_PER_POOL,
         max_streams_per_session,
         spread_sessions: max_streams_per_session == 1,
         janitor_interval,
@@ -145,6 +154,7 @@ impl Failure {
 #[derive(Clone, Debug)]
 struct FrameSendFailure {
     failure: Failure,
+    #[cfg_attr(not(test), allow(dead_code))]
     committed: bool,
 }
 
@@ -231,7 +241,16 @@ impl CarrierWriter {
 
 struct QueuedPayload {
     payload: Bytes,
+    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    queued_len: usize,
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for QueuedPayload {
+    fn drop(&mut self) {
+        self.queued_bytes
+            .fetch_sub(self.queued_len, Ordering::AcqRel);
+    }
 }
 
 struct Datagram {
@@ -250,6 +269,7 @@ enum ChildSink {
         tx: mpsc::Sender<QueuedPayload>,
         failure: Arc<Mutex<Option<Failure>>>,
         ended: Arc<AtomicBool>,
+        queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
     },
     Udp {
         tx: mpsc::Sender<Datagram>,
@@ -296,8 +316,13 @@ pub struct VlessCoolSession {
 
 impl std::fmt::Debug for VlessCoolSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let raw_state = match self.state.load(Ordering::Acquire) {
+            v if v == SessionState::Active as u8 => SessionState::Active,
+            v if v == SessionState::Draining as u8 => SessionState::Draining,
+            _ => SessionState::Closed,
+        };
         f.debug_struct("VlessCoolSession")
-            .field("state", &self.state())
+            .field("state", &raw_state)
             .field("active_streams", &self.active_streams())
             .field("next_id", &self.next_id.load(Ordering::Acquire))
             .finish_non_exhaustive()
@@ -393,7 +418,7 @@ impl VlessCoolSession {
         let writer = self.writer.clone();
         let spawned = self.task_scope.spawn(async move {
             let failure =
-                match tokio::time::timeout(WRITER_IO_TIMEOUT, writer.send(end_frame(id), true))
+                match tokio::time::timeout(writer_io_timeout(), writer.send(end_frame(id), true))
                     .await
                 {
                     Ok(Ok(())) => return,
@@ -457,6 +482,14 @@ impl VlessCoolSession {
 
     fn insert_child(&self, id: u16, child: ChildSink) -> io::Result<()> {
         let mut children = self.children.lock();
+        if self.writer.failure.get().is_some()
+            || self.state.load(Ordering::Acquire) == SessionState::Closed as u8
+        {
+            return Err(self
+                .writer
+                .closed_failure("Mux.Cool carrier is closed")
+                .io());
+        }
         if children.contains_key(&id) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -538,7 +571,10 @@ impl VlessCoolSession {
             return Ok(());
         };
         enum Delivery {
-            Tcp(mpsc::Sender<QueuedPayload>),
+            Tcp(
+                mpsc::Sender<QueuedPayload>,
+                Arc<std::sync::atomic::AtomicUsize>,
+            ),
             Udp(mpsc::Sender<Datagram>, SocketAddr),
         }
         // A KEEP frame whose UDP metadata cannot be read, or that arrives
@@ -548,7 +584,9 @@ impl VlessCoolSession {
             let children = self.children.lock();
             match children.get(&frame.id) {
                 None => None,
-                Some(ChildSink::Tcp { tx, .. }) => Some(Delivery::Tcp(tx.clone())),
+                Some(ChildSink::Tcp {
+                    tx, queued_bytes, ..
+                }) => Some(Delivery::Tcp(tx.clone(), Arc::clone(queued_bytes))),
                 Some(ChildSink::Udp {
                     tx, destination, ..
                 }) => {
@@ -592,14 +630,15 @@ impl VlessCoolSession {
             return Ok(());
         };
         match delivery {
-            Delivery::Tcp(_) if payload.is_empty() => {}
-            Delivery::Tcp(tx) => {
+            Delivery::Tcp(_, _) if payload.is_empty() => {}
+            Delivery::Tcp(tx, queued_bytes) => {
                 let budget = Arc::clone(&self.receive_budget);
                 let bytes_needed = payload.len() as u32;
                 let permit = match Arc::clone(&budget).try_acquire_many_owned(bytes_needed) {
                     Ok(permit) => permit,
                     Err(_) => {
                         let mut sibling_deadline: Option<Instant> = None;
+                        let mut evicted_siblings = 0usize;
                         loop {
                             let has_siblings = self.children.lock().len() > 1;
                             let step_deadline = if has_siblings {
@@ -630,6 +669,35 @@ impl VlessCoolSession {
                                         return Ok(());
                                     }
                                     if has_siblings && self.children.lock().len() > 1 {
+                                        // Evict the child actually holding the largest queued
+                                        // share of the receive budget instead of killing an
+                                        // innocent sibling whose frame happened to arrive next.
+                                        let hog_id = {
+                                            let children = self.children.lock();
+                                            children
+                                                .iter()
+                                                .filter_map(|(&cid, sink)| match sink {
+                                                    ChildSink::Tcp { queued_bytes, .. } => {
+                                                        Some((
+                                                            cid,
+                                                            queued_bytes.load(Ordering::Acquire),
+                                                        ))
+                                                    }
+                                                    ChildSink::Udp { .. } => None,
+                                                })
+                                                .max_by_key(|&(_, bytes)| bytes)
+                                                .map(|(cid, _)| cid)
+                                                .unwrap_or(frame.id)
+                                        };
+                                        if hog_id != frame.id && evicted_siblings < 4 {
+                                            evicted_siblings += 1;
+                                            sibling_deadline = None;
+                                            self.fail_slow_tcp(
+                                                hog_id,
+                                                "Mux.Cool logical TCP receive budget hog evicted",
+                                            )?;
+                                            continue;
+                                        }
                                         self.fail_slow_tcp(
                                             frame.id,
                                             "Mux.Cool logical TCP receive budget stalled",
@@ -641,8 +709,12 @@ impl VlessCoolSession {
                         }
                     }
                 };
+                let queued_len = payload.len();
+                queued_bytes.fetch_add(queued_len, Ordering::AcqRel);
                 let queued = QueuedPayload {
                     payload,
+                    queued_bytes,
+                    queued_len,
                     _permit: permit,
                 };
                 match tx.try_send(queued) {
@@ -789,9 +861,8 @@ impl ManagedSession for VlessCoolSession {
     }
 
     fn permit_released(&self) {
-        let active = self.active_streams();
-        self.idle.stream_released(active);
-        if self.state() == SessionState::Draining && active == 0 {
+        self.idle.stream_released(self.active_streams());
+        if self.state() == SessionState::Draining && self.active_streams() == 0 {
             self.close();
         }
     }
@@ -822,7 +893,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
 ) {
     while let Some(command) = rx.recv().await {
         let mut offset = 0;
-        let result = tokio::time::timeout(WRITER_IO_TIMEOUT, async {
+        let result = tokio::time::timeout(writer_io_timeout(), async {
             while offset < command.frame.len() {
                 let written = stream.write(&command.frame[offset..]).await?;
                 if written == 0 {
@@ -922,8 +993,21 @@ pub(crate) fn connect(
         task_scope: crate::runtime::TaskScope::capture(),
     });
     let writer_task = crate::runtime::spawn_owned(run_writer(writer, rx, Arc::downgrade(&session)));
-    session.install_task(writer_task);
     let reader_task = crate::runtime::spawn_owned(run_reader(reader, Arc::downgrade(&session)));
+    if writer_task.is_none() || reader_task.is_none() {
+        if let Some(task) = writer_task {
+            task.abort();
+        }
+        if let Some(task) = reader_task {
+            task.abort();
+        }
+        session.fail(Failure::new(
+            io::ErrorKind::Interrupted,
+            "Mux.Cool runtime owner refused carrier driver tasks",
+        ));
+        return session;
+    }
+    session.install_task(writer_task);
     session.install_task(reader_task);
     session
 }
@@ -1010,4 +1094,88 @@ async fn install_task_does_not_deadlock_when_carrier_cookie_already_degraded() {
     .await
     .expect("install_task must not self-deadlock on degraded carrier cookie");
     assert_eq!(session.state(), SessionState::Closed);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn open_tcp_dead_carrier_returns_session_error_for_retry() {
+    let (client, server) = tokio::io::duplex(4096);
+    let session = connect(Box::new(client), 4);
+    let permit = session.try_reserve().expect("reserve permit");
+    drop(server);
+    let err = open_tcp(
+        Arc::clone(&session),
+        permit,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+        Some("example.com"),
+    )
+    .await
+    .expect_err("dead carrier open_tcp must fail");
+    assert!(
+        matches!(err, OpenError::Session(_)),
+        "dead carrier open_tcp must return OpenError::Session (retryable), got: {err:?}"
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn insert_child_rejects_closed_session_after_fail() {
+    let (client, _server) = tokio::io::duplex(4096);
+    let session = connect(Box::new(client), 4);
+    session.fail(Failure::new(io::ErrorKind::BrokenPipe, "carrier dead"));
+    let (tx, _rx) = mpsc::channel(4);
+    let res = session.insert_child(
+        1,
+        ChildSink::Tcp {
+            tx,
+            failure: Arc::new(Mutex::new(None)),
+            ended: Arc::new(AtomicBool::new(false)),
+            queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        },
+    );
+    assert!(
+        res.is_err(),
+        "insert_child must reject registration on a failed/closed carrier"
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn poll_shutdown_preserves_in_flight_downlink_until_peer_end() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let session = connect(Box::new(client), 4);
+    let permit = session.try_reserve().expect("reserve permit");
+    let mut stream = open_tcp(
+        Arc::clone(&session),
+        permit,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80),
+        Some("example.com"),
+    )
+    .await
+    .expect("open tcp");
+
+    // Read STATUS_NEW from server side.
+    let new_frame = read_frame(&mut server).await.expect("read NEW");
+    assert_eq!(new_frame.status, STATUS_NEW);
+    let id = new_frame.id;
+
+    // Client performs TCP half-close (FIN) via shutdown().
+    stream.shutdown().await.expect("shutdown sends END");
+    let end = read_frame(&mut server).await.expect("read END");
+    assert_eq!(end.status, STATUS_END);
+    assert_eq!(end.id, id);
+
+    // Server sends remaining HTTP response payload AFTER client's half-close, then STATUS_END.
+    let reply = b"HTTP/1.1 200 OK\r\n\r\nhello";
+    let keep = metadata_frame(base_metadata(id, STATUS_KEEP, OPTION_DATA), Some(reply)).unwrap();
+    server.write_all(&keep).await.unwrap();
+    server.write_all(&end_frame(id)).await.unwrap();
+    server.flush().await.unwrap();
+
+    let mut got = Vec::new();
+    stream
+        .read_to_end(&mut got)
+        .await
+        .expect("half-closed stream must still receive server response");
+    assert_eq!(got, reply);
 }
