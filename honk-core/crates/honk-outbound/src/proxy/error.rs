@@ -419,6 +419,15 @@ pub fn is_frame_interrupted(error: &std::io::Error) -> bool {
     find_cause::<FrameInterrupted>(error).is_some()
 }
 
+/// Whether an I/O error wraps a clean QUIC `STOP_SENDING(0)` from the peer
+/// (peer closed its read half cleanly; downlink data may still be draining).
+pub fn is_quic_stopped_zero(error: &std::io::Error) -> bool {
+    matches!(
+        find_cause::<quinn::WriteError>(error),
+        Some(quinn::WriteError::Stopped(code)) if code.into_inner() == 0
+    )
+}
+
 /// Whether an error contains a terminal, health-neutral local refusal.
 pub fn is_packet_rejection(error: &anyhow::Error) -> bool {
     packet_rejection(error).is_some()

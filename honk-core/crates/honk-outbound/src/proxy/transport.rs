@@ -234,6 +234,14 @@ pub(crate) async fn maybe_tls_wrap_concrete_runtime(
     {
         pool.bind_runtime_dialer(runtime, connect_timeout);
         if let Some(stream) = pool.pop_fresh() {
+            crate::runtime::start_scoped_dial();
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd as _;
+                crate::runtime::record_carrier_socket_cookie(
+                    stream.get_ref().get_ref().as_raw_fd(),
+                );
+            }
             if let Some(observer) = crate::runtime::flow_observation::current() {
                 observer.publish(
                     crate::runtime::flow_observation::FlowEvent::TransportAttached {

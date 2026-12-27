@@ -172,7 +172,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         Fut: Future<Output = anyhow::Result<C>>,
     {
         self.task_scope
-            .scope(self.connection_with_inner(connect_timeout, setup, |_, _| {}))
+            .scope(self.connection_with_inner(connect_timeout, setup, |_| true, |_, _| {}))
             .await
     }
 
@@ -187,23 +187,28 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         Fut: Future<Output = anyhow::Result<C>>,
     {
         self.task_scope
-            .scope(
-                self.connection_with_inner(connect_timeout, setup, |ctx, _| {
+            .scope(self.connection_with_inner(
+                connect_timeout,
+                setup,
+                |ctx| !ctx.is_draining(),
+                |ctx, _| {
                     ctx.enable_telemetry();
-                }),
-            )
+                },
+            ))
             .await
     }
 
-    async fn connection_with_inner<F, Fut, H>(
+    async fn connection_with_inner<F, Fut, R, H>(
         &self,
         connect_timeout: Duration,
         setup: F,
+        can_reuse: R,
         mut on_publish: H,
     ) -> anyhow::Result<(Connection, Arc<C>)>
     where
         F: FnOnce(Connection) -> Fut,
         Fut: Future<Output = anyhow::Result<C>>,
+        R: Fn(&C) -> bool,
         H: FnMut(&C, &Connection),
     {
         let mut state = self.state.lock().await;
@@ -213,6 +218,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         state.prune_connections();
         if let Some((conn, ctx)) = &state.conn
             && conn.close_reason().is_none()
+            && can_reuse(ctx.as_ref())
         {
             let conn = conn.clone();
             let ctx = Arc::clone(ctx);
@@ -250,6 +256,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             anyhow::bail!("resolve {host}: no addresses");
         }
 
+        let dial_deadline = tokio::time::Instant::now() + connect_timeout;
         let raced = crate::address_race::race_resolved_addrs(&addrs, |server_addr| {
             let ipv6 = server_addr.is_ipv6();
             let dial_config = self.config.clone();
@@ -268,9 +275,17 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     selection.selected_ip(server_addr.ip());
                 }
                 let mut last_error = None;
-                // Keep retries inside one address job: the shared scheduler
-                // races addresses for this node, never protocol attempts or nodes.
+                // Keep retries inside one address job bounded by the caller's single
+                // connect_timeout budget so 3 retries never stall for 3x connect_timeout.
                 for attempt in 1..=3u8 {
+                    let remaining =
+                        dial_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        last_error.get_or_insert_with(|| {
+                            anyhow!("QUIC connect to {server_addr} timed out (attempt {attempt})")
+                        });
+                        break;
+                    }
                     let mut observation = crate::runtime::flow_observation::TransportAttempt::start(
                         Some(server_addr), crate::runtime::flow_observation::ResolutionLocation::Unknown);
                     let connecting = match endpoint.connect_with(
@@ -286,7 +301,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                             return Err(error.into());
                         }
                     };
-                    match tokio::time::timeout(connect_timeout, connecting).await {
+                    match tokio::time::timeout(remaining, connecting).await {
                         Err(_) => {
                             if let Some(observation) = observation.as_mut() {
                                 observation.finish(crate::runtime::flow_observation::TransportStatus::Failed, Some(crate::runtime::flow_observation::TransportError::QuicConnectTimeout));

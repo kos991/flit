@@ -93,6 +93,10 @@ impl<S> BatchRead<S> {
             write: None,
         }
     }
+
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BatchRead<S> {
@@ -271,6 +275,18 @@ impl TcpTicketCache {
             }
         }
     }
+
+    fn remove_if_current(&mut self, key: &str, expected: usize) -> bool {
+        if self.slots.get(key).copied() != Some(expected) {
+            return false;
+        }
+        if let Some(old) = self.slots.remove(key) {
+            self.order.retain(|k| k != key);
+            unsafe { boring_sys::SSL_SESSION_free(old as *mut boring_sys::SSL_SESSION) };
+            return true;
+        }
+        false
+    }
 }
 
 static TCP_SESSION_TICKETS: LazyLock<parking_lot::Mutex<TcpTicketCache>> =
@@ -347,7 +363,7 @@ impl TlsConnector {
         &self,
         ech: Option<&[u8]>,
         ticket_identity: Option<&str>,
-    ) -> anyhow::Result<ConnectConfiguration> {
+    ) -> anyhow::Result<(ConnectConfiguration, Option<(String, usize)>)> {
         let mut cfg = self.connector.configure()?;
         if self.chrome {
             cfg.set_permute_extensions(true);
@@ -361,20 +377,23 @@ impl TlsConnector {
         if let Some(list) = ech {
             cfg.set_ech_config_list(list)?;
         }
+        let mut offered = None;
         if self.allow_resumption
             && tls_session_cache_enabled()
             && let Some(identity) = ticket_identity
         {
-            let ticket_key = format!("{identity}|{}", self.ticket_scope);
+            let has_ech = ech.is_some();
+            let ticket_key = format!("{identity}|ech={has_ech}|{}", self.ticket_scope);
             cfg.set_ex_data(*TCP_TICKET_KEY_INDEX, ticket_key.clone());
             if let Some(session) = TCP_SESSION_TICKETS.lock().get_up_ref(&ticket_key) {
+                offered = Some((ticket_key, session as usize));
                 unsafe {
                     boring_sys::SSL_set_session((&*cfg).as_ptr(), session);
                     boring_sys::SSL_SESSION_free(session);
                 }
             }
         }
-        Ok(cfg)
+        Ok((cfg, offered))
     }
 
     /// Whether `connect` to `domain` may query DNS for its ECHConfigList.
@@ -412,7 +431,7 @@ impl TlsConnector {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let (cfg, has_ech) = match &self.ech_config_list {
+        let ((cfg, offered_ticket), has_ech) = match &self.ech_config_list {
             Some(list) => (
                 self.configuration(Some(list.as_slice()), Some(ticket_identity))?,
                 true,
@@ -439,6 +458,11 @@ impl TlsConnector {
                 Ok(stream)
             }
             Err(e) => {
+                // Evict the offered session ticket on handshake failure so a rotated
+                // server key or incompatible backend never poisons subsequent dials.
+                if let Some((key, ptr)) = offered_ticket {
+                    TCP_SESSION_TICKETS.lock().remove_if_current(&key, ptr);
+                }
                 // ECH rejection: the server may hand us fresh retry configs.
                 // NB: SSL_get0_ech_retry_configs asserts unless the failure
                 // reason really is ECH_REJECTED — gate on the error text.

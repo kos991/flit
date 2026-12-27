@@ -404,6 +404,7 @@ pub async fn client_config(
                 .congestion
                 .unwrap_or_else(|| congestion_factory(None)),
         )
+        .max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(20))?))
         .max_concurrent_uni_streams(VarInt::from_u32(4096));
     if let Some(w) = options.stream_receive_window {
         transport.stream_receive_window(VarInt::from_u64(w)?);

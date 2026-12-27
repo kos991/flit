@@ -37,7 +37,7 @@ impl PooledLifecycle for AnyTlsRuntime {
         self.pool.set_dial_admission(admission.clone());
     }
     fn reap_unretained_idle(&self) -> usize {
-        0
+        self.pool.reap_unretained_idle()
     }
     fn live_session_count(&self) -> usize {
         self.pool.live_session_count()

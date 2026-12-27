@@ -55,9 +55,10 @@ impl VmessHandler {
         runtime
             .scope_tasks(Box::pin(crate::runtime::capture_carrier_cookie(async {
                 let header = Self::mux_header(&runtime.node)?;
-                let (carrier, preparation) =
-                    transport::prepare_transport(&runtime.node, Some(&runtime), None, timeout)
-                        .await?;
+                let (carrier, preparation) = crate::runtime::tls_warm::without_pool(
+                    transport::prepare_transport(&runtime.node, Some(&runtime), None, timeout),
+                )
+                .await?;
                 let (drain_tx, drain_rx) = NonceDrain::channel();
                 let stream = VmessStream::start_mux(carrier, header, drain_tx)?;
                 let session = cool::connect(Box::new(stream), active_limit);

@@ -29,8 +29,8 @@ pub use direct::DirectMark;
 pub use error::{
     ChainHopFailure, DialFailureScope, FrameInterrupted, MissingProtocolHandler, NodeFailure,
     PacketErrorClass, PacketRejection, TargetFailure, TunnelUnsupported, dial_failure_scope,
-    failed_hop, is_frame_interrupted, is_packet_rejection, node_failure, packet_error_class,
-    packet_rejection, target_failure, tunnel_unsupported,
+    failed_hop, is_frame_interrupted, is_packet_rejection, is_quic_stopped_zero, node_failure,
+    packet_error_class, packet_rejection, target_failure, tunnel_unsupported,
 };
 pub(crate) use error::{
     io_packet_rejection, io_target_failure, node_failure_cause, node_failure_episode,
@@ -182,6 +182,66 @@ pub struct ProxyStream {
     pub target_domain: Option<String>,
 }
 
+fn raw_fd_of_any(any: &dyn std::any::Any) -> Option<std::os::unix::io::RawFd> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
+        return Some(tcp.as_raw_fd());
+    }
+    if let Some(tcp) = any.downcast_ref::<crate::transport_quality::tcp::ObservedTcp>() {
+        return Some(tcp.as_raw_fd());
+    }
+    if let Some(tls) = any.downcast_ref::<crate::tls::TlsStream<tokio::net::TcpStream>>() {
+        return Some(tls.get_ref().get_ref().as_raw_fd());
+    }
+    if let Some(tls) =
+        any.downcast_ref::<crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>>()
+    {
+        return Some(tls.get_ref().get_ref().as_raw_fd());
+    }
+    if let Some(tls) = any.downcast_ref::<tokio_boring::SslStream<tokio::net::TcpStream>>() {
+        return Some(tls.get_ref().as_raw_fd());
+    }
+    if let Some(batch) = any.downcast_ref::<crate::tls::BatchRead<
+        crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>,
+    >>() {
+        return Some(batch.get_ref().get_ref().get_ref().as_raw_fd());
+    }
+    if let Some(batch) =
+        any.downcast_ref::<crate::tls::BatchRead<crate::tls::TlsStream<tokio::net::TcpStream>>>()
+    {
+        return Some(batch.get_ref().get_ref().get_ref().as_raw_fd());
+    }
+    if let Some(owned) =
+        any.downcast_ref::<RuntimeOwnedIo<Box<dyn AsyncReadWrite>, tokio::sync::OwnedSemaphorePermit>>()
+    {
+        return raw_fd_of_any((*owned.inner).as_any());
+    }
+    if let Some(owned) =
+        any.downcast_ref::<RuntimeOwnedIo<Box<dyn AsyncReadWrite>, crate::runtime::EphemeralRuntimeGuard>>()
+    {
+        return raw_fd_of_any((*owned.inner).as_any());
+    }
+    #[cfg(feature = "rprx")]
+    {
+        if let Some(strip) = any.downcast_ref::<vless::ResponseHeaderStrip<Box<dyn AsyncReadWrite>>>() {
+            return raw_fd_of_any((*strip.inner()).as_any());
+        }
+        if let Some(strip) = any.downcast_ref::<vless::ResponseHeaderStrip<
+            crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>,
+        >>() {
+            return Some(strip.inner().get_ref().get_ref().as_raw_fd());
+        }
+        if let Some(vision) = any.downcast_ref::<vless::VisionStream<
+            vless::ResponseHeaderStrip<
+                crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>,
+            >,
+        >>() {
+            return Some(vision.inner().inner().get_ref().get_ref().as_raw_fd());
+        }
+    }
+    None
+}
+
 impl ProxyStream {
     /// If the dialled stream is a plain `TcpStream` (direct/bypass
     /// connections), return it as an owned socket so the relay can use the
@@ -212,27 +272,8 @@ impl ProxyStream {
     /// (e.g. a WebSocket duplex bridge); callers must treat `None` as
     /// "cannot probe" and decide conservatively.
     pub fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        use std::os::unix::io::AsRawFd;
         // Vtable dispatch required — see into_tcp_stream.
-        let any = (*self.stream).as_any();
-        if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
-            return Some(tcp.as_raw_fd());
-        }
-        if let Some(tcp) = any.downcast_ref::<crate::transport_quality::tcp::ObservedTcp>() {
-            return Some(tcp.as_raw_fd());
-        }
-        if let Some(tls) = any.downcast_ref::<crate::tls::TlsStream<tokio::net::TcpStream>>() {
-            return Some(tls.get_ref().get_ref().as_raw_fd());
-        }
-        if let Some(tls) =
-            any.downcast_ref::<crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>>()
-        {
-            return Some(tls.get_ref().get_ref().as_raw_fd());
-        }
-        if let Some(tls) = any.downcast_ref::<tokio_boring::SslStream<tokio::net::TcpStream>>() {
-            return Some(tls.get_ref().as_raw_fd());
-        }
-        None
+        raw_fd_of_any((*self.stream).as_any())
     }
     pub(crate) fn with_owner<T>(mut self, owner: T) -> Self
     where

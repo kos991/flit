@@ -124,6 +124,7 @@ struct TlsWarmState {
     retained: bool,
     closed: bool,
     rotations: u64,
+    effective_ttl: Duration,
     last_activity: Option<Instant>,
     backoff_until: Option<Instant>,
     dial_admission: Option<CapturedDialAdmission>,
@@ -239,6 +240,7 @@ impl TlsWarmPool {
                 retained: false,
                 closed: false,
                 rotations: 0,
+                effective_ttl: idle_ttl,
                 last_activity: None,
                 backoff_until: None,
                 dial_admission: None,
@@ -266,7 +268,15 @@ impl TlsWarmPool {
     /// Captures only `Weak<NodeRuntime>` so no reference cycle is created.
     pub fn bind_runtime_dialer(&self, runtime: &Arc<NodeRuntime>, connect_timeout: Duration) {
         let mut state = self.state.lock();
-        if state.closed || state.dialer.is_some() {
+        if state.closed {
+            return;
+        }
+        if state.dial_admission.is_none()
+            && let Some(admission) = super::try_capture_dial_admission()
+        {
+            state.dial_admission = Some(admission);
+        }
+        if state.dialer.is_some() {
             return;
         }
         let weak = Arc::downgrade(runtime);
@@ -298,8 +308,9 @@ impl TlsWarmPool {
 
     fn evict_expired_locked(&self, state: &mut TlsWarmState, now: Instant) -> usize {
         let mut evicted = 0usize;
+        let ttl = state.effective_ttl.min(self.idle_ttl);
         while let Some(front) = state.idle.front() {
-            if now.duration_since(front.created_at) >= self.idle_ttl {
+            if now.duration_since(front.created_at) >= ttl {
                 state.idle.pop_front();
                 evicted += 1;
             } else {
@@ -336,9 +347,20 @@ impl TlsWarmPool {
                 chosen = Some(candidate.stream);
                 break;
             }
-            // EOF, RST, error, or unexpected pre-request bytes: discard and keep probing.
+            // EOF, RST, error, or unexpected pre-request bytes: discard, keep probing,
+            // and adaptively shrink effective_ttl if the peer closed earlier than expected
+            // (e.g. Xray's 4s post-TLS handshake timeout vs 40s default TTL).
+            let age = now.duration_since(candidate.created_at);
             let mut state = self.state.lock();
             state.rotations = state.rotations.saturating_add(1);
+            if age >= Duration::from_secs(2) && age < state.effective_ttl {
+                let shrunk = age
+                    .mul_f64(0.75)
+                    .clamp(Duration::from_secs(2), self.idle_ttl);
+                if shrunk < state.effective_ttl {
+                    state.effective_ttl = shrunk;
+                }
+            }
         }
         self.maybe_spawn_replenish();
         chosen
@@ -432,13 +454,16 @@ impl TlsWarmPool {
             )
         };
         for _ in 0..need {
+            // Construct InflightGuard BEFORE `async move` so tasks refused by a closed/full
+            // TaskOwner or dropped before their first poll still decrement `state.inflight`.
+            let guard = InflightGuard {
+                pool: Arc::clone(&pool_arc),
+            };
             let pool = Arc::clone(&pool_arc);
             let dialer = Arc::clone(&dialer);
             let admission = admission.clone();
             let task = async move {
-                let _guard = InflightGuard {
-                    pool: Arc::clone(&pool),
-                };
+                let _guard = guard;
                 let result = match admission {
                     Some(admission) => admission.scope(dialer()).await,
                     None => dialer().await,
@@ -871,6 +896,59 @@ mod tests {
             assert_eq!(pool.pool_stats().0, 12);
             assert_eq!(pool.pool_stats().2, 1);
 
+            pool.shutdown();
+            server.join().unwrap();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[test]
+    fn maybe_spawn_replenish_does_not_leak_inflight_without_runtime() {
+        let pool = TlsWarmPool::with_adaptive_config(
+            2,
+            4,
+            Duration::from_secs(60),
+            8,
+            Duration::from_secs(40),
+            4,
+            4,
+        );
+        {
+            let mut state = pool.state.lock();
+            state.retained = true;
+            state.dialer = Some(Arc::new(|| Box::pin(async { anyhow::bail!("unreachable") })));
+        }
+        // Outside any Tokio runtime, tasks are dropped unpolled; InflightGuard must still run.
+        pool.maybe_spawn_replenish();
+        assert_eq!(pool.pool_stats().3, 0);
+    }
+
+    #[tokio::test]
+    async fn pop_fresh_shrinks_effective_ttl_on_premature_server_close() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (cert, key) = test_cert();
+            let (port, _handshakes, server) = spawn_tls_server(&cert, &key, 1, true);
+            let pool = TlsWarmPool::with_adaptive_config(
+                1,
+                4,
+                Duration::from_secs(60),
+                8,
+                Duration::from_secs(40),
+                4,
+                4,
+            );
+            let stream = dial_local(port).await;
+            // Give server thread time to close the TLS socket.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let backdated = Instant::now() - Duration::from_secs(4);
+            pool.push_idle_for_test(stream, backdated);
+            assert!(pool.pop_fresh().is_none());
+            let eff = pool.state.lock().effective_ttl;
+            assert!(
+                eff <= Duration::from_secs(3) && eff >= Duration::from_secs(2),
+                "expected effective_ttl shrunk to ~3s after premature 4s close, got {eff:?}"
+            );
             pool.shutdown();
             server.join().unwrap();
         })

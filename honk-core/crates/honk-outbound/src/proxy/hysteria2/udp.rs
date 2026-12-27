@@ -67,6 +67,7 @@ impl std::fmt::Debug for Hy2UdpTransport {
 
 impl Drop for Hy2UdpTransport {
     fn drop(&mut self) {
+        self.state.touch();
         self.state.sessions.lock().remove(&self.session_id);
         self.state.open.fetch_sub(1, Ordering::Relaxed);
     }

@@ -129,6 +129,7 @@ struct Hy2ConnState {
     open: Arc<AtomicUsize>,
     /// Last activity (unix seconds) for the idle-connection reaper.
     last_activity: Arc<AtomicU64>,
+    draining: Arc<std::sync::atomic::AtomicBool>,
     path_health: Arc<crate::quic::QuicPathHealth>,
     /// H3 client preface streams (control + QPACK encoder/decoder). Held
     /// open for the life of the connection: dropping the send half finishes
@@ -147,6 +148,64 @@ impl QuicConnState for Hy2ConnState {
     fn enable_telemetry(&self) {
         self.path_health.enable_telemetry();
     }
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+}
+
+async fn read_quic_varint_stream(recv: &mut quinn::RecvStream) -> Option<u64> {
+    let mut first = [0u8; 1];
+    recv.read_exact(&mut first).await.ok()?;
+    let len = 1usize << (first[0] >> 6);
+    let mut rest = [0u8; 7];
+    if len > 1 {
+        recv.read_exact(&mut rest[..len - 1]).await.ok()?;
+    }
+    let mut val = u64::from(first[0] & 0x3f);
+    for &b in &rest[..len - 1] {
+        val = (val << 8) | u64::from(b);
+    }
+    Some(val)
+}
+
+async fn watch_h3_server_goaway(
+    conn: quinn::Connection,
+    draining: Arc<std::sync::atomic::AtomicBool>,
+) {
+    loop {
+        let Ok(mut uni) = conn.accept_uni().await else {
+            break;
+        };
+        let draining = Arc::clone(&draining);
+        let _ = crate::runtime::spawn_owned(async move {
+            let Some(stream_type) = read_quic_varint_stream(&mut uni).await else {
+                return;
+            };
+            // HTTP/3 control stream (type 0x00) carries GOAWAY (frame type 0x07).
+            if stream_type != 0x00 {
+                return;
+            }
+            while let Some(frame_type) = read_quic_varint_stream(&mut uni).await {
+                let Some(frame_len) = read_quic_varint_stream(&mut uni).await else {
+                    break;
+                };
+                if frame_type == 0x07 {
+                    draining.store(true, Ordering::Release);
+                    debug!("Hysteria2: received HTTP/3 GOAWAY; draining QUIC connection");
+                    break;
+                }
+                let mut rem = frame_len;
+                let mut scratch = [0u8; 256];
+                while rem > 0 {
+                    let take = rem.min(scratch.len() as u64) as usize;
+                    if uni.read_exact(&mut scratch[..take]).await.is_err() {
+                        return;
+                    }
+                    rem -= take as u64;
+                }
+            }
+        });
+    }
 }
 
 impl Hy2ConnState {
@@ -157,6 +216,7 @@ impl Hy2ConnState {
     ) -> Self {
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let sessions: SessionMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let state = Self {
             conn: conn.clone(),
             udp_disabled,
@@ -164,9 +224,11 @@ impl Hy2ConnState {
             next_session: AtomicU32::new(0),
             open: Arc::new(AtomicUsize::new(0)),
             last_activity: Arc::new(AtomicU64::new(now_secs())),
+            draining: Arc::clone(&draining),
             path_health: Arc::clone(&path_health),
             _preface: preface,
         };
+        let _ = crate::runtime::spawn_owned(watch_h3_server_goaway(conn.clone(), draining));
         if !udp_disabled {
             // Inbound QUIC datagrams demultiplexed by session id
             // (`client_packet.go:5-19`).
@@ -201,9 +263,7 @@ impl Hy2ConnState {
                 recv_sessions.lock().clear();
             });
         }
-        if !udp_disabled {
-            crate::quic::spawn_quic_path_watchdog(conn, path_health);
-        }
+        crate::quic::spawn_quic_path_watchdog(conn, path_health);
         crate::quic::spawn_conn_reaper(
             state.conn.clone(),
             Arc::downgrade(&state.open),
@@ -317,7 +377,16 @@ impl AsyncRead for Hy2TcpStream {
             return Poll::Ready(Ok(()));
         }
         if self.request.is_some() {
-            std::task::ready!(self.as_mut().poll_flush(cx))?;
+            match self.as_mut().poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) if super::is_quic_stopped_zero(&err) => {
+                    // Peer sent STOP_SENDING(0) (e.g. target dial failed or closed early);
+                    // drop unsent request tail so we still read the Hysteria2 TCP status header.
+                    self.request = None;
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            }
         }
         loop {
             if let Some(offset) = self.body_offset {

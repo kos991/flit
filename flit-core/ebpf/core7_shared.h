@@ -266,6 +266,9 @@ core7_eval_carrier_rtt_degraded(unsigned int min_rtt_us, unsigned int srtt_us,
         flags |= CARRIER_DEG_RTT_COLLAPSE;
     } else if (min_rtt_us > 0 && srtt_us < min_rtt_us * 2U + 50000U && snd_cwnd >= 6U) {
         flags &= (unsigned char)(~CARRIER_DEG_RTT_COLLAPSE);
+        if (window_retrans == 0U) {
+            flags &= (unsigned char)(~CARRIER_DEG_RETRANS_BURST);
+        }
     }
     return flags;
 }

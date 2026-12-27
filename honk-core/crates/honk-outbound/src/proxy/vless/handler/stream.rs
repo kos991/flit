@@ -154,7 +154,7 @@ impl DirectIo for Box<dyn AsyncReadWrite> {}
 /// bytes. Stripping it on the first read avoids deadlocking targets that wait
 /// for client data before responding.
 #[derive(Debug)]
-pub(super) struct ResponseHeaderStrip<S> {
+pub(crate) struct ResponseHeaderStrip<S> {
     inner: S,
     state: StripState,
 }
@@ -164,6 +164,12 @@ enum StripState {
     Header { filled: usize, buf: [u8; 2] },
     Addon { remaining: usize },
     Body,
+}
+
+impl<S> ResponseHeaderStrip<S> {
+    pub(crate) fn inner(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: AsyncRead + Unpin> ResponseHeaderStrip<S> {
@@ -299,7 +305,7 @@ impl<S: DirectIo + Unpin> DirectIo for ResponseHeaderStrip<S> {
 /// writes. Bytes already accepted through Vision and the outer codec always
 /// leave before the switched path carries anything.
 #[derive(Debug)]
-pub(super) struct VisionStream<S> {
+pub(crate) struct VisionStream<S> {
     inner: S,
     uuid: [u8; 16],
     inbox: BytesMut,
@@ -309,6 +315,12 @@ pub(super) struct VisionStream<S> {
     write: WriteState,
     /// Accepted uplink frame bytes the outer codec has not taken yet.
     outbox: BytesMut,
+}
+
+impl<S> VisionStream<S> {
+    pub(crate) fn inner(&self) -> &S {
+        &self.inner
+    }
 }
 
 #[derive(Debug)]

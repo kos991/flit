@@ -1215,12 +1215,6 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                 }
             });
 
-            // 5b. Warm 6 Mux.Cool carriers in background with retry on boot DNS race!
-            let warm_ob = Arc::clone(&ob);
-            tokio::spawn(async move {
-                warm_ob.warm_carriers_with_retry().await;
-            });
-
             // 6. Start live stats endpoint on 127.0.0.1:19529/stats
             let stats_arena = Arc::clone(&arena_arc);
             let stats_ob = Arc::clone(&ob);
@@ -1413,6 +1407,13 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             bpf.attach_cgroup(cg_file.as_raw_fd())?;
             bpf.arena.set_datapath_ready(true);
             sd_notify("READY=1");
+
+            // Warm carriers AFTER cgroup sockops + datapath_ready are active so every
+            // prewarmed carrier socket is tracked in bpf_arena->carriers[].
+            let warm_ob = Arc::clone(&ob);
+            tokio::spawn(async move {
+                warm_ob.warm_carriers_with_retry().await;
+            });
 
             let (_, aname, aproto) = ob.active_node();
             println!(

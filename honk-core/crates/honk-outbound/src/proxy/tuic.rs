@@ -814,6 +814,7 @@ impl std::fmt::Debug for TuicUdpTransport {
 
 impl Drop for TuicUdpTransport {
     fn drop(&mut self) {
+        self.state.touch();
         self.state.sessions.lock().remove(&self.session_id);
         self.state.open.fetch_sub(1, Ordering::Relaxed);
         let conn = self.state.conn.clone();

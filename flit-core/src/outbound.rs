@@ -726,6 +726,45 @@ impl Core7Outbound {
         Some((fb_id, fb_name))
     }
 
+    pub fn is_node_used_by_non_proxy_group(&self, node_id: Uuid) -> bool {
+        let node_name = self
+            .candidate_nodes
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(cid, _, _, _, _)| *cid == node_id)
+            .map(|(_, name, _, _, _)| name.clone());
+        let router_opt = self.router.read().unwrap().clone();
+        let Some(router) = router_opt else {
+            return false;
+        };
+        let mut check_outbound = |outbound: &str| -> bool {
+            let low = outbound.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "proxy" | "direct" | "block" | "reject" | "reject_rst" | "reject_icmp"
+            ) || low.starts_with("reject(")
+            {
+                return false;
+            }
+            if let Some(name) = node_name.as_deref()
+                && (outbound.eq_ignore_ascii_case(name)
+                    || outbound.eq_ignore_ascii_case(&format!("G_{name}")))
+            {
+                return true;
+            }
+            self.peek_route_node(outbound)
+                .is_some_and(|(id, _, _)| id == node_id)
+        };
+        if check_outbound(&router.fallback().outbound) {
+            return true;
+        }
+        router
+            .compiled_routes()
+            .iter()
+            .any(|r| check_outbound(&r.action.outbound))
+    }
+
     pub fn destroy_node_sockets(&self, bpf: &Core7Bpf, node_id: Uuid) -> usize {
         let cand = self
             .candidate_nodes
@@ -1531,13 +1570,14 @@ async fn handle_gateway_tcp(
             .await;
     if let Err(err) = relay_res
     {
-        let is_routine_client_close = err.get_ref().is_none()
-            && matches!(
-                err.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-            );
+        let is_routine_client_close = honk_outbound::proxy::is_quic_stopped_zero(&err)
+            || (err.get_ref().is_none()
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ));
         if !is_routine_client_close {
             eprintln!(
                 "flit-core relay err ({orig_dst} dom={} node={used_name}): {err}",
@@ -1678,23 +1718,27 @@ where
         }
     };
 
-    let res = {
+    let (cancelled, res) = {
         tokio::pin!(c_to_r);
         tokio::pin!(r_to_c);
 
         let mut c_done = false;
         let mut r_done = false;
+        let mut cancelled = false;
         let mut first_err: Option<std::io::Error> = None;
 
         while !(c_done && r_done) {
             let half_closed = c_done || r_done;
             tokio::select! {
                 _ = &mut cancel => {
-                    return Ok(());
+                    cancelled = true;
+                    break;
                 }
                 res = &mut c_to_r, if !c_done => {
                     c_done = true;
-                    if let Err(e) = res {
+                    if let Err(e) = res
+                        && !honk_outbound::proxy::is_quic_stopped_zero(&e)
+                    {
                         first_err.get_or_insert(e);
                         break;
                     }
@@ -1711,12 +1755,18 @@ where
                 }
             }
         }
-        first_err
+        (cancelled, first_err)
     };
 
+    if cancelled {
+        let _ = client_write.shutdown().await;
+    }
     drop(uconn);
     drop(client_write);
     drop(client_read);
+    if cancelled {
+        return Ok(());
+    }
     match res {
         Some(e) => Err(e),
         None => Ok(()),
@@ -1796,7 +1846,9 @@ where
             }
             res = &mut c_to_r, if !c_done => {
                 c_done = true;
-                if let Err(e) = res {
+                if let Err(e) = res
+                    && !honk_outbound::proxy::is_quic_stopped_zero(&e)
+                {
                     first_err.get_or_insert(e);
                     break;
                 }
@@ -1854,10 +1906,10 @@ async fn direct_connection(
 }
 
 // A peer can send data between draining the sockets and installing both
-// sockhash entries. Use the pipe path until handoff and FIN ordering are proven.
+// sockhash entries. Keep off by default until handoff and FIN ordering are proven.
 #[cfg(target_os = "linux")]
 pub(crate) fn sockmap_enabled() -> bool {
-    std::env::var("FLIT_DISABLE_SOCKMAP").as_deref() != Ok("1")
+    std::env::var("FLIT_EXPERIMENTAL_SOCKMAP").as_deref() == Ok("1")
 }
 
 #[cfg(target_os = "linux")]
@@ -2322,10 +2374,11 @@ pub async fn serve_lan_udp_transparent(
 
                 {
                     let mut map = sessions.lock().unwrap();
-                    if let Some(ent) = map.get(&key) {
+                    if let Some(ent) = map.get_mut(&key) {
                         let still_valid = ent.config_gen == cur_gen
                             && (!ent.uses_active_proxy || ent.node_id == Some(active_id));
                         if still_valid {
+                            ent.last_seen = Instant::now();
                             let Some(retry) = crate::datapath::enqueue(&ent.tx, payload) else {
                                 continue;
                             };
@@ -2333,7 +2386,13 @@ pub async fn serve_lan_udp_transparent(
                         }
                         map.remove(&key);
                     } else if map.len() >= 4096 {
-                        continue;
+                        if let Some(oldest_key) = map
+                            .iter()
+                            .min_by_key(|(_, ent)| ent.last_seen)
+                            .map(|(&k, _)| k)
+                        {
+                            map.remove(&oldest_key);
+                        }
                     }
                 }
 
@@ -2383,6 +2442,7 @@ pub async fn serve_lan_udp_transparent(
                                 config_gen: cur_gen,
                                 uses_active_proxy: false,
                                 node_id: None,
+                                last_seen: Instant::now(),
                                 tx,
                             },
                         );
@@ -2433,6 +2493,7 @@ pub async fn serve_lan_udp_transparent(
                                 config_gen: cur_gen,
                                 uses_active_proxy: false,
                                 node_id: None,
+                                last_seen: Instant::now(),
                                 tx,
                             },
                         );
@@ -2468,6 +2529,7 @@ pub async fn serve_lan_udp_transparent(
                             config_gen: cur_gen,
                             uses_active_proxy,
                             node_id: Some(node_id),
+                            last_seen: Instant::now(),
                             tx,
                         },
                     );
@@ -2505,6 +2567,7 @@ struct UdpSessionEntry {
     config_gen: u64,
     uses_active_proxy: bool,
     node_id: Option<Uuid>,
+    last_seen: Instant,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
 
@@ -2666,7 +2729,15 @@ async fn run_lan_udp_proxy_session(
                     )
                     .await
                 {
-                    Ok(t) => (t, fb_name),
+                    Ok(t) => {
+                        let mut map = sessions.lock().unwrap();
+                        if let Some(ent) = map.get_mut(&key)
+                            && ent.session_id == session_id
+                        {
+                            ent.node_id = Some(fb_id);
+                        }
+                        (t, fb_name)
+                    }
                     Err(fb_err) => {
                         eprintln!(
                             "flit-core lan udp dial err ({orig_dst}, primary={node_name}: {first_err:#}, fb={fb_name}: {fb_err:#})"

@@ -89,7 +89,7 @@ impl QuicBiStream {
                 )
                 .poll(cx)
             )
-            .map_err(|error| quic_carrier_io_error(io::Error::other(error)))?;
+            .map_err(|error| quic_carrier_io_error(io::Error::from(error)))?;
             if written.bytes > unobserved_prefix {
                 request.track(receipt);
             }
@@ -101,7 +101,7 @@ impl QuicBiStream {
         result.map(|result| {
             result
                 .map(|written| written.bytes)
-                .map_err(|error| quic_carrier_io_error(io::Error::other(error)))
+                .map_err(|error| quic_carrier_io_error(io::Error::from(error)))
         })
     }
 
@@ -166,6 +166,10 @@ pub(crate) trait QuicConnState: Send + Sync + 'static {
     fn open_counter(&self) -> &Arc<AtomicUsize>;
     /// Include watchdog retirements from this connection in aggregate telemetry.
     fn enable_telemetry(&self);
+    /// Whether the peer asked this connection to stop admitting new streams (e.g. H3 GOAWAY).
+    fn is_draining(&self) -> bool {
+        false
+    }
 }
 
 /// TUIC-style exporter authentication (sing `clientHandshake`,
@@ -287,8 +291,8 @@ where
                 open.fetch_add(1, Ordering::Relaxed);
                 let stream_state = Arc::clone(&state);
                 let stream = QuicBiStream::new(send, recv).with_on_drop(move || {
+                    stream_state.touch();
                     open.fetch_sub(1, Ordering::Relaxed);
-                    let _state_kept_alive_under_this_stream = &stream_state;
                 });
                 return Ok(stream);
             }

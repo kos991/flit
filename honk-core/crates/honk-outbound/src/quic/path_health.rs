@@ -333,14 +333,34 @@ impl QuicPathHealth {
         if conn.close_reason().is_some() {
             return false;
         }
-        let state = self.ack_state.load(Ordering::Acquire);
-        if state & PATH_WAITING == 0 || state & PATH_MUTATING != 0 {
+        self.refresh_sample(conn);
+        let mut state = self.ack_state.load(Ordering::Acquire);
+        if state & PATH_MUTATING != 0 {
             return false;
         }
-        self.refresh_sample(conn);
-        let state = self.ack_state.load(Ordering::Acquire);
-        if state & PATH_WAITING == 0 || state & PATH_MUTATING != 0 {
-            return false;
+        // Passive stall detection for TCP streams and unmonitored UDP sends:
+        // arm PATH_WAITING when Quinn already reports >= PATH_MIN_UNACKED_SENDS
+        // ack-eliciting packets with zero ACK progress since the last baseline.
+        if state & PATH_WAITING == 0 {
+            if self.unacked_sends_since_wait() < PATH_MIN_UNACKED_SENDS {
+                return false;
+            }
+            if self
+                .ack_state
+                .compare_exchange(
+                    state,
+                    state | PATH_MUTATING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            self.update_unacked_since();
+            let waiting = path_state(path_epoch(state), true);
+            self.ack_state.store(waiting, Ordering::Release);
+            state = waiting;
         }
         let unacked_sends = self.unacked_sends_since_wait();
         let now = path_now_millis();

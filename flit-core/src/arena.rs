@@ -477,6 +477,12 @@ impl ArenaView {
             let slot = (base + i) & CORE7_CARRIER_MASK;
             let ent = unsafe { std::ptr::read_volatile(&(*self.ptr).carriers[slot]) };
             if ent.cookie == cookie {
+                fence(Ordering::Acquire);
+                let cookie_after =
+                    unsafe { std::ptr::read_volatile(&(*self.ptr).carriers[slot].cookie) };
+                if cookie_after != cookie {
+                    return false;
+                }
                 return ent.degraded_flags != 0 || ent.tcp_state == 8;
             }
         }
@@ -501,6 +507,12 @@ impl ArenaView {
         for i in 0..CORE7_CARRIER_SLOTS {
             let ent = unsafe { std::ptr::read_volatile(&(*self.ptr).carriers[i]) };
             if ent.cookie == 0 || !targets.contains(&ent.dst_ip4_be) {
+                continue;
+            }
+            fence(Ordering::Acquire);
+            let cookie_after =
+                unsafe { std::ptr::read_volatile(&(*self.ptr).carriers[i].cookie) };
+            if cookie_after != ent.cookie {
                 continue;
             }
             if ent.tcp_state == 8 || (ent.degraded_flags & CARRIER_DEG_CLOSE_WAIT) != 0 {

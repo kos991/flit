@@ -11,3 +11,5 @@ pub(crate) mod mux;
 pub use cool::{VlessXudpTransport, is_vless_source_post_admission_cancel};
 #[cfg(feature = "rprx")]
 pub use handler::{VLessHandler, VisionSplice};
+#[cfg(feature = "rprx")]
+pub(crate) use handler::{ResponseHeaderStrip, VisionStream};

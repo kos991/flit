@@ -738,15 +738,27 @@ int core7_bpf_splice_pair(struct core7_bpf_handle *h, int fd_a, int fd_b)
     struct core7_splice_peer pb = { .peer_cookie = ca, .bytes = 0 };
     if (bpf_map_update_elem(h->splice_peer_map_fd, &ca, &pa, BPF_ANY) != 0)
         return -errno;
-    if (bpf_map_update_elem(h->splice_peer_map_fd, &cb, &pb, BPF_ANY) != 0)
-        return -errno;
+    if (bpf_map_update_elem(h->splice_peer_map_fd, &cb, &pb, BPF_ANY) != 0) {
+        int saved = errno;
+        bpf_map_delete_elem(h->splice_peer_map_fd, &ca);
+        return -saved;
+    }
 
     uint64_t va = (uint64_t)fd_a;
     uint64_t vb = (uint64_t)fd_b;
-    if (bpf_map_update_elem(h->splice_sockhash_fd, &ca, &va, BPF_ANY) != 0)
-        return -errno;
-    if (bpf_map_update_elem(h->splice_sockhash_fd, &cb, &vb, BPF_ANY) != 0)
-        return -errno;
+    if (bpf_map_update_elem(h->splice_sockhash_fd, &ca, &va, BPF_ANY) != 0) {
+        int saved = errno;
+        bpf_map_delete_elem(h->splice_peer_map_fd, &ca);
+        bpf_map_delete_elem(h->splice_peer_map_fd, &cb);
+        return -saved;
+    }
+    if (bpf_map_update_elem(h->splice_sockhash_fd, &cb, &vb, BPF_ANY) != 0) {
+        int saved = errno;
+        bpf_map_delete_elem(h->splice_sockhash_fd, &ca);
+        bpf_map_delete_elem(h->splice_peer_map_fd, &ca);
+        bpf_map_delete_elem(h->splice_peer_map_fd, &cb);
+        return -saved;
+    }
     return 0;
 }
 

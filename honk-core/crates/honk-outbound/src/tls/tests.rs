@@ -875,3 +875,75 @@ async fn tls13_session_resumption_reuses_ticket_and_isolates_policy() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn failed_handshake_evicts_cached_tcp_session_ticket() {
+    use tokio::io::AsyncReadExt as _;
+    use std::io::Write as _;
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (cert, key) = server_cert();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor
+            .set_certificate(&X509::from_pem(cert.as_bytes()).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(&PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+        acceptor.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        let acceptor = acceptor.build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            // 1st connection: real TLS 1.3 handshake issuing NewSessionTicket.
+            let (stream1, _) = listener.accept().unwrap();
+            if let Ok(mut tls) = acceptor.accept(stream1) {
+                let _ = tls.write_all(b"ok");
+                let _ = tls.flush();
+                let mut sink = [0u8; 8];
+                let _ = tls.read(&mut sink);
+            }
+            // 2nd connection: immediate EOF to fail TLS handshake while ticket is offered.
+            let (stream2, _) = listener.accept().unwrap();
+            drop(stream2);
+        });
+
+        set_tls_mode("tls");
+        let connector = build_connector(&test_node()).unwrap();
+        let identity = format!("127.0.0.1:{port}|evict-test");
+        let full_key = format!("{identity}|ech=false|{}", connector.ticket_scope);
+
+        let tcp1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut tls1 = connector
+            .connect_with_ticket_key("localhost", &identity, tcp1)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2];
+        tls1.read_exact(&mut buf).await.unwrap();
+        drop(tls1);
+        assert!(
+            TCP_SESSION_TICKETS.lock().slots.contains_key(&full_key),
+            "expected TLS 1.3 ticket cached under {full_key}"
+        );
+
+        let tcp2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        assert!(
+            connector
+                .connect_with_ticket_key("localhost", &identity, tcp2)
+                .await
+                .is_err()
+        );
+        assert!(
+            !TCP_SESSION_TICKETS.lock().slots.contains_key(&full_key),
+            "failed handshake must evict offered TCP TLS session ticket"
+        );
+        server.join().unwrap();
+    })
+    .await
+    .expect("test timed out");
+}

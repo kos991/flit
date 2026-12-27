@@ -36,6 +36,8 @@ mod carrier;
 mod packet;
 mod stream;
 
+pub(crate) use stream::{ResponseHeaderStrip, VisionStream};
+
 #[cfg(test)]
 use crate::proxy::RuntimeOwnedIo;
 #[cfg(test)]

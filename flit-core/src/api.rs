@@ -531,7 +531,7 @@ impl ControlPlane {
     }
 
     pub async fn probe_all_nodes(&self) {
-        let (active_id, active_name, _) = self.outbound.active_node();
+        let (active_id, active_name, active_proto) = self.outbound.active_node();
         let candidates = self.outbound.candidate_nodes_snapshot();
         if candidates.is_empty() {
             self.outbound.set_healthy_order(Vec::new());
@@ -607,6 +607,11 @@ impl ControlPlane {
         };
         self.outbound.set_healthy_order(healthy_ids.clone());
 
+        // Abort switch/failover decisions if the active node changed concurrently during probes.
+        if self.outbound.active_node().0 != active_id {
+            return;
+        }
+
         let manual = *self.manual_selected.read().unwrap();
         let active_alive = results
             .iter()
@@ -620,8 +625,14 @@ impl ControlPlane {
                     .iter()
                     .find(|(id, _)| *id == active_id)
                     .and_then(|(_, nh)| nh.latency_ms);
-                self.try_quality_switch(active_id, &active_name, active_l7_ms, false)
-                    .await;
+                // Avoid comparing a healthy UDP-only node's full HTTPS L7 latency against
+                // TCP nodes' bare L4 SYN-ACK RTT; still switch if the active L7 latency degrades.
+                let skip_cross_layer_quality_switch = is_udp_only_protocol(active_proto)
+                    && active_l7_ms.is_some_and(|ms| ms < AutoSelector::DEGRADED_L7_MS);
+                if !skip_cross_layer_quality_switch {
+                    self.try_quality_switch(active_id, &active_name, active_l7_ms, false)
+                        .await;
+                }
             } else {
                 let pref_id = *self.preferred_node_id.read().unwrap();
                 if let Some(pref_id) = pref_id
@@ -727,6 +738,9 @@ impl ControlPlane {
         reason: &str,
         update_preferred: bool,
     ) -> bool {
+        if self.outbound.active_node().0 != old_id {
+            return false;
+        }
         if !self.outbound.switch_active_node(&cand_id.to_string()) {
             return false;
         }
@@ -743,6 +757,7 @@ impl ControlPlane {
             .record_switch(Instant::now());
         if honk_outbound::util::proxy_tcp_profile()
             == honk_outbound::util::ProxyTcpProfile::Configured
+            && !self.outbound.is_node_used_by_non_proxy_group(old_id)
             && let Some(ref bpf) = self.bpf
         {
             self.outbound.destroy_node_sockets(bpf, old_id);
@@ -2067,13 +2082,13 @@ impl ControlPlane {
                         }
                         let is_suspended = *self.suspended.read().unwrap();
                         let active = !is_suspended && norm != "direct";
-                        self.arena.set_datapath_ready(active);
                         if norm == "direct"
                             && let Some(ref bpf) = self.bpf
                         {
                             self.outbound
                                 .destroy_node_sockets(bpf, self.outbound.active_node().0);
                         }
+                        self.arena.set_datapath_ready(active);
                         return (200, json!({ "mode": norm, "datapath_ready": active, "ok": true }));
                     }
                 }
@@ -2307,11 +2322,11 @@ impl ControlPlane {
             ("POST", "/api/v1/network") => self.network_request(Some(body)).await,
             ("POST", "/api/v1/operations/suspend") => {
                 *self.suspended.write().unwrap() = true;
-                self.arena.set_datapath_ready(false);
                 if let Some(ref bpf) = self.bpf {
                     self.outbound
                         .destroy_node_sockets(bpf, self.outbound.active_node().0);
                 }
+                self.arena.set_datapath_ready(false);
                 eprintln!("core7 datapath suspended (all traffic direct bypass)");
                 (200, json!({
                     "id": "op_suspend",
@@ -2335,6 +2350,20 @@ impl ControlPlane {
                 }))
             }
             ("PUT", p) if p.starts_with("/api/v1/groups/") && p.ends_with("/selection") => {
+                let group_id = p
+                    .trim_start_matches("/api/v1/groups/")
+                    .trim_end_matches("/selection");
+                if !group_id.eq_ignore_ascii_case("Proxy") {
+                    return (
+                        400,
+                        json!({
+                            "error": {
+                                "code": "fixed_group",
+                                "message": format!("group '{group_id}' does not support selection changes")
+                            }
+                        }),
+                    );
+                }
                 let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
                 let member = req
                     .get("member_id")
@@ -2350,6 +2379,7 @@ impl ControlPlane {
                     *self.preferred_recover_streak.write().unwrap() = 0;
                     self.auto_selector.lock().unwrap().reset_transient();
                     if id != old_id
+                        && !self.outbound.is_node_used_by_non_proxy_group(old_id)
                         && let Some(ref bpf) = self.bpf
                     {
                         self.outbound.destroy_node_sockets(bpf, old_id);
@@ -2364,6 +2394,20 @@ impl ControlPlane {
                 }
             }
             ("DELETE", p) if p.starts_with("/api/v1/groups/") && p.ends_with("/selection") => {
+                let group_id = p
+                    .trim_start_matches("/api/v1/groups/")
+                    .trim_end_matches("/selection");
+                if !group_id.eq_ignore_ascii_case("Proxy") {
+                    return (
+                        400,
+                        json!({
+                            "error": {
+                                "code": "fixed_group",
+                                "message": format!("group '{group_id}' does not support selection changes")
+                            }
+                        }),
+                    );
+                }
                 *self.manual_selected.write().unwrap() = false;
                 self.outbound.set_manual_pinned(false);
                 let (id, name, _) = self.outbound.active_node();
@@ -2625,19 +2669,43 @@ pub(crate) async fn probe_http_target(
             .into_iter()
             .next()
             .ok_or(ProbeFailure::Failed("target_resolution"))?;
-        let proxy = honk_outbound::runtime::tls_warm::without_pool(registry.dial_runtime(
-            generation,
-            id,
-            SocketAddr::new(ip, port),
-            Some(host),
-            Duration::from_secs(4),
-        ))
-        .await
-        .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
+        let node = generation
+            .get(&id)
+            .map(|rt| rt.node.as_ref().clone())
+            .ok_or(ProbeFailure::Failed("node_not_found"))?;
+        let (proxy, ephemeral_guard) = if node.protocol() != NodeProtocol::Chain
+            && let Ok(guard) = honk_outbound::runtime::NodeRuntime::try_ephemeral_guarded(&node)
+            && let Some(entry) = registry.find(node.protocol())
+        {
+            let tcp = Arc::clone(&entry.tcp);
+            let stream = honk_outbound::runtime::tls_warm::without_pool(tcp.dial_runtime(
+                guard.runtime(),
+                SocketAddr::new(ip, port),
+                Some(host),
+                Duration::from_secs(4),
+            ))
+            .await
+            .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
+            (stream, Some(guard))
+        } else {
+            let stream = honk_outbound::runtime::tls_warm::without_pool(registry.dial_runtime(
+                generation,
+                id,
+                SocketAddr::new(ip, port),
+                Some(host),
+                Duration::from_secs(4),
+            ))
+            .await
+            .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
+            (stream, None)
+        };
         // TLS SNI, certificate verification and authority all use the probe URL.
         let measurement = validate_routed_http_probe(proxy, &request, HTTP_PROBE_BUDGET)
             .await
             .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
+        if let Some(guard) = ephemeral_guard {
+            let _ = guard.close().await;
+        }
         Ok(measurement.latency)
     })
     .await

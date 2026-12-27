@@ -1151,7 +1151,11 @@ fn run_shard_thread(
         drain_cancel_queue(raw, &mut cancel_queue);
 
         let has_queued = queue.lock().is_ok_and(|q| !q.is_empty());
-        let timeout_ms = if has_queued || !cancel_queue.is_empty() || (!poll_armed && !shutting_down) {
+        let timeout_ms = if has_queued
+            || !cancel_queue.is_empty()
+            || !rearm_queue.is_empty()
+            || (!poll_armed && !shutting_down)
+        {
             0
         } else if shutting_down {
             50

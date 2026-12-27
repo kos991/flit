@@ -476,12 +476,14 @@ async fn measure_http_probe_mode(
     let result = async {
         // Legacy callers renew each phase budget; native callers also bound
         // this entire future by their absolute deadline.
-        let dial = crate::runtime::capture_dial_admission().scope(handler.dial_runtime(
-            Arc::clone(runtime),
-            addr,
-            target_domain,
-            connect_timeout,
-        ));
+        let dial = crate::runtime::capture_dial_admission().scope(
+            crate::runtime::tls_warm::without_pool(handler.dial_runtime(
+                Arc::clone(runtime),
+                addr,
+                target_domain,
+                connect_timeout,
+            )),
+        );
         let proxy = tokio::time::timeout(timeout, dial)
             .await
             .map_err(|_| phase_timeout("HTTP probe dial timed out"))??;
