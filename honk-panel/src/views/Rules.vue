@@ -15,6 +15,7 @@ import {
   formatCompactBytes,
   formatCompactRate,
   formatRate,
+  sampleAppWaves,
   shouldShowIpMeta,
 } from '../appTelemetry'
 import ServiceIcon from '../components/ServiceIcon.vue'
@@ -32,8 +33,10 @@ import {
   parseRoutingDae as parseRoutingDaeContent,
   generateRoutingDae as generateRoutingDaeContent,
   normalizeDeviceTarget,
+  extractDeviceCustomRules,
   updateDeviceService,
   updateDeviceServiceBatch,
+  updateDeviceCustomRule,
   isAutoDeviceIpLabel,
   resolveDeviceDisplayName,
   dedupeOutboundOptions,
@@ -504,6 +507,22 @@ const conflictingIpSet = computed(() => {
   return conflicts
 })
 
+const APP_SERVICE_KEY_ALIASES = {
+  wechat: 'tencent',
+  qq: 'tencent',
+  taobao: 'alibaba',
+  alipay: 'alibaba',
+  grok: 'xai',
+  mytv: 'tvb',
+}
+
+function resolveServiceKeyForAppId(appId) {
+  const id = String(appId || '').trim().toLowerCase()
+  if (!id) return null
+  if (APP_SERVICE_KEY_ALIASES[id]) return APP_SERVICE_KEY_ALIASES[id]
+  return granularServices.some((s) => s.key === id) ? id : null
+}
+
 const liveAppsByKey = computed(() => {
   const out = new Map()
   for (const c of data.connections || []) {
@@ -529,9 +548,11 @@ const liveAppsByKey = computed(() => {
         app_id: appId,
         app_name: String(c?.app_name || appId),
         category: String(c?.app_category || 'app'),
-        service_key: granularServices.some((s) => s.key === appId) ? appId : null,
+        service_key: resolveServiceKeyForAppId(appId),
         active_conns: 0,
         conns: 0,
+        upload_bytes: 0,
+        download_bytes: 0,
         bytes: 0,
         dns_hits: 0,
         last_seen_ms: 0,
@@ -546,7 +567,11 @@ const liveAppsByKey = computed(() => {
     }
     app.conns += 1
     if ((c?.state || 'active') === 'active') app.active_conns += 1
-    app.bytes += (Number(c?.upload_bytes) || 0) + (Number(c?.download_bytes) || 0)
+    const up = Number(c?.upload_bytes) || 0
+    const down = Number(c?.download_bytes) || 0
+    app.upload_bytes += up
+    app.download_bytes += down
+    app.bytes += up + down
     const openMs = (Number(c?.opened_at_unix) || 0) * 1000
     if (openMs > app.last_seen_ms) app.last_seen_ms = openMs
     const ob = String(c?.outbound || '').trim().toLowerCase()
@@ -588,9 +613,11 @@ function mergeDeviceApps(found, liveIp, liveMac = '') {
         app_id: id,
         app_name: la.app_name || prev?.app_name || id,
         category: la.category || prev?.category || 'app',
-        service_key: la.service_key || prev?.service_key || null,
+        service_key: prev?.service_key || la.service_key || null,
         active_conns: Math.max(Number(prev?.active_conns || 0), la.active_conns),
         conns: Math.max(Number(prev?.conns || 0), la.conns),
+        upload_bytes: Math.max(Number(prev?.upload_bytes || 0), Number(la.upload_bytes || 0)),
+        download_bytes: Math.max(Number(prev?.download_bytes || 0), Number(la.download_bytes || 0)),
         bytes: Math.max(Number(prev?.bytes || 0), la.bytes),
         dns_hits: Number(prev?.dns_hits || 0),
         last_seen_ms: Math.max(Number(prev?.last_seen_ms || 0), la.last_seen_ms || 0),
@@ -633,10 +660,53 @@ function formatAppTooltip(app) {
 const WAVE_WINDOW = 28
 const DRAWER_WAVE_WINDOW = 36
 const waveHistory = ref({})
+const appWavesByDevice = ref({})
+const appWaveStateByDevice = new Map()
 const liveTrafficByKey = ref({})
 let lastTrafficSampleByKey = new Map()
 let lastWaveSampleAt = 0
 let activeTrafficLoad = null
+
+function sampleAllDeviceAppWaves(devs = lanDevices.value) {
+  const now = Date.now()
+  const next = { ...appWavesByDevice.value }
+  let changed = false
+  const handled = new Set()
+
+  const sampleFor = (key, apps) => {
+    if (!key || handled.has(key)) return
+    handled.add(key)
+    const prev = appWaveStateByDevice.get(key)
+    if (!prev && (!apps || !apps.length)) return
+    const res = sampleAppWaves(prev || {}, apps || [], now)
+    appWaveStateByDevice.set(key, res)
+    next[key] = res.waves
+    changed = true
+  }
+
+  for (const d of devs || []) {
+    const ip = String(d?.ip || '').trim().toLowerCase()
+    const mac = normalizeMacKey(d?.mac)
+    const key = deviceKeyFor(mac, ip)
+    if (!key) continue
+    const fp = mergeDeviceApps(d, ip, mac)
+    sampleFor(key, fp.apps)
+  }
+
+  for (const [key] of liveAppsByKey.value.entries()) {
+    if (handled.has(key)) continue
+    const fp = mergeDeviceApps(null, key.includes(':') ? '' : key, key.includes(':') ? key : '')
+    sampleFor(key, fp.apps)
+  }
+
+  if (changed) appWavesByDevice.value = next
+}
+
+function appWavesForDevice(dev) {
+  if (!dev) return {}
+  const key = deviceKeyFor(dev.mac, dev.ip)
+  return (key && appWavesByDevice.value[key]) || {}
+}
 
 function recordWaveSamples(byKey) {
   const now = Date.now()
@@ -917,6 +987,7 @@ function sampleCurrentWaves(
     )
   }
   recordWaveSamples(merged)
+  sampleAllDeviceAppWaves(devs)
 }
 
 async function loadDeviceTraffic() {
@@ -1000,12 +1071,13 @@ const configuredDevices = computed(() => {
     }
     let matchedSvc = false
     for (const svc of granularServices) {
-      if (dr.tags.includes(svc.geosite) || (svc.geoip && dr.geoips.includes(svc.geoip))) {
+      const svcTags = [svc.geosite, ...(svc.extraGeosites || [])]
+      if (dr.tags.some((t) => svcTags.includes(t)) || (svc.geoip && dr.geoips.includes(svc.geoip))) {
         map[id].services[svc.key] ??= r.outbound
         matchedSvc = true
       }
     }
-    if (!matchedSvc && !dr.tags.length && !dr.geoips.length) {
+    if (!matchedSvc && !dr.tags.length && !dr.geoips.length && !dr.suffixes.length) {
       map[id].base = r.outbound
     }
   }
@@ -1020,11 +1092,13 @@ const configuredDevices = computed(() => {
         shortName: svc?.shortName || svc?.name || key,
       }
     })
+    const customRules = extractDeviceCustomRules(parsedRouting.value.rules, dev.id)
     const occupancy = deviceOccupancy(dev.apps)
     return {
       ...dev,
       serviceEntries: entries,
-      serviceCount: entries.length,
+      customRules,
+      serviceCount: entries.length + customRules.length,
       occupancy,
       spotlight: buildAppSpotlight(occupancy, 5),
       wave: deviceWave(dev.ip, dev.mac, dev.stats),
@@ -1074,6 +1148,7 @@ const allUnconfiguredLanDevices = computed(() => {
       recent_dns_hits: Number(d?.recent_dns_hits || 0),
       stats,
       services: {},
+      customRules: [],
       base: 'none',
       occupancy,
       spotlight: buildAppSpotlight(occupancy, 5),
@@ -1095,6 +1170,19 @@ const modalArpOnlyCandidates = computed(() =>
 const drawerDeviceId = ref('')
 const draftDrawerDevice = ref(null)
 const drawerSyncVersion = ref(0)
+const geodataTags = ref([])
+let geodataTagsLoaded = false
+
+async function loadGeodataTagsOnce() {
+  if (geodataTagsLoaded || typeof sysApi.getGeodataTags !== 'function') return
+  geodataTagsLoaded = true
+  try {
+    const res = await sysApi.getGeodataTags()
+    if (Array.isArray(res?.tags)) geodataTags.value = res.tags
+  } catch {
+    geodataTagsLoaded = false
+  }
+}
 
 const activeDrawerDevice = computed(() => {
   if (!drawerDeviceId.value) return null
@@ -1114,6 +1202,7 @@ function openDeviceDrawer(dev) {
   if (!dev?.id) return
   draftDrawerDevice.value = dev
   drawerDeviceId.value = dev.id
+  loadGeodataTagsOnce()
 }
 
 function closeDeviceDrawer() {
@@ -1241,13 +1330,41 @@ async function setDeviceGroupServices({ device, groupLabel, serviceKeys, outboun
   }
 }
 
-async function clearAllDeviceServices({ device, serviceKeys }) {
+async function setDeviceCustomRule({ device, type, value, outbound }) {
+  if (!device?.id || busy.value) return
+  busy.value = `custom_${device.id}_${type}_${value}`
+  msg.value = ''
+  try {
+    await ensureRoutingAndOutbound(outbound)
+    const cur = parseRoutingDae(routingSource.value.content)
+    const nextRules = updateDeviceCustomRule(cur.rules, device.id, { type, value }, outbound)
+    const flushed = await writeRoutingRules(nextRules, cur.fallback, cur.header, { flushDeviceId: device.id })
+    const label = type === 'geosite' ? `geosite:${value}` : value
+    showFlash(
+      (outbound === 'none'
+        ? `已移除自定义规则「${label}」`
+        : `已更新「${label}」→ ${formatShortOutboundBadge(outbound)}`) + formatCutoverSuffix(flushed),
+      'ok',
+      2800
+    )
+  } catch (e) {
+    drawerSyncVersion.value += 1
+    showFlash('更新自定义规则失败：' + (e.message || '未知错误'), 'bad', 0)
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function clearAllDeviceServices({ device, serviceKeys = [], customRules = [] }) {
   if (!device?.id || busy.value) return
   busy.value = `clr_${device.id}`
   try {
     await ensureRoutingAndOutbound('none')
     const cur = parseRoutingDae(routingSource.value.content)
-    const nextRules = updateDeviceServiceBatch(cur.rules, device.id, serviceKeys, 'none')
+    let nextRules = updateDeviceServiceBatch(cur.rules, device.id, serviceKeys, 'none')
+    for (const c of customRules || []) {
+      nextRules = updateDeviceCustomRule(nextRules, device.id, { type: c.type, value: c.value }, 'none')
+    }
     const flushed = await writeRoutingRules(nextRules, cur.fallback, cur.header, { flushDeviceId: device.id })
     showFlash(`已清空该设备全部细分平台规则${formatCutoverSuffix(flushed)}`, 'ok', 2800)
   } catch (e) {
@@ -1741,7 +1858,7 @@ onBeforeUnmount(() => {
                 class="rl-btn-sm"
                 :class="{ active: drawerDeviceId === dev.id }"
                 :disabled="!!busy"
-                :title="dev.serviceEntries.length ? dev.serviceEntries.map((s) => `${s.shortName} → ${formatShortOutboundBadge(s.outbound)}`).join(' · ') : '配置应用平台细分分流'"
+                :title="[...dev.serviceEntries.map((s) => `${s.shortName} → ${formatShortOutboundBadge(s.outbound)}`), ...(dev.customRules || []).map((c) => `${c.type === 'geosite' ? `geosite:${c.value}` : c.value} → ${formatShortOutboundBadge(c.outbound)}`)].join(' · ') || '配置应用平台细分分流'"
                 @click="openDeviceDrawer(dev)"
               >
                 细分<span v-if="dev.serviceCount > 0" class="mono">({{ dev.serviceCount }})</span>
@@ -1926,6 +2043,9 @@ onBeforeUnmount(() => {
       :open="Boolean(activeDrawerDevice)"
       :device="activeDrawerDevice"
       :wave="activeDrawerDevice ? deviceWave(activeDrawerDevice.ip, activeDrawerDevice.mac, activeDrawerDevice.stats) : null"
+      :app-waves="activeDrawerDevice ? appWavesForDevice(activeDrawerDevice) : {}"
+      :custom-rules="activeDrawerDevice?.customRules || []"
+      :geodata-tags="geodataTags"
       :base-options="baseOutboundOptions"
       :service-options="serviceOutboundOptions"
       :default-proxy-outbound="defaultProxyOutbound"
@@ -1934,9 +2054,10 @@ onBeforeUnmount(() => {
       :status-kind="msgKind"
       :sync-version="drawerSyncVersion"
       @close="closeDeviceDrawer"
-      @rename="({ device, name }) => persistDeviceAlias(device.id, device.mac, name)"
+      @rename="({ device, name }) => persistDeviceAlias(device.id, device.mac, name, device.ip || '')"
       @set-service="({ device, serviceKey, outbound }) => setDeviceServiceRoute(device.id, serviceKey, outbound)"
       @set-group="setDeviceGroupServices"
+      @set-custom-rule="setDeviceCustomRule"
       @clear-all-services="clearAllDeviceServices"
       @remove-device="removeDeviceAllRules"
     />

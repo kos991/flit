@@ -9,6 +9,8 @@ import {
   splitDeviceRules,
   updateDeviceService,
   updateDeviceServiceBatch,
+  extractDeviceCustomRules,
+  updateDeviceCustomRule,
   isAutoDeviceIpLabel,
   resolveDeviceDisplayName,
   dedupeOutboundOptions,
@@ -38,16 +40,50 @@ const ipRule = (geoips, outbound = 'G_HK', must = true) => ({
 })
 const scenario = { exprs: ['domain(geosite:netflix)'] }
 
-test('catalog exports 28 verified granularServices across 4 serviceGroups without twitch or onedrive', () => {
-  assert.deepEqual(serviceGroups.map((g) => g.key), ['media', 'ai', 'social', 'dev'])
-  assert.equal(granularServices.length, 28)
-  assert.equal(granularServices.filter((s) => s.group === 'media').length, 10)
-  assert.equal(granularServices.filter((s) => s.group === 'ai').length, 6)
-  assert.equal(granularServices.filter((s) => s.group === 'social').length, 8)
-  assert.equal(granularServices.filter((s) => s.group === 'dev').length, 4)
-  for (const excluded of ['twitch', 'onedrive']) {
-    assert.equal(granularServices.some((s) => s.key === excluded || s.geosite === excluded), false)
+test('catalog exports 112 verified granularServices across 8 serviceGroups including aggregates and GeoIP bindings', () => {
+  assert.deepEqual(
+    serviceGroups.map((g) => g.key),
+    ['media', 'ai', 'social', 'game', 'dev', 'office', 'finance', 'cn']
+  )
+  assert.equal(granularServices.length, 112)
+  assert.equal(granularServices.filter((s) => s.group === 'media').length, 20)
+  assert.equal(granularServices.filter((s) => s.group === 'ai').length, 13)
+  assert.equal(granularServices.filter((s) => s.group === 'social').length, 14)
+  assert.equal(granularServices.filter((s) => s.group === 'game').length, 13)
+  assert.equal(granularServices.filter((s) => s.group === 'dev').length, 13)
+  assert.equal(granularServices.filter((s) => s.group === 'office').length, 10)
+  assert.equal(granularServices.filter((s) => s.group === 'finance').length, 14)
+  assert.equal(granularServices.filter((s) => s.group === 'cn').length, 15)
+
+  // Key uniqueness and non-empty geosite tags
+  assert.equal(new Set(granularServices.map((s) => s.key)).size, 112)
+  for (const s of granularServices) {
+    assert.ok(s.geosite && /^[\w@.!:-]+$/.test(s.geosite), `invalid geosite for ${s.key}: ${s.geosite}`)
   }
+
+  // Verified GeoIP dual-stack platforms
+  const geoipKeys = granularServices.filter((s) => s.geoip).map((s) => [s.key, s.geoip])
+  assert.deepEqual(geoipKeys, [
+    ['netflix', 'netflix'],
+    ['telegram', 'telegram'],
+    ['x', 'twitter'],
+    ['facebook', 'facebook'],
+    ['google', 'google'],
+    ['cloudflare', 'cloudflare'],
+  ])
+
+  // Verified official aggregate packs including `!cn`
+  const aggTags = granularServices.filter((s) => s.aggregate).map((s) => s.geosite)
+  assert.deepEqual(aggTags, [
+    'category-emby',
+    'category-porn',
+    'category-ai-!cn',
+    'category-games-!cn',
+    'category-dev',
+    'category-cryptocurrency',
+    'category-scholar-!cn',
+    'cn',
+  ])
 })
 
 test('global scenarios require the complete MAC-free expression', () => {
@@ -63,28 +99,43 @@ test('global scenarios require the complete MAC-free expression', () => {
   }
 })
 
-test('parseDeviceRule supports base, geosite domain, and geoip dip while rejecting unsupported compounds', () => {
-  assert.deepEqual(parseDeviceRule(`mac('${mac.toUpperCase()}')`), { mac, tags: [], geoips: [] })
-  assert.deepEqual(parseDeviceRule(`mac('${mac}') && domain(geosite:a, geosite:b)`), {
+test('parseDeviceRule supports base, geosite (including !cn), suffix domains, and geoip dip while rejecting unsupported compounds', () => {
+  assert.deepEqual(parseDeviceRule(`mac('${mac.toUpperCase()}')`), {
     mac,
-    tags: ['a', 'b'],
+    tags: [],
     geoips: [],
+    suffixes: [],
+  })
+  assert.deepEqual(parseDeviceRule(`mac('${mac}') && domain(geosite:a, geosite:category-ai-!cn)`), {
+    mac,
+    tags: ['a', 'category-ai-!cn'],
+    geoips: [],
+    suffixes: [],
+  })
+  assert.deepEqual(parseDeviceRule(`mac('${mac}') && domain(suffix:emby.myhome.com)`), {
+    mac,
+    tags: [],
+    geoips: [],
+    suffixes: ['emby.myhome.com'],
   })
   assert.deepEqual(parseDeviceRule(`mac('${mac}') && dip(geoip:telegram, geoip:twitter)`), {
     mac,
     tags: [],
     geoips: ['telegram', 'twitter'],
+    suffixes: [],
   })
   for (const invalid of [
     `mac('${mac}') && domain(geosite:telegram) && dip(geoip:telegram)`,
     `mac('${mac}') && domain(google.com)`,
+    `mac('${mac}') && domain(suffix:localhost)`,
+    `mac('${mac}') && domain(geosite:a, suffix:emby.myhome.com)`,
     `mac('${mac}') && dip(1.1.1.1)`,
     `mac('${mac}') && dport(443)`,
     `!mac('${mac}')`,
     `mac('${mac}') && !domain(geosite:telegram)`,
     "mac('aa:bb:cc:dd:ee:ff', '11:22:33:44:55:66')",
   ]) {
-    assert.equal(parseDeviceRule(invalid), null)
+    assert.equal(parseDeviceRule(invalid), null, `expected null for: ${invalid}`)
   }
 })
 
@@ -121,8 +172,67 @@ test('changing or cancelling one service preserves all other services and device
     removed.filter((r) => parseDeviceRule(r.expr)?.mac === mac && parseDeviceRule(r.expr)?.tags.includes('netflix')).length,
     0
   )
+  assert.equal(
+    removed.filter((r) => parseDeviceRule(r.expr)?.mac === mac && parseDeviceRule(r.expr)?.geoips.includes('netflix')).length,
+    0
+  )
   assert.ok(removed.some((r) => parseDeviceRule(r.expr)?.tags.includes('netflix-extra')))
-  assert.equal(removed.length, next.length - 1)
+  assert.equal(removed.length, next.length - 2)
+})
+
+test('multi-geosite service (playstation + sony) and !cn aggregate pack add, update, and remove cleanly', () => {
+  let rules = [rule('', 'direct')]
+  rules = updateDeviceService(rules, mac, 'playstation', 'G_HK')
+  rules = updateDeviceService(rules, mac, 'ai_all', 'G_US')
+
+  assert.deepEqual(
+    rules.map((r) => [r.expr, r.outbound]),
+    [
+      [`mac('${mac}') && domain(geosite:category-ai-!cn)`, 'G_US'],
+      [`mac('${mac}') && domain(geosite:playstation)`, 'G_HK'],
+      [`mac('${mac}') && domain(geosite:sony)`, 'G_HK'],
+      [`mac('${mac}')`, 'direct'],
+    ]
+  )
+
+  rules = updateDeviceService(rules, mac, 'playstation', 'none')
+  assert.deepEqual(
+    rules.map((r) => r.expr),
+    [
+      `mac('${mac}') && domain(geosite:category-ai-!cn)`,
+      `mac('${mac}')`,
+    ]
+  )
+})
+
+test('extractDeviceCustomRules and updateDeviceCustomRule manage arbitrary geosite tags and custom domain suffixes cleanly', () => {
+  let rules = [rule('netflix', 'G_TW'), rule('', 'direct')]
+  rules = updateDeviceCustomRule(rules, mac, { type: 'suffix', value: 'https://Emby.MyHome.COM/web' }, 'direct')
+  rules = updateDeviceCustomRule(rules, mac, { type: 'geosite', value: 'oracle' }, 'G_JP')
+
+  assert.deepEqual(
+    extractDeviceCustomRules(rules, mac),
+    [
+      { id: 'geosite:oracle', type: 'geosite', value: 'oracle', outbound: 'G_JP' },
+      { id: 'suffix:emby.myhome.com', type: 'suffix', value: 'emby.myhome.com', outbound: 'direct' },
+    ]
+  )
+  // Base rule remains strictly last
+  assert.equal(rules.at(-1).expr, `mac('${mac}')`)
+
+  // Updating outbound replaces in-place without duplicating
+  rules = updateDeviceCustomRule(rules, mac, { type: 'suffix', value: 'emby.myhome.com' }, 'G_HK')
+  assert.equal(
+    extractDeviceCustomRules(rules, mac).find((r) => r.value === 'emby.myhome.com')?.outbound,
+    'G_HK'
+  )
+
+  // Removing custom rule leaves preset services and base intact
+  rules = updateDeviceCustomRule(rules, mac, { type: 'suffix', value: 'emby.myhome.com' }, 'none')
+  rules = updateDeviceCustomRule(rules, mac, { type: 'geosite', value: 'oracle' }, 'none')
+  assert.deepEqual(extractDeviceCustomRules(rules, mac), [])
+  assert.equal(rules.some((r) => r.expr.includes('geosite:netflix')), true)
+  assert.equal(rules.at(-1).expr, `mac('${mac}')`)
 })
 
 test('dual geosite + geoip services (telegram and x) add, update, remove and keep base last', () => {
@@ -223,16 +333,18 @@ test('mock async save must succeed before success is reported', async () => {
 
 test('parseDeviceRule and updateDeviceService support IP (sip) devices alongside MAC devices', () => {
   const ip = '192.0.2.42'
-  assert.deepEqual(parseDeviceRule(`sip('${ip}')`), { ip, tags: [], geoips: [] })
+  assert.deepEqual(parseDeviceRule(`sip('${ip}')`), { ip, tags: [], geoips: [], suffixes: [] })
   assert.deepEqual(parseDeviceRule(`sip(${ip}) && domain(geosite:netflix)`), {
     ip,
     tags: ['netflix'],
     geoips: [],
+    suffixes: [],
   })
   assert.deepEqual(parseDeviceRule(`sip('${ip}') && dip(geoip:telegram)`), {
     ip,
     tags: [],
     geoips: ['telegram'],
+    suffixes: [],
   })
   assert.equal(parseDeviceRule(`sip('999.1.1.1')`), null)
   assert.equal(matchesScenario(`sip('${ip}') && domain(geosite:netflix)`, scenario), false)
@@ -249,6 +361,7 @@ test('parseDeviceRule and updateDeviceService support IP (sip) devices alongside
       [`sip('${ip}') && domain(geosite:telegram)`, 'G_SG'],
       [`sip('${ip}') && dip(geoip:telegram)`, 'G_SG'],
       [`sip('${ip}') && domain(geosite:netflix)`, 'G_TW'],
+      [`sip('${ip}') && dip(geoip:netflix)`, 'G_TW'],
       [`sip('${ip}')`, 'Proxy'],
     ]
   )
@@ -259,6 +372,7 @@ test('parseDeviceRule and updateDeviceService support IP (sip) devices alongside
     [
       `mac('${mac}')`,
       `sip('${ip}') && domain(geosite:netflix)`,
+      `sip('${ip}') && dip(geoip:netflix)`,
       `sip('${ip}')`,
     ]
   )

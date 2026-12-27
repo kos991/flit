@@ -65,6 +65,14 @@ const CUSTOM_ALLOW_PATH: &str = "/etc/flit/oxidns/custom_allow.txt";
 const LEARNED_CN_PATH: &str = "/etc/flit/oxidns/learned_cn.txt";
 const CN_IP_PATH: &str = "/etc/flit/oxidns/cn_ip.txt";
 const QUERIES_DB_PATH: &str = "/var/lib/flit/oxidns/queries.db";
+const GEOSITE_DAT_PATH: &str = "/var/lib/flit/geosite.dat";
+
+type GeositeTagsCacheEntry = (
+    String,
+    u64,
+    Option<SystemTime>,
+    Vec<flit_config::app_catalog::GeositeTagInfo>,
+);
 
 #[cfg(target_os = "linux")]
 pub(super) const CONTROL_APPLY_RPC_TIMEOUT: Duration =
@@ -86,6 +94,7 @@ pub(super) struct SysState {
     ip_selector_enabled: Arc<Mutex<bool>>,
     trace_slots: Arc<tokio::sync::Semaphore>,
     route_cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    geosite_tags_cache: Arc<Mutex<Option<GeositeTagsCacheEntry>>>,
 }
 
 impl Default for SysState {
@@ -128,6 +137,7 @@ impl SysState {
             ip_selector_enabled: Arc::new(Mutex::new(prefs.ip_selector_enabled)),
             trace_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             route_cache: Arc::default(),
+            geosite_tags_cache: Arc::default(),
         }
     }
 }
@@ -1058,8 +1068,97 @@ pub(super) async fn topology_confirm(
     }
 }
 
+fn resolve_geosite_path() -> std::path::PathBuf {
+    std::env::var("FLIT_GEOSITE_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(GEOSITE_DAT_PATH))
+}
+
+fn load_cached_geosite_tags(
+    cache: &Mutex<Option<GeositeTagsCacheEntry>>,
+    path: &Path,
+) -> Vec<flit_config::app_catalog::GeositeTagInfo> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    let path_key = path.to_string_lossy().into_owned();
+    let len = meta.len();
+    let mtime = meta.modified().ok();
+    if let Ok(guard) = cache.lock()
+        && let Some((c_path, c_len, c_mtime, c_tags)) = guard.as_ref()
+        && *c_path == path_key
+        && *c_len == len
+        && *c_mtime == mtime
+    {
+        return c_tags.clone();
+    }
+    let Ok(tags) = flit_config::app_catalog::list_geosite_tags(path) else {
+        return Vec::new();
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((path_key, len, mtime, tags.clone()));
+    }
+    tags
+}
+
+pub(super) async fn geodata_tags(State(panel): State<Panel>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&panel, &headers).await {
+        return r;
+    }
+    let path = resolve_geosite_path();
+    let cache = Arc::clone(&panel.sys.geosite_tags_cache);
+    let tags = tokio::task::spawn_blocking(move || load_cached_geosite_tags(&cache, &path))
+        .await
+        .unwrap_or_default();
+    json_resp(
+        StatusCode::OK,
+        json!({ "total": tags.len(), "tags": tags }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    #[test]
+    fn geodata_tags_cache_reads_file_and_degrades_gracefully_when_missing() {
+        let cache = Mutex::new(None);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.dat");
+        assert!(super::load_cached_geosite_tags(&cache, &missing).is_empty());
+
+        // Minimal protobuf GeoSiteList with one tag "oracle" containing 1 domain
+        let mut dom = Vec::new();
+        dom.push((2u8 << 3) | 2);
+        dom.push(10);
+        dom.extend_from_slice(b"oracle.com");
+        let mut entry = Vec::new();
+        entry.push((1u8 << 3) | 2);
+        entry.push(6);
+        entry.extend_from_slice(b"ORACLE");
+        entry.push((2u8 << 3) | 2);
+        entry.push(dom.len() as u8);
+        entry.extend_from_slice(&dom);
+        let mut root = Vec::new();
+        root.push((1u8 << 3) | 2);
+        root.push(entry.len() as u8);
+        root.extend_from_slice(&entry);
+
+        let file = dir.path().join("geosite.dat");
+        std::fs::write(&file, &root).unwrap();
+        let first = super::load_cached_geosite_tags(&cache, &file);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].tag, "oracle");
+        assert_eq!(first[0].count, 1);
+
+        // Cache hit returns identical payload
+        let second = super::load_cached_geosite_tags(&cache, &file);
+        assert_eq!(second, first);
+    }
+
     #[test]
     fn normalize_log_source_maps_canonical_and_legacy_names() {
         assert_eq!(super::normalize_log_source("flit-core"), ("flit-core", "flit-core.service"));

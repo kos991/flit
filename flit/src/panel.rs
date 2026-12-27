@@ -1185,6 +1185,7 @@ fn router(panel: Panel) -> Router {
         .route("/sys/components/toggle", post(sysapi::toggle_component))
         .route("/sys/components/repair", post(sysapi::repair_component))
         .route("/sys/dualcore/sync-nodes", post(sysapi::sync_dualcore_nodes))
+        .route("/sys/geodata/tags", get(sysapi::geodata_tags))
         .route("/sys/explain", post(sysapi::explain_route))
         .route("/sys/trace/devices", get(sysapi::trace_devices))
         .route("/sys/trace/devices/alias", put(sysapi::save_device_alias))

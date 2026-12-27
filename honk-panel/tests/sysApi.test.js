@@ -1213,6 +1213,37 @@ test('qdisc, topology, and protection qos_tier API wrappers send Bearer auth and
   }
 })
 
+test('getGeodataTags fetches /sys/geodata/tags with Bearer auth', async () => {
+  const env = installMockEnv((url) => {
+    if (String(url).endsWith('/sys/geodata/tags')) {
+      return {
+        status: 200,
+        body: {
+          total: 2,
+          tags: [
+            { tag: 'category-ai-!cn', count: 228 },
+            { tag: 'netflix', count: 162 },
+          ],
+        },
+      }
+    }
+    return { status: 404 }
+  })
+
+  try {
+    const res = await sys.getGeodataTags()
+    assert.equal(res.total, 2)
+    assert.equal(res.tags.length, 2)
+    assert.equal(res.tags[0].tag, 'category-ai-!cn')
+    assert.equal(env.calls.length, 1)
+    assert.equal(env.calls[0].url, 'http://127.0.0.1:9528/sys/geodata/tags')
+    assert.equal(env.calls[0].init.method, 'GET')
+    assert.equal(env.calls[0].init.headers.Authorization, 'Bearer sys-test-token')
+  } finally {
+    env.restore()
+  }
+})
+
 
 
 

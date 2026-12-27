@@ -44,7 +44,136 @@ const OFFICIAL_ICONS = {
   "steam": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxNzFBMjEiLz48Y2lyY2xlIGN4PSI0MCIgY3k9IjI0IiByPSI5LjUiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzY2QzBGNCIgc3Ryb2tlLXdpZHRoPSI0Ii8+PGNpcmNsZSBjeD0iNDAiIGN5PSIyNCIgcj0iNCIgZmlsbD0iI2ZmZmZmZiIvPjxjaXJjbGUgY3g9IjIyIiBjeT0iNDEiIHI9IjciIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzY2QzBGNCIgc3Ryb2tlLXdpZHRoPSI0Ii8+PHBhdGggc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgZD0iTTI2IDM3bDktOE0xMiAzN2wxMCA0Ii8+PC9zdmc+"
 }
 
-const src = computed(() => OFFICIAL_ICONS[props.name] || '')
+const svgUri = (inner) =>
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">${inner}</svg>`)
+
+const EXTRA_ICONS = {
+  binance: svgUri('<rect width="64" height="64" rx="14" fill="#181A20"/><path fill="#F3BA2F" d="M32 13l11.5 11.5-4.3 4.3L32 21.6l-7.2 7.2-4.3-4.3L32 13zm0 38L20.5 39.5l4.3-4.3L32 42.4l7.2-7.2 4.3 4.3L32 51zm-19-19l4.3-4.3 4.3 4.3-4.3 4.3L13 32zm38 0l-4.3 4.3-4.3-4.3 4.3-4.3L51 32zm-19-4.5L36.5 32 32 36.5 27.5 32 32 27.5z"/>'),
+  twitch: svgUri('<rect width="64" height="64" rx="14" fill="#9146FF"/><path fill="#fff" d="M19 15l-4 7v24h9v6l6-6h7l12-12V15H19zm26 17-6 6h-8l-5 5v-5h-7V19h26v13zm-8-9h3.5v9H37v-9zm-8 0h3.5v9H29v-9z"/>'),
+  primevideo: svgUri('<rect width="64" height="64" rx="14" fill="#00A8E1"/><path fill="none" stroke="#fff" stroke-width="4.2" stroke-linecap="round" d="M15 35c10 8 24 8 34-1M43 32l7 1-2 7"/><text x="32" y="27" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="800" font-size="14">prime</text>'),
+  hulu: svgUri('<rect width="64" height="64" rx="14" fill="#1CE783"/><text x="32" y="40" text-anchor="middle" fill="#0B0C0F" font-family="Arial,sans-serif" font-weight="900" font-size="21">hulu</text>'),
+  pixiv: svgUri('<rect width="64" height="64" rx="14" fill="#0096FA"/><text x="32" y="44" text-anchor="middle" fill="#fff" font-family="Georgia,serif" font-weight="800" font-size="34">P</text>'),
+  plex: svgUri('<rect width="64" height="64" rx="14" fill="#282A2D"/><path fill="#E5A00D" d="M23 16h10l11 16-11 16H23l11-16z"/>'),
+  emby_all: svgUri('<rect width="64" height="64" rx="14" fill="#52B54B"/><path fill="#fff" d="M26 20l20 12-20 12z"/>'),
+  porn_all: svgUri('<rect width="64" height="64" rx="14" fill="#18181B"/><rect x="33" y="18" width="21" height="28" rx="6" fill="#FF9000"/><text x="20" y="39" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="900" font-size="16">18</text><text x="43.5" y="39" text-anchor="middle" fill="#111" font-family="Arial,sans-serif" font-weight="900" font-size="18">+</text>'),
+  playstation: svgUri('<rect width="64" height="64" rx="14" fill="#003791"/><text x="32" y="41" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="900" font-size="24">PS</text>'),
+  xbox: svgUri('<rect width="64" height="64" rx="14" fill="#107C10"/><path fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round" d="M18 18c9 7 19 19 28 28M46 18c-9 7-19 19-28 28"/>'),
+  nintendo: svgUri('<rect width="64" height="64" rx="14" fill="#E60012"/><rect x="16" y="16" width="13" height="32" rx="6" fill="none" stroke="#fff" stroke-width="3.5"/><rect x="35" y="16" width="13" height="32" rx="6" fill="#fff"/><circle cx="22.5" cy="25" r="2.5" fill="#fff"/><circle cx="41.5" cy="36" r="2.8" fill="#E60012"/>'),
+  microsoft: svgUri('<rect width="64" height="64" rx="14" fill="#181B22"/><rect x="15" y="15" width="15" height="15" fill="#F25022"/><rect x="34" y="15" width="15" height="15" fill="#7FBA00"/><rect x="15" y="34" width="15" height="15" fill="#00A4EF"/><rect x="34" y="34" width="15" height="15" fill="#FFB900"/>'),
+  aws: svgUri('<rect width="64" height="64" rx="14" fill="#232F3E"/><text x="32" y="33" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="800" font-size="19">aws</text><path fill="none" stroke="#FF9900" stroke-width="3.5" stroke-linecap="round" d="M15 43c11 7 23 7 34 0"/>'),
+  notion: svgUri('<rect width="64" height="64" rx="14" fill="#F8FAFC"/><text x="32" y="45" text-anchor="middle" fill="#111" font-family="Georgia,serif" font-weight="800" font-size="34">N</text>'),
+  figma: svgUri('<rect width="64" height="64" rx="14" fill="#1E1E1E"/><circle cx="38" cy="32" r="7" fill="#1ABCFE"/><path fill="#0ACF83" d="M26 39a7 7 0 1 0 7 7v-7h-7z"/><path fill="#A259FF" d="M19 32a7 7 0 0 1 7-7h7v14h-7a7 7 0 0 1-7-7z"/><path fill="#F24E1E" d="M19 18a7 7 0 0 1 7-7h7v14h-7a7 7 0 0 1-7-7z"/><path fill="#FF7262" d="M33 11h7a7 7 0 0 1 0 14h-7V11z"/>'),
+  xiaohongshu: svgUri('<rect width="64" height="64" rx="14" fill="#FF2442"/><text x="32" y="41" text-anchor="middle" fill="#fff" font-family="sans-serif" font-weight="800" font-size="22">小红</text>'),
+  jd: svgUri('<rect width="64" height="64" rx="14" fill="#E1251B"/><text x="32" y="42" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="900" font-size="24">JD</text>'),
+  okx: svgUri('<rect width="64" height="64" rx="14" fill="#111"/><rect x="16" y="16" width="10" height="10" rx="2" fill="#fff"/><rect x="38" y="16" width="10" height="10" rx="2" fill="#fff"/><rect x="27" y="27" width="10" height="10" rx="2" fill="#fff"/><rect x="16" y="38" width="10" height="10" rx="2" fill="#fff"/><rect x="38" y="38" width="10" height="10" rx="2" fill="#fff"/>'),
+  vercel: svgUri('<rect width="64" height="64" rx="14" fill="#111318"/><path fill="#fff" d="M32 16l18 31H14z"/>'),
+  gitlab: svgUri('<rect width="64" height="64" rx="14" fill="#1E1B2E"/><path fill="#E24329" d="M32 50L40 26H24z"/><path fill="#FC6D26" d="M32 50L24 26H13zM32 50l8-24h11z"/><path fill="#FCA326" d="M13 26l-2.5 7.5a2 2 0 0 0 .7 2.2L32 50 13 26zm38 0l2.5 7.5a2 2 0 0 1-.7 2.2L32 50l19-24z"/><path fill="#E24329" d="M13 26h11l-4.7-14.5a1 1 0 0 0-1.9 0L13 26zm38 0H40l4.7-14.5a1 1 0 0 1 1.9 0L51 26z"/>'),
+  bluesky: svgUri('<rect width="64" height="64" rx="14" fill="#0285FF"/><path fill="#fff" d="M21 19c5 4 9.5 10.5 11 14 1.5-3.5 6-10 11-14 3.5-2.7 9-4.7 9 1.6 0 1.3-.7 10.6-1.2 12.1-1.5 5.2-6.8 6.5-11.6 5.7 8.3 1.4 10.4 6.1 5.9 10.8-8.7 9-12.5-2.2-13.1-4.1-.3-.9-.5-.9-.8 0-.6 1.9-4.4 13.1-13.1 4.1-4.5-4.7-2.4-9.4 5.9-10.8-4.8.8-10.1-.5-11.6-5.7C12.7 31.2 12 21.9 12 20.6c0-6.3 5.5-4.3 9-1.6z"/>'),
+  slack: svgUri('<rect width="64" height="64" rx="14" fill="#4A154B"/><rect x="27" y="13" width="6" height="16" rx="3" fill="#36C5F0"/><rect x="35" y="27" width="16" height="6" rx="3" fill="#2EB67D"/><rect x="31" y="35" width="6" height="16" rx="3" fill="#ECB22E"/><rect x="13" y="31" width="16" height="6" rx="3" fill="#E01E5A"/>'),
+  dropbox: svgUri('<rect width="64" height="64" rx="14" fill="#0061FF"/><path fill="#fff" d="M22 17l10 6.5-10 6.5-10-6.5zm20 0l10 6.5-10 6.5-10-6.5zm-20 13l10 6.5-10 6.5-10-6.5zm20 0l10 6.5-10 6.5-10-6.5zm-10 8.5l10 6.5-10 6-10-6z"/>'),
+  adobe: svgUri('<rect width="64" height="64" rx="14" fill="#FA0F00"/><path fill="#fff" d="M37 15h13v34zm-10 0H14v34zm5 12l8.5 22h-6l-2.5-7h-5.5z"/>'),
+  deepseek: svgUri('<rect width="64" height="64" rx="14" fill="#4D6BFE"/><path fill="#fff" d="M18 35c0-9 7-16 17-16 6 0 11 3 13 7-3-1-6 0-7 2 3 0 5 1.5 6 4-3 7-10 12-19 12-6 0-10-3.5-10-9zm19-7a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"/>'),
+  copilot: svgUri('<rect width="64" height="64" rx="14" fill="#1F2328"/><rect x="14" y="22" width="36" height="22" rx="10" fill="none" stroke="#A78BFA" stroke-width="3.6"/><circle cx="25" cy="33" r="3.5" fill="#fff"/><circle cx="39" cy="33" r="3.5" fill="#fff"/>'),
+  paypal: svgUri('<rect width="64" height="64" rx="14" fill="#003087"/><path fill="#009CDE" d="M26 21h14c5 0 8 3 7 8s-4.5 8-10 8h-5l-2 11h-6l5-27z"/><path fill="#fff" d="M21 17h14c5 0 8 3 7 8s-4.5 8-10 8h-5l-2 11h-6l5-27z"/>'),
+  amazon: svgUri('<rect width="64" height="64" rx="14" fill="#232F3E"/><text x="32" y="37" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="900" font-size="28">a</text><path fill="none" stroke="#FF9900" stroke-width="3.8" stroke-linecap="round" d="M16 44c10 6 22 6 32-1M44 41l5 1-1 5"/>'),
+  epicgames: svgUri('<rect width="64" height="64" rx="14" fill="#202024"/><text x="32" y="38" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="900" font-size="16" letter-spacing="0.5">EPIC</text><path fill="#fff" d="M27 43h10l-5 6z"/>'),
+  riot: svgUri('<rect width="64" height="64" rx="14" fill="#D32936"/><path fill="#fff" d="M17 37l3-16 14-5 13 6-2 15-8 1-1-8-2 8-7 1-1-7-2 7zm10 6l18 2-2 5-16-4z"/>'),
+  blizzard: svgUri('<rect width="64" height="64" rx="14" fill="#0074E0"/><text x="32" y="42" text-anchor="middle" fill="#fff" font-family="Georgia,serif" font-weight="900" font-size="30">B</text>'),
+  ai_all: svgUri('<rect width="64" height="64" rx="14" fill="#4F63AC"/><path fill="#fff" d="M32 13l4.5 14.5L51 32l-14.5 4.5L32 51l-4.5-14.5L13 32l14.5-4.5z"/>'),
+  games_all: svgUri('<rect width="64" height="64" rx="14" fill="#6D28D9"/><path fill="none" stroke="#fff" stroke-width="3.5" stroke-linejoin="round" d="M18 26h28l4 16a4 4 0 0 1-7 3l-5-6H26l-5 6a4 4 0 0 1-7-3l4-16z"/><path stroke="#fff" stroke-width="3" stroke-linecap="round" d="M24 31v6M21 34h6"/><circle cx="40" cy="32" r="2" fill="#fff"/><circle cx="44" cy="36" r="2" fill="#fff"/>'),
+  dev_all: svgUri('<rect width="64" height="64" rx="14" fill="#0284C7"/><path fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M24 22l-10 10 10 10M40 22l10 10-10 10M35 18l-6 28"/>'),
+  crypto_all: svgUri('<rect width="64" height="64" rx="14" fill="#D97706"/><text x="32" y="43" text-anchor="middle" fill="#fff" font-family="Arial,sans-serif" font-weight="900" font-size="32">₿</text>'),
+  scholar_all: svgUri('<rect width="64" height="64" rx="14" fill="#0D9488"/><path fill="#fff" d="M32 18L12 28l20 10 20-10-20-10zm-12 15v9c0 3 5.4 6 12 6s12-3 12-6v-9l-12 6-12-6z"/>'),
+  cn_all: svgUri('<rect width="64" height="64" rx="14" fill="#DC2626"/><text x="32" y="42" text-anchor="middle" fill="#fff" font-family="sans-serif" font-weight="800" font-size="28">中</text>'),
+}
+
+const ICON_ALIASES = {
+  tencent: 'wechat',
+  qq: 'wechat',
+  alibaba: 'taobao',
+  alipay: 'taobao',
+  grok: 'xai',
+  mytv: 'tvb',
+}
+
+const BRAND_FALLBACKS = {
+  abema: { bg: '#33C95B', badge: 'AB' },
+  dmm: { bg: '#DC2626', badge: 'DM' },
+  niconico: { bg: '#3F3F46', badge: 'NC' },
+  poe: { bg: '#7C3AED', badge: 'PO' },
+  windsurf: { bg: '#0891B2', badge: 'WS' },
+  manus: { bg: '#0F766E', badge: 'MN' },
+  elevenlabs: { bg: '#27272A', badge: '11' },
+  threads: { bg: '#18181B', badge: '@' },
+  signal: { bg: '#3A76F0', badge: 'SG' },
+  linkedin: { bg: '#0A66C2', badge: 'in' },
+  pinterest: { bg: '#E60023', badge: 'P' },
+  ea: { bg: '#FF4747', badge: 'EA' },
+  ubisoft: { bg: '#0070FF', badge: 'UB' },
+  roblox: { bg: '#334155', badge: 'RB' },
+  hoyoverse: { bg: '#3B82F6', badge: '米' },
+  supercell: { bg: '#D97706', badge: 'SC' },
+  azure: { bg: '#0078D4', badge: 'Az' },
+  jetbrains: { bg: '#FE315D', badge: 'JB' },
+  npmjs: { bg: '#CB3837', badge: 'npm' },
+  tailscale: { bg: '#334155', badge: 'TS' },
+  icloud: { bg: '#0284C7', badge: 'iC' },
+  onedrive: { bg: '#0364B8', badge: 'OD' },
+  canva: { bg: '#00C4CC', badge: 'Cv' },
+  bitwarden: { bg: '#175DDC', badge: 'BW' },
+  bybit: { bg: '#F59E0B', fg: '#111', badge: 'BY' },
+  stripe: { bg: '#635BFF', badge: 'S' },
+  wise: { bg: '#16A34A', badge: 'W' },
+  ebay: { bg: '#E53238', badge: 'eB' },
+  shopee: { bg: '#EE4D2D', badge: 'Sh' },
+  airbnb: { bg: '#FF5A5F', badge: 'Ab' },
+  speedtest: { bg: '#0D9488', badge: 'ST' },
+  bloomberg: { bg: '#1E293B', badge: 'BB' },
+  pinduoduo: { bg: '#E02E24', badge: '拼' },
+  meituan: { bg: '#F5B800', fg: '#18181B', badge: '美' },
+  zhihu: { bg: '#0066FF', badge: '知' },
+  iqiyi: { bg: '#00BE06', badge: '爱' },
+  netease: { bg: '#D43C33', badge: '易' },
+  baidu: { bg: '#2932E1', badge: '百' },
+  kuaishou: { bg: '#FF4906', badge: '快' },
+  feishu: { bg: '#3370FF', badge: '飞' },
+}
+
+const FALLBACK_COLORS = ['#4f63ac', '#0284c7', '#0d9488', '#7c3aed', '#d97706', '#e11d48', '#2563eb']
+
+const normalizedKey = computed(() => String(props.name || '').trim().toLowerCase())
+
+const src = computed(() => {
+  const k = normalizedKey.value
+  const mapped = ICON_ALIASES[k] || k
+  return OFFICIAL_ICONS[mapped] || EXTRA_ICONS[mapped] || ''
+})
+
+const fallbackMeta = computed(() => {
+  const k = normalizedKey.value
+  if (BRAND_FALLBACKS[k]) {
+    return { fg: '#ffffff', ...BRAND_FALLBACKS[k] }
+  }
+  let hash = 0
+  for (let i = 0; i < k.length; i += 1) {
+    hash = ((hash * 31) + k.charCodeAt(i)) >>> 0
+  }
+  const clean = k.replace(/[^a-z0-9\u4e00-\u9fa5]/gi, '')
+  const badge = clean ? clean.slice(0, 2).toUpperCase() : '?'
+  return {
+    bg: FALLBACK_COLORS[hash % FALLBACK_COLORS.length],
+    fg: '#ffffff',
+    badge,
+  }
+})
+
+const fallbackFontSize = computed(() => {
+  const sz = Math.max(12, Number(props.size) || 18)
+  const len = String(fallbackMeta.value.badge || '').length
+  const ratio = len >= 3 ? 0.34 : len === 2 ? 0.44 : 0.52
+  return `${Math.max(7, Math.round(sz * ratio))}px`
+})
 </script>
 
 <template>
@@ -55,6 +184,20 @@ const src = computed(() => OFFICIAL_ICONS[props.name] || '')
     class="svc-brand-icon"
     :style="{ width: size + 'px', height: size + 'px' }"
   />
+  <span
+    v-else
+    class="svc-brand-fallback"
+    :title="name"
+    :style="{
+      width: size + 'px',
+      height: size + 'px',
+      background: fallbackMeta.bg,
+      color: fallbackMeta.fg,
+      fontSize: fallbackFontSize,
+    }"
+  >
+    {{ fallbackMeta.badge }}
+  </span>
 </template>
 
 <style scoped>
@@ -62,7 +205,25 @@ const src = computed(() => OFFICIAL_ICONS[props.name] || '')
   display: inline-block;
   flex-shrink: 0;
   vertical-align: middle;
-  object-fit: contain;
-  border-radius: 4px;
+  object-fit: cover;
+  border-radius: 26%;
+  box-shadow:
+    0 1px 2.5px rgba(0, 0, 0, 0.24),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+}
+.svc-brand-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  vertical-align: middle;
+  border-radius: 26%;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  user-select: none;
+  box-shadow:
+    0 1px 2.5px rgba(0, 0, 0, 0.24),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.16);
 }
 </style>

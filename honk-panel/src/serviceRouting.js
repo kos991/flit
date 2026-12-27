@@ -1,45 +1,141 @@
-// Tags verified against v2fly/domain-list-community and geoip data files; see SERVICE-SOURCES.md.
+// Tags verified against shipped /var/lib/flit/geosite.dat (1,568 tags) and geoip.dat (260 tags); see SERVICE-SOURCES.md.
 export const serviceGroups = [
-  { key: 'media', drawerTitle: '全球主流流媒体（独立分流）', modalTitle: '流媒体服务' },
-  { key: 'ai', drawerTitle: 'AI 智能服务（独立分流）', modalTitle: 'AI 智能服务' },
-  { key: 'social', drawerTitle: '社交与即时通讯（独立分流）', modalTitle: '社交与即时通讯' },
-  { key: 'dev', drawerTitle: '开发者与生产力（独立分流）', modalTitle: '开发者与生产力' },
+  { key: 'media', label: '流媒体', drawerTitle: '流媒体与影音', modalTitle: '流媒体服务' },
+  { key: 'ai', label: 'AI', drawerTitle: 'AI 智能服务', modalTitle: 'AI 智能服务' },
+  { key: 'social', label: '社交', drawerTitle: '社交与即时通讯', modalTitle: '社交与即时通讯' },
+  { key: 'game', label: '游戏', drawerTitle: '游戏与主机平台', modalTitle: '游戏与主机' },
+  { key: 'dev', label: '开发', drawerTitle: '开发与云基础设施', modalTitle: '开发与云服务' },
+  { key: 'office', label: '办公', drawerTitle: '系统与办公生态', modalTitle: '系统与办公' },
+  { key: 'finance', label: '金融', drawerTitle: '金融 · 电商 · 学术', modalTitle: '金融与资讯' },
+  { key: 'cn', label: '国内', drawerTitle: '国内常用应用', modalTitle: '国内常用' },
 ]
 
 export const granularServices = [
-  // media (10)
-  { key: 'disney', name: 'Disney+', shortName: 'Disney+', icon: '🏰', group: 'media', geosite: 'disney' },
-  { key: 'netflix', name: 'Netflix', shortName: 'Netflix', icon: '🍿', group: 'media', geosite: 'netflix' },
+  // media (20: 2 aggregates + 18 individual)
+  { key: 'emby_all', name: 'Emby 聚合', shortName: 'Emby 聚合', icon: '🎞️', group: 'media', geosite: 'category-emby', aggregate: true, countHint: 83 },
+  { key: 'porn_all', name: '成人聚合', shortName: '成人聚合', icon: '🔞', group: 'media', geosite: 'category-porn', aggregate: true, countHint: 6661 },
   { key: 'youtube', name: 'YouTube', shortName: 'YouTube', icon: '▶️', group: 'media', geosite: 'youtube' },
+  { key: 'netflix', name: 'Netflix', shortName: 'Netflix', icon: '🍿', group: 'media', geosite: 'netflix', geoip: 'netflix' },
+  { key: 'disney', name: 'Disney+', shortName: 'Disney+', icon: '🏰', group: 'media', geosite: 'disney' },
   { key: 'spotify', name: 'Spotify', shortName: 'Spotify', icon: '🎵', group: 'media', geosite: 'spotify' },
   { key: 'tiktok', name: 'TikTok', shortName: 'TikTok', icon: '🎵', group: 'media', geosite: 'tiktok' },
-  { key: 'bahamut', name: '巴哈姆特动画疯', shortName: '动画疯', icon: '📺', group: 'media', geosite: 'bahamut' },
-  { key: 'hbo', name: 'HBO / Max', shortName: 'HBO', icon: '🎬', group: 'media', geosite: 'hbo' },
+  { key: 'bahamut', name: '巴哈姆特动画疯', shortName: '巴哈姆特', icon: '📺', group: 'media', geosite: 'bahamut' },
+  { key: 'hbo', name: 'HBO / Max', shortName: 'HBO Max', icon: '🎬', group: 'media', geosite: 'hbo' },
   { key: 'viu', name: 'Viu', shortName: 'Viu', icon: '💛', group: 'media', geosite: 'viu' },
   { key: 'tvb', name: 'myTV SUPER / TVB', shortName: 'TVB', icon: '📡', group: 'media', geosite: 'tvb' },
   { key: 'now', name: 'Now E / Now TV', shortName: 'Now TV', icon: '⚡', group: 'media', geosite: 'now' },
-  // ai (6)
+  { key: 'primevideo', name: 'Prime Video', shortName: 'Prime', icon: '🎞️', group: 'media', geosite: 'primevideo' },
+  { key: 'twitch', name: 'Twitch', shortName: 'Twitch', icon: '🟣', group: 'media', geosite: 'twitch' },
+  { key: 'hulu', name: 'Hulu', shortName: 'Hulu', icon: '🟢', group: 'media', geosite: 'hulu' },
+  { key: 'abema', name: 'AbemaTV', shortName: 'Abema', icon: '📺', group: 'media', geosite: 'abema' },
+  { key: 'dmm', name: 'DMM / FANZA', shortName: 'DMM', icon: '🎬', group: 'media', geosite: 'dmm' },
+  { key: 'niconico', name: 'Niconico', shortName: 'Niconico', icon: '📺', group: 'media', geosite: 'niconico' },
+  { key: 'pixiv', name: 'Pixiv', shortName: 'Pixiv', icon: '🎨', group: 'media', geosite: 'pixiv' },
+  { key: 'plex', name: 'Plex', shortName: 'Plex', icon: '▶️', group: 'media', geosite: 'plex' },
+  // ai (13: 1 aggregate + 12 individual)
+  { key: 'ai_all', name: '全部海外 AI', shortName: '全部海外 AI', icon: '✦', group: 'ai', geosite: 'category-ai-!cn', aggregate: true, countHint: 228 },
   { key: 'openai', name: 'OpenAI (ChatGPT)', shortName: 'ChatGPT', icon: '🤖', group: 'ai', geosite: 'openai' },
   { key: 'claude', name: 'Claude (Anthropic)', shortName: 'Claude', icon: '🧠', group: 'ai', geosite: 'anthropic' },
   { key: 'gemini', name: 'Google Gemini', shortName: 'Gemini', icon: '✨', group: 'ai', geosite: 'google-gemini' },
   { key: 'xai', name: 'Grok (xAI)', shortName: 'Grok', icon: '✖️', group: 'ai', geosite: 'xai' },
   { key: 'perplexity', name: 'Perplexity', shortName: 'Perplexity', icon: '🧭', group: 'ai', geosite: 'perplexity' },
   { key: 'cursor', name: 'Cursor', shortName: 'Cursor', icon: '⌨️', group: 'ai', geosite: 'cursor' },
-  // social (8)
+  { key: 'copilot', name: 'GitHub Copilot', shortName: 'Copilot', icon: '🤖', group: 'ai', geosite: 'github-copilot' },
+  { key: 'poe', name: 'Poe', shortName: 'Poe', icon: '💬', group: 'ai', geosite: 'poe' },
+  { key: 'windsurf', name: 'Windsurf', shortName: 'Windsurf', icon: '🌊', group: 'ai', geosite: 'windsurf' },
+  { key: 'deepseek', name: 'DeepSeek', shortName: 'DeepSeek', icon: '🐋', group: 'ai', geosite: 'deepseek' },
+  { key: 'manus', name: 'Manus', shortName: 'Manus', icon: '✋', group: 'ai', geosite: 'manus' },
+  { key: 'elevenlabs', name: 'ElevenLabs', shortName: 'ElevenLabs', icon: '🎙️', group: 'ai', geosite: 'elevenlabs' },
+  // social (14)
   { key: 'telegram', name: 'Telegram', shortName: 'Telegram', icon: '✈️', group: 'social', geosite: 'telegram', geoip: 'telegram' },
   { key: 'x', name: 'X (Twitter)', shortName: 'X', icon: '𝕏', group: 'social', geosite: 'x', geoip: 'twitter' },
   { key: 'discord', name: 'Discord', shortName: 'Discord', icon: '🎮', group: 'social', geosite: 'discord' },
   { key: 'whatsapp', name: 'WhatsApp', shortName: 'WhatsApp', icon: '💬', group: 'social', geosite: 'whatsapp' },
   { key: 'instagram', name: 'Instagram', shortName: 'Instagram', icon: '📷', group: 'social', geosite: 'instagram' },
-  { key: 'facebook', name: 'Facebook', shortName: 'Facebook', icon: '📘', group: 'social', geosite: 'facebook' },
+  { key: 'facebook', name: 'Facebook', shortName: 'Facebook', icon: '📘', group: 'social', geosite: 'facebook', geoip: 'facebook' },
   { key: 'reddit', name: 'Reddit', shortName: 'Reddit', icon: '👽', group: 'social', geosite: 'reddit' },
   { key: 'line', name: 'LINE', shortName: 'LINE', icon: '🟢', group: 'social', geosite: 'line' },
-  // dev (4)
+  { key: 'threads', name: 'Threads', shortName: 'Threads', icon: '@', group: 'social', geosite: 'threads' },
+  { key: 'bluesky', name: 'Bluesky', shortName: 'Bluesky', icon: '🦋', group: 'social', geosite: 'bluesky' },
+  { key: 'signal', name: 'Signal', shortName: 'Signal', icon: '🔒', group: 'social', geosite: 'signal' },
+  { key: 'linkedin', name: 'LinkedIn', shortName: 'LinkedIn', icon: '💼', group: 'social', geosite: 'linkedin' },
+  { key: 'pinterest', name: 'Pinterest', shortName: 'Pinterest', icon: '📌', group: 'social', geosite: 'pinterest' },
+  { key: 'slack', name: 'Slack', shortName: 'Slack', icon: '#', group: 'social', geosite: 'slack' },
+  // game (13: 1 aggregate + 12 individual)
+  { key: 'games_all', name: '全部海外游戏', shortName: '全部海外游戏', icon: '✦', group: 'game', geosite: 'category-games-!cn', aggregate: true, countHint: 887 },
+  { key: 'steam', name: 'Steam', shortName: 'Steam', icon: '🎮', group: 'game', geosite: 'steam' },
+  { key: 'playstation', name: 'PlayStation', shortName: 'PlayStation', icon: '🎮', group: 'game', geosite: 'playstation', extraGeosites: ['sony'] },
+  { key: 'xbox', name: 'Xbox Live', shortName: 'Xbox', icon: '🎮', group: 'game', geosite: 'xbox' },
+  { key: 'nintendo', name: 'Nintendo', shortName: 'Nintendo', icon: '🕹️', group: 'game', geosite: 'nintendo' },
+  { key: 'epicgames', name: 'Epic Games', shortName: 'Epic', icon: '🎮', group: 'game', geosite: 'epicgames' },
+  { key: 'riot', name: 'Riot Games', shortName: 'Riot', icon: '⚔️', group: 'game', geosite: 'riot' },
+  { key: 'blizzard', name: 'Blizzard / 战网', shortName: '战网', icon: '❄️', group: 'game', geosite: 'blizzard' },
+  { key: 'ea', name: 'EA / Origin', shortName: 'EA', icon: '🎮', group: 'game', geosite: 'ea' },
+  { key: 'ubisoft', name: 'Ubisoft', shortName: 'Ubisoft', icon: '🌀', group: 'game', geosite: 'ubisoft' },
+  { key: 'roblox', name: 'Roblox', shortName: 'Roblox', icon: '🧱', group: 'game', geosite: 'roblox' },
+  { key: 'hoyoverse', name: 'HoYoverse 国际', shortName: '米哈游', icon: '✨', group: 'game', geosite: 'hoyoverse' },
+  { key: 'supercell', name: 'Supercell', shortName: 'Supercell', icon: '🛡️', group: 'game', geosite: 'supercell' },
+  // dev (13: 1 aggregate + 12 individual)
+  { key: 'dev_all', name: '全部开发平台', shortName: '全部开发平台', icon: '✦', group: 'dev', geosite: 'category-dev', aggregate: true, countHint: 701 },
   { key: 'github', name: 'GitHub', shortName: 'GitHub', icon: '🐙', group: 'dev', geosite: 'github' },
-  { key: 'google', name: 'Google 服务', shortName: 'Google', icon: '🔍', group: 'dev', geosite: 'google' },
+  { key: 'google', name: 'Google 服务', shortName: 'Google', icon: '🔍', group: 'dev', geosite: 'google', geoip: 'google' },
   { key: 'docker', name: 'Docker', shortName: 'Docker', icon: '🐳', group: 'dev', geosite: 'docker' },
-  { key: 'huggingface', name: 'Hugging Face', shortName: 'Hugging Face', icon: '🤗', group: 'dev', geosite: 'huggingface' },
+  { key: 'huggingface', name: 'Hugging Face', shortName: 'HuggingFace', icon: '🤗', group: 'dev', geosite: 'huggingface' },
+  { key: 'cloudflare', name: 'Cloudflare', shortName: 'Cloudflare', icon: '☁️', group: 'dev', geosite: 'cloudflare', geoip: 'cloudflare' },
+  { key: 'aws', name: 'AWS', shortName: 'AWS', icon: '☁️', group: 'dev', geosite: 'aws' },
+  { key: 'azure', name: 'Microsoft Azure', shortName: 'Azure', icon: '☁️', group: 'dev', geosite: 'azure' },
+  { key: 'vercel', name: 'Vercel', shortName: 'Vercel', icon: '▲', group: 'dev', geosite: 'vercel' },
+  { key: 'gitlab', name: 'GitLab', shortName: 'GitLab', icon: '🦊', group: 'dev', geosite: 'gitlab' },
+  { key: 'jetbrains', name: 'JetBrains', shortName: 'JetBrains', icon: '🛠️', group: 'dev', geosite: 'jetbrains' },
+  { key: 'npmjs', name: 'npm', shortName: 'npm', icon: '📦', group: 'dev', geosite: 'npmjs' },
+  { key: 'tailscale', name: 'Tailscale', shortName: 'Tailscale', icon: '🔗', group: 'dev', geosite: 'tailscale' },
+  // office (10)
+  { key: 'apple', name: 'Apple 服务', shortName: 'Apple', icon: '🍎', group: 'office', geosite: 'apple' },
+  { key: 'icloud', name: 'iCloud', shortName: 'iCloud', icon: '☁️', group: 'office', geosite: 'icloud' },
+  { key: 'microsoft', name: 'Microsoft 365', shortName: 'Microsoft', icon: '🪟', group: 'office', geosite: 'microsoft' },
+  { key: 'onedrive', name: 'OneDrive', shortName: 'OneDrive', icon: '☁️', group: 'office', geosite: 'onedrive' },
+  { key: 'notion', name: 'Notion', shortName: 'Notion', icon: '📝', group: 'office', geosite: 'notion' },
+  { key: 'figma', name: 'Figma', shortName: 'Figma', icon: '🎨', group: 'office', geosite: 'figma' },
+  { key: 'dropbox', name: 'Dropbox', shortName: 'Dropbox', icon: '📦', group: 'office', geosite: 'dropbox' },
+  { key: 'adobe', name: 'Adobe Creative', shortName: 'Adobe', icon: '🎨', group: 'office', geosite: 'adobe' },
+  { key: 'canva', name: 'Canva', shortName: 'Canva', icon: '🖌️', group: 'office', geosite: 'canva' },
+  { key: 'bitwarden', name: 'Bitwarden', shortName: 'Bitwarden', icon: '🔐', group: 'office', geosite: 'bitwarden' },
+  // finance (14: 2 aggregates + 12 individual)
+  { key: 'crypto_all', name: '加密聚合', shortName: '加密聚合', icon: '₿', group: 'finance', geosite: 'category-cryptocurrency', aggregate: true, countHint: 247 },
+  { key: 'scholar_all', name: '海外学术', shortName: '海外学术', icon: '🎓', group: 'finance', geosite: 'category-scholar-!cn', aggregate: true, countHint: 466 },
+  { key: 'binance', name: 'Binance 币安', shortName: '币安', icon: '🟡', group: 'finance', geosite: 'binance' },
+  { key: 'okx', name: 'OKX 欧易', shortName: 'OKX', icon: '⚫', group: 'finance', geosite: 'okx' },
+  { key: 'bybit', name: 'Bybit', shortName: 'Bybit', icon: '🟡', group: 'finance', geosite: 'bybit' },
+  { key: 'paypal', name: 'PayPal', shortName: 'PayPal', icon: '💳', group: 'finance', geosite: 'paypal' },
+  { key: 'stripe', name: 'Stripe', shortName: 'Stripe', icon: '💳', group: 'finance', geosite: 'stripe' },
+  { key: 'wise', name: 'Wise', shortName: 'Wise', icon: '💱', group: 'finance', geosite: 'wise' },
+  { key: 'amazon', name: 'Amazon', shortName: 'Amazon', icon: '📦', group: 'finance', geosite: 'amazon' },
+  { key: 'ebay', name: 'eBay', shortName: 'eBay', icon: '🛒', group: 'finance', geosite: 'ebay' },
+  { key: 'shopee', name: 'Shopee', shortName: 'Shopee', icon: '🛍️', group: 'finance', geosite: 'shopee' },
+  { key: 'airbnb', name: 'Airbnb', shortName: 'Airbnb', icon: '🏠', group: 'finance', geosite: 'airbnb' },
+  { key: 'speedtest', name: 'Speedtest 测速', shortName: 'Speedtest', icon: '⏱️', group: 'finance', geosite: 'category-speedtest' },
+  { key: 'bloomberg', name: 'Bloomberg', shortName: 'Bloomberg', icon: '📈', group: 'finance', geosite: 'bloomberg' },
+  // cn (15: 1 aggregate + 14 individual)
+  { key: 'cn_all', name: '全部国内域名', shortName: '全部国内域名', icon: '🇨🇳', group: 'cn', geosite: 'cn', aggregate: true, countHint: 109489 },
+  { key: 'tencent', name: '腾讯 (微信/QQ)', shortName: '腾讯/微信', icon: '💬', group: 'cn', geosite: 'tencent' },
+  { key: 'alibaba', name: '阿里 (淘宝/支付宝)', shortName: '阿里/淘宝', icon: '🛒', group: 'cn', geosite: 'alibaba' },
+  { key: 'douyin', name: '抖音', shortName: '抖音', icon: '🎵', group: 'cn', geosite: 'douyin' },
+  { key: 'bilibili', name: 'B站 (Bilibili)', shortName: 'B站', icon: '📺', group: 'cn', geosite: 'bilibili' },
+  { key: 'xiaohongshu', name: '小红书', shortName: '小红书', icon: '📕', group: 'cn', geosite: 'xiaohongshu' },
+  { key: 'jd', name: '京东', shortName: '京东', icon: '🐶', group: 'cn', geosite: 'jd' },
+  { key: 'pinduoduo', name: '拼多多', shortName: '拼多多', icon: '🛍️', group: 'cn', geosite: 'pinduoduo' },
+  { key: 'meituan', name: '美团', shortName: '美团', icon: '🦘', group: 'cn', geosite: 'meituan' },
+  { key: 'zhihu', name: '知乎', shortName: '知乎', icon: '📘', group: 'cn', geosite: 'zhihu' },
+  { key: 'iqiyi', name: '爱奇艺', shortName: '爱奇艺', icon: '🎬', group: 'cn', geosite: 'iqiyi' },
+  { key: 'netease', name: '网易 / 云音乐', shortName: '网易云', icon: '🎵', group: 'cn', geosite: 'netease' },
+  { key: 'baidu', name: '百度', shortName: '百度', icon: '🐾', group: 'cn', geosite: 'baidu' },
+  { key: 'kuaishou', name: '快手', shortName: '快手', icon: '📹', group: 'cn', geosite: 'kuaishou' },
+  { key: 'feishu', name: '飞书', shortName: '飞书', icon: '🕊️', group: 'cn', geosite: 'feishu' },
 ]
+
+export const CURATED_GEOSITE_TAGS = new Set(
+  granularServices.flatMap((s) => [s.geosite, ...(s.extraGeosites || [])])
+)
 
 export const createServiceForm = () => Object.fromEntries([
   ...granularServices.map((s) => [s.key, 'none']), ['base', 'none'],
@@ -98,8 +194,25 @@ export function deviceRuleId(parsed) {
   return null
 }
 
+const GEOSITE_TERM_RE = /^geosite:[\w@.!:-]+$/
+const GEOIP_TERM_RE = /^geoip:[\w@.-]+$/
+const DOMAIN_SUFFIX_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i
+
+function normalizeSuffixDomain(raw) {
+  let clean = String(raw || '').trim().toLowerCase()
+  clean = clean.replace(/^suffix:/i, '').replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].replace(/^\.+|\.+$/g, '')
+  if (!DOMAIN_SUFFIX_RE.test(clean)) return ''
+  return clean
+}
+
+function normalizeGeositeTag(raw) {
+  const clean = String(raw || '').trim().toLowerCase().replace(/^geosite:/i, '')
+  if (!clean || !/^[\w@.!:-]+$/.test(clean)) return ''
+  return clean
+}
+
 // Only the complete, supported grammar is editable through device controls.
-// Extra predicates, negation, mixed domain+dip on one line and multiple MACs/IPs remain untouched in custom rules.
+// Extra predicates, negation, mixed domain+dip or mixed geosite+suffix on one line and multiple MACs/IPs remain untouched.
 export function parseDeviceRule(expr) {
   if (typeof expr !== 'string') return null
   const match = expr.trim().match(
@@ -114,14 +227,20 @@ export function parseDeviceRule(expr) {
   const kind = match[4]?.toLowerCase()
   let tags = []
   let geoips = []
+  let suffixes = []
   if (kind) {
     const terms = match[5].split(',').map((s) => s.trim())
     if (!terms.length || terms.some((s) => !s)) return null
     if (kind === 'domain') {
-      if (terms.some((s) => !/^geosite:[\w@.-]+$/.test(s))) return null
-      tags = terms.map((s) => s.slice(8))
+      if (terms.every((s) => GEOSITE_TERM_RE.test(s))) {
+        tags = terms.map((s) => s.slice(8))
+      } else if (terms.every((s) => /^suffix:/i.test(s) && DOMAIN_SUFFIX_RE.test(s.slice(7)))) {
+        suffixes = terms.map((s) => s.slice(7).toLowerCase())
+      } else {
+        return null
+      }
     } else if (kind === 'dip') {
-      if (terms.some((s) => !/^geoip:[\w@.-]+$/.test(s))) return null
+      if (terms.some((s) => !GEOIP_TERM_RE.test(s))) return null
       geoips = terms.map((s) => s.slice(6))
     } else {
       return null
@@ -129,8 +248,8 @@ export function parseDeviceRule(expr) {
   }
 
   return fn === 'mac'
-    ? { mac: rawAddr, tags, geoips }
-    : { ip: rawAddr, tags, geoips }
+    ? { mac: rawAddr, tags, geoips, suffixes }
+    : { ip: rawAddr, tags, geoips, suffixes }
 }
 
 export function matchesScenario(expr, scenario) {
@@ -146,6 +265,9 @@ export function splitDeviceRules(rules, targetOrId) {
     if (deviceRuleId(d) !== target.id) return [{ ...r }]
     if (d.tags.length >= 2) {
       return d.tags.map((tag) => ({ ...r, expr: `${target.exprPrefix} && domain(geosite:${tag})` }))
+    }
+    if (d.suffixes.length >= 2) {
+      return d.suffixes.map((dom) => ({ ...r, expr: `${target.exprPrefix} && domain(suffix:${dom})` }))
     }
     if (d.geoips.length >= 2) {
       return d.geoips.map((tag) => ({ ...r, expr: `${target.exprPrefix} && dip(geoip:${tag})` }))
@@ -210,17 +332,40 @@ function findDeviceInsertIndex(rules) {
   return idx
 }
 
+function isDeviceBaseParsed(d) {
+  return !d.tags.length && !d.geoips.length && !d.suffixes.length
+}
+
+function keepDeviceBaseLast(next, targetId) {
+  const bases = next.filter((r) => {
+    const d = parseDeviceRule(r.expr)
+    return deviceRuleId(d) === targetId && isDeviceBaseParsed(d)
+  })
+  const lastService = next.findLastIndex((r) => {
+    const d = parseDeviceRule(r.expr)
+    return deviceRuleId(d) === targetId && !isDeviceBaseParsed(d)
+  })
+  if (lastService >= 0 && bases.some((r) => next.indexOf(r) < lastService)) {
+    const filtered = next.filter((r) => !bases.includes(r))
+    const after = filtered.findLastIndex((r) => deviceRuleId(parseDeviceRule(r.expr)) === targetId) + 1
+    filtered.splice(after, 0, ...bases)
+    return filtered
+  }
+  return next
+}
+
 export function updateDeviceService(rules, targetOrId, serviceKey, outbound) {
   const target = normalizeDeviceTarget(targetOrId)
   const svc = granularServices.find((s) => s.key === serviceKey)
   if (serviceKey !== 'base' && !svc) throw new Error('未知服务')
+  const svcTags = svc ? [svc.geosite, ...(svc.extraGeosites || [])] : []
   let next = splitDeviceRules(rules, target.id)
   const isTarget = (r) => {
     const d = parseDeviceRule(r.expr)
     if (deviceRuleId(d) !== target.id) return false
-    if (serviceKey === 'base') return !d.tags.length && !d.geoips.length
+    if (serviceKey === 'base') return isDeviceBaseParsed(d)
     return (
-      (d.tags.length === 1 && d.tags[0] === svc.geosite) ||
+      (d.tags.length === 1 && svcTags.includes(d.tags[0])) ||
       (Boolean(svc.geoip) && d.geoips.length === 1 && d.geoips[0] === svc.geoip)
     )
   }
@@ -241,14 +386,12 @@ export function updateDeviceService(rules, targetOrId, serviceKey, outbound) {
         must,
       })
     } else {
-      const inserted = [
-        {
-          ...previous,
-          expr: `${target.exprPrefix} && domain(geosite:${svc.geosite})`,
-          outbound,
-          must,
-        },
-      ]
+      const inserted = svcTags.map((tag) => ({
+        ...previous,
+        expr: `${target.exprPrefix} && domain(geosite:${tag})`,
+        outbound,
+        must,
+      }))
       if (svc.geoip) {
         inserted.push({
           ...previous,
@@ -260,20 +403,71 @@ export function updateDeviceService(rules, targetOrId, serviceKey, outbound) {
       next.splice(index, 0, ...inserted)
     }
   }
-  // Move only this device's base rules, retaining the order of all service rules.
-  const bases = next.filter((r) => {
-    const d = parseDeviceRule(r.expr)
-    return deviceRuleId(d) === target.id && !d.tags.length && !d.geoips.length
-  })
-  const lastService = next.findLastIndex((r) => {
-    const d = parseDeviceRule(r.expr)
-    return deviceRuleId(d) === target.id && (d.tags.length > 0 || d.geoips.length > 0)
-  })
-  if (lastService >= 0 && bases.some((r) => next.indexOf(r) < lastService)) {
-    next = next.filter((r) => !bases.includes(r))
-    const after = next.findLastIndex((r) => deviceRuleId(parseDeviceRule(r.expr)) === target.id) + 1
-    next.splice(after, 0, ...bases)
+  next = keepDeviceBaseLast(next, target.id)
+  return enforceProtectionRuleOrder(next)
+}
+
+/**
+ * 提取指定设备上非 112 预设目录的自定义 geosite 标签规则与自定义域名后缀规则。
+ */
+export function extractDeviceCustomRules(rules, targetOrId) {
+  const target = normalizeDeviceTarget(targetOrId)
+  const out = []
+  const seen = new Set()
+  for (const r of rules || []) {
+    const d = parseDeviceRule(r?.expr)
+    if (deviceRuleId(d) !== target.id) continue
+    for (const tag of d.tags) {
+      if (CURATED_GEOSITE_TAGS.has(tag)) continue
+      const id = `geosite:${tag}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      out.push({ id, type: 'geosite', value: tag, outbound: r.outbound })
+    }
+    for (const dom of d.suffixes) {
+      const id = `suffix:${dom}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      out.push({ id, type: 'suffix', value: dom, outbound: r.outbound })
+    }
   }
+  return out
+}
+
+/**
+ * 写入、修改或删除单设备的自定义 geosite 标签 / 域名后缀规则（自动维持 base 置底与保护规则置顶）。
+ */
+export function updateDeviceCustomRule(rules, targetOrId, { type, value } = {}, outbound = 'none') {
+  const target = normalizeDeviceTarget(targetOrId)
+  const kind = type === 'suffix' ? 'suffix' : 'geosite'
+  const cleanVal = kind === 'suffix' ? normalizeSuffixDomain(value) : normalizeGeositeTag(value)
+  if (!cleanVal) {
+    throw new Error(kind === 'suffix' ? '无效的域名格式（如 emby.myhome.com）' : '无效的 geosite 标签名')
+  }
+  let next = splitDeviceRules(rules, target.id)
+  const isTarget = (r) => {
+    const d = parseDeviceRule(r.expr)
+    if (deviceRuleId(d) !== target.id) return false
+    if (kind === 'suffix') return d.suffixes.length === 1 && d.suffixes[0] === cleanVal
+    return d.tags.length === 1 && d.tags[0] === cleanVal
+  }
+  let index = next.findIndex(isTarget)
+  const previous = index >= 0 ? next[index] : undefined
+  next = next.filter((r) => !isTarget(r))
+  if (outbound !== 'none') {
+    if (index < 0) {
+      index = next.findIndex((r) => deviceRuleId(parseDeviceRule(r.expr)) === target.id)
+      if (index < 0) index = findDeviceInsertIndex(next)
+    }
+    const must = previous?.must ?? true
+    next.splice(index, 0, {
+      ...previous,
+      expr: `${target.exprPrefix} && domain(${kind}:${cleanVal})`,
+      outbound,
+      must,
+    })
+  }
+  next = keepDeviceBaseLast(next, target.id)
   return enforceProtectionRuleOrder(next)
 }
 

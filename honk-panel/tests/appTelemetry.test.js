@@ -15,6 +15,7 @@ import {
   formatCompactRate,
   formatRate,
   getAppColor,
+  sampleAppWaves,
   shouldShowIpMeta,
 } from '../src/appTelemetry.js'
 
@@ -205,4 +206,58 @@ test('Rules.vue uses Layout 1B 5-column table with mirrored impulse bars and omi
   assert.ok(sfc.includes('rl-lan-row'))
   assert.ok(!sfc.includes('接入上联'))
   assert.ok(!sfc.includes('信号体验'))
+})
+
+test('sampleAppWaves computes directional rates and safely clamps counter resets without NaN', () => {
+  const t0 = 10000
+  const s1 = sampleAppWaves(
+    {},
+    [
+      { app_id: 'steam', service_key: 'steam', upload_bytes: 1000, download_bytes: 5000, active_conns: 2 },
+      { app_id: 'wechat', service_key: 'tencent', upload_bytes: 200, download_bytes: 400, active_conns: 1 },
+    ],
+    t0,
+  )
+  assert.equal(s1.waves.steam.upBps, 0)
+  assert.equal(s1.waves.steam.downBps, 0)
+  assert.equal(s1.waves.steam.live, true)
+  assert.equal(s1.waves.steam.histU.length, 12)
+  assert.equal(s1.waves.tencent.live, true)
+
+  // +2s normal traffic increment
+  const s2 = sampleAppWaves(
+    s1,
+    [
+      { app_id: 'steam', service_key: 'steam', upload_bytes: 5000, download_bytes: 25000, active_conns: 2 },
+      { app_id: 'wechat', service_key: 'tencent', upload_bytes: 600, download_bytes: 1400, active_conns: 1 },
+    ],
+    t0 + 2000,
+  )
+  assert.equal(s2.waves.steam.upBps, 2000)
+  assert.equal(s2.waves.steam.downBps, 10000)
+  assert.equal(s2.waves.wechat.upBps, 200)
+  assert.equal(s2.waves.tencent.downBps, 500)
+
+  // +4s connection closed & reopened -> counters drop below previous snapshot
+  const s3 = sampleAppWaves(
+    s2,
+    [
+      { app_id: 'steam', service_key: 'steam', upload_bytes: 300, download_bytes: 1000, active_conns: 1 },
+    ],
+    t0 + 4000,
+  )
+  assert.equal(s3.waves.steam.upBps, 0)
+  assert.equal(s3.waves.steam.downBps, 0)
+  assert.ok(Number.isFinite(s3.waves.steam.upBps) && Number.isFinite(s3.waves.steam.downBps))
+
+  // +6s resumes positive delta from new lower baseline immediately
+  const s4 = sampleAppWaves(
+    s3,
+    [
+      { app_id: 'steam', service_key: 'steam', upload_bytes: 2300, download_bytes: 9000, active_conns: 1 },
+    ],
+    t0 + 6000,
+  )
+  assert.equal(s4.waves.steam.upBps, 1000)
+  assert.equal(s4.waves.steam.downBps, 4000)
 })

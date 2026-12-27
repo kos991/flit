@@ -738,3 +738,7 @@ export function confirmSysTopology({ id, nonce, token } = {}) {
     timeoutMs: 15_000,
   })
 }
+
+export function getGeodataTags() {
+  return sysRequest('/sys/geodata/tags', { method: 'GET', auth: true, timeoutMs: 8_000 })
+}

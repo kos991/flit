@@ -29,10 +29,47 @@ const APP_PALETTE = {
   huggingface: '#f59e0b',
   apple: '#94a3b8',
   wechat: '#22c55e',
+  tencent: '#1aad19',
   taobao: '#f97316',
+  alibaba: '#ff5000',
   douyin: '#ec4899',
   steam: '#38bdf8',
   cloudflare: '#f59e0b',
+  twitch: '#9146ff',
+  primevideo: '#00a8e1',
+  hulu: '#1ce783',
+  pixiv: '#0096fa',
+  plex: '#e5a00d',
+  playstation: '#003791',
+  xbox: '#107c10',
+  nintendo: '#e60012',
+  epicgames: '#64748b',
+  riot: '#d32936',
+  blizzard: '#0074e0',
+  microsoft: '#00a4ef',
+  aws: '#ff9900',
+  azure: '#0078d4',
+  vercel: '#94a3b8',
+  gitlab: '#fc6d26',
+  notion: '#94a3b8',
+  figma: '#a259ff',
+  binance: '#f3ba2f',
+  okx: '#94a3b8',
+  bybit: '#f59e0b',
+  paypal: '#009cde',
+  stripe: '#635bff',
+  amazon: '#ff9900',
+  deepseek: '#4d6bfe',
+  xiaohongshu: '#ff2442',
+  jd: '#e1251b',
+  pinduoduo: '#e02e24',
+  meituan: '#f5b800',
+  zhihu: '#0066ff',
+  iqiyi: '#00be06',
+  netease: '#d43c33',
+  baidu: '#2932e1',
+  kuaishou: '#ff4906',
+  feishu: '#3370ff',
 }
 
 const FALLBACK_PALETTE = [
@@ -51,6 +88,16 @@ export const KNOWN_ICON_KEYS = new Set([
   'telegram', 'x', 'discord', 'whatsapp', 'instagram', 'facebook', 'reddit',
   'line', 'github', 'google', 'docker', 'huggingface', 'apple', 'wechat',
   'taobao', 'douyin', 'bilibili', 'cloudflare', 'steam',
+  'tencent', 'alibaba', 'qq', 'alipay', 'grok', 'mytv',
+  'emby_all', 'porn_all', 'ai_all', 'games_all', 'dev_all', 'crypto_all', 'scholar_all', 'cn_all',
+  'primevideo', 'twitch', 'hulu', 'abema', 'dmm', 'niconico', 'pixiv', 'plex',
+  'copilot', 'poe', 'windsurf', 'deepseek', 'manus', 'elevenlabs',
+  'threads', 'bluesky', 'signal', 'linkedin', 'pinterest', 'slack',
+  'playstation', 'xbox', 'nintendo', 'epicgames', 'riot', 'blizzard', 'ea', 'ubisoft', 'roblox', 'hoyoverse', 'supercell',
+  'aws', 'azure', 'vercel', 'gitlab', 'jetbrains', 'npmjs', 'tailscale',
+  'icloud', 'microsoft', 'onedrive', 'notion', 'figma', 'dropbox', 'adobe', 'canva', 'bitwarden',
+  'binance', 'okx', 'bybit', 'paypal', 'stripe', 'wise', 'amazon', 'ebay', 'shopee', 'airbnb', 'speedtest', 'bloomberg',
+  'xiaohongshu', 'jd', 'pinduoduo', 'meituan', 'zhihu', 'iqiyi', 'netease', 'baidu', 'kuaishou', 'feishu',
 ])
 
 export function shouldShowIpMeta(label, ip) {
@@ -366,4 +413,95 @@ export function buildBidirectionalImpulseBars(
     latestUp: upArr[n - 1] || 0,
     latestDown: downArr[n - 1] || 0,
   }
+}
+
+export const APP_WAVE_WINDOW = 12
+
+/**
+ * Compute per-app rolling uplink/downlink rate samples from cumulative byte snapshots.
+ * Safely clamps counter resets / connection close (cur < prev) to 0 without NaN or negatives.
+ * Keys both app_id and service_key (when distinct) so live dock and service wall both resolve cleanly.
+ */
+export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), options = {}) {
+  const windowSize = Math.max(4, Math.floor(Number(options.windowSize) || APP_WAVE_WINDOW))
+  const prevSnapshots = prevState?.snapshots && typeof prevState.snapshots === 'object' ? prevState.snapshots : {}
+  const prevWaves = prevState?.waves && typeof prevState.waves === 'object' ? prevState.waves : {}
+
+  const byKey = new Map()
+  for (const app of Array.isArray(apps) ? apps : []) {
+    if (!app) continue
+    const appId = String(app.app_id || app.id || '').trim().toLowerCase()
+    const svcKey = String(app.service_key || '').trim().toLowerCase()
+    const keys = []
+    if (appId) keys.push(appId)
+    if (svcKey && svcKey !== appId) keys.push(svcKey)
+    if (!keys.length) continue
+
+    const hasSplit = app.upload_bytes !== undefined || app.download_bytes !== undefined
+    const upBytes = hasSplit ? Math.max(0, Number(app.upload_bytes) || 0) : 0
+    const downBytes = hasSplit
+      ? Math.max(0, Number(app.download_bytes) || 0)
+      : Math.max(0, Number(app.bytes) || 0)
+    const activeConns = Math.max(0, Number(app.active_conns) || 0)
+
+    for (const k of keys) {
+      const prev = byKey.get(k)
+      if (prev) {
+        prev.upBytes += upBytes
+        prev.downBytes += downBytes
+        prev.activeConns += activeConns
+      } else {
+        byKey.set(k, { upBytes, downBytes, activeConns })
+      }
+    }
+  }
+
+  const nextSnapshots = {}
+  const nextWaves = {}
+  const allKeys = new Set([...Object.keys(prevWaves), ...byKey.keys()])
+
+  for (const key of allKeys) {
+    const cur = byKey.get(key)
+    const prevSnap = prevSnapshots[key]
+    const prevWave = prevWaves[key]
+    if (!cur && (!prevWave || !prevWave.live)) continue
+
+    const curUp = cur ? cur.upBytes : 0
+    const curDown = cur ? cur.downBytes : 0
+    const activeConns = cur ? cur.activeConns : 0
+
+    let upBps = 0
+    let downBps = 0
+    if (cur && prevSnap && Number.isFinite(prevSnap.tsMs)) {
+      const dtSec = Math.max(0.5, (nowMs - prevSnap.tsMs) / 1000)
+      const dUp = curUp - prevSnap.upBytes
+      const dDown = curDown - prevSnap.downBytes
+      if (Number.isFinite(dUp) && dUp > 0) upBps = Math.round(dUp / dtSec)
+      if (Number.isFinite(dDown) && dDown > 0) downBps = Math.round(dDown / dtSec)
+    }
+
+    if (cur) {
+      nextSnapshots[key] = { upBytes: curUp, downBytes: curDown, tsMs: nowMs }
+    }
+
+    const histU = Array.isArray(prevWave?.histU) ? prevWave.histU.slice(-(windowSize - 1)) : []
+    const histD = Array.isArray(prevWave?.histD) ? prevWave.histD.slice(-(windowSize - 1)) : []
+    while (histU.length < windowSize - 1) histU.unshift(0)
+    while (histD.length < windowSize - 1) histD.unshift(0)
+    histU.push(upBps)
+    histD.push(downBps)
+
+    const hasRecentRate = histU.some((v) => v > 0) || histD.some((v) => v > 0)
+    const live = activeConns > 0 || upBps > 0 || downBps > 0 || hasRecentRate
+    nextWaves[key] = {
+      upBps,
+      downBps,
+      histU,
+      histD,
+      live,
+      activeConns,
+    }
+  }
+
+  return { snapshots: nextSnapshots, waves: nextWaves }
 }

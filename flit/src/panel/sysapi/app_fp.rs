@@ -5,16 +5,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
+use flit_config::app_catalog::AppMatch;
 use serde::Serialize;
 use serde_json::Value;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AppMatch {
-    pub(super) app_id: &'static str,
-    pub(super) app_name: &'static str,
-    pub(super) category: &'static str,
-    pub(super) service_key: Option<&'static str>,
-}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct DeviceAppEntry {
@@ -25,6 +18,8 @@ pub(super) struct DeviceAppEntry {
     pub(super) service_key: Option<String>,
     pub(super) active_conns: u64,
     pub(super) conns: u64,
+    pub(super) upload_bytes: u64,
+    pub(super) download_bytes: u64,
     pub(super) bytes: u64,
     pub(super) dns_hits: u64,
     pub(super) last_seen_ms: i64,
@@ -40,14 +35,6 @@ pub(super) struct DeviceAppReport {
     pub(super) apps: Vec<DeviceAppEntry>,
     pub(super) l7_protos: Vec<String>,
     pub(super) ja4_count: usize,
-}
-
-#[inline]
-fn host_matches(host: &str, suffix: &str) -> bool {
-    host == suffix
-        || (host.len() > suffix.len()
-            && host.ends_with(suffix)
-            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
 }
 
 /// Returns `true` only for valid LAN client IPs, excluding loopback, unspecified,
@@ -78,253 +65,11 @@ pub(super) fn is_lan_client_ip(ip: &str) -> bool {
 }
 
 pub(super) fn service_key_for_app_id(app_id: &str) -> Option<&'static str> {
-    match app_id {
-        "youtube" => Some("youtube"),
-        "netflix" => Some("netflix"),
-        "disney" => Some("disney"),
-        "spotify" => Some("spotify"),
-        "tiktok" => Some("tiktok"),
-        "bahamut" => Some("bahamut"),
-        "hbo" => Some("hbo"),
-        "viu" => Some("viu"),
-        "tvb" => Some("tvb"),
-        "now" => Some("now"),
-        "openai" => Some("openai"),
-        "claude" => Some("claude"),
-        "gemini" => Some("gemini"),
-        "xai" => Some("xai"),
-        "perplexity" => Some("perplexity"),
-        "cursor" => Some("cursor"),
-        "telegram" => Some("telegram"),
-        "x" => Some("x"),
-        "discord" => Some("discord"),
-        "whatsapp" => Some("whatsapp"),
-        "instagram" => Some("instagram"),
-        "facebook" => Some("facebook"),
-        "reddit" => Some("reddit"),
-        "line" => Some("line"),
-        "github" => Some("github"),
-        "google" => Some("google"),
-        "docker" => Some("docker"),
-        "huggingface" => Some("huggingface"),
-        _ => None,
-    }
+    flit_config::app_catalog::service_key_for_app_id(app_id)
 }
 
 pub(super) fn classify_domain(domain: &str) -> Option<AppMatch> {
-    let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-
-    const RULES: &[(&[&str], &str, &str, &str, Option<&str>)] = &[
-        // Media (10)
-        (
-            &["youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "yt3.ggpht.com"],
-            "youtube",
-            "YouTube",
-            "media",
-            Some("youtube"),
-        ),
-        (
-            &["netflix.com", "nflxvideo.net", "nflximg.net", "nflxso.net", "nflxext.com"],
-            "netflix",
-            "Netflix",
-            "media",
-            Some("netflix"),
-        ),
-        (
-            &["disneyplus.com", "disney-plus.net", "bamgrid.com", "dssott.com"],
-            "disney",
-            "Disney+",
-            "media",
-            Some("disney"),
-        ),
-        (
-            &["spotify.com", "scdn.co", "spotifycdn.com"],
-            "spotify",
-            "Spotify",
-            "media",
-            Some("spotify"),
-        ),
-        (
-            &["tiktok.com", "tiktokv.com", "tiktokcdn.com", "musical.ly", "byteoversea.com"],
-            "tiktok",
-            "TikTok",
-            "media",
-            Some("tiktok"),
-        ),
-        (
-            &["gamer.com.tw", "bahamut.com.tw", "hinet.net"],
-            "bahamut",
-            "巴哈姆特动画疯",
-            "media",
-            Some("bahamut"),
-        ),
-        (
-            &["hbo.com", "max.com", "hbomax.com", "hbomaxcdn.com"],
-            "hbo",
-            "HBO / Max",
-            "media",
-            Some("hbo"),
-        ),
-        (&["viu.com", "viu.tv"], "viu", "Viu", "media", Some("viu")),
-        (&["tvb.com", "mytvsuper.com"], "tvb", "TVB", "media", Some("tvb")),
-        (&["now.com", "nowe.com"], "now", "Now TV", "media", Some("now")),
-        // AI (6)
-        (
-            &["openai.com", "chatgpt.com", "oaiusercontent.com", "oaistatic.com"],
-            "openai",
-            "ChatGPT",
-            "ai",
-            Some("openai"),
-        ),
-        (&["anthropic.com", "claude.ai"], "claude", "Claude", "ai", Some("claude")),
-        (
-            &["gemini.google.com", "generativelanguage.googleapis.com", "aistudio.google.com", "deepmind.google"],
-            "gemini",
-            "Gemini",
-            "ai",
-            Some("gemini"),
-        ),
-        (&["x.ai", "grok.com"], "xai", "Grok", "ai", Some("xai")),
-        (&["perplexity.ai", "pplx.ai"], "perplexity", "Perplexity", "ai", Some("perplexity")),
-        (&["cursor.sh", "cursor.com", "anysphere.co"], "cursor", "Cursor", "ai", Some("cursor")),
-        // Social (8)
-        (
-            &["telegram.org", "t.me", "telegram.me", "tdesktop.com", "telesco.pe", "tg.dev"],
-            "telegram",
-            "Telegram",
-            "social",
-            Some("telegram"),
-        ),
-        (&["x.com", "twitter.com", "twimg.com", "t.co"], "x", "X", "social", Some("x")),
-        (
-            &["discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discord.media"],
-            "discord",
-            "Discord",
-            "social",
-            Some("discord"),
-        ),
-        (&["whatsapp.com", "whatsapp.net", "wa.me"], "whatsapp", "WhatsApp", "social", Some("whatsapp")),
-        (&["instagram.com", "cdninstagram.com"], "instagram", "Instagram", "social", Some("instagram")),
-        (
-            &["facebook.com", "fbcdn.net", "fb.com", "fbsbx.com", "messenger.com"],
-            "facebook",
-            "Facebook",
-            "social",
-            Some("facebook"),
-        ),
-        (
-            &["reddit.com", "redd.it", "redditmedia.com", "redditstatic.com"],
-            "reddit",
-            "Reddit",
-            "social",
-            Some("reddit"),
-        ),
-        (&["line.me", "line-scdn.net", "line-apps.com"], "line", "LINE", "social", Some("line")),
-        // Dev (4)
-        (
-            &["github.com", "githubusercontent.com", "githubassets.com", "github.io"],
-            "github",
-            "GitHub",
-            "dev",
-            Some("github"),
-        ),
-        (&["docker.com", "docker.io", "dockerhub.com"], "docker", "Docker", "dev", Some("docker")),
-        (&["huggingface.co", "hf.co"], "huggingface", "Hugging Face", "dev", Some("huggingface")),
-        // Domestic Apps
-        (
-            &["weixin.qq.com", "wechat.com", "wx.qq.com", "servicewechat.com", "tenpay.com"],
-            "wechat",
-            "微信",
-            "cn_app",
-            None,
-        ),
-        (
-            &["douyin.com", "douyinvod.com", "douyinpic.com", "amemv.com", "snssdk.com"],
-            "douyin",
-            "抖音",
-            "cn_app",
-            None,
-        ),
-        (
-            &["bilibili.com", "bilivideo.com", "hdslb.com", "biliapi.net", "b23.tv"],
-            "bilibili",
-            "B站",
-            "cn_app",
-            None,
-        ),
-        (&["qq.com", "qpic.cn", "gtimg.cn"], "qq", "QQ", "cn_app", None),
-        (
-            &["taobao.com", "tmall.com", "alicdn.com", "alipay.com", "tbcdn.cn"],
-            "taobao",
-            "淘宝",
-            "cn_app",
-            None,
-        ),
-        (&["jd.com", "360buyimg.com", "jd.hk"], "jd", "京东", "cn_app", None),
-        (&["iqiyi.com", "iqiyipic.com", "qiyi.com"], "iqiyi", "爱奇艺", "cn_app", None),
-        (&["music.163.com", "126.net", "163.com"], "netease", "网易云", "cn_app", None),
-        (&["baidu.com", "bdstatic.com", "baidupcs.com"], "baidu", "百度", "cn_app", None),
-        // Gaming & Ecosystem
-        (
-            &["steampowered.com", "steamcommunity.com", "steamcontent.com", "steamstatic.com", "valvesoftware.com"],
-            "steam",
-            "Steam",
-            "game",
-            None,
-        ),
-        (
-            &["playstation.com", "playstation.net", "sonyentertainmentnetwork.com"],
-            "playstation",
-            "PlayStation",
-            "game",
-            None,
-        ),
-        (&["nintendo.com", "nintendo.net", "nintendo.co.jp"], "nintendo", "Nintendo", "game", None),
-        (&["xbox.com", "xboxlive.com"], "xbox", "Xbox", "game", None),
-        (
-            &["google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "googledrive.com", "android.com"],
-            "google",
-            "Google",
-            "dev",
-            Some("google"),
-        ),
-        (
-            &["apple.com", "icloud.com", "mzstatic.com", "cdn-apple.com", "apple-dns.net"],
-            "apple",
-            "Apple",
-            "system",
-            None,
-        ),
-        (
-            &["microsoft.com", "live.com", "msn.com", "windowsupdate.com", "office.com", "azure.com", "msedge.net"],
-            "microsoft",
-            "Microsoft",
-            "system",
-            None,
-        ),
-        (
-            &["cloudflare.com", "cloudflareinsights.com", "1.1.1.1"],
-            "cloudflare",
-            "Cloudflare",
-            "infra",
-            None,
-        ),
-    ];
-
-    for (suffixes, id, name, category, service_key) in RULES {
-        if suffixes.iter().any(|s| host_matches(&host, s)) {
-            return Some(AppMatch {
-                app_id: id,
-                app_name: name,
-                category,
-                service_key: *service_key,
-            });
-        }
-    }
-    None
+    flit_config::app_catalog::classify_domain(domain)
 }
 
 #[derive(Default)]
@@ -335,6 +80,8 @@ struct AppAcc {
     service_key: Option<String>,
     active_conns: u64,
     conns: u64,
+    upload_bytes: u64,
+    download_bytes: u64,
     bytes: u64,
     dns_hits: u64,
     last_seen_ms: i64,
@@ -461,8 +208,11 @@ pub(super) fn aggregate_device_apps(
         if conn_ts_ms > acc.last_seen_ms {
             acc.last_seen_ms = conn_ts_ms;
         }
-        acc.bytes += c["upload_bytes"].as_u64().unwrap_or(0)
-            + c["download_bytes"].as_u64().unwrap_or(0);
+        let up = c["upload_bytes"].as_u64().unwrap_or(0);
+        let down = c["download_bytes"].as_u64().unwrap_or(0);
+        acc.upload_bytes = acc.upload_bytes.saturating_add(up);
+        acc.download_bytes = acc.download_bytes.saturating_add(down);
+        acc.bytes = acc.bytes.saturating_add(up.saturating_add(down));
 
         let outbound = c["outbound"].as_str().unwrap_or("");
         if outbound.eq_ignore_ascii_case("direct") {
@@ -565,6 +315,8 @@ pub(super) fn aggregate_device_apps(
                     service_key: a.service_key,
                     active_conns: a.active_conns,
                     conns: a.conns,
+                    upload_bytes: a.upload_bytes,
+                    download_bytes: a.download_bytes,
                     bytes: a.bytes,
                     dns_hits: a.dns_hits,
                     last_seen_ms: a.last_seen_ms,
