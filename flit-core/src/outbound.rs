@@ -3354,9 +3354,9 @@ routing {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn sockmap_defaults_enabled_and_fionread_tracks_queued_bytes() {
-        if std::env::var("FLIT_DISABLE_SOCKMAP").as_deref() != Ok("1") {
-            assert!(sockmap_enabled());
+    async fn sockmap_defaults_disabled_and_fionread_tracks_queued_bytes() {
+        if std::env::var("FLIT_EXPERIMENTAL_SOCKMAP").as_deref() != Ok("1") {
+            assert!(!sockmap_enabled());
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
