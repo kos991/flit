@@ -52,9 +52,7 @@ use crate::proxy::{
 };
 pub use stream::VisionSplice;
 #[cfg(test)]
-use stream::{
-    DirectIo, ResponseHeaderStrip, VISION_COMMAND_DIRECT, VISION_COMMAND_END, VisionStream,
-};
+use stream::{DirectIo, VISION_COMMAND_DIRECT, VISION_COMMAND_END};
 
 use async_trait::async_trait;
 use honk_config::node::{Node, VlessTcpPath, VlessUdpPath};
