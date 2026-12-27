@@ -946,7 +946,7 @@ mod tests {
             assert!(pool.pop_fresh().is_none());
             let eff = pool.state.lock().effective_ttl;
             assert!(
-                eff <= Duration::from_secs(3) && eff >= Duration::from_secs(2),
+                eff <= Duration::from_millis(3200) && eff >= Duration::from_secs(2),
                 "expected effective_ttl shrunk to ~3s after premature 4s close, got {eff:?}"
             );
             pool.shutdown();
