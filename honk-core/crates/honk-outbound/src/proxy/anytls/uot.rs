@@ -324,38 +324,64 @@ impl AnyTlsHandler {
         }
         pool.sessions.bind_current_dial_admission_if_unbound();
 
-        let (session, permit, detached) = match pool.checkout_speculative().await? {
-            SpeculativeCheckout::Shared { session, permit } => (session, permit, None),
-            SpeculativeCheckout::Detached(mut reservation) => {
-                let session = tokio::select! {
-                    result = dial() => result?,
-                    _ = reservation.cancelled() => {
-                        anyhow::bail!("AnyTLS speculative dial cancelled by pool shutdown")
+        let mut dial = Some(dial);
+        let mut last_error = None;
+        for _ in 0..2 {
+            match pool.checkout_speculative().await? {
+                SpeculativeCheckout::Shared { session, permit } => {
+                    match session.clone().open_packet(permit, target, target_domain).await {
+                        Ok(transport) => {
+                            let commit_node = node.clone();
+                            return Ok(PreparedUdpTransport::new(async move {
+                                if runtime.is_some() {
+                                    Self::ensure_janitor(&commit_node, &pool, runtime);
+                                }
+                                Ok(transport)
+                            }));
+                        }
+                        Err(crate::session::OpenError::Refused(error)) => return Err(error),
+                        Err(crate::session::OpenError::Draining(error)) => {
+                            crate::session::ManagedSession::begin_drain(session.as_ref());
+                            last_error = Some(error);
+                        }
+                        Err(crate::session::OpenError::Session(error)) => {
+                            pool.sessions.invalidate(&session);
+                            last_error = Some(error);
+                        }
                     }
-                };
-                let permit = reservation.attach(&session)?;
-                (session, permit, Some(reservation))
+                }
+                SpeculativeCheckout::Detached(mut reservation) => {
+                    let Some(dial) = dial.take() else {
+                        break;
+                    };
+                    let session = tokio::select! {
+                        result = dial() => result?,
+                        _ = reservation.cancelled() => {
+                            anyhow::bail!("AnyTLS speculative dial cancelled by pool shutdown")
+                        }
+                    };
+                    let permit = reservation.attach(&session)?;
+                    let transport = session
+                        .open_packet(permit, target, target_domain)
+                        .await
+                        .map_err(|error| match error {
+                            crate::session::OpenError::Session(error)
+                            | crate::session::OpenError::Draining(error)
+                            | crate::session::OpenError::Refused(error) => error,
+                        })?;
+                    let commit_node = node.clone();
+                    return Ok(PreparedUdpTransport::new(async move {
+                        reservation.commit()?;
+                        if runtime.is_some() {
+                            Self::ensure_janitor(&commit_node, &pool, runtime);
+                        }
+                        Ok(transport)
+                    }));
+                }
             }
-        };
-
-        let transport = session
-            .open_packet(permit, target, target_domain)
-            .await
-            .map_err(|error| match error {
-                crate::session::OpenError::Session(error)
-                | crate::session::OpenError::Draining(error)
-                | crate::session::OpenError::Refused(error) => error,
-            })?;
-
-        let commit_node = node.clone();
-        Ok(PreparedUdpTransport::new(async move {
-            if let Some(reservation) = detached {
-                reservation.commit()?;
-            }
-            if runtime.is_some() {
-                Self::ensure_janitor(&commit_node, &pool, runtime);
-            }
-            Ok(transport)
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("AnyTLS speculative UoT dial exhausted retries")
         }))
     }
 

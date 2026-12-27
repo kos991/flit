@@ -267,9 +267,9 @@ pub(super) async fn session_writer(
         // before the write: frames arriving while a blocked flush is still
         // in flight belong to the window and must count as session activity.
         let pre_write_activity = session.rx_frame_seq.load(Ordering::Relaxed);
-        let control_only = !batch
+        let has_control = batch
             .iter()
-            .any(|cmd| matches!(cmd, FrameCommand::Data { .. }));
+            .any(|cmd| matches!(cmd, FrameCommand::Control { .. }));
         let write_op = async {
             if let Some(padding) = &padding {
                 buf.clear();
@@ -283,7 +283,7 @@ pub(super) async fn session_writer(
             }
             write.flush().await
         };
-        let write_result = if control_only {
+        let write_result = if has_control {
             tokio::time::timeout(WRITER_IO_TIMEOUT, write_op).await
         } else {
             Ok(write_op.await)

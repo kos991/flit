@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     task::Poll,
 };
@@ -51,23 +51,35 @@ impl TerminalState {
 
 #[derive(Debug)]
 pub(super) struct IoProgress {
-    pub(super) flushed: AtomicBool,
+    write_seq: AtomicU64,
+    flush_seq: AtomicU64,
     pub(super) changed: Notify,
 }
 impl Default for IoProgress {
     fn default() -> Self {
         Self {
-            flushed: AtomicBool::new(false),
+            write_seq: AtomicU64::new(0),
+            flush_seq: AtomicU64::new(0),
             changed: Notify::new(),
         }
     }
 }
+impl IoProgress {
+    pub(super) fn mark_writing(&self) -> u64 {
+        self.write_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub(super) fn is_flushed(&self, target_seq: u64) -> bool {
+        self.flush_seq.load(Ordering::Acquire) >= target_seq
+    }
+}
 impl FlushProgress for IoProgress {
     fn writing(&self) {
-        self.flushed.store(false, Ordering::Release);
+        self.mark_writing();
     }
     fn flushed(&self) {
-        self.flushed.store(true, Ordering::Release);
+        let seq = self.write_seq.load(Ordering::Acquire);
+        self.flush_seq.fetch_max(seq, Ordering::AcqRel);
         self.changed.notify_waiters();
     }
 }
@@ -75,13 +87,15 @@ impl FlushProgress for IoProgress {
 #[derive(Debug)]
 pub(super) struct QueueProgress {
     pub(super) pending: Arc<AtomicUsize>,
+    pub(super) released_seq: Arc<AtomicU64>,
     pub(super) io: Arc<IoProgress>,
 }
 
 impl DataProgress for QueueProgress {
     fn released(&self, _remaining: usize) {
         // DATA ownership can end before the encoded frame reaches physical I/O.
-        self.io.writing();
+        let seq = self.io.mark_writing();
+        self.released_seq.store(seq, Ordering::Release);
         self.pending.fetch_sub(1, Ordering::AcqRel);
         self.io.changed.notify_waiters();
     }
@@ -103,7 +117,7 @@ pub(crate) struct XhttpSession {
 impl std::fmt::Debug for XhttpSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("XhttpSession")
-            .field("state", &self.state())
+            .field("state", &self.terminal_state().session_state())
             .finish_non_exhaustive()
     }
 }
@@ -178,7 +192,7 @@ impl XhttpSession {
             )));
         }
         crate::runtime::start_scoped_dial();
-        self.progress.flushed.store(false, Ordering::Release);
+        self.progress.mark_writing();
         // Once h2 accepts HEADERS we never authorize SessionPool to replay this request.
         let (response, send) = sender
             .send_request(
@@ -239,22 +253,26 @@ impl ManagedSession for XhttpSession {
         self.wake();
     }
     fn begin_drain(&self) {
-        let _ = self.state.compare_exchange(
-            TerminalState::Active as u8,
-            TerminalState::Draining as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        self.wake();
-        if self.active_streams() == 0 {
-            self.close();
+        if self
+            .state
+            .compare_exchange(
+                TerminalState::Active as u8,
+                TerminalState::Draining as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.wake();
+            if self.active_streams() == 0 {
+                self.close();
+            }
         }
     }
     fn permit_released(&self) {
-        let active = self.active_streams();
-        self.idle.stream_released(active);
+        self.idle.stream_released(self.active_streams());
         self.wake();
-        if active == 0 && self.state() == SessionState::Draining {
+        if self.state() == SessionState::Draining && self.active_streams() == 0 {
             self.close();
         }
     }
@@ -314,15 +332,20 @@ pub(super) async fn connect(inner: Box<dyn AsyncReadWrite>) -> anyhow::Result<Ar
         let result = poll_fn(|cx| {
             let result = Pin::new(&mut connection).poll(cx);
             if let Some(session) = weak.upgrade() {
-                let mut sender = session.sender.lock();
-                let limit = sender.current_max_send_streams().min(MAX_REQUESTS);
+                let (limit, should_drain) = {
+                    let mut sender = session.sender.lock();
+                    let limit = sender.current_max_send_streams().min(MAX_REQUESTS);
+                    let should_drain = matches!(
+                        sender.poll_ready(cx),
+                        Poll::Ready(Err(error))
+                            if error.is_go_away() && error.reason() == Some(h2::Reason::NO_ERROR)
+                    );
+                    (limit, should_drain)
+                };
                 if session.peer_limit.swap(limit, Ordering::AcqRel) != limit {
                     session.wake();
                 }
-                if let Poll::Ready(Err(error)) = sender.poll_ready(cx)
-                    && error.is_go_away()
-                    && error.reason() == Some(h2::Reason::NO_ERROR)
-                {
+                if should_drain {
                     session.begin_drain();
                 }
             }
@@ -353,6 +376,10 @@ pub(super) async fn connect(inner: Box<dyn AsyncReadWrite>) -> anyhow::Result<Ar
             session.wake();
         }
     });
+    if driver.is_none() {
+        session.close();
+        anyhow::bail!("XHTTP runtime owner refused carrier driver task");
+    }
     *session.driver.lock() = driver;
     Ok(session)
 }
@@ -371,4 +398,31 @@ pub(super) struct Request {
     pub(super) send: h2::SendStream<QueuedData>,
     pub(super) permit: RequestOwner,
     pub(super) session: Arc<XhttpSession>,
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn io_progress_monotonic_flush_prevents_cross_stream_starvation() {
+        let progress = IoProgress::default();
+        // Stream A releases its DATA chunk at seq 1 and physical TCP flushes.
+        let seq_a = progress.mark_writing();
+        assert!(!progress.is_flushed(seq_a));
+        progress.flushed();
+        assert!(progress.is_flushed(seq_a));
+
+        // Stream B starts writing (seq 2) before Stream A wakes up, and stalls without flushing.
+        let seq_b = progress.mark_writing();
+        assert!(seq_b > seq_a);
+        assert!(
+            progress.is_flushed(seq_a),
+            "Stream B writing must not invalidate Stream A's completed flush"
+        );
+        assert!(!progress.is_flushed(seq_b));
+
+        progress.flushed();
+        assert!(progress.is_flushed(seq_b));
+    }
 }

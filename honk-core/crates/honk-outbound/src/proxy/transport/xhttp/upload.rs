@@ -146,12 +146,8 @@ pub(super) async fn send_body(
     end: bool,
 ) -> io::Result<()> {
     let pending = upload.pending.clone();
+    let released_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     pending.fetch_add(1, Ordering::AcqRel);
-    upload
-        .session
-        .progress
-        .flushed
-        .store(false, Ordering::Release);
     upload
         .send
         .send_data(
@@ -159,6 +155,7 @@ pub(super) async fn send_body(
                 bytes,
                 progress: QueueProgress {
                     pending: pending.clone(),
+                    released_seq: released_seq.clone(),
                     io: upload.session.progress.clone(),
                 },
             },
@@ -178,7 +175,10 @@ pub(super) async fn send_body(
             Poll::Ready(Err(error)) => Poll::Ready(Err(upload.session.error(error))),
             Poll::Pending
                 if pending.load(Ordering::Acquire) == 0
-                    && upload.session.progress.flushed.load(Ordering::Acquire)
+                    && upload
+                        .session
+                        .progress
+                        .is_flushed(released_seq.load(Ordering::Acquire))
                     && !upload.session.is_failed_terminal() =>
             {
                 Poll::Ready(Ok(()))

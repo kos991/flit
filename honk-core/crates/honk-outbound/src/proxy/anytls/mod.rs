@@ -428,7 +428,6 @@ impl AnyTlsSession {
             let session = Arc::clone(&session);
             crate::runtime::spawn_owned(async move { session_demux(session, transport_read).await })
         };
-        *session.demux.lock().unwrap() = demux_handle;
         let writer_handle = {
             let session = Arc::clone(&session);
             let queue = Arc::clone(&session.writer_q);
@@ -436,6 +435,17 @@ impl AnyTlsSession {
                 session_writer(session, transport_write, queue).await
             })
         };
+        if demux_handle.is_none() || writer_handle.is_none() {
+            if let Some(handle) = demux_handle {
+                handle.abort();
+            }
+            if let Some(handle) = writer_handle {
+                handle.abort();
+            }
+            session.close();
+            anyhow::bail!("AnyTLS runtime owner refused carrier driver tasks");
+        }
+        *session.demux.lock().unwrap() = demux_handle;
         *session.writer_task.lock().unwrap() = writer_handle;
 
         debug!("AnyTLS session {} for {} established", session.seq, addr);
@@ -1241,9 +1251,13 @@ impl crate::session::ManagedSession for AnyTlsSession {
                 Ordering::Acquire,
             )
             .is_ok()
-            && let Some(notify) = self.capacity_notify.get()
         {
-            notify.notify_waiters();
+            if let Some(notify) = self.capacity_notify.get() {
+                notify.notify_waiters();
+            }
+            if self.active_streams() == 0 {
+                AnyTlsSession::close(self);
+            }
         }
     }
     fn created_at(&self) -> Instant {
@@ -1267,6 +1281,9 @@ impl crate::session::ManagedSession for AnyTlsSession {
     }
     fn permit_released(&self) {
         self.idle.stream_released(self.active_streams());
+        if self.state() == crate::session::SessionState::Draining && self.active_streams() == 0 {
+            AnyTlsSession::close(self);
+        }
     }
     fn idle_since(&self) -> Option<Instant> {
         self.idle.idle_since()
@@ -1392,7 +1409,7 @@ async fn connect_transport(
 ) -> anyhow::Result<(BoxedReader, BoxedWriter, Vec<u8>)> {
     let password = node.anytls().unwrap().password.as_deref().unwrap_or("");
     let auth = authentication_payload(password, padding);
-    let tcp = crate::util::connect_outbound(addr, connect_timeout).await?;
+    let tcp = crate::util::connect_proxy(addr, connect_timeout).await?;
     let tcp = crate::transport_quality::tcp::ObservedTcp::new(tcp);
     debug!("AnyTLS: TCP connected to {}", addr);
 
@@ -1599,12 +1616,7 @@ impl tokio::io::AsyncWrite for AnyTlsStream {
                     let frame = data_frame(this.sid, &buf[..chunk]);
                     return std::task::Poll::Ready(
                         this.session
-                            .push(FrameCommand::Data {
-                                sid: this.sid,
-                                frame,
-                                _permit: permit,
-                                completion: None,
-                            })
+                            .enqueue_data_with_permit(this.sid, frame, permit)
                             .map(|()| chunk),
                     );
                 }

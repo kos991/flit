@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -70,6 +70,7 @@ pub struct VlessMuxSession {
     /// Idle bookkeeping for the pool janitor, stamped at stream open and close.
     idle: IdleClock,
     capacity: Arc<tokio::sync::Semaphore>,
+    peer_limit: AtomicUsize,
     capacity_notify: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
     sender: Mutex<SendRequest<Bytes>>,
     driver: Mutex<Option<tokio::task::AbortHandle>>,
@@ -84,6 +85,7 @@ impl VlessMuxSession {
             created_at: Instant::now(),
             idle: IdleClock::new(),
             capacity: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_SESSION)),
+            peer_limit: AtomicUsize::new(MAX_STREAMS_PER_SESSION),
             capacity_notify: std::sync::OnceLock::new(),
             sender: Mutex::new(sender),
             driver: Mutex::new(None),
@@ -103,8 +105,8 @@ impl VlessMuxSession {
     }
 
     fn reserved_sender(&self) -> anyhow::Result<SendRequest<Bytes>> {
-        if self.state() == SessionState::Closed {
-            anyhow::bail!("VLESS H2MUX carrier is closed");
+        if self.state() != SessionState::Active {
+            anyhow::bail!("VLESS H2MUX carrier is not active");
         }
         Ok(self.sender.lock().clone())
     }
@@ -122,6 +124,10 @@ impl VlessMuxSession {
 impl ManagedSession for VlessMuxSession {
     fn active_streams(&self) -> usize {
         MAX_STREAMS_PER_SESSION - self.capacity.available_permits()
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.active_streams() < self.peer_limit.load(Ordering::Acquire)
     }
 
     fn is_closed(&self) -> bool {
@@ -197,9 +203,8 @@ impl ManagedSession for VlessMuxSession {
     }
 
     fn permit_released(&self) {
-        let active = self.active_streams();
-        self.idle.stream_released(active);
-        if self.state() == SessionState::Draining && active == 0 {
+        self.idle.stream_released(self.active_streams());
+        if self.state() == SessionState::Draining && self.active_streams() == 0 {
             self.close();
         }
     }
@@ -223,6 +228,14 @@ impl ManagedSession for VlessMuxSession {
     }
 }
 
+impl Drop for VlessMuxSession {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.get_mut().take() {
+            driver.abort();
+        }
+    }
+}
+
 pub(crate) async fn connect(
     mut stream: Box<dyn AsyncReadWrite>,
     padded: bool,
@@ -234,11 +247,27 @@ pub(crate) async fn connect(
     builder
         .initial_window_size(H2_STREAM_RECV_WINDOW)
         .initial_connection_window_size(H2_CONNECTION_RECV_WINDOW);
-    let (sender, connection) = builder.handshake(carrier).await?;
+    let (sender, mut connection) = builder.handshake(carrier).await?;
     let session = VlessMuxSession::new(sender);
     let weak = Arc::downgrade(&session);
     let driver = crate::runtime::spawn_owned(async move {
-        let result = connection.await;
+        let result = std::future::poll_fn(|cx| {
+            let res = Pin::new(&mut connection).poll(cx);
+            if let Some(session) = weak.upgrade() {
+                let limit = session
+                    .sender
+                    .lock()
+                    .current_max_send_streams()
+                    .min(MAX_STREAMS_PER_SESSION);
+                if session.peer_limit.swap(limit, Ordering::AcqRel) != limit
+                    && let Some(notify) = session.capacity_notify.get()
+                {
+                    notify.notify_waiters();
+                }
+            }
+            res
+        })
+        .await;
         if let Some(session) = weak.upgrade() {
             if let Err(error) = result {
                 tracing::debug!(%error, "VLESS H2MUX carrier stopped");
@@ -246,6 +275,10 @@ pub(crate) async fn connect(
             session.driver_finished();
         }
     });
+    if driver.is_none() {
+        session.close();
+        anyhow::bail!("VLESS H2MUX runtime owner refused carrier driver task");
+    }
     session.install_driver(driver);
     Ok(session)
 }
@@ -327,6 +360,20 @@ async fn send_owned(
     Ok(())
 }
 
+/// Release any reserved H2 connection send window if a `reserve` wait is cancelled.
+struct ReserveCancelGuard<'a> {
+    send: &'a mut h2::SendStream<Bytes>,
+    armed: bool,
+}
+
+impl Drop for ReserveCancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.send.reserve_capacity(0);
+        }
+    }
+}
+
 /// Waits for flow-control capacity toward `wanted` bytes. h2 reports a grant
 /// only once, so the caller queues against it before waiting again.
 async fn reserve(
@@ -334,13 +381,15 @@ async fn reserve(
     carrier: &CarrierFailure,
     wanted: usize,
 ) -> io::Result<usize> {
+    let mut guard = ReserveCancelGuard { send, armed: true };
     loop {
-        send.reserve_capacity(wanted);
-        let capacity = std::future::poll_fn(|cx| send.poll_capacity(cx))
+        guard.send.reserve_capacity(wanted);
+        let capacity = std::future::poll_fn(|cx| guard.send.poll_capacity(cx))
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "H2MUX stream closed"))?
             .map_err(|error| h2_io(carrier, error))?;
         if capacity != 0 {
+            guard.armed = false;
             return Ok(capacity);
         }
     }
@@ -385,6 +434,9 @@ impl AsyncWrite for MuxSendStream {
                 self.inner
                     .send_data(Bytes::copy_from_slice(&data[..written]), false)
                     .map_err(|error| h2_io(&self.carrier, error))?;
+                if capacity > written {
+                    self.inner.reserve_capacity(0);
+                }
                 Poll::Ready(Ok(written))
             }
         }
@@ -407,6 +459,7 @@ impl AsyncWrite for MuxSendStream {
 
 impl Drop for MuxSendStream {
     fn drop(&mut self) {
+        self.inner.reserve_capacity(0);
         if !self.closed {
             self.inner.send_reset(h2::Reason::CANCEL);
         }
