@@ -81,21 +81,21 @@ flit://<64-hex-token>@<host>:<port>?sni=<server_name>&lanes=5&pin=<optional-64-h
 | `0x05` | `RST` | `> 0` | `[reason: u8]`。双向立即销毁该流并释放窗口/表项 |
 | `0x06` | `PING` | `0` | `[mono_ns: u64 BE]`。带内真实 RTT 探测与保活 |
 | `0x07` | `PONG` | `0` | `[mono_ns: u64 BE]`。经高优控制队列插队立即回写 |
-| `0x08` | `WINDOW_UPDATE` | `> 0` 或 `0` | `stream_id > 0`：`[delta_bytes: u32 BE]` 补充单流接收窗口（初始 `512 KiB`，每消费 `256 KiB` 回补），慢消费者绝不拖垮同车道其它流；`stream_id == 0`：TFC 噪声填充帧，接收端直接丢弃 |
+| `0x08` | `WINDOW_UPDATE` | `> 0` 或 `0` | `stream_id > 0`：`[delta_bytes: u32 BE]` 补充单流接收窗口（初始 `16 MiB` 覆盖 `150ms × 500Mbps` 跨境 BDP，每消费 `4 MiB` 回补），慢消费者绝不拖垮同车道其它流；`stream_id == 0`：TFC 噪声填充帧，接收端直接丢弃 |
 
 `TargetAddr` 编码：`0x01 + IPv4(4B) + Port(2B BE)`、`0x04 + IPv6(16B) + Port(2B BE)`、`0x03 + Len(1B) + Domain + Port(2B BE)`。
 
-### 4.4 单层 5 车道调度、快慢隔离与无损换血（`NodeLanePool`）
+### 4.4 单层 5+N 弹性车道调度、快慢隔离与无损换血（`NodeLanePool`）
 1. **双队列写循环（Control Priority）**：
-   - 每条 `LaneConnection` 内部设 `ctrl_tx`（承载 `PING / PONG / FIN / RST / WINDOW_UPDATE`）与 `data_tx`（承载 `OPEN_* / DATA`）；写协程每次循环**优先排空 `ctrl_tx`**，保证心跳 `RTT` 与半关闭信令零排队。
+   - 每条 `LaneConnection` 内部设 `ctrl_tx`（承载 `PING / PONG / RST / WINDOW_UPDATE / OPEN_* / <=512B UDP`）与 `data_tx`（容量 `512` 帧，承载 `DATA / FIN / >512B UDP`）；写协程每次循环**优先排空 `ctrl_tx`**，保证心跳 `RTT` 与开流信令零排队，同时 `FIN` 严格跟随 `DATA` 顺序杜绝尾部截断。
 2. **内核 Socket 参数差异化调优（Linux）**：
-   - `Lane 0`（Express）：`TCP_NODELAY=1`、`TCP_NOTSENT_LOWAT = 16 KiB`、`TCP_USER_TIMEOUT = 12s`、`TCP_CONGESTION = bbr`（尽力设置）。专跑 DNS、小包 UDP 与健康探测。
-   - `Lane 1..4`（Data）：`TCP_NODELAY=1`、`TCP_NOTSENT_LOWAT = 128 KiB`、`TCP_USER_TIMEOUT = 15s`、`TCP_CONGESTION = bbr`。
-3. **自动避开大流的 TCP 选道公式**：
+   - `Lane 0`（Express）：`TCP_NODELAY=1`、`TCP_NOTSENT_LOWAT = 16 KiB`、`TCP_USER_TIMEOUT = 45s`、`TCP_CONGESTION = bbr`。专跑单路交互 UDP / DNS 与健康探测。
+   - `Lane 1..N`（Data & Elastic Overflow）：`TCP_NODELAY=1`、**不限 `TCP_NOTSENT_LOWAT`**（交由内核 `tcp_wmem` + `BBR` 自动填充高延迟 BDP）、`TCP_USER_TIMEOUT = 45s`（避免 `30%` 重丢包 RTO 退避误杀整条车道）、`TCP_CONGESTION = bbr`。
+3. **自动避开大流的 TCP 选道与弹性溢出车道（Elastic Overflow）**：
    - 单条 TCP 流累计收发超过 `256 KiB` 时，原子递增所属车道的 `bulk_streams`（流关闭时递减）。
-   - 新 TCP 流建立时在健康且非 `draining` 的 `Lane 1..N-1` 中选分最低者：
-     $$\text{score} = \text{ewma\_rtt\_ms} + 250 \times \text{bulk\_streams} + 4 \times \text{active\_streams} + \frac{\text{queued\_bytes}}{4096}$$
-   - 一旦某车道正在下大文件或播 4K 视频（`bulk_streams >= 1`），新网页/短视频请求自动落到其它空载车道，且同一 TCP 流全生命周期不跨车道，**零乱序、零重组缓冲**。
+   - 新 TCP 流优先 `0-RTT` 选用完全空闲（`active_streams == 0`）的常驻暖车道 `Lane 1..4` 或已建空闲溢出车道；当所有暖 Data 车道均被活跃流占用时，在非阻塞并发拨号信号量（上限 `4`，总溢出上限 `16` 条，`2.5s` 超时后台续建）保护下按需弹出独立轻量 TCP 车道（空闲 `15s` 自动回收），确保重丢包下大流绝不通过共享 TCP 接收窗口拖死新请求或控制流；超出上限的千级短连接突发则自动落回低分复用：
+     $$\text{score} = \text{ewma\_rtt\_ms} + 250 \times \text{bulk\_streams} + 12 \times \text{active\_streams} + \frac{\text{queued\_bytes}}{4096}$$
+   - UDP 多会话突发：首条会话走空闲 `Lane 0`（Express），后续并发 UDP 会话自动在多条暖车道间轮询分摊以突破单连接吞吐上限。
 4. **定量 Make-Before-Break（MBB）无损换血**：
    - 每条车道分配带随机抖动的寿命阈值：`10~15 分钟` 或 `200~320 MiB`。
    - 达标后后台异步拨通新连接原子替换槽位，旧连接置 `draining = true`（不再接新流，已有流全部自然 `FIN` 后自动关闭），`rotations` 计数 `+1`。

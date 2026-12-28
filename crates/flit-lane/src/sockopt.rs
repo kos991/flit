@@ -14,16 +14,18 @@ pub fn tune_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
     {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        let lowat: libc::c_int = if is_express_lane { 16 * 1024 } else { 128 * 1024 };
-        let user_timeout_ms: libc::c_int = if is_express_lane { 12_000 } else { 15_000 };
+        let user_timeout_ms: libc::c_int = 45_000;
         unsafe {
-            let _ = libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_NOTSENT_LOWAT,
-                (&lowat as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+            if is_express_lane {
+                let lowat: libc::c_int = 16 * 1024;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NOTSENT_LOWAT,
+                    (&lowat as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
             let _ = libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,

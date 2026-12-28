@@ -178,7 +178,7 @@ async fn run_authenticated_lane(
     let mut rd = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(leftover), rd_raw);
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
-    let (data_tx, mut data_rx) = mpsc::channel::<Frame>(128);
+    let (data_tx, mut data_rx) = mpsc::channel::<Frame>(512);
     let (lane_closed_tx, mut lane_closed_rx) = watch::channel(false);
     let streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -346,7 +346,7 @@ async fn run_authenticated_lane(
                 };
                 if let Some((tx, buffered)) = target {
                     let prev = buffered.fetch_add(len, Ordering::Relaxed);
-                    if prev + len > (INITIAL_STREAM_WINDOW as usize) * 3 {
+                    if prev + len > (INITIAL_STREAM_WINDOW as usize) * 2 {
                         streams.lock().unwrap().remove(&frame.stream_id);
                         let _ = ctrl_tx.send(Frame::rst(frame.stream_id, 2));
                     } else if tx.send(ServerStreamEvent::Data(frame.payload)).is_err() {

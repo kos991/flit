@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const FRAME_HEADER_LEN: usize = 7;
 pub const MAX_FRAME_PAYLOAD: usize = 32 * 1024;
 pub const MAX_UDP_DATAGRAM: usize = 16 * 1024;
-pub const INITIAL_STREAM_WINDOW: i64 = 512 * 1024;
-pub const WINDOW_REPLENISH_THRESHOLD: usize = 256 * 1024;
+pub const INITIAL_STREAM_WINDOW: i64 = 16 * 1024 * 1024;
+pub const WINDOW_REPLENISH_THRESHOLD: usize = 4 * 1024 * 1024;
 pub const BULK_PROMOTION_BYTES: u64 = 256 * 1024;
 
 pub const AUTH_HEADER_LEN: usize = 59;

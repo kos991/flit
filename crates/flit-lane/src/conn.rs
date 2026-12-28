@@ -121,6 +121,7 @@ pub struct LaneConnection {
     total_bytes: AtomicU64,
     ewma_rtt_us: AtomicU64,
     next_ping_id: AtomicU64,
+    last_activity_ms: AtomicU64,
 
     closed_tx: tokio::sync::watch::Sender<bool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
@@ -180,7 +181,7 @@ impl LaneConnection {
         let init_rtt_us = (t0.elapsed().as_micros() as u64 / 2).max(200);
         let (mut rd, mut wr) = tokio::io::split(tls);
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
-        let (data_tx, mut data_rx) = mpsc::channel::<OutboundDataItem>(128);
+        let (data_tx, mut data_rx) = mpsc::channel::<OutboundDataItem>(512);
         let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(false);
 
         let conn = Arc::new(Self {
@@ -199,6 +200,7 @@ impl LaneConnection {
             total_bytes: AtomicU64::new(0),
             ewma_rtt_us: AtomicU64::new(init_rtt_us),
             next_ping_id: AtomicU64::new(1),
+            last_activity_ms: AtomicU64::new(0),
             closed_tx,
             ctrl_tx,
             data_tx,
@@ -337,7 +339,7 @@ impl LaneConnection {
                         };
                         if let Some((tx, buffered)) = target {
                             let prev = buffered.fetch_add(len, Ordering::Relaxed);
-                            if prev + len > (INITIAL_STREAM_WINDOW as usize) * 3 {
+                            if prev + len > (INITIAL_STREAM_WINDOW as usize) * 2 {
                                 // Hard protocol guard against misbehaving peer ignoring window
                                 conn_r.streams.lock().unwrap().remove(&frame.stream_id);
                                 let _ = conn_r.ctrl_tx.send(Frame::rst(frame.stream_id, 2));
@@ -436,6 +438,12 @@ impl LaneConnection {
         self.draining.load(Ordering::Acquire)
     }
 
+    pub fn total_bytes_exceeded_or_draining(&self) -> bool {
+        self.is_draining()
+            || self.total_bytes.load(Ordering::Relaxed) >= self.roll_policy.max_bytes
+            || self.created_at.elapsed() >= self.roll_policy.max_age
+    }
+
     pub fn lane_id(&self) -> usize {
         self.lane_id
     }
@@ -462,6 +470,20 @@ impl LaneConnection {
 
     pub fn ewma_rtt_ms(&self) -> f64 {
         (self.ewma_rtt_us.load(Ordering::Relaxed) as f64) / 1000.0
+    }
+
+    fn touch_activity(&self) {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        self.last_activity_ms.store(now_ms, Ordering::Release);
+    }
+
+    pub fn idle_duration(&self) -> Option<Duration> {
+        if self.active_streams() > 0 {
+            return None;
+        }
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        Some(Duration::from_millis(now_ms.saturating_sub(last_ms)))
     }
 
     pub async fn ping(&self, timeout: Duration) -> Result<Duration> {
@@ -503,21 +525,15 @@ impl LaneConnection {
             },
         );
         self.active_streams.fetch_add(1, Ordering::AcqRel);
+        self.touch_activity();
 
         let mut payload = Vec::with_capacity(32);
         target.encode(&mut payload);
         let open_frame = Frame::new(KIND_OPEN_TCP, stream_id, Bytes::from(payload));
-        if self
-            .data_tx
-            .send(OutboundDataItem {
-                frame: open_frame,
-                queued_len: 0,
-            })
-            .await
-            .is_err()
-        {
+        if self.ctrl_tx.send(open_frame).is_err() {
             self.streams.lock().unwrap().remove(&stream_id);
             self.active_streams.fetch_sub(1, Ordering::AcqRel);
+            self.touch_activity();
             self.mark_closed();
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
         }
@@ -559,6 +575,7 @@ impl LaneConnection {
             },
         );
         self.active_streams.fetch_add(1, Ordering::AcqRel);
+        self.touch_activity();
 
         let mut payload = Vec::with_capacity(32);
         target.encode(&mut payload);
@@ -566,6 +583,7 @@ impl LaneConnection {
         if self.ctrl_tx.send(open_frame).is_err() {
             self.streams.lock().unwrap().remove(&stream_id);
             self.active_streams.fetch_sub(1, Ordering::AcqRel);
+            self.touch_activity();
             self.mark_closed();
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
         }
@@ -821,6 +839,7 @@ impl Drop for LaneStream {
             self.conn.bulk_streams.fetch_sub(1, Ordering::AcqRel);
         }
         self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
+        self.conn.touch_activity();
         if !(self.local_fin_sent && self.remote_fin_seen) && !self.conn.is_closed() {
             let _ = self.conn.ctrl_tx.send(Frame::rst(self.stream_id, 0));
         }
@@ -916,6 +935,7 @@ impl Drop for LaneUdpSession {
     fn drop(&mut self) {
         self.conn.streams.lock().unwrap().remove(&self.stream_id);
         self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
+        self.conn.touch_activity();
         if !self.conn.is_closed() {
             let _ = self.conn.ctrl_tx.send(Frame::rst(self.stream_id, 0));
         }

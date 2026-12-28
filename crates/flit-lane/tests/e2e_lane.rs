@@ -742,4 +742,210 @@ async fn mbb_transient_dial_failure_resets_roll_trigger_and_release_warm_fences_
     let _ = srv_task2.await;
 }
 
+#[tokio::test]
+async fn window_supports_high_bdp_16mib_inflight_and_still_caps_stalled_stream() {
+    assert!(
+        flit_lane::wire::INITIAL_STREAM_WINDOW >= 16 * 1024 * 1024,
+        "150ms x 500Mbps single-stream BDP requires >= 16MiB stream window, got {}",
+        flit_lane::wire::INITIAL_STREAM_WINDOW
+    );
+    assert!(
+        flit_lane::wire::WINDOW_REPLENISH_THRESHOLD >= 4 * 1024 * 1024,
+        "expected >= 4MiB replenish threshold, got {}",
+        flit_lane::wire::WINDOW_REPLENISH_THRESHOLD
+    );
+
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.lanes = 1;
+
+    // Target server blasts 20 MiB (> 16 MiB window) on Stream A, and 2 MiB on Stream B
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let blob_2m: Arc<Vec<u8>> =
+        Arc::new((0..(2 * 1024 * 1024)).map(|i| (i * 19 % 251) as u8).collect());
+    let exp_hash = Sha256::digest(blob_2m.as_slice());
+    let blob_srv = Arc::clone(&blob_2m);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            let b2 = Arc::clone(&blob_srv);
+            tokio::spawn(async move {
+                let mut tag = [0u8; 2];
+                if sock.read_exact(&mut tag).await.is_err() {
+                    return;
+                }
+                if &tag == b"SA" {
+                    let chunk = vec![0x42u8; 256 * 1024];
+                    for _ in 0..80 {
+                        // 20 MiB total (> 16 MiB window)
+                        if sock.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = sock.write_all(&b2).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let mut stream_a = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    stream_a.write_all(b"SA").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut stream_b = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    stream_b.write_all(b"SB").await.unwrap();
+    let mut got_b = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), stream_b.read_to_end(&mut got_b))
+        .await
+        .expect("Stream B must not stall behind Stream A exceeding 16MiB window")
+        .unwrap();
+    assert_eq!(got_b.len(), blob_2m.len());
+    assert_eq!(Sha256::digest(&got_b), exp_hash);
+
+    drop(stream_a);
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn elastic_overflow_lanes_isolate_new_tcp_when_all_warm_data_lanes_are_occupied_and_reap_when_idle() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    assert_eq!(node_cfg.lanes, 5);
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    pool.warm_all(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(pool.stats().live, 5);
+
+    // Hold 4 active TCP streams open simultaneously across all 4 warm data lanes (1..=4)
+    let mut held = Vec::new();
+    let mut warm_ids = std::collections::HashSet::new();
+    for _ in 0..4 {
+        let s = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+        assert!((1..5).contains(&s.lane_id()), "expected warm data lane 1..4, got {}", s.lane_id());
+        warm_ids.insert(s.lane_id());
+        held.push(s);
+    }
+    assert_eq!(warm_ids.len(), 4, "4 concurrent streams must spread across all 4 warm data lanes");
+
+    // 5th & 6th concurrent TCP streams must burst onto dedicated elastic overflow lanes (>= 5)
+    // rather than sharing an occupied TCP socket and risking TCP-over-TCP HoL stall under packet loss!
+    let mut s5 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let mut s6 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    assert!(
+        s5.lane_id() >= 5,
+        "5th concurrent TCP stream must isolate onto elastic overflow lane >= 5, got {}",
+        s5.lane_id()
+    );
+    assert!(
+        s6.lane_id() >= 5 && s6.lane_id() != s5.lane_id(),
+        "6th concurrent TCP stream must isolate onto distinct elastic overflow lane, got s5={} s6={}",
+        s5.lane_id(),
+        s6.lane_id()
+    );
+
+    s5.write_all(b"overflow-ping-5").await.unwrap();
+    let mut r5 = [0u8; 15];
+    s5.read_exact(&mut r5).await.unwrap();
+    assert_eq!(&r5, b"overflow-ping-5");
+
+    s6.write_all(b"overflow-ping-6").await.unwrap();
+    let mut r6 = [0u8; 15];
+    s6.read_exact(&mut r6).await.unwrap();
+    assert_eq!(&r6, b"overflow-ping-6");
+
+    assert_eq!(pool.stats().floor, 5);
+    assert_eq!(pool.stats().live, 7);
+
+    // Once s5 finishes and becomes idle while warm lanes 1..4 are still held, a subsequent short
+    // request reuses the idle overflow lane at 0-RTT instead of dialing a 3rd overflow socket!
+    let reused_id = s5.lane_id();
+    drop(s5);
+    let s7 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(
+        s7.lane_id(),
+        reused_id,
+        "idle overflow lane must be reused at 0-RTT before dialing more overflow sockets"
+    );
+
+    drop(s6);
+    drop(s7);
+    drop(held);
+    pool.release_warm().await;
+    assert_eq!(pool.stats().live, 0);
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn concurrent_udp_sessions_spread_across_multiple_lanes_after_express_lane_occupied() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    assert_eq!(node_cfg.lanes, 5);
+
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_target = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+            let _ = udp_echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    pool.warm_all(Duration::from_secs(5)).await.unwrap();
+
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_target.port());
+    let mut sessions = Vec::new();
+    let mut lane_ids = std::collections::HashSet::new();
+    for i in 0..4 {
+        let sess = pool.dial_udp(dst, None, Duration::from_secs(3)).await.unwrap();
+        if i == 0 {
+            assert_eq!(sess.lane_id(), 0, "first UDP session must use Express Lane 0");
+        }
+        lane_ids.insert(sess.lane_id());
+        sessions.push(sess);
+    }
+    assert_eq!(
+        lane_ids.len(),
+        4,
+        "4 concurrent UDP sessions must shard across 4 distinct lanes for 600M burst throughput, got {lane_ids:?}"
+    );
+
+    let payload = vec![0x5Cu8; 1200];
+    for sess in &sessions {
+        sess.send_packet(&payload).await.unwrap();
+    }
+    let mut rbuf = [0u8; 1500];
+    for sess in &sessions {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..n], payload.as_slice());
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+
 
