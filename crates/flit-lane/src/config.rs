@@ -304,7 +304,7 @@ impl ServerConfig {
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .context("configure server TLS identity")?;
-        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
     }
 }

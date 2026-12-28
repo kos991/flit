@@ -122,6 +122,11 @@ async fn unauthenticated_http_probe_and_replayed_handshake_transparently_fallbac
     {
         let tcp = TcpStream::connect(srv_addr).await.unwrap();
         let mut tls = tls_connector.connect(sni.clone(), tcp).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice()),
+            "server must negotiate http/1.1 ALPN so HTTP/2-capable curl/browsers speak HTTP/1.1 to decoy fallback"
+        );
         let probe = b"GET /index.html HTTP/1.1\r\nHost: lane.wwa.im\r\n\r\n";
         tls.write_all(probe).await.unwrap();
         let mut resp = String::new();
