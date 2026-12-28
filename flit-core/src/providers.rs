@@ -123,6 +123,9 @@ pub async fn populate(config: &mut Config) {
         }
     }
     if added {
+        for sub in &mut config.subscriptions {
+            sub.id = id(sub);
+        }
         honk_config::parser::resolve_group_filters(
             &mut config.groups,
             &config.nodes,
@@ -141,7 +144,7 @@ async fn fetch(mut subscription: Subscription, store: bool) -> Result<Vec<Node>>
     let body = tokio::time::timeout(SUBSCRIPTION_TIMEOUT, download_subscription_body(&subscription))
         .await
         .context("subscription fetch timed out")??;
-    let nodes = parse_subscription_body(&body, &subscription.name)?;
+    let nodes = parse_subscription_body(&body, subscription.id)?;
     if store && subscription.cache {
         let dir = Path::new(ROOT);
         #[cfg(unix)]
@@ -222,9 +225,9 @@ async fn download_subscription_body(subscription: &Subscription) -> Result<Strin
         );
         let same_origin = (scheme.to_string(), host.to_ascii_lowercase(), port) == initial_origin;
         if same_origin {
-            for (k, v) in &subscription.headers {
-                if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
-                    req.push_str(&format!("{k}: {v}\r\n"));
+            for hdr in &subscription.headers {
+                if !hdr.key.contains(['\r', '\n']) && !hdr.value.contains(['\r', '\n']) {
+                    req.push_str(&format!("{}: {}\r\n", hdr.key, hdr.value));
                 }
             }
         }
@@ -355,7 +358,7 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn parse_subscription_body(raw: &str, subtag: &str) -> Result<Vec<Node>> {
+pub(crate) fn parse_subscription_body(raw: &str, subscription_id: Uuid) -> Result<Vec<Node>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -378,7 +381,7 @@ pub(crate) fn parse_subscription_body(raw: &str, subtag: &str) -> Result<Vec<Nod
             continue;
         }
         if let Ok(mut node) = Node::from_share_link(line) {
-            node.subtag = Some(subtag.to_string());
+            node.subscription_id = Some(subscription_id);
             node.id = node.derive_id();
             if seen.insert(node.id) {
                 nodes.push(node);
@@ -427,15 +430,16 @@ mod tests {
         let raw = format!(
             "# comment\nflit://{tok1}@bwg.wwa.im:8443?sni=bwg.wwa.im&lanes=5#bwg_lane\nflit://{tok2}@dmit.wwa.im:8443?sni=dmit.wwa.im&lanes=4#dmit_lane\n"
         );
-        let parsed_raw = parse_subscription_body(&raw, "my_sub").unwrap();
+        let sub_id = Uuid::from_u128(0x1234);
+        let parsed_raw = parse_subscription_body(&raw, sub_id).unwrap();
         assert_eq!(parsed_raw.len(), 2);
         assert_eq!(parsed_raw[0].protocol(), NodeProtocol::Flit);
         assert_eq!(parsed_raw[0].name, "bwg_lane");
-        assert_eq!(parsed_raw[0].subtag.as_deref(), Some("my_sub"));
+        assert_eq!(parsed_raw[0].subscription_id, Some(sub_id));
         assert_eq!(parsed_raw[1].name, "dmit_lane");
 
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
-        let parsed_b64 = parse_subscription_body(&b64, "my_sub").unwrap();
+        let parsed_b64 = parse_subscription_body(&b64, sub_id).unwrap();
         assert_eq!(parsed_b64.len(), 2);
         assert_eq!(parsed_b64[0].id, parsed_raw[0].id);
         assert_eq!(parsed_b64[1].id, parsed_raw[1].id);
@@ -488,10 +492,13 @@ mod tests {
             ..Default::default()
         };
         sub.headers
-            .insert("Authorization".into(), "Bearer secret-sub-token".into());
+            .push(honk_config::subscription::SubscriptionHeader {
+                key: "Authorization".into(),
+                value: "Bearer secret-sub-token".into(),
+            });
         let downloaded = download_subscription_body(&sub).await.unwrap();
         target_task.await.unwrap();
-        let nodes = parse_subscription_body(&downloaded, "redir_sub").unwrap();
+        let nodes = parse_subscription_body(&downloaded, Uuid::from_u128(1)).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "bwg_lane");
     }

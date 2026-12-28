@@ -318,6 +318,24 @@ impl NodeLanePool {
         }
     }
 
+    /// Evicts any already-closed lane slots so periodic maintenance keeps slot pointers clean.
+    pub fn reap_closed(&self) {
+        for slot in &self.inner.slots {
+            let is_dead = slot
+                .active
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.is_closed());
+            if is_dead {
+                let mut w = slot.active.write().unwrap();
+                if w.as_ref().is_some_and(|c| c.is_closed()) {
+                    w.take();
+                }
+            }
+        }
+    }
+
     pub fn stats(&self) -> LanePoolStats {
         let floor = self.inner.slots.len();
         let mut live = 0usize;
@@ -613,6 +631,12 @@ impl LanePoolRegistry {
     pub async fn retire_all(&self) {
         for pool in self.pools.values() {
             pool.release_warm().await;
+        }
+    }
+
+    pub fn reap_idle_resources(&self) {
+        for pool in self.pools.values() {
+            pool.reap_closed();
         }
     }
 }

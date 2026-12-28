@@ -800,7 +800,7 @@ mod tests {
             vec![],
             "next",
             None,
-            Binding::new(&flow, None, ps.raw_fd()),
+            Binding::new(&flow, None, outer_fd),
         );
         let next = serde_json::to_value(&owner.list_active(1).0[0]).unwrap();
         assert_eq!(next["cake_tin"], QosClass::BestEffort.cake_tin_name());
