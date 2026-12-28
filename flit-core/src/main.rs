@@ -1025,6 +1025,9 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             if gw.egress_ip != gw.ingress_ip {
                 bpf.add_bypass_ip4(gw.egress_ip)?;
             }
+            for cn_dns_ip in outbound::BUILTIN_CN_DNS_IPS {
+                let _ = bpf.add_bypass_ip4(cn_dns_ip);
+            }
             let mut initial_features = arena::CORE7_FEAT_QUIC_REJECT | arena::CORE7_FEAT_PKT_QOS;
             let extras_path = cfg_path
                 .parent()

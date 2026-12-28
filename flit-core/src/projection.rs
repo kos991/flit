@@ -614,17 +614,28 @@ impl ProjectionBridge {
         }
     }
 
+    fn snapshot_records_for_persist(&self) -> Vec<SnapshotRecord> {
+        let mut records = self.records.write().unwrap();
+        let now = unix_now();
+        records.retain(|_, associations| {
+            associations.retain(|_, record| remaining_ttl(record, now) > 0);
+            !associations.is_empty()
+        });
+        records
+            .values()
+            .flat_map(|associations| associations.values().cloned())
+            .collect()
+    }
+
     pub fn persist(&self) {
-        let snapshot: Vec<SnapshotRecord> = {
-            let mut records = self.records.write().unwrap();
-            let now = unix_now();
-            records.retain(|_, associations| {
-                associations.retain(|_, record| remaining_ttl(record, now) > 0);
-                !associations.is_empty()
-            });
-            records.values().flat_map(|associations| associations.values().cloned()).collect()
-        };
+        let snapshot = self.snapshot_records_for_persist();
         let _ = ArenaView::save_snapshot(&self.snapshot_path, &snapshot);
+    }
+
+    pub async fn persist_async(&self) {
+        let snapshot = self.snapshot_records_for_persist();
+        let path = self.snapshot_path.clone();
+        let _ = tokio::task::spawn_blocking(move || ArenaView::save_snapshot(&path, &snapshot)).await;
     }
 
     fn ingest(&self, payload: &ProjectionPayload) -> usize {
@@ -838,7 +849,7 @@ pub async fn serve_listener(
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
-            flush_bridge.persist();
+            flush_bridge.persist_async().await;
         }
     });
 
@@ -1477,6 +1488,43 @@ mod tests {
         assert_eq!(
             view.live_projection(cn_ip, now_ns).unwrap().outbound_id,
             CORE7_OUT_DIRECT
+        );
+        drop(layout);
+    }
+
+    #[tokio::test]
+    async fn persist_async_writes_valid_snapshot_off_tokio_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join("projection.snapshot");
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (layout, view) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = 4;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let bridge = Arc::new(ProjectionBridge::new(Arc::clone(&view), snap_path.clone()));
+        assert_eq!(
+            bridge.ingest(&ProjectionPayload {
+                qname: Some("www.baidu.com".to_string()),
+                resp_ip: Some("180.101.49.44".to_string()),
+                ips: Vec::new(),
+                rcode: Some("NOERROR".to_string()),
+                ttl: Some(300),
+                scope: Some("global".to_string()),
+            }),
+            1
+        );
+        bridge.persist_async().await;
+        assert!(snap_path.exists(), "snapshot file must be written by persist_async");
+
+        let bridge2 = ProjectionBridge::new(Arc::clone(&view), snap_path);
+        assert_eq!(bridge2.hydrate(), 1);
+        assert_eq!(
+            bridge2.lookup_domain_by_ip(IpAddr::V4(Ipv4Addr::new(180, 101, 49, 44))).as_deref(),
+            Some("www.baidu.com")
         );
         drop(layout);
     }

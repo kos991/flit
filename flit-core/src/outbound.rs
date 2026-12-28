@@ -37,6 +37,29 @@ use crate::projection::{ProjectionBridge, monotonic_now_ns};
 
 pub type CandidateNode = (Uuid, String, NodeProtocol, String, u16);
 
+const MAX_MUX_WARM_CARRIERS: usize = 4;
+
+pub(crate) const BUILTIN_CN_DNS_IPS: [Ipv4Addr; 5] = [
+    Ipv4Addr::new(223, 5, 5, 5),
+    Ipv4Addr::new(223, 6, 6, 6),
+    Ipv4Addr::new(119, 29, 29, 29),
+    Ipv4Addr::new(101, 198, 198, 198),
+    Ipv4Addr::new(101, 226, 4, 6),
+];
+
+fn is_oxidns_process_name(pname: &str) -> bool {
+    let low = pname.trim().to_ascii_lowercase();
+    low == "oxidns"
+        || low == "mosdns"
+        || low.starts_with("oxidns-")
+        || low.starts_with("mosdns-")
+        || low.starts_with("query-recorder")
+}
+
+fn is_builtin_cn_dns_ip(ip: Ipv4Addr) -> bool {
+    BUILTIN_CN_DNS_IPS.contains(&ip)
+}
+
 pub struct PreparedGateway {
     router: Arc<Router>,
     expressions: Vec<String>,
@@ -261,7 +284,7 @@ impl Core7Outbound {
     ) -> Result<Self> {
         config.ensure_builtin_nodes();
 
-        let mux_warm = config.global.mux_warm_carriers.clamp(1, 16);
+        let mux_warm = config.global.mux_warm_carriers.clamp(1, MAX_MUX_WARM_CARRIERS);
         set_mux_warm_carriers(mux_warm);
 
         let proxy_nodes: Vec<_> = config
@@ -456,10 +479,19 @@ impl Core7Outbound {
 
     pub fn route(&self, flow: &ConnectionInfo) -> (String, String, Option<u32>) {
         if let Some(pname) = flow.process_name.as_deref() {
-            if (pname.eq_ignore_ascii_case("oxidns") || pname.eq_ignore_ascii_case("mosdns"))
-                && flow.dst_port == 53
-            {
-                return ("direct".to_string(), "builtin:oxidns_dns".to_string(), None);
+            if is_oxidns_process_name(pname) {
+                if flow.dst_port == 53 {
+                    return ("direct".to_string(), "builtin:oxidns_dns".to_string(), None);
+                }
+                if let IpAddr::V4(v4) = flow.dst_ip.to_canonical()
+                    && is_builtin_cn_dns_ip(v4)
+                {
+                    return (
+                        "direct".to_string(),
+                        "builtin:oxidns_cn_doh".to_string(),
+                        None,
+                    );
+                }
             }
             if pname.eq_ignore_ascii_case("nexttrace") {
                 return ("direct".to_string(), "builtin:nexttrace".to_string(), None);
@@ -586,17 +618,27 @@ impl Core7Outbound {
         *self.healthy_order.write().unwrap() = ids;
     }
 
-    pub fn fallback_node_after(&self, failed_id: Uuid) -> Option<(Uuid, String)> {
+    pub fn fallback_candidates_after(&self, failed_id: Uuid) -> Vec<(Uuid, String)> {
         let healthy = self.healthy_order.read().unwrap().clone();
         let cands = self.candidate_nodes.read().unwrap();
+        let mut ordered = Vec::with_capacity(cands.len());
         for id in healthy.iter() {
             if *id != failed_id
                 && let Some((_, name, _, _, _)) = cands.iter().find(|(cid, _, _, _, _)| cid == id)
             {
-                return Some((*id, name.clone()));
+                ordered.push((*id, name.clone()));
             }
         }
-        None
+        for (cid, name, _, _, _) in cands.iter() {
+            if *cid != failed_id && !ordered.iter().any(|(id, _)| id == cid) {
+                ordered.push((*cid, name.clone()));
+            }
+        }
+        ordered
+    }
+
+    pub fn fallback_node_after(&self, failed_id: Uuid) -> Option<(Uuid, String)> {
+        self.fallback_candidates_after(failed_id).into_iter().next()
     }
 
     pub fn switch_active_node(&self, id_or_name: &str) -> bool {
@@ -984,7 +1026,7 @@ impl Core7Outbound {
 
     async fn warm_carriers_once(&self) -> usize {
         let _guard = self.selector_warm_lock.lock().await;
-        let floor = self.mux_warm_carriers.min(12);
+        let floor = self.mux_warm_carriers.min(MAX_MUX_WARM_CARRIERS);
         let (active_id, active_name, active_proto) = self.active_node();
         if matches!(active_proto, NodeProtocol::Direct | NodeProtocol::Block) {
             return 1;
@@ -1528,15 +1570,35 @@ async fn handle_gateway_tcp(
             (ps, node_name)
         }
         Err(first_err) if use_active => {
-            if let Some((fb_id, fb_name)) = outbound.fallback_node_after(node_id) {
+            let streak = outbound.record_active_dial_failure();
+            let fallbacks = outbound.fallback_candidates_after(node_id);
+            let mut recovered = None;
+            let mut last_err = first_err;
+            for (fb_id, fb_name) in fallbacks.into_iter().take(2) {
                 eprintln!(
-                    "flit-core primary dial failed ({first_err:#}), retrying via fallback node {fb_name}"
+                    "flit-core primary dial failed (streak={streak}: {last_err:#}), retrying via fallback node {fb_name}"
                 );
                 carrier.store(0, Ordering::Relaxed);
-                let ps = observer.scope(outbound.registry.dial_runtime(
-                    outbound.current_generation(), fb_id, orig_dst, dial_dom, Duration::from_secs(8),
-                )).await?;
-                let streak = outbound.record_active_dial_failure();
+                match observer
+                    .scope(outbound.registry.dial_runtime(
+                        outbound.current_generation(),
+                        fb_id,
+                        orig_dst,
+                        dial_dom,
+                        Duration::from_secs(6),
+                    ))
+                    .await
+                {
+                    Ok(ps) => {
+                        recovered = Some((ps, fb_id, fb_name));
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = err;
+                    }
+                }
+            }
+            if let Some((ps, fb_id, fb_name)) = recovered {
                 if streak >= 3
                     && outbound.active_node().0 == node_id
                     && outbound.switch_active_node(&fb_id.to_string())
@@ -1558,7 +1620,7 @@ async fn handle_gateway_tcp(
                 }
                 (ps, fb_name)
             } else {
-                return Err(first_err);
+                return Err(last_err);
             }
         }
         Err(err) => return Err(err),
@@ -4442,5 +4504,92 @@ routing {
         assert_eq!(closed, 1);
         assert!(rx_yt.try_recv().is_ok(), "changed flow must be cancelled immediately");
         assert!(rx_search.try_recv().is_err(), "unchanged flow on same device must stay alive");
+    }
+
+    #[test]
+    fn oxidns_worker_threads_and_cn_bootstrap_doh_stay_direct_and_mux_warm_clamps_to_four() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg,
+            r#"global {
+    mux_warm_carriers: 16
+}
+node {
+    n1: 'socks5://127.0.0.1:1081'
+    n2: 'socks5://127.0.0.1:1082'
+    n3: 'socks5://127.0.0.1:1083'
+}
+group {
+    Proxy {
+        filter: name(n1, n2, n3)
+    }
+}
+routing {
+    pname(oxidns) && dip(223.5.5.5, 223.6.6.6, 101.198.198.198, 101.226.4.6) -> direct(must)
+    fallback: Proxy
+}
+"#,
+        )
+        .unwrap();
+        let ob = Core7Outbound::load_from_dae(&cfg, Some("n1")).unwrap();
+        assert_eq!(ob.mux_warm_carriers, 4, "mux_warm_carriers must clamp to <= 4 to prevent burst dial storms");
+
+        // Switch to global proxy mode (mode=2) to verify builtin invariants cannot be overridden.
+        ob.set_routing_mode("global");
+        let make_host_flow = |dst_ip: Ipv4Addr, dst_port: u16, comm: &str| ConnectionInfo {
+            domain: None,
+            dst_ip: IpAddr::V4(dst_ip),
+            dst_port,
+            src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            src_port: 44624,
+            protocol: "tcp",
+            process_name: Some(comm.to_string()),
+            mac: None,
+            dscp: None,
+        };
+
+        // oxidns-worker & query-recorder- on port 53 -> direct
+        assert_eq!(
+            ob.route(&make_host_flow(Ipv4Addr::new(1, 1, 1, 1), 53, "oxidns-worker")).0,
+            "direct"
+        );
+        assert_eq!(
+            ob.route(&make_host_flow(Ipv4Addr::new(8, 8, 8, 8), 53, "query-recorder-")).0,
+            "direct"
+        );
+        // oxidns-worker to all CN DoH / bootstrap DNS IPs on :443 -> direct even in global mode
+        for ip in [
+            Ipv4Addr::new(223, 5, 5, 5),
+            Ipv4Addr::new(223, 6, 6, 6),
+            Ipv4Addr::new(119, 29, 29, 29),
+            Ipv4Addr::new(101, 198, 198, 198),
+            Ipv4Addr::new(101, 226, 4, 6),
+        ] {
+            assert_eq!(
+                ob.route(&make_host_flow(ip, 443, "oxidns-worker")).0,
+                "direct",
+                "CN DoH upstream {ip}:443 from oxidns-worker must never route into Proxy"
+            );
+        }
+        // oxidns-worker to overseas DoH (1.1.1.1:443) still routes via Proxy
+        assert_eq!(
+            ob.route(&make_host_flow(Ipv4Addr::new(1, 1, 1, 1), 443, "oxidns-worker")).0,
+            "Proxy"
+        );
+
+        // Fallback candidate ordering: even when healthy_order only contains n1 (boot state)
+        // or is empty, fallback_candidates_after(n1) still yields n2 and n3!
+        let cands = ob.candidate_nodes_snapshot();
+        let n1_id = cands[0].0;
+        let n2_id = cands[1].0;
+        let n3_id = cands[2].0;
+        ob.set_healthy_order(vec![n1_id]);
+        let fbs = ob.fallback_candidates_after(n1_id);
+        assert_eq!(fbs.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![n2_id, n3_id]);
+
+        ob.set_healthy_order(vec![n3_id, n1_id]);
+        let fbs2 = ob.fallback_candidates_after(n1_id);
+        assert_eq!(fbs2.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![n3_id, n2_id]);
     }
 }

@@ -145,6 +145,7 @@ struct AutoSelector {
     better_candidate: Option<(Uuid, u32)>,
     last_switch: Option<Instant>,
     l7_backoff_until: HashMap<Uuid, Instant>,
+    node_failover_history: HashMap<Uuid, (u32, Instant)>,
     pinned_failover_count: u32,
     last_pinned_failover: Option<Instant>,
 }
@@ -153,6 +154,11 @@ impl AutoSelector {
     const EWMA_ALPHA: f64 = 0.3;
     const QUALITY_SWITCH_COOLDOWN: Duration = Duration::from_secs(60);
     const L7_REJECT_BACKOFF: Duration = Duration::from_secs(300);
+    const AUTO_FLAP_WINDOW: Duration = Duration::from_secs(1800);
+    const AUTO_QUARANTINE_STEP_1: Duration = Duration::from_secs(300);
+    const AUTO_QUARANTINE_STEP_2: Duration = Duration::from_secs(900);
+    const AUTO_QUARANTINE_STEP_3: Duration = Duration::from_secs(3600);
+    const AUTO_QUARANTINE_MAX: Duration = Duration::from_secs(21600);
     const PINNED_RECOVER_BASE_COOLDOWN: Duration = Duration::from_secs(60);
     const PINNED_RECOVER_MID_COOLDOWN: Duration = Duration::from_secs(180);
     const PINNED_RECOVER_MAX_COOLDOWN: Duration = Duration::from_secs(300);
@@ -192,9 +198,10 @@ impl AutoSelector {
         active_l7_ms: Option<u64>,
         active_l7_failed_once: bool,
     ) -> Option<Uuid> {
-        if self
-            .last_switch
-            .is_some_and(|t| now.saturating_duration_since(t) < Self::QUALITY_SWITCH_COOLDOWN)
+        if !active_l7_failed_once
+            && self
+                .last_switch
+                .is_some_and(|t| now.saturating_duration_since(t) < Self::QUALITY_SWITCH_COOLDOWN)
         {
             self.better_candidate = None;
             return None;
@@ -243,7 +250,9 @@ impl AutoSelector {
         };
         self.better_candidate = Some((best_id, streak));
 
-        let needed = if active_degraded {
+        let needed = if active_l7_failed_once {
+            1
+        } else if active_degraded {
             Self::DEGRADED_STREAK_REQUIRED
         } else {
             Self::NORMAL_STREAK_REQUIRED
@@ -284,8 +293,33 @@ impl AutoSelector {
     }
 
     fn record_l7_reject(&mut self, id: Uuid, now: Instant) {
-        self.l7_backoff_until.insert(id, now + Self::L7_REJECT_BACKOFF);
+        let deadline = now + Self::L7_REJECT_BACKOFF;
+        let entry = self.l7_backoff_until.entry(id).or_insert(deadline);
+        if *entry < deadline {
+            *entry = deadline;
+        }
         self.better_candidate = None;
+    }
+
+    fn record_node_failure(&mut self, id: Uuid, now: Instant) -> Duration {
+        let count = match self.node_failover_history.get(&id).copied() {
+            Some((prev_count, last_at))
+                if now.saturating_duration_since(last_at) <= Self::AUTO_FLAP_WINDOW =>
+            {
+                prev_count.saturating_add(1)
+            }
+            _ => 1,
+        };
+        self.node_failover_history.insert(id, (count, now));
+        let quarantine = match count {
+            0 | 1 => Self::AUTO_QUARANTINE_STEP_1,
+            2 => Self::AUTO_QUARANTINE_STEP_2,
+            3 => Self::AUTO_QUARANTINE_STEP_3,
+            _ => Self::AUTO_QUARANTINE_MAX,
+        };
+        self.l7_backoff_until.insert(id, now + quarantine);
+        self.better_candidate = None;
+        quarantine
     }
 
     fn record_pinned_failover(&mut self, failed_pref_id: Uuid, now: Instant) {
@@ -298,7 +332,7 @@ impl AutoSelector {
             self.pinned_failover_count = 1;
         }
         self.last_pinned_failover = Some(now);
-        self.record_l7_reject(failed_pref_id, now);
+        self.record_node_failure(failed_pref_id, now);
     }
 
     fn pinned_recover_cooldown(&self) -> Duration {
@@ -329,9 +363,20 @@ impl AutoSelector {
     fn reset_transient(&mut self) {
         self.better_candidate = None;
         self.l7_backoff_until.clear();
+        self.node_failover_history.clear();
         self.last_switch = None;
         self.pinned_failover_count = 0;
         self.last_pinned_failover = None;
+    }
+
+    fn prune_candidates(&mut self, candidates: &[crate::outbound::CandidateNode]) {
+        let keep: HashSet<Uuid> = candidates.iter().map(|(id, ..)| *id).collect();
+        self.tcp_ewma_ms.retain(|id, _| keep.contains(id));
+        self.l7_backoff_until.retain(|id, _| keep.contains(id));
+        self.node_failover_history.retain(|id, _| keep.contains(id));
+        if self.better_candidate.is_some_and(|(id, _)| !keep.contains(&id)) {
+            self.better_candidate = None;
+        }
     }
 
     fn ranked_healthy_ids(
@@ -385,6 +430,16 @@ fn next_pinned_recover_streak(current: u32, pref_alive: bool) -> (u32, bool) {
     }
     let next = current.saturating_add(1);
     (next, next >= PINNED_RECOVER_STREAK_REQUIRED)
+}
+
+fn should_destroy_old_node_sockets(
+    flush_proxy_flows: bool,
+    profile: honk_outbound::util::ProxyTcpProfile,
+    used_by_other_group: bool,
+) -> bool {
+    flush_proxy_flows
+        && profile == honk_outbound::util::ProxyTcpProfile::Configured
+        && !used_by_other_group
 }
 
 pub struct ControlPlane {
@@ -532,7 +587,7 @@ impl ControlPlane {
         if manual && *self.preferred_node_id.read().unwrap() == Some(old_id) {
             sel.record_pinned_failover(old_id, now);
         } else {
-            sel.record_l7_reject(old_id, now);
+            sel.record_node_failure(old_id, now);
         }
     }
 
@@ -540,7 +595,7 @@ impl ControlPlane {
         use honk_outbound::util::{ProxyTcpProfile, proxy_tcp_profile};
 
         let delay = match proxy_tcp_profile() {
-            ProxyTcpProfile::Configured => Duration::from_secs(30),
+            ProxyTcpProfile::Configured => Duration::from_secs(12),
             ProxyTcpProfile::LossTolerant => Duration::from_secs(8),
         };
         let cp = Arc::clone(self);
@@ -601,7 +656,7 @@ impl ControlPlane {
                 // Backup TCP nodes use lightweight TCP probe to avoid burning idle proxy connections.
                 let quadrant = probe_quadrant_for(&host, proto);
                 let (health, sample_latency, sample_alive) = if is_udp_only_protocol(proto) {
-                    let h = probe_http_target(reg, gen_reg, id).await;
+                    let h = probe_http_target_with_mode(reg, gen_reg, id, is_active).await;
                     let lat = h.latency_ms;
                     let alive = h.alive;
                     (h, lat, alive)
@@ -610,7 +665,7 @@ impl ControlPlane {
                     let tcp_latency = tcp.latency_ms;
                     let tcp_alive = tcp.alive;
                     let health = if is_active {
-                        probe_http_target(reg, gen_reg, id).await
+                        probe_http_target_with_mode(reg, gen_reg, id, true).await
                     } else {
                         tcp
                     };
@@ -753,7 +808,8 @@ impl ControlPlane {
             } else {
                 false
             };
-            if !switched_early && streak >= 2 {
+            let required_failover_streak = if manual { 2 } else { 1 };
+            if !switched_early && streak >= required_failover_streak {
                 let pref_if_manual = if manual {
                     *self.preferred_node_id.read().unwrap()
                 } else {
@@ -794,7 +850,11 @@ impl ControlPlane {
                         if manual && pref_if_manual == Some(active_id) {
                             sel.record_pinned_failover(active_id, now);
                         } else {
-                            sel.record_l7_reject(active_id, now);
+                            let quarantine = sel.record_node_failure(active_id, now);
+                            eprintln!(
+                                "core7 auto-select: quarantined failed node {active_name} for {}s",
+                                quarantine.as_secs()
+                            );
                         }
                         break;
                     }
@@ -829,10 +889,11 @@ impl ControlPlane {
             .lock()
             .unwrap()
             .record_switch(Instant::now());
-        if honk_outbound::util::proxy_tcp_profile()
-            == honk_outbound::util::ProxyTcpProfile::Configured
-            && !self.outbound.is_node_used_by_non_proxy_group(old_id)
-            && let Some(ref bpf) = self.bpf
+        if should_destroy_old_node_sockets(
+            flush_proxy_flows,
+            honk_outbound::util::proxy_tcp_profile(),
+            self.outbound.is_node_used_by_non_proxy_group(old_id),
+        ) && let Some(ref bpf) = self.bpf
         {
             self.outbound.destroy_node_sockets(bpf, old_id);
         }
@@ -887,10 +948,15 @@ impl ControlPlane {
                 active_l7_failed_once,
             );
             if switched && active_degraded {
-                self.auto_selector
+                let quarantine = self
+                    .auto_selector
                     .lock()
                     .unwrap()
-                    .record_l7_reject(active_id, Instant::now());
+                    .record_node_failure(active_id, Instant::now());
+                eprintln!(
+                    "core7 auto-select: quarantined degraded node {active_name} for {}s",
+                    quarantine.as_secs()
+                );
             }
             return switched;
         }
@@ -1340,6 +1406,10 @@ impl ControlPlane {
         }
         let active_id = self.outbound.active_node().0;
         let candidates = self.outbound.candidate_nodes_snapshot();
+        self.auto_selector
+            .lock()
+            .unwrap()
+            .prune_candidates(&candidates);
         {
             let mut pref = self.preferred_node_id.write().unwrap();
             if pref.is_none_or(|pid| !candidates.iter().any(|(id, ..)| *id == pid)) {
@@ -1754,14 +1824,16 @@ impl ControlPlane {
             })
             .collect();
 
+        let active_id_now = self.outbound.active_node().0;
         let mut futs = Vec::with_capacity(targets.len());
         for (id, name, proto, host, port) in targets {
             let reg = Arc::clone(&self.outbound.registry);
             let gen_c = self.outbound.current_generation();
+            let use_prod = id == active_id_now;
             futs.push(tokio::spawn(async move {
                 let actual_kind = effective_probe_kind(kind, proto);
                 let nh = match actual_kind {
-                    ProbeKind::Http => probe_http_target(reg, gen_c, id).await,
+                    ProbeKind::Http => probe_http_target_with_mode(reg, gen_c, id, use_prod).await,
                     ProbeKind::TcpConnect => probe_tcp_endpoint(&host, port, proto).await,
                 };
                 let quadrant = probe_quadrant_for(&host, proto);
@@ -2754,6 +2826,15 @@ pub(crate) async fn probe_http_target(
     generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     id: Uuid,
 ) -> NodeHealth {
+    probe_http_target_with_mode(registry, generation, id, false).await
+}
+
+pub(crate) async fn probe_http_target_with_mode(
+    registry: Arc<honk_outbound::proxy::ProxyRegistry>,
+    generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    id: Uuid,
+    use_production_pool: bool,
+) -> NodeHealth {
     use honk_outbound::urltest::{http_probe_request, validate_routed_http_probe};
 
     let result = tokio::time::timeout(HTTP_PROBE_BUDGET, async {
@@ -2773,7 +2854,8 @@ pub(crate) async fn probe_http_target(
             .get(&id)
             .map(|rt| rt.node.as_ref().clone())
             .ok_or(ProbeFailure::Failed("node_not_found"))?;
-        let (proxy, ephemeral_guard) = if node.protocol() != NodeProtocol::Chain
+        let (proxy, ephemeral_guard) = if !use_production_pool
+            && node.protocol() != NodeProtocol::Chain
             && let Ok(guard) = honk_outbound::runtime::NodeRuntime::try_ephemeral_guarded(&node)
             && let Some(entry) = registry.find(node.protocol())
         {
@@ -4167,5 +4249,111 @@ mod auto_selector_tests {
         sel.reset_transient();
         assert_eq!(sel.pinned_failover_count, 0);
         assert!(sel.can_attempt_pinned_recovery(t2 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn auto_selector_escalates_quarantine_on_repeated_node_failures_and_switches_on_first_active_failure() {
+        let mut sel = AutoSelector::default();
+        let flappy = Uuid::from_u128(101);
+        let stable = Uuid::from_u128(202);
+        let t0 = Instant::now();
+
+        // Even right after a switch (within 60s quality cooldown), an active L7 failure
+        // (`active_l7_failed_once = true`) must pick the healthy backup on strike 1!
+        sel.record_switch(t0);
+        sel.observe_samples(&[(flappy, Some(45)), (stable, Some(140))]);
+        assert_eq!(
+            sel.decide(t0 + Duration::from_secs(12), flappy, None, true),
+            Some(stable)
+        );
+
+        // 1st active failure quarantines flappy for 5m (300s).
+        sel.record_switch(t0 + Duration::from_secs(12));
+        sel.record_node_failure(flappy, t0 + Duration::from_secs(12));
+        for _ in 0..4 {
+            assert_eq!(
+                sel.decide(t0 + Duration::from_secs(250), stable, Some(140), false),
+                None
+            );
+        }
+        // After 5m+12s, 1st quarantine expires (3 consecutive quality ticks allow recovery).
+        let mut pick = None;
+        for _ in 0..3 {
+            pick = sel.decide(t0 + Duration::from_secs(315), stable, Some(140), false);
+        }
+        assert_eq!(pick, Some(flappy));
+
+        // 2nd failure within 30m escalates quarantine to 15m (900s).
+        let t2 = t0 + Duration::from_secs(330);
+        sel.record_switch(t2);
+        sel.record_node_failure(flappy, t2);
+        for _ in 0..4 {
+            assert_eq!(
+                sel.decide(t2 + Duration::from_secs(600), stable, Some(140), false),
+                None,
+                "2nd failure must hold flappy node in quarantine past 5m (up to 15m)"
+            );
+        }
+        let mut pick2 = None;
+        for _ in 0..3 {
+            pick2 = sel.decide(t2 + Duration::from_secs(901), stable, Some(140), false);
+        }
+        assert_eq!(pick2, Some(flappy));
+
+        // 3rd failure within 30m escalates quarantine to 60m (3600s).
+        let t3 = t2 + Duration::from_secs(920);
+        sel.record_switch(t3);
+        sel.record_node_failure(flappy, t3);
+        for _ in 0..4 {
+            assert_eq!(
+                sel.decide(t3 + Duration::from_secs(1800), stable, Some(140), false),
+                None,
+                "3rd failure must hold flappy node in quarantine for 60m"
+            );
+        }
+
+        // 4th failure within 30m escalates quarantine to 6h (21600s).
+        let t4 = t3 + Duration::from_secs(100);
+        sel.record_node_failure(flappy, t4);
+        for _ in 0..4 {
+            assert_eq!(
+                sel.decide(t4 + Duration::from_secs(7200), stable, Some(140), false),
+                None,
+                "4th failure must hold flappy node in quarantine for 6h"
+            );
+        }
+
+        // Manual reset clears node quarantine immediately.
+        sel.reset_transient();
+        let mut pick_reset = None;
+        for _ in 0..3 {
+            pick_reset = sel.decide(t4 + Duration::from_secs(7201), stable, Some(140), false);
+        }
+        assert_eq!(pick_reset, Some(flappy));
+    }
+
+    #[test]
+    fn graceful_quality_switch_does_not_destroy_old_node_sockets() {
+        use honk_outbound::util::ProxyTcpProfile;
+        assert!(!should_destroy_old_node_sockets(
+            false,
+            ProxyTcpProfile::Configured,
+            false
+        ));
+        assert!(should_destroy_old_node_sockets(
+            true,
+            ProxyTcpProfile::Configured,
+            false
+        ));
+        assert!(!should_destroy_old_node_sockets(
+            true,
+            ProxyTcpProfile::Configured,
+            true
+        ));
+        assert!(!should_destroy_old_node_sockets(
+            true,
+            ProxyTcpProfile::LossTolerant,
+            false
+        ));
     }
 }

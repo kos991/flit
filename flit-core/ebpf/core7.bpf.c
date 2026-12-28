@@ -1628,7 +1628,13 @@ int core7_cgroup_connect4(struct bpf_sock_addr *ctx)
         return 1;
 
     __u32 dst_ip = ctx->user_ip4;
-    if (is_cn_or_bypass_ip4(dst_ip, a)) {
+    /* Always bypass private/bypass IPs for host sockets; in non-global modes also
+     * bypass geoip:cn regardless of LAN device userspace_policy overrides. */
+    if (a->hdr.routing_mode != CORE7_ROUTE_MODE_GLOBAL && is_cn_or_bypass_ip4(dst_ip, NULL)) {
+        __sync_fetch_and_add(&a->hdr.cgroup_direct_bypasses, 1);
+        return 1;
+    }
+    if (is_private_or_special_ip4(dst_ip) || bpf_map_lookup_elem(&core7_bypass_ip4_map, &dst_ip)) {
         __sync_fetch_and_add(&a->hdr.cgroup_direct_bypasses, 1);
         return 1;
     }
