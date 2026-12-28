@@ -185,6 +185,11 @@ fn webpki_tls_connector() -> TlsConnector {
 async fn download_subscription_body(subscription: &Subscription) -> Result<String> {
     let mut current_url = url::Url::parse(subscription.url.trim())
         .with_context(|| format!("invalid subscription URL '{}'", subscription.url))?;
+    let initial_origin = (
+        current_url.scheme().to_string(),
+        current_url.host_str().unwrap_or("").to_ascii_lowercase(),
+        current_url.port_or_known_default().unwrap_or(0),
+    );
 
     for _ in 0..=MAX_SUBSCRIPTION_REDIRECTS {
         let scheme = current_url.scheme();
@@ -215,14 +220,18 @@ async fn download_subscription_body(subscription: &Subscription) -> Result<Strin
             "GET {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",
             subscription.user_agent.as_deref().unwrap_or("flit-core/0.2")
         );
-        for (k, v) in &subscription.headers {
-            if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
-                req.push_str(&format!("{k}: {v}\r\n"));
+        let same_origin = (scheme.to_string(), host.to_ascii_lowercase(), port) == initial_origin;
+        if same_origin {
+            for (k, v) in &subscription.headers {
+                if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+                    req.push_str(&format!("{k}: {v}\r\n"));
+                }
             }
         }
         req.push_str("\r\n");
 
-        let tcp = TcpStream::connect((host.as_str(), port))
+        let connect_host = host.trim_matches(['[', ']']);
+        let tcp = TcpStream::connect((connect_host, port))
             .await
             .with_context(|| format!("connect to {host}:{port}"))?;
         let _ = tcp.set_nodelay(true);
@@ -430,5 +439,60 @@ mod tests {
         assert_eq!(parsed_b64.len(), 2);
         assert_eq!(parsed_b64[0].id, parsed_raw[0].id);
         assert_eq!(parsed_b64[1].id, parsed_raw[1].id);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_custom_headers_and_parses_flit_nodes() {
+        use tokio::net::TcpListener;
+
+        let target_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_lis.local_addr().unwrap();
+        let tok = "ab".repeat(32);
+        let body_link = format!("flit://{tok}@bwg.wwa.im:8443?sni=bwg.wwa.im#bwg_lane\n");
+        let target_task = tokio::spawn(async move {
+            let (mut sock, _) = target_lis.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = std::str::from_utf8(&buf[..n]).unwrap().to_ascii_lowercase();
+            assert!(
+                !req_text.contains("authorization:"),
+                "cross-origin redirect leaked Authorization header: {req_text}"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_link.len(),
+                body_link
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let origin_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin_lis.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = std::str::from_utf8(&buf[..n]).unwrap().to_ascii_lowercase();
+            assert!(req_text.contains("authorization: bearer secret-sub-token"));
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/sub\r\nConnection: close\r\n\r\n",
+                target_addr.port()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut sub = Subscription {
+            name: "redir_sub".into(),
+            url: format!("http://127.0.0.1:{}/start", origin_addr.port()),
+            enabled: true,
+            ..Default::default()
+        };
+        sub.headers
+            .insert("Authorization".into(), "Bearer secret-sub-token".into());
+        let downloaded = download_subscription_body(&sub).await.unwrap();
+        target_task.await.unwrap();
+        let nodes = parse_subscription_body(&downloaded, "redir_sub").unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "bwg_lane");
     }
 }

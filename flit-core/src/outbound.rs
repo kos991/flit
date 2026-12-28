@@ -1075,7 +1075,12 @@ impl Core7Outbound {
                     return (false, Duration::ZERO, id, name, proto);
                 }
                 let t0 = Instant::now();
-                let addr_str = format!("{host}:{port}");
+                let bare = host.trim().trim_matches(['[', ']']);
+                let addr_str = if bare.contains(':') {
+                    format!("[{bare}]:{port}")
+                } else {
+                    format!("{bare}:{port}")
+                };
                 let timeout = Duration::from_millis(1500);
                 let ok = tokio::time::timeout(timeout, TcpStream::connect(&addr_str))
                     .await
@@ -4356,14 +4361,13 @@ routing {
         let srv_addr = std_listener.local_addr().unwrap();
         drop(std_listener);
 
-        let bundle = flit_lane::config::generate_server_bundle(
-            "127.0.0.1",
-            srv_addr.port(),
-            "localhost",
-            "bwg_lane",
-            5,
-            None,
-        )
+        let bundle = flit_lane::config::generate_server_bundle(&flit_lane::KeygenOptions {
+            host: "127.0.0.1".into(),
+            port: srv_addr.port(),
+            sni: "localhost".into(),
+            node_name: "bwg_lane".into(),
+            lanes: 5,
+        })
         .unwrap();
         let listener = tokio::net::TcpListener::bind(srv_addr).await.unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

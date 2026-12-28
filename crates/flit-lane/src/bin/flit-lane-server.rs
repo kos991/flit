@@ -98,6 +98,11 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
             max_skew_secs: bundle.server_config.max_skew_secs,
         };
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg)? + "\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+        }
         println!("WROTE_CONFIG={}", cfg_path.display());
     }
     println!("SHARE_LINK={}", bundle.share_link);
@@ -133,7 +138,22 @@ async fn cmd_run(args: &[String]) -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         let _ = shutdown_tx.send(true);
     });
     serve_with_shutdown(listener, cfg, shutdown_rx).await

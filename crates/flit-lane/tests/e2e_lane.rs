@@ -498,6 +498,15 @@ fn cli_keygen_writes_valid_server_config_and_share_link() {
     let loaded_srv = ServerConfig::load_file(&dir.path().join("server.json")).unwrap();
     assert_eq!(loaded_srv.fallback_addr, Some("127.0.0.1:8080".parse().unwrap()));
     loaded_srv.build_tls_acceptor().expect("build TLS acceptor from disk PEMs");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("server.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "server.json containing PSK must be 0o600");
+    }
 }
 
 #[tokio::test]
@@ -549,4 +558,183 @@ async fn ephemeral_tcp_probe_keeps_pool_cold_and_hint_replenish_warms_lanes_with
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn mark_closed_terminates_writer_task_and_frees_connection_arc() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = target_listener.accept().await;
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let (stream, eph_conn) = pool
+        .dial_ephemeral_tcp(target_addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    let weak = Arc::downgrade(&eph_conn);
+    drop(stream);
+    eph_conn.mark_closed();
+    drop(eph_conn);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    while weak.upgrade().is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        weak.upgrade().is_none(),
+        "LaneConnection Arc leaked after mark_closed() (writer task reference cycle)"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn concurrent_pings_on_same_lane_never_collide_or_close_lane() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let _ = pool.probe_ping(Duration::from_secs(3)).await.unwrap();
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let p = pool.clone();
+        set.spawn(async move { p.probe_ping(Duration::from_secs(2)).await });
+    }
+    while let Some(res) = set.join_next().await {
+        let rtt = res.unwrap().expect("concurrent ping must not collide or time out");
+        assert!(rtt < Duration::from_secs(2));
+    }
+    assert!(pool.stats().live >= 1, "lane must stay healthy after 32 concurrent pings");
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn udp_large_packet_queued_bytes_never_underflows() {
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.lanes = 1;
+
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_target = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+            let _ = udp_echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let sess = pool
+        .dial_udp(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_target.port()),
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+    let large = vec![0xABu8; 2048];
+    for _ in 0..64 {
+        sess.send_packet(&large).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = target_listener.accept().await {
+            let _ = s.write_all(b"OK").await;
+        }
+    });
+    let mut tcp_s = pool.dial_tcp(target_addr, None, Duration::from_secs(2)).await.unwrap();
+    let mut b = [0u8; 2];
+    tcp_s.read_exact(&mut b).await.unwrap();
+    assert_eq!(&b, b"OK");
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn mbb_transient_dial_failure_resets_roll_trigger_and_release_warm_fences_inflight_rotation() {
+    let (srv_addr, mut node_cfg, srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.lanes = 1;
+
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let opts = LanePoolOptions {
+        roll_bytes_min: 4096,
+        roll_bytes_max: 4096,
+        roll_age_min: Duration::from_secs(600),
+        roll_age_max: Duration::from_secs(600),
+    };
+    let pool = NodeLanePool::new(node_cfg, opts);
+    let mut s1 = pool.dial_tcp(echo_addr, None, Duration::from_secs(3)).await.unwrap();
+
+    // Stop server listener and bind a temporary rejector on srv_addr so the first MBB replacement
+    // dial fails deterministically in <10ms while the already-established lane connection stays open!
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+    let reject_listener = TcpListener::bind(srv_addr).await.unwrap();
+    let reject_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = reject_listener.accept().await {
+            drop(sock);
+        }
+    });
+
+    let chunk = vec![0x33u8; 8192];
+    s1.write_all(&chunk).await.unwrap();
+    let mut echoed = vec![0u8; 8192];
+    s1.read_exact(&mut echoed).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), reject_task).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(pool.stats().rotations, 0);
+
+    // Re-bind flit-lane-server on the exact same port; next write on s1 must re-trigger MBB rotation!
+    let listener2 = TcpListener::bind(srv_addr).await.unwrap();
+    let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let srv_task2 = tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener2, srv_cfg, shutdown_rx2).await;
+    });
+
+    s1.write_all(&chunk).await.unwrap();
+    s1.read_exact(&mut echoed).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while pool.stats().rotations == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        pool.stats().rotations >= 1,
+        "MBB rotation must recover and succeed after transient dial failure"
+    );
+
+    drop(s1);
+    pool.release_warm().await;
+    assert_eq!(pool.stats().live, 0);
+
+    let _ = shutdown_tx2.send(true);
+    let _ = srv_task2.await;
+}
+
 

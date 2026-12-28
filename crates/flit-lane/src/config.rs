@@ -98,7 +98,7 @@ impl FlitLaneNodeConfig {
         let provider = ring_provider();
         let mut cfg = if let Some(pin) = self.pin_sha256 {
             ClientConfig::builder_with_provider(Arc::clone(&provider))
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier {
                     expected_sha256: pin,
@@ -107,7 +107,7 @@ impl FlitLaneNodeConfig {
                 .with_no_client_auth()
         } else if self.skip_cert_verify {
             ClientConfig::builder_with_provider(Arc::clone(&provider))
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier { provider }))
                 .with_no_client_auth()
@@ -115,12 +115,12 @@ impl FlitLaneNodeConfig {
             let mut roots = RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         };
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        cfg.enable_sni = self.sni.parse::< std::net::IpAddr >().is_err();
+        cfg.enable_sni = self.sni.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err();
         Ok(TlsConnector::from(Arc::new(cfg)))
     }
 }
@@ -300,7 +300,7 @@ impl ServerConfig {
             .ok_or_else(|| anyhow::anyhow!("no private key found in server PEM"))?;
 
         let mut tls_cfg = RustlsServerConfig::builder_with_provider(ring_provider())
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .context("configure server TLS identity")?;

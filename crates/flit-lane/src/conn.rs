@@ -120,12 +120,22 @@ pub struct LaneConnection {
     queued_bytes: AtomicUsize,
     total_bytes: AtomicU64,
     ewma_rtt_us: AtomicU64,
-    mono_epoch: Instant,
+    next_ping_id: AtomicU64,
 
+    closed_tx: tokio::sync::watch::Sender<bool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
     data_tx: mpsc::Sender<OutboundDataItem>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
-    pings: Mutex<HashMap<u64, oneshot::Sender<u64>>>,
+    pings: Mutex<HashMap<u64, (Instant, oneshot::Sender<u64>)>>,
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
 }
 
 impl LaneConnection {
@@ -138,7 +148,7 @@ impl LaneConnection {
     ) -> Result<Arc<Self>> {
         let is_express = cfg.lanes > 1 && lane_id == 0;
         let lane_role = if is_express { 0 } else { 1 };
-        let endpoint = format!("{}:{}", cfg.host, cfg.port);
+        let endpoint = format_host_port(&cfg.host, cfg.port);
 
         let tcp = tokio::time::timeout(dial_timeout, TcpStream::connect(&endpoint))
             .await
@@ -171,6 +181,7 @@ impl LaneConnection {
         let (mut rd, mut wr) = tokio::io::split(tls);
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
         let (data_tx, mut data_rx) = mpsc::channel::<OutboundDataItem>(128);
+        let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(false);
 
         let conn = Arc::new(Self {
             lane_id,
@@ -187,24 +198,27 @@ impl LaneConnection {
             queued_bytes: AtomicUsize::new(0),
             total_bytes: AtomicU64::new(0),
             ewma_rtt_us: AtomicU64::new(init_rtt_us),
-            mono_epoch: Instant::now(),
+            next_ping_id: AtomicU64::new(1),
+            closed_tx,
             ctrl_tx,
             data_tx,
             streams: Mutex::new(HashMap::new()),
             pings: Mutex::new(HashMap::new()),
         });
 
-        // Writer loop: ALWAYS drains priority ctrl_rx before pulling from data_rx!
-        let conn_w = Arc::clone(&conn);
+        // Writer loop: holds Weak<Self> (zero Arc reference cycle!) and exits immediately on closed_rx!
+        let weak_w = Arc::downgrade(&conn);
         tokio::spawn(async move {
             let mut ctrl_open = true;
             let mut data_open = true;
-            while ctrl_open || data_open {
-                while ctrl_open {
+            while (ctrl_open || data_open) && !*closed_rx.borrow() {
+                while ctrl_open && !*closed_rx.borrow() {
                     match ctrl_rx.try_recv() {
                         Ok(frame) => {
                             if write_frame(&mut wr, &frame).await.is_err() {
-                                conn_w.mark_closed();
+                                if let Some(c) = weak_w.upgrade() {
+                                    c.mark_closed();
+                                }
                                 return;
                             }
                         }
@@ -215,16 +229,21 @@ impl LaneConnection {
                         }
                     }
                 }
-                if !ctrl_open && !data_open {
+                if (!ctrl_open && !data_open) || *closed_rx.borrow() {
                     break;
                 }
                 tokio::select! {
                     biased;
+                    _ = closed_rx.changed() => {
+                        break;
+                    }
                     maybe_ctrl = ctrl_rx.recv(), if ctrl_open => {
                         match maybe_ctrl {
                             Some(frame) => {
                                 if write_frame(&mut wr, &frame).await.is_err() {
-                                    conn_w.mark_closed();
+                                    if let Some(c) = weak_w.upgrade() {
+                                        c.mark_closed();
+                                    }
                                     return;
                                 }
                                 let _ = wr.flush().await;
@@ -235,12 +254,18 @@ impl LaneConnection {
                     maybe_data = data_rx.recv(), if data_open => {
                         match maybe_data {
                             Some(item) => {
-                                conn_w.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
+                                if let Some(c) = weak_w.upgrade() {
+                                    c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
+                                }
                                 if write_frame(&mut wr, &item.frame).await.is_err() {
-                                    conn_w.mark_closed();
+                                    if let Some(c) = weak_w.upgrade() {
+                                        c.mark_closed();
+                                    }
                                     return;
                                 }
-                                conn_w.record_bytes(item.queued_len as u64);
+                                if let Some(c) = weak_w.upgrade() {
+                                    c.record_bytes(item.queued_len as u64);
+                                }
                                 if ctrl_rx.is_empty() && data_rx.is_empty() {
                                     let _ = wr.flush().await;
                                 }
@@ -251,16 +276,25 @@ impl LaneConnection {
                 }
             }
             let _ = wr.shutdown().await;
-            conn_w.mark_closed();
+            if let Some(c) = weak_w.upgrade() {
+                c.mark_closed();
+            }
         });
 
-        // Reader loop: non-blocking dispatch into per-stream unbounded channels (bounded by 512KiB window)
-        let conn_r = Arc::clone(&conn);
+        // Reader loop: holds Weak<Self> so dropping all callers + mark_closed() releases Arc immediately
+        let weak_r = Arc::downgrade(&conn);
+        let mut closed_rx_r = conn.closed_tx.subscribe();
         tokio::spawn(async move {
             loop {
-                let frame = match read_frame(&mut rd).await {
-                    Ok(f) => f,
-                    Err(_) => break,
+                let frame = tokio::select! {
+                    _ = closed_rx_r.changed() => break,
+                    res = read_frame(&mut rd) => match res {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    }
+                };
+                let Some(conn_r) = weak_r.upgrade() else {
+                    break;
                 };
                 match frame.kind {
                     KIND_PING => {
@@ -268,13 +302,12 @@ impl LaneConnection {
                     }
                     KIND_PONG => {
                         if frame.payload.len() == 8 {
-                            let sent_ns =
+                            let ping_id =
                                 u64::from_be_bytes(frame.payload[0..8].try_into().unwrap());
-                            let now_ns = conn_r.now_mono_ns();
-                            let rtt_us = (now_ns.saturating_sub(sent_ns) / 1_000).max(50);
-                            conn_r.observe_rtt_us(rtt_us);
-                            let waiter = conn_r.pings.lock().unwrap().remove(&sent_ns);
-                            if let Some(tx) = waiter {
+                            let waiter = conn_r.pings.lock().unwrap().remove(&ping_id);
+                            if let Some((sent_at, tx)) = waiter {
+                                let rtt_us = (sent_at.elapsed().as_micros() as u64).max(50);
+                                conn_r.observe_rtt_us(rtt_us);
                                 let _ = tx.send(rtt_us);
                             }
                         }
@@ -337,14 +370,12 @@ impl LaneConnection {
                     _ => {}
                 }
             }
-            conn_r.mark_closed();
+            if let Some(conn_r) = weak_r.upgrade() {
+                conn_r.mark_closed();
+            }
         });
 
         Ok(conn)
-    }
-
-    fn now_mono_ns(&self) -> u64 {
-        self.mono_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
     }
 
     fn observe_rtt_us(&self, sample_us: u64) {
@@ -372,8 +403,13 @@ impl LaneConnection {
         }
     }
 
+    pub fn reset_roll_trigger(&self) {
+        self.roll_triggered.store(false, Ordering::Release);
+    }
+
     pub fn mark_closed(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.closed_tx.send(true);
             let mut map = self.streams.lock().unwrap();
             for (_, ent) in map.drain() {
                 ent.send_window.close();
@@ -432,18 +468,18 @@ impl LaneConnection {
         if self.is_closed() {
             anyhow::bail!("lane connection closed");
         }
-        let nonce_ns = self.now_mono_ns();
+        let ping_id = self.next_ping_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pings.lock().unwrap().insert(nonce_ns, tx);
-        if self.ctrl_tx.send(Frame::ping(nonce_ns)).is_err() {
-            self.pings.lock().unwrap().remove(&nonce_ns);
+        self.pings.lock().unwrap().insert(ping_id, (Instant::now(), tx));
+        if self.ctrl_tx.send(Frame::ping(ping_id)).is_err() {
+            self.pings.lock().unwrap().remove(&ping_id);
             self.mark_closed();
             anyhow::bail!("lane control channel closed");
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(rtt_us)) => Ok(Duration::from_micros(rtt_us)),
             _ => {
-                self.pings.lock().unwrap().remove(&nonce_ns);
+                self.pings.lock().unwrap().remove(&ping_id);
                 self.mark_closed();
                 anyhow::bail!("lane ping timeout")
             }
@@ -823,15 +859,21 @@ impl LaneUdpSession {
                 .send(frame)
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane ctrl closed"))?;
         } else {
-            self.conn
+            let len = payload.len();
+            self.conn.queued_bytes.fetch_add(len, Ordering::Relaxed);
+            if self
+                .conn
                 .data_tx
                 .send(OutboundDataItem {
-                    queued_len: payload.len(),
+                    queued_len: len,
                     frame,
                 })
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane data closed"))?;
-            self.conn.queued_bytes.fetch_add(payload.len(), Ordering::Relaxed);
+                .is_err()
+            {
+                self.conn.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane data closed"));
+            }
         }
         Ok(())
     }

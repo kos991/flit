@@ -464,7 +464,7 @@ export function parseNodeLink(link) {
         if (parsedLanes === null || parsedLanes < 1 || parsedLanes > 8) return null
         lanes = parsedLanes
       }
-      const rawPin = (q.get('pin') || q.get('pinSHA256') || '').trim().replace(/:/g, '')
+      const rawPin = (q.get('pin') || q.get('pinSHA256') || '').trim()
       if (rawPin && !/^[0-9a-fA-F]{64}$/.test(rawPin)) return null
       return makeParsedNode({
         proto: 'flit',

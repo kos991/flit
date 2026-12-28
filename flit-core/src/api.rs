@@ -2819,6 +2819,16 @@ pub(crate) async fn probe_http_target(
     probe_http_target_with_mode(generation, id, false).await
 }
 
+struct EphemeralConnGuard(Option<Arc<flit_lane::LaneConnection>>);
+
+impl Drop for EphemeralConnGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.mark_closed();
+        }
+    }
+}
+
 pub(crate) async fn probe_http_target_with_mode(
     generation: Arc<flit_lane::LanePoolRegistry>,
     id: Uuid,
@@ -2857,40 +2867,38 @@ pub(crate) async fn probe_http_target_with_mode(
             }
         };
 
-        let mut addrs = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|_| ProbeFailure::Failed("target_resolution"))?;
-        let target_addr = addrs
-            .next()
-            .ok_or(ProbeFailure::Failed("target_resolution"))?;
+        let clean_host = host.trim_matches(['[', ']']);
+        let (target_addr, target_domain) = match clean_host.parse::<IpAddr>() {
+            Ok(ip) => (SocketAddr::new(ip, port), None),
+            Err(_) => (
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                Some(clean_host),
+            ),
+        };
 
-        let (stream, eph_conn) = if use_production_pool {
+        let (stream, _eph_guard) = if use_production_pool {
             let _ = pool.probe_ping(Duration::from_secs(2)).await;
             let s = pool
-                .dial_tcp(target_addr, Some(&host), Duration::from_secs(4))
+                .dial_tcp(target_addr, target_domain, Duration::from_secs(4))
                 .await
                 .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
-            (s, None)
+            (s, EphemeralConnGuard(None))
         } else {
             let (s, c) = pool
-                .dial_ephemeral_tcp(target_addr, Some(&host), Duration::from_secs(4))
+                .dial_ephemeral_tcp(target_addr, target_domain, Duration::from_secs(4))
                 .await
                 .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
-            (s, Some(c))
+            (s, EphemeralConnGuard(Some(c)))
         };
 
         let req_bytes = format!(
             "HEAD {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: flit-http-probe/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
-        let exchange_res = if is_https {
-            exchange_https_probe(stream, &host, req_bytes.as_bytes()).await
+        if is_https {
+            exchange_https_probe(stream, clean_host, req_bytes.as_bytes()).await
         } else {
             exchange_plain_http_probe(stream, req_bytes.as_bytes()).await
-        };
-        if let Some(c) = eph_conn {
-            c.mark_closed();
         }
-        exchange_res
     })
     .await
     .unwrap_or(Err(ProbeFailure::Failed("timeout")));
@@ -3002,7 +3010,12 @@ async fn probe_tcp_endpoint(host: &str, port: u16, protocol: NodeProtocol) -> No
             Err(ProbeFailure::Failed("unsupported_protocol")),
         );
     }
-    let address = format!("{host}:{port}");
+    let bare = host.trim().trim_matches(['[', ']']);
+    let address = if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    };
     let start = Instant::now();
     let result = match tokio::time::timeout(
         TCP_PROBE_BUDGET,

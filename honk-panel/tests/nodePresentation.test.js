@@ -646,5 +646,7 @@ test('parseNodeLink, describeNodeProtocol, extractNodesFromConfig and removeNode
   assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?lanes=0#bad`), null)
   assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?lanes=9#bad`), null)
   assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?pin=not64hex#bad`), null)
+  const colonPin = pin.match(/.{2}/g).join(':')
+  assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?pin=${colonPin}#bad`), null)
 })
 

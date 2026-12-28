@@ -90,6 +90,7 @@ struct PoolInner {
     opts: LanePoolOptions,
     slots: Vec<LaneSlot>,
     next_gen: AtomicU64,
+    release_epoch: AtomicU64,
     rotations: AtomicU64,
     rr_cursor: AtomicUsize,
 }
@@ -109,6 +110,7 @@ impl NodeLanePool {
                 opts,
                 slots,
                 next_gen: AtomicU64::new(1),
+                release_epoch: AtomicU64::new(1),
                 rotations: AtomicU64::new(0),
                 rr_cursor: AtomicUsize::new(0),
             }),
@@ -132,8 +134,16 @@ impl NodeLanePool {
         if let Some(c) = slot.current_healthy() {
             return Ok(c);
         }
+        let epoch = inner.release_epoch.load(Ordering::Acquire);
         let conn = Self::dial_fresh_for_slot(inner, slot_id, timeout).await?;
-        let prev = slot.active.write().unwrap().replace(Arc::clone(&conn));
+        let mut active_w = slot.active.write().unwrap();
+        if inner.release_epoch.load(Ordering::Acquire) != epoch {
+            drop(active_w);
+            conn.mark_closed();
+            bail!("flit-lane pool released during connect");
+        }
+        let prev = active_w.replace(Arc::clone(&conn));
+        drop(active_w);
         if let Some(old) = prev {
             Self::spawn_drain_cleanup(old);
         }
@@ -175,14 +185,35 @@ impl NodeLanePool {
     ) -> Result<()> {
         let slot = &inner.slots[slot_id];
         let _guard = slot.dial_mu.lock().await;
-        {
+        let trigger_conn = {
             let cur = slot.active.read().unwrap();
-            if cur.as_ref().is_none_or(|c| c.generation() != trigger_gen) {
+            match cur.as_ref().filter(|c| c.generation() == trigger_gen) {
+                Some(c) => Arc::clone(c),
+                None => return Ok(()),
+            }
+        };
+        let epoch = inner.release_epoch.load(Ordering::Acquire);
+        let fresh = match Self::dial_fresh_for_slot(&inner, slot_id, Duration::from_secs(10)).await {
+            Ok(c) => c,
+            Err(err) => {
+                // Reset roll_triggered so subsequent traffic retries MBB rotation!
+                trigger_conn.reset_roll_trigger();
+                return Err(err);
+            }
+        };
+        let old_opt = {
+            let mut active_w = slot.active.write().unwrap();
+            let still_matches = inner.release_epoch.load(Ordering::Acquire) == epoch
+                && active_w
+                    .as_ref()
+                    .is_some_and(|c| c.generation() == trigger_gen);
+            if !still_matches {
+                drop(active_w);
+                fresh.mark_closed();
                 return Ok(());
             }
-        }
-        let fresh = Self::dial_fresh_for_slot(&inner, slot_id, Duration::from_secs(10)).await?;
-        let old_opt = slot.active.write().unwrap().replace(fresh);
+            active_w.replace(fresh)
+        };
         inner.rotations.fetch_add(1, Ordering::AcqRel);
         if let Some(old) = old_opt {
             Self::spawn_drain_cleanup(old);
@@ -239,6 +270,7 @@ impl NodeLanePool {
 
     /// Gracefully releases warm connections when this node is deselected.
     pub async fn release_warm(&self) {
+        self.inner.release_epoch.fetch_add(1, Ordering::AcqRel);
         for slot in &self.inner.slots {
             let old = slot.active.write().unwrap().take();
             if let Some(c) = old {

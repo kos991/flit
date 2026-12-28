@@ -161,10 +161,11 @@ async fn resolve_target(target: &TargetAddr) -> Result<SocketAddr> {
     match target {
         TargetAddr::Socket(sa) => Ok(*sa),
         TargetAddr::Domain(host, port) => {
-            let mut addrs = lookup_host((host.as_str(), *port)).await?;
+            let clean = host.trim().trim_matches(['[', ']']);
+            let mut addrs = lookup_host((clean, *port)).await?;
             addrs
                 .next()
-                .ok_or_else(|| anyhow::anyhow!("DNS resolved zero addresses for {host}:{port}"))
+                .ok_or_else(|| anyhow::anyhow!("DNS resolved zero addresses for {clean}:{port}"))
         }
     }
 }
@@ -178,6 +179,7 @@ async fn run_authenticated_lane(
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
     let (data_tx, mut data_rx) = mpsc::channel::<Frame>(128);
+    let (lane_closed_tx, mut lane_closed_rx) = watch::channel(false);
     let streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -186,8 +188,8 @@ async fn run_authenticated_lane(
     let writer_task = tokio::spawn(async move {
         let mut ctrl_open = true;
         let mut data_open = true;
-        while ctrl_open || data_open {
-            while ctrl_open {
+        while (ctrl_open || data_open) && !*lane_closed_rx.borrow() {
+            while ctrl_open && !*lane_closed_rx.borrow() {
                 match ctrl_rx.try_recv() {
                     Ok(f) => {
                         if write_frame(&mut wr, &f).await.is_err() {
@@ -202,11 +204,14 @@ async fn run_authenticated_lane(
                     }
                 }
             }
-            if !ctrl_open && !data_open {
+            if (!ctrl_open && !data_open) || *lane_closed_rx.borrow() {
                 break;
             }
             tokio::select! {
                 biased;
+                _ = lane_closed_rx.changed() => {
+                    break;
+                }
                 mc = ctrl_rx.recv(), if ctrl_open => {
                     match mc {
                         Some(f) => {
@@ -370,6 +375,7 @@ async fn run_authenticated_lane(
         }
     }
 
+    let _ = lane_closed_tx.send(true);
     close_all_server_streams(&streams);
     drop(ctrl_tx);
     drop(data_tx);
