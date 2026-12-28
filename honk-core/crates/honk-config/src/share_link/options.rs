@@ -217,8 +217,10 @@ pub(super) fn apply_tls(
     if explicit_tls.is_some_and(|enabled| security_tls.is_some_and(|claim| claim != enabled))
         || reality_fields && security.is_some_and(|value| value != "reality")
         || reality && explicit_tls == Some(false)
-        || matches!(protocol, NodeProtocol::Trojan | NodeProtocol::AnyTLS)
-            && (explicit_tls == Some(false) || security_tls == Some(false))
+        || matches!(
+            protocol,
+            NodeProtocol::Trojan | NodeProtocol::AnyTLS | NodeProtocol::Flit
+        ) && (explicit_tls == Some(false) || security_tls == Some(false))
     {
         return Err(invalid_tls());
     }
@@ -233,7 +235,7 @@ pub(super) fn apply_tls(
 
     if let Some(tls) = node.tls_mut() {
         tls.enabled = match protocol {
-            NodeProtocol::Trojan | NodeProtocol::AnyTLS => true,
+            NodeProtocol::Trojan | NodeProtocol::AnyTLS | NodeProtocol::Flit => true,
             NodeProtocol::VLess => match security {
                 Some("none") => false,
                 Some(_) => true,
@@ -300,6 +302,7 @@ pub(super) fn apply_tls(
         tls.pin_sha256 = query
             .get("pinSHA256")
             .or_else(|| query.get("pin_sha256"))
+            .or_else(|| query.get("pin"))
             .cloned();
         super::ech::apply_ech(tls, query, source)?;
         if reality {
@@ -542,6 +545,27 @@ pub(super) fn apply_protocol(
                 .get("min_idle_session")
                 .and_then(|value| value.parse::<u16>().ok())
                 .map(usize::from);
+        }
+        OutboundConfig::Flit(config) => {
+            if let Some(raw_lanes) = query.get("lanes") {
+                let parsed = raw_lanes.parse::<u8>().map_err(|_| {
+                    query_error(
+                        source,
+                        &["flit_lanes"],
+                        "invalid-config-value",
+                        "flit lanes must be an integer between 1 and 8",
+                    )
+                })?;
+                if !(1..=8).contains(&parsed) {
+                    return Err(query_error(
+                        source,
+                        &["flit_lanes"],
+                        "invalid-config-value",
+                        "flit lanes must be between 1 and 8",
+                    ));
+                }
+                config.lanes = parsed;
+            }
         }
         _ => {}
     }

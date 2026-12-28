@@ -13,9 +13,10 @@ use crate::options::vocab::{coalesce_equal, optional_flow, packet_network};
 use crate::types::NodeProtocol;
 
 use super::{
-    AnyTlsConfig, Hysteria2Config, JuicityConfig, Node, OutboundConfig, QuicOptions,
-    ShadowsocksConfig, Socks5Config, StreamTransportOptions, TlsOptions, TrojanConfig, TuicConfig,
-    VlessConfig, VlessMultiplex, VlessUdpEncoding, VmessConfig,
+    AnyTlsConfig, DEFAULT_FLIT_LANES, FlitConfig, Hysteria2Config, JuicityConfig, Node,
+    OutboundConfig, QuicOptions, ShadowsocksConfig, Socks5Config, StreamTransportOptions,
+    TlsOptions, TrojanConfig, TuicConfig, VlessConfig, VlessMultiplex, VlessUdpEncoding,
+    VmessConfig,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -185,6 +186,8 @@ struct FlatNode {
     #[serde(default)]
     anytls_idle_session_timeout: Option<u64>,
     #[serde(default)]
+    flit_lanes: Option<u8>,
+    #[serde(default)]
     hops: Vec<String>,
     #[serde(default)]
     mark: Option<u32>,
@@ -269,6 +272,7 @@ impl FlatNode {
                 | NodeProtocol::Tuic
                 | NodeProtocol::Juicity
                 | NodeProtocol::AnyTLS
+                | NodeProtocol::Flit
         );
         let reality = matches!(
             self.protocol,
@@ -276,7 +280,7 @@ impl FlatNode {
         );
         let unused_username_credential = if self.username.is_some() {
             match self.protocol {
-                NodeProtocol::Trojan | NodeProtocol::VLess
+                NodeProtocol::Trojan | NodeProtocol::VLess | NodeProtocol::Flit
                     if self.password.as_deref().is_none_or(str::is_empty) =>
                 {
                     Some("password")
@@ -326,6 +330,7 @@ impl FlatNode {
                             | NodeProtocol::Tuic
                             | NodeProtocol::Juicity
                             | NodeProtocol::AnyTLS
+                            | NodeProtocol::Flit
                     )),
             username
         );
@@ -483,6 +488,10 @@ impl FlatNode {
         strip!(
             self.anytls_idle_session_timeout.is_some() && !anytls,
             anytls_idle_session_timeout
+        );
+        strip!(
+            self.flit_lanes.is_some() && self.protocol != NodeProtocol::Flit,
+            flit_lanes
         );
 
         if !dropped.is_empty() {
@@ -704,6 +713,15 @@ impl FlatNode {
                     tls,
                 })
             }
+            NodeProtocol::Flit => {
+                let mut tls = flat.take_tls();
+                tls.enabled = true;
+                OutboundConfig::Flit(FlitConfig {
+                    token: flat.password.take(),
+                    lanes: flat.flit_lanes.unwrap_or(DEFAULT_FLIT_LANES),
+                    tls,
+                })
+            }
             NodeProtocol::Direct => OutboundConfig::Direct,
             NodeProtocol::Block => OutboundConfig::Block,
             NodeProtocol::Chain => {
@@ -814,6 +832,8 @@ struct WireOptions<'a> {
     anytls_min_idle_session: Option<usize>,
     anytls_idle_session_check_interval: Option<u64>,
     anytls_idle_session_timeout: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flit_lanes: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hops: Option<&'a [String]>,
     mark: Option<u32>,
@@ -941,6 +961,12 @@ impl<'a> WireOptions<'a> {
                 wire.anytls_min_idle_session = config.min_idle_session;
                 wire.anytls_idle_session_check_interval = config.idle_session_check_interval;
                 wire.anytls_idle_session_timeout = config.idle_session_timeout;
+                wire.set_tls(&config.tls);
+            }
+            OutboundConfig::Flit(config) => {
+                wire.username = config.token.as_deref();
+                wire.password = config.token.as_deref();
+                wire.flit_lanes = Some(config.lanes);
                 wire.set_tls(&config.tls);
             }
             OutboundConfig::Chain(config) => wire.hops = Some(&config.hops),

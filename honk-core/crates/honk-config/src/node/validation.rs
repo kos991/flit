@@ -254,6 +254,29 @@ impl Node {
         if let Some(config) = self.vmess() {
             config.validate_fields()?;
         }
+        if let Some(config) = self.flit() {
+            let valid_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+            if !config.token.as_deref().is_some_and(valid_hex64) {
+                return Err(ValidationFailure::new(
+                    Some("password"),
+                    "flit protocol requires a 64-character hex token",
+                ));
+            }
+            if !(1..=8).contains(&config.lanes) {
+                return Err(ValidationFailure::new(
+                    Some("flit_lanes"),
+                    "flit lanes must be between 1 and 8",
+                ));
+            }
+            if let Some(pin) = config.tls.pin_sha256.as_deref()
+                && !valid_hex64(pin)
+            {
+                return Err(ValidationFailure::new(
+                    Some("tls_pin_sha256"),
+                    "flit certificate pin must be a 64-character SHA-256 hex digest",
+                ));
+            }
+        }
         let Some(tls) = self.tls() else { return Ok(()) };
         tls.validate_alpn()?;
         let reality = tls
@@ -293,6 +316,7 @@ impl Node {
             return Ok(());
         }
         let raw_tcp = self.anytls().is_some()
+            || self.flit().is_some()
             || self
                 .transport()
                 .is_some_and(|transport| matches!(transport.transport.as_str(), "" | "tcp"));

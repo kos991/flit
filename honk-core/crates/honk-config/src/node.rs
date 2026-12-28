@@ -164,6 +164,7 @@ impl Node {
             | OutboundConfig::Tuic(_)
             | OutboundConfig::Juicity(_)
             | OutboundConfig::AnyTls(_)
+            | OutboundConfig::Flit(_)
             | OutboundConfig::Direct
             | OutboundConfig::Block
             | OutboundConfig::Chain(_) => false,
@@ -402,6 +403,20 @@ impl Node {
         }
     }
 
+    pub fn flit(&self) -> Option<&FlitConfig> {
+        match &self.outbound {
+            OutboundConfig::Flit(config) => Some(config),
+            _ => None,
+        }
+    }
+
+    pub fn flit_mut(&mut self) -> Option<&mut FlitConfig> {
+        match &mut self.outbound {
+            OutboundConfig::Flit(config) => Some(config),
+            _ => None,
+        }
+    }
+
     pub fn tls(&self) -> Option<&TlsOptions> {
         self.outbound.tls()
     }
@@ -424,6 +439,7 @@ impl Node {
     pub fn uses_tls(&self) -> bool {
         self.quic().is_some()
             || self.anytls().is_some()
+            || self.flit().is_some()
             || self.tls().is_some_and(|tls| {
                 tls.enabled && matches!(tls.effective_reality_public_key(), Ok(None))
             })

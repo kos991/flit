@@ -424,6 +424,28 @@ pub struct AnyTlsConfig {
     pub tls: TlsOptions,
 }
 
+pub const DEFAULT_FLIT_LANES: u8 = 5;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlitConfig {
+    pub token: Option<String>,
+    pub lanes: u8,
+    pub tls: TlsOptions,
+}
+
+impl Default for FlitConfig {
+    fn default() -> Self {
+        Self {
+            token: None,
+            lanes: DEFAULT_FLIT_LANES,
+            tls: TlsOptions {
+                enabled: true,
+                ..TlsOptions::default()
+            },
+        }
+    }
+}
+
 /// A chain declaration and its snapshot-local binding, both entry first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChainConfig {
@@ -451,6 +473,7 @@ pub enum OutboundConfig {
     Tuic(TuicConfig),
     Juicity(JuicityConfig),
     AnyTls(AnyTlsConfig),
+    Flit(FlitConfig),
     Direct,
     Block,
     Chain(ChainConfig),
@@ -474,6 +497,7 @@ impl OutboundConfig {
             NodeProtocol::Tuic => Self::Tuic(TuicConfig::default()),
             NodeProtocol::Juicity => Self::Juicity(JuicityConfig::default()),
             NodeProtocol::AnyTLS => Self::AnyTls(AnyTlsConfig::default()),
+            NodeProtocol::Flit => Self::Flit(FlitConfig::default()),
             NodeProtocol::Direct => Self::Direct,
             NodeProtocol::Block => Self::Block,
             NodeProtocol::Chain => Self::Chain(ChainConfig::new(Vec::new())),
@@ -491,6 +515,7 @@ impl OutboundConfig {
             Self::Tuic(_) => NodeProtocol::Tuic,
             Self::Juicity(_) => NodeProtocol::Juicity,
             Self::AnyTls(_) => NodeProtocol::AnyTLS,
+            Self::Flit(_) => NodeProtocol::Flit,
             Self::Direct => NodeProtocol::Direct,
             Self::Block => NodeProtocol::Block,
             Self::Chain(_) => NodeProtocol::Chain,
@@ -506,6 +531,7 @@ impl OutboundConfig {
             Self::Tuic(config) => Some(&config.quic.tls),
             Self::Juicity(config) => Some(&config.quic.tls),
             Self::AnyTls(config) => Some(&config.tls),
+            Self::Flit(config) => Some(&config.tls),
             Self::Shadowsocks(_)
             | Self::Socks5(_)
             | Self::Direct
@@ -523,6 +549,7 @@ impl OutboundConfig {
             Self::Tuic(config) => Some(&mut config.quic.tls),
             Self::Juicity(config) => Some(&mut config.quic.tls),
             Self::AnyTls(config) => Some(&mut config.tls),
+            Self::Flit(config) => Some(&mut config.tls),
             Self::Shadowsocks(_)
             | Self::Socks5(_)
             | Self::Direct
@@ -626,6 +653,7 @@ impl OutboundConfig {
                 config.password.as_deref().unwrap_or(""),
             ]),
             Self::AnyTls(config) => identity_join(&[config.password.as_deref().unwrap_or("")]),
+            Self::Flit(config) => identity_join(&[config.token.as_deref().unwrap_or("")]),
             Self::Direct | Self::Block | Self::Chain(_) => String::new(),
         }
     }
@@ -701,6 +729,13 @@ impl OutboundConfig {
                 fingerprint.push_str("|vmess-mux:");
                 fingerprint.push_str(&config.multiplex_fingerprint());
             }
+        }
+        if let Self::Flit(config) = self {
+            fingerprint.push_str(&format!(
+                "|flit-lanes:{}|pin:{}",
+                config.lanes,
+                config.tls.pin_sha256.as_deref().unwrap_or("")
+            ));
         }
         fingerprint
     }

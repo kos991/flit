@@ -824,3 +824,48 @@ fn ech_validation_enforces_tls_and_structural_list_rules() {
     reality.tls_mut().unwrap().ech_config = Some("AA==".into());
     assert!(reality.validate_detailed().is_err());
 }
+
+#[test]
+fn flit_share_link_parses_validates_and_roundtrips_wire() {
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let pin = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let link = format!(
+        "flit://{tok}@bwg.wwa.im:8443?sni=cdn.wwa.im&lanes=5&pin={pin}&insecure=0#bwg_lane"
+    );
+    let node = Node::from_share_link(&link).expect("parse valid flit:// link");
+    assert_eq!(node.protocol(), crate::types::NodeProtocol::Flit);
+    assert_eq!(node.name, "bwg_lane");
+    assert_eq!(node.host, "bwg.wwa.im");
+    assert_eq!(node.port, 8443);
+    let flit = node.flit().expect("flit config");
+    assert_eq!(flit.token.as_deref(), Some(tok));
+    assert_eq!(flit.lanes, 5);
+    assert!(flit.tls.enabled);
+    assert_eq!(flit.tls.sni.as_deref(), Some("cdn.wwa.im"));
+    assert_eq!(flit.tls.pin_sha256.as_deref(), Some(pin));
+    assert!(!flit.tls.skip_cert_verify);
+
+    let wire = serde_json::to_string(&node).expect("serialize flit node");
+    let round: Node = serde_json::from_str(&wire).expect("deserialize flit node");
+    assert_eq!(round.protocol(), crate::types::NodeProtocol::Flit);
+    assert_eq!(round.flit().unwrap().token.as_deref(), Some(tok));
+    assert_eq!(round.flit().unwrap().lanes, 5);
+    assert_eq!(round.flit().unwrap().tls.pin_sha256.as_deref(), Some(pin));
+    assert_eq!(round.id, node.id);
+
+    let dae_text = format!(
+        "global {{}}\nnode {{\n  bwg_lane: '{link}'\n}}\ngroup {{\n  Proxy {{ filter: name(bwg_lane) }}\n}}\nrouting {{\n  fallback: Proxy\n}}\n"
+    );
+    let parsed = crate::parser::parse_dae_config(&dae_text).expect("parse dae with flit://");
+    assert!(parsed.nodes.iter().any(|n| n.name == "bwg_lane" && n.protocol() == crate::types::NodeProtocol::Flit));
+}
+
+#[test]
+fn flit_share_link_rejects_bad_token_lanes_and_pin() {
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(Node::from_share_link("flit://short@bwg.wwa.im:443#bad").is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?lanes=0#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?lanes=9#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?pin=nothex#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?tls=0#bad")).is_err());
+}

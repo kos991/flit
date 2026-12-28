@@ -191,6 +191,7 @@ fn node_from_url(url: &url::Url, source: &SourceRef) -> Result<Node, DetailedCon
         "ss" => OutboundConfig::Shadowsocks(Default::default()),
         "trojan" => OutboundConfig::Trojan(Default::default()),
         "anytls" => OutboundConfig::AnyTls(Default::default()),
+        "flit" => OutboundConfig::Flit(Default::default()),
         "vmess" => OutboundConfig::Vmess(Default::default()),
         "vless" => OutboundConfig::Vless(Default::default()),
         "hysteria2" | "hysteria" | "hy2" => OutboundConfig::Hysteria2(Default::default()),
@@ -256,6 +257,7 @@ fn node_from_url(url: &url::Url, source: &SourceRef) -> Result<Node, DetailedCon
                 config.password = password()?;
             }
             OutboundConfig::AnyTls(config) => config.password = single()?,
+            OutboundConfig::Flit(config) => config.token = single()?,
             OutboundConfig::Vmess(config) => {
                 config.uuid = single()?;
                 config.encryption = Some("auto".into());
