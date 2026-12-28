@@ -1,0 +1,881 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use bytes::Bytes;
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::config::FlitLaneNodeConfig;
+use crate::sockopt::{raw_socket_fd, tune_lane_tcp};
+use crate::wire::{
+    BULK_PROMOTION_BYTES, Frame, INITIAL_STREAM_WINDOW, KIND_DATA, KIND_FIN, KIND_OPEN_TCP,
+    KIND_OPEN_UDP, KIND_PING, KIND_PONG, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD,
+    MAX_UDP_DATAGRAM, TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_client_auth_record,
+    read_and_verify_server_ack, read_frame, write_frame,
+};
+
+pub struct StreamSendWindow {
+    avail: AtomicI64,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl StreamSendWindow {
+    pub fn new(initial: i64) -> Self {
+        Self {
+            avail: AtomicI64::new(initial),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn add_credit(&self, delta: u32) {
+        if delta == 0 {
+            return;
+        }
+        self.avail.fetch_add(i64::from(delta), Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn acquire(&self, want: usize) -> io::Result<usize> {
+        if want == 0 {
+            return Ok(0);
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane stream closed"));
+            }
+            let cur = self.avail.load(Ordering::Acquire);
+            if cur > 0 {
+                let take = (want as i64).min(cur);
+                if self
+                    .avail
+                    .compare_exchange(cur, cur - take, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Ok(take as usize);
+                }
+                continue;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub enum InboundEvent {
+    Data(Bytes),
+    Fin,
+    Rst(u8),
+}
+
+struct StreamEntry {
+    tx: mpsc::UnboundedSender<InboundEvent>,
+    send_window: Arc<StreamSendWindow>,
+    inbound_buffered: Arc<AtomicUsize>,
+}
+
+struct OutboundDataItem {
+    frame: Frame,
+    queued_len: usize,
+}
+
+pub struct RollPolicy {
+    pub max_bytes: u64,
+    pub max_age: Duration,
+    pub on_threshold: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+pub struct LaneConnection {
+    lane_id: usize,
+    generation: u64,
+    raw_fd: Option<i32>,
+    created_at: Instant,
+    roll_policy: RollPolicy,
+    roll_triggered: AtomicBool,
+    draining: AtomicBool,
+    closed: AtomicBool,
+
+    next_stream_id: AtomicU32,
+    active_streams: AtomicUsize,
+    bulk_streams: AtomicUsize,
+    queued_bytes: AtomicUsize,
+    total_bytes: AtomicU64,
+    ewma_rtt_us: AtomicU64,
+    mono_epoch: Instant,
+
+    ctrl_tx: mpsc::UnboundedSender<Frame>,
+    data_tx: mpsc::Sender<OutboundDataItem>,
+    streams: Mutex<HashMap<u32, StreamEntry>>,
+    pings: Mutex<HashMap<u64, oneshot::Sender<u64>>>,
+}
+
+impl LaneConnection {
+    pub async fn connect(
+        cfg: &FlitLaneNodeConfig,
+        lane_id: usize,
+        generation: u64,
+        roll_policy: RollPolicy,
+        dial_timeout: Duration,
+    ) -> Result<Arc<Self>> {
+        let is_express = cfg.lanes > 1 && lane_id == 0;
+        let lane_role = if is_express { 0 } else { 1 };
+        let endpoint = format!("{}:{}", cfg.host, cfg.port);
+
+        let tcp = tokio::time::timeout(dial_timeout, TcpStream::connect(&endpoint))
+            .await
+            .with_context(|| format!("connect timeout to {endpoint}"))?
+            .with_context(|| format!("connect failed to {endpoint}"))?;
+        tune_lane_tcp(&tcp, is_express);
+        let raw_fd = raw_socket_fd(&tcp);
+
+        let connector = cfg.build_tls_connector()?;
+        let sni_str = cfg.sni.trim_matches(['[', ']']).to_string();
+        let server_name = ServerName::try_from(sni_str.clone())
+            .map_err(|_| anyhow::anyhow!("invalid TLS ServerName '{sni_str}'"))?;
+
+        let t0 = Instant::now();
+        let mut tls = tokio::time::timeout(dial_timeout, connector.connect(server_name, tcp))
+            .await
+            .context("TLS 1.3 handshake timeout")?
+            .context("TLS 1.3 handshake failed")?;
+
+        let auth = build_client_auth_record(&cfg.token, lane_role);
+        tokio::time::timeout(dial_timeout, async {
+            tls.write_all(&auth.wire).await?;
+            tls.flush().await?;
+            read_and_verify_server_ack(&mut tls, &cfg.token, &auth.nonce).await
+        })
+        .await
+        .context("flit-lane auth handshake timeout")??;
+
+        let init_rtt_us = (t0.elapsed().as_micros() as u64 / 2).max(200);
+        let (mut rd, mut wr) = tokio::io::split(tls);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
+        let (data_tx, mut data_rx) = mpsc::channel::<OutboundDataItem>(128);
+
+        let conn = Arc::new(Self {
+            lane_id,
+            generation,
+            raw_fd,
+            created_at: Instant::now(),
+            roll_policy,
+            roll_triggered: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            next_stream_id: AtomicU32::new(1),
+            active_streams: AtomicUsize::new(0),
+            bulk_streams: AtomicUsize::new(0),
+            queued_bytes: AtomicUsize::new(0),
+            total_bytes: AtomicU64::new(0),
+            ewma_rtt_us: AtomicU64::new(init_rtt_us),
+            mono_epoch: Instant::now(),
+            ctrl_tx,
+            data_tx,
+            streams: Mutex::new(HashMap::new()),
+            pings: Mutex::new(HashMap::new()),
+        });
+
+        // Writer loop: ALWAYS drains priority ctrl_rx before pulling from data_rx!
+        let conn_w = Arc::clone(&conn);
+        tokio::spawn(async move {
+            let mut ctrl_open = true;
+            let mut data_open = true;
+            while ctrl_open || data_open {
+                while ctrl_open {
+                    match ctrl_rx.try_recv() {
+                        Ok(frame) => {
+                            if write_frame(&mut wr, &frame).await.is_err() {
+                                conn_w.mark_closed();
+                                return;
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            ctrl_open = false;
+                            break;
+                        }
+                    }
+                }
+                if !ctrl_open && !data_open {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    maybe_ctrl = ctrl_rx.recv(), if ctrl_open => {
+                        match maybe_ctrl {
+                            Some(frame) => {
+                                if write_frame(&mut wr, &frame).await.is_err() {
+                                    conn_w.mark_closed();
+                                    return;
+                                }
+                                let _ = wr.flush().await;
+                            }
+                            None => ctrl_open = false,
+                        }
+                    }
+                    maybe_data = data_rx.recv(), if data_open => {
+                        match maybe_data {
+                            Some(item) => {
+                                conn_w.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
+                                if write_frame(&mut wr, &item.frame).await.is_err() {
+                                    conn_w.mark_closed();
+                                    return;
+                                }
+                                conn_w.record_bytes(item.queued_len as u64);
+                                if ctrl_rx.is_empty() && data_rx.is_empty() {
+                                    let _ = wr.flush().await;
+                                }
+                            }
+                            None => data_open = false,
+                        }
+                    }
+                }
+            }
+            let _ = wr.shutdown().await;
+            conn_w.mark_closed();
+        });
+
+        // Reader loop: non-blocking dispatch into per-stream unbounded channels (bounded by 512KiB window)
+        let conn_r = Arc::clone(&conn);
+        tokio::spawn(async move {
+            loop {
+                let frame = match read_frame(&mut rd).await {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                match frame.kind {
+                    KIND_PING => {
+                        let _ = conn_r.ctrl_tx.send(Frame::new(KIND_PONG, 0, frame.payload));
+                    }
+                    KIND_PONG => {
+                        if frame.payload.len() == 8 {
+                            let sent_ns =
+                                u64::from_be_bytes(frame.payload[0..8].try_into().unwrap());
+                            let now_ns = conn_r.now_mono_ns();
+                            let rtt_us = (now_ns.saturating_sub(sent_ns) / 1_000).max(50);
+                            conn_r.observe_rtt_us(rtt_us);
+                            let waiter = conn_r.pings.lock().unwrap().remove(&sent_ns);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(rtt_us);
+                            }
+                        }
+                    }
+                    KIND_WINDOW_UPDATE => {
+                        if frame.stream_id > 0 && frame.payload.len() == 4 {
+                            let delta =
+                                u32::from_be_bytes(frame.payload[0..4].try_into().unwrap());
+                            let win = conn_r
+                                .streams
+                                .lock()
+                                .unwrap()
+                                .get(&frame.stream_id)
+                                .map(|s| Arc::clone(&s.send_window));
+                            if let Some(w) = win {
+                                w.add_credit(delta);
+                            }
+                        }
+                    }
+                    KIND_DATA => {
+                        let len = frame.payload.len();
+                        conn_r.record_bytes(len as u64);
+                        let target = {
+                            let map = conn_r.streams.lock().unwrap();
+                            map.get(&frame.stream_id)
+                                .map(|s| (s.tx.clone(), Arc::clone(&s.inbound_buffered)))
+                        };
+                        if let Some((tx, buffered)) = target {
+                            let prev = buffered.fetch_add(len, Ordering::Relaxed);
+                            if prev + len > (INITIAL_STREAM_WINDOW as usize) * 3 {
+                                // Hard protocol guard against misbehaving peer ignoring window
+                                conn_r.streams.lock().unwrap().remove(&frame.stream_id);
+                                let _ = conn_r.ctrl_tx.send(Frame::rst(frame.stream_id, 2));
+                            } else if tx.send(InboundEvent::Data(frame.payload)).is_err() {
+                                buffered.fetch_sub(len, Ordering::Relaxed);
+                                conn_r.streams.lock().unwrap().remove(&frame.stream_id);
+                                let _ = conn_r.ctrl_tx.send(Frame::rst(frame.stream_id, 1));
+                            }
+                        }
+                    }
+                    KIND_FIN => {
+                        let tx = conn_r
+                            .streams
+                            .lock()
+                            .unwrap()
+                            .get(&frame.stream_id)
+                            .map(|s| s.tx.clone());
+                        if let Some(tx) = tx {
+                            let _ = tx.send(InboundEvent::Fin);
+                        }
+                    }
+                    KIND_RST => {
+                        let code = frame.payload.first().copied().unwrap_or(0);
+                        let removed = conn_r.streams.lock().unwrap().remove(&frame.stream_id);
+                        if let Some(ent) = removed {
+                            ent.send_window.close();
+                            let _ = ent.tx.send(InboundEvent::Rst(code));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            conn_r.mark_closed();
+        });
+
+        Ok(conn)
+    }
+
+    fn now_mono_ns(&self) -> u64 {
+        self.mono_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    fn observe_rtt_us(&self, sample_us: u64) {
+        let prev = self.ewma_rtt_us.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample_us
+        } else {
+            (prev * 3 + sample_us) / 4
+        };
+        self.ewma_rtt_us.store(next.max(50), Ordering::Relaxed);
+    }
+
+    fn record_bytes(&self, n: u64) {
+        let total = self.total_bytes.fetch_add(n, Ordering::Relaxed) + n;
+        if !self.roll_triggered.load(Ordering::Relaxed)
+            && (total >= self.roll_policy.max_bytes
+                || self.created_at.elapsed() >= self.roll_policy.max_age)
+            && self
+                .roll_triggered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            && let Some(ref cb) = self.roll_policy.on_threshold
+        {
+            cb();
+        }
+    }
+
+    pub fn mark_closed(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let mut map = self.streams.lock().unwrap();
+            for (_, ent) in map.drain() {
+                ent.send_window.close();
+                let _ = ent.tx.send(InboundEvent::Rst(0xFF));
+            }
+            let mut pings = self.pings.lock().unwrap();
+            pings.clear();
+        }
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && !self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn set_draining(&self, val: bool) {
+        self.draining.store(val, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn lane_id(&self) -> usize {
+        self.lane_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn raw_fd(&self) -> Option<i32> {
+        self.raw_fd
+    }
+
+    pub fn active_streams(&self) -> usize {
+        self.active_streams.load(Ordering::Acquire)
+    }
+
+    pub fn bulk_streams(&self) -> usize {
+        self.bulk_streams.load(Ordering::Acquire)
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn ewma_rtt_ms(&self) -> f64 {
+        (self.ewma_rtt_us.load(Ordering::Relaxed) as f64) / 1000.0
+    }
+
+    pub async fn ping(&self, timeout: Duration) -> Result<Duration> {
+        if self.is_closed() {
+            anyhow::bail!("lane connection closed");
+        }
+        let nonce_ns = self.now_mono_ns();
+        let (tx, rx) = oneshot::channel();
+        self.pings.lock().unwrap().insert(nonce_ns, tx);
+        if self.ctrl_tx.send(Frame::ping(nonce_ns)).is_err() {
+            self.pings.lock().unwrap().remove(&nonce_ns);
+            self.mark_closed();
+            anyhow::bail!("lane control channel closed");
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(rtt_us)) => Ok(Duration::from_micros(rtt_us)),
+            _ => {
+                self.pings.lock().unwrap().remove(&nonce_ns);
+                self.mark_closed();
+                anyhow::bail!("lane ping timeout")
+            }
+        }
+    }
+
+    pub async fn open_tcp_stream(self: &Arc<Self>, target: TargetAddr) -> io::Result<LaneStream> {
+        if self.is_closed() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "lane closed"));
+        }
+        let stream_id = self.next_stream_id.fetch_add(2, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
+        let inbound_buffered = Arc::new(AtomicUsize::new(0));
+        self.streams.lock().unwrap().insert(
+            stream_id,
+            StreamEntry {
+                tx,
+                send_window: Arc::clone(&send_window),
+                inbound_buffered: Arc::clone(&inbound_buffered),
+            },
+        );
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+
+        let mut payload = Vec::with_capacity(32);
+        target.encode(&mut payload);
+        let open_frame = Frame::new(KIND_OPEN_TCP, stream_id, Bytes::from(payload));
+        if self
+            .data_tx
+            .send(OutboundDataItem {
+                frame: open_frame,
+                queued_len: 0,
+            })
+            .await
+            .is_err()
+        {
+            self.streams.lock().unwrap().remove(&stream_id);
+            self.active_streams.fetch_sub(1, Ordering::AcqRel);
+            self.mark_closed();
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
+        }
+
+        Ok(LaneStream {
+            conn: Arc::clone(self),
+            stream_id,
+            rx,
+            read_cur: Bytes::new(),
+            inbound_buffered,
+            consumed_unacked: 0,
+            send_window,
+            transferred_bytes: Arc::new(AtomicU64::new(0)),
+            promoted_bulk: Arc::new(AtomicBool::new(false)),
+            local_fin_sent: false,
+            remote_fin_seen: false,
+            write_fut: None,
+            shutdown_fut: None,
+        })
+    }
+
+    pub async fn open_udp_session(
+        self: &Arc<Self>,
+        target: TargetAddr,
+    ) -> io::Result<LaneUdpSession> {
+        if self.is_closed() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "lane closed"));
+        }
+        let stream_id = self.next_stream_id.fetch_add(2, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
+        let inbound_buffered = Arc::new(AtomicUsize::new(0));
+        self.streams.lock().unwrap().insert(
+            stream_id,
+            StreamEntry {
+                tx,
+                send_window,
+                inbound_buffered: Arc::clone(&inbound_buffered),
+            },
+        );
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+
+        let mut payload = Vec::with_capacity(32);
+        target.encode(&mut payload);
+        let open_frame = Frame::new(KIND_OPEN_UDP, stream_id, Bytes::from(payload));
+        if self.ctrl_tx.send(open_frame).is_err() {
+            self.streams.lock().unwrap().remove(&stream_id);
+            self.active_streams.fetch_sub(1, Ordering::AcqRel);
+            self.mark_closed();
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
+        }
+
+        Ok(LaneUdpSession {
+            conn: Arc::clone(self),
+            stream_id,
+            default_target: target,
+            rx: tokio::sync::Mutex::new(rx),
+            inbound_buffered,
+            consumed_unacked: AtomicUsize::new(0),
+        })
+    }
+
+    async fn send_stream_chunk(
+        self: Arc<Self>,
+        stream_id: u32,
+        send_window: Arc<StreamSendWindow>,
+        data: Bytes,
+        transferred: Arc<AtomicU64>,
+        promoted_bulk: Arc<AtomicBool>,
+    ) -> io::Result<usize> {
+        let allowed = send_window.acquire(data.len()).await?;
+        let slice = data.slice(0..allowed);
+        self.queued_bytes.fetch_add(allowed, Ordering::Relaxed);
+        if self
+            .data_tx
+            .send(OutboundDataItem {
+                frame: Frame::new(KIND_DATA, stream_id, slice),
+                queued_len: allowed,
+            })
+            .await
+            .is_err()
+        {
+            self.queued_bytes.fetch_sub(allowed, Ordering::Relaxed);
+            self.mark_closed();
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
+        }
+        let tot = transferred.fetch_add(allowed as u64, Ordering::Relaxed) + allowed as u64;
+        if tot >= BULK_PROMOTION_BYTES
+            && promoted_bulk
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.bulk_streams.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(allowed)
+    }
+
+    async fn send_stream_fin(self: Arc<Self>, stream_id: u32) -> io::Result<()> {
+        self.data_tx
+            .send(OutboundDataItem {
+                frame: Frame::fin(stream_id),
+                queued_len: 0,
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane data writer closed"))
+    }
+}
+
+type WriteFut = Pin<Box<dyn Future<Output = io::Result<usize>> + Send>>;
+type ShutdownFut = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+pub struct LaneStream {
+    conn: Arc<LaneConnection>,
+    stream_id: u32,
+    rx: mpsc::UnboundedReceiver<InboundEvent>,
+    read_cur: Bytes,
+    inbound_buffered: Arc<AtomicUsize>,
+    consumed_unacked: usize,
+    send_window: Arc<StreamSendWindow>,
+    transferred_bytes: Arc<AtomicU64>,
+    promoted_bulk: Arc<AtomicBool>,
+    local_fin_sent: bool,
+    remote_fin_seen: bool,
+    write_fut: Option<WriteFut>,
+    shutdown_fut: Option<ShutdownFut>,
+}
+
+impl LaneStream {
+    pub fn lane_id(&self) -> usize {
+        self.conn.lane_id()
+    }
+
+    pub fn conn_generation(&self) -> u64 {
+        self.conn.generation()
+    }
+
+    pub fn carrier_fd(&self) -> Option<i32> {
+        self.conn.raw_fd()
+    }
+
+    fn note_inbound_consumed(&mut self, bytes: usize) {
+        self.inbound_buffered.fetch_sub(bytes, Ordering::Relaxed);
+        let tot = self
+            .transferred_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed)
+            + bytes as u64;
+        if tot >= BULK_PROMOTION_BYTES
+            && self
+                .promoted_bulk
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.conn.bulk_streams.fetch_add(1, Ordering::AcqRel);
+        }
+        self.consumed_unacked += bytes;
+        if self.consumed_unacked >= WINDOW_REPLENISH_THRESHOLD {
+            let delta = self.consumed_unacked as u32;
+            self.consumed_unacked = 0;
+            let _ = self
+                .conn
+                .ctrl_tx
+                .send(Frame::window_update(self.stream_id, delta));
+        }
+    }
+}
+
+impl AsyncRead for LaneStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if !this.read_cur.is_empty() {
+                let n = buf.remaining().min(this.read_cur.len());
+                let chunk = this.read_cur.split_to(n);
+                buf.put_slice(&chunk);
+                this.note_inbound_consumed(n);
+                return Poll::Ready(Ok(()));
+            }
+            if this.remote_fin_seen {
+                return Poll::Ready(Ok(()));
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(InboundEvent::Data(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    this.read_cur = bytes;
+                }
+                Poll::Ready(Some(InboundEvent::Fin)) => {
+                    this.remote_fin_seen = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(InboundEvent::Rst(code))) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("flit-lane stream reset (code={code})"),
+                    )));
+                }
+                Poll::Ready(None) => {
+                    this.remote_fin_seen = true;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "flit-lane carrier closed before FIN",
+                    )));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for LaneStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if this.local_fin_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream write half already shut down",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if this.write_fut.is_none() {
+            let take = buf.len().min(MAX_FRAME_PAYLOAD);
+            let data = Bytes::copy_from_slice(&buf[..take]);
+            this.write_fut = Some(Box::pin(Arc::clone(&this.conn).send_stream_chunk(
+                this.stream_id,
+                Arc::clone(&this.send_window),
+                data,
+                Arc::clone(&this.transferred_bytes),
+                Arc::clone(&this.promoted_bulk),
+            )));
+        }
+        let res = this.write_fut.as_mut().unwrap().as_mut().poll(cx);
+        if res.is_ready() {
+            this.write_fut = None;
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if let Some(ref mut fut) = this.write_fut {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(_)) => {
+                    this.write_fut = None;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_fut = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if let Some(ref mut fut) = this.write_fut {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(_)) => this.write_fut = None,
+                Poll::Ready(Err(e)) => {
+                    this.write_fut = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if this.local_fin_sent {
+            return Poll::Ready(Ok(()));
+        }
+        if this.shutdown_fut.is_none() {
+            this.shutdown_fut = Some(Box::pin(
+                Arc::clone(&this.conn).send_stream_fin(this.stream_id),
+            ));
+        }
+        match this.shutdown_fut.as_mut().unwrap().as_mut().poll(cx) {
+            Poll::Ready(res) => {
+                this.shutdown_fut = None;
+                this.local_fin_sent = true;
+                Poll::Ready(res)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for LaneStream {
+    fn drop(&mut self) {
+        self.conn.streams.lock().unwrap().remove(&self.stream_id);
+        if self.promoted_bulk.load(Ordering::Acquire) {
+            self.conn.bulk_streams.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
+        if !(self.local_fin_sent && self.remote_fin_seen) && !self.conn.is_closed() {
+            let _ = self.conn.ctrl_tx.send(Frame::rst(self.stream_id, 0));
+        }
+    }
+}
+
+pub struct LaneUdpSession {
+    conn: Arc<LaneConnection>,
+    stream_id: u32,
+    default_target: TargetAddr,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<InboundEvent>>,
+    inbound_buffered: Arc<AtomicUsize>,
+    consumed_unacked: AtomicUsize,
+}
+
+impl LaneUdpSession {
+    pub fn lane_id(&self) -> usize {
+        self.conn.lane_id()
+    }
+
+    pub async fn send_packet(&self, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > MAX_UDP_DATAGRAM {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP datagram exceeds 16KiB limit",
+            ));
+        }
+        let mut wire = Vec::with_capacity(24 + payload.len());
+        self.default_target.encode(&mut wire);
+        wire.extend_from_slice(payload);
+        let frame = Frame::new(KIND_DATA, self.stream_id, Bytes::from(wire));
+        // Route small Express UDP (<= 512B, e.g. DNS) via priority ctrl_tx; larger UDP via data_tx
+        if payload.len() <= 512 {
+            self.conn
+                .ctrl_tx
+                .send(frame)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane ctrl closed"))?;
+        } else {
+            self.conn
+                .data_tx
+                .send(OutboundDataItem {
+                    queued_len: payload.len(),
+                    frame,
+                })
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane data closed"))?;
+            self.conn.queued_bytes.fetch_add(payload.len(), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut rx = self.rx.lock().await;
+        loop {
+            match rx.recv().await {
+                Some(InboundEvent::Data(bytes)) => {
+                    let blen = bytes.len();
+                    self.inbound_buffered.fetch_sub(blen, Ordering::Relaxed);
+                    let prev = self.consumed_unacked.fetch_add(blen, Ordering::Relaxed) + blen;
+                    if prev >= WINDOW_REPLENISH_THRESHOLD {
+                        self.consumed_unacked.store(0, Ordering::Relaxed);
+                        let _ = self
+                            .conn
+                            .ctrl_tx
+                            .send(Frame::window_update(self.stream_id, prev as u32));
+                    }
+                    let Ok((from_target, hdr_len)) = TargetAddr::decode(&bytes) else {
+                        continue;
+                    };
+                    let dgram = &bytes[hdr_len..];
+                    let copy_len = buf.len().min(dgram.len());
+                    buf[..copy_len].copy_from_slice(&dgram[..copy_len]);
+                    return Ok((copy_len, from_target.to_socket_addr_lossy()));
+                }
+                Some(InboundEvent::Fin | InboundEvent::Rst(_)) | None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "UDP session closed",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LaneUdpSession {
+    fn drop(&mut self) {
+        self.conn.streams.lock().unwrap().remove(&self.stream_id);
+        self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
+        if !self.conn.is_closed() {
+            let _ = self.conn.ctrl_tx.send(Frame::rst(self.stream_id, 0));
+        }
+    }
+}

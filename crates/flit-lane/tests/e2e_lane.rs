@@ -1,0 +1,501 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
+
+use flit_lane::{
+    FlitLaneNodeConfig, KeygenOptions, LanePoolOptions, NodeLanePool, ServerConfig,
+    generate_server_bundle, serve_with_shutdown,
+};
+
+async fn spawn_test_server(
+    fallback_addr: Option<SocketAddr>,
+) -> (
+    SocketAddr,
+    FlitLaneNodeConfig,
+    ServerConfig,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let bundle = generate_server_bundle(&KeygenOptions {
+        host: "127.0.0.1".to_string(),
+        port: listen_addr.port(),
+        sni: "lane.wwa.im".to_string(),
+        node_name: "test_lane".to_string(),
+        lanes: 5,
+    })
+    .expect("generate server bundle");
+
+    let mut srv_cfg = bundle.server_config;
+    srv_cfg.listen_addr = listen_addr;
+    srv_cfg.fallback_addr = fallback_addr;
+
+    let node_cfg = FlitLaneNodeConfig::parse_share_link(&bundle.share_link)
+        .expect("parse generated share link");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv_cfg_clone = srv_cfg.clone();
+    let handle = tokio::spawn(async move {
+        serve_with_shutdown(listener, srv_cfg_clone, shutdown_rx).await
+    });
+    (listen_addr, node_cfg, srv_cfg, shutdown_tx, handle)
+}
+
+#[tokio::test]
+async fn keygen_and_cert_pinning_accepts_pinned_cert_and_rejects_wrong_pin() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+
+    // Echo target
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+        }
+    });
+
+    // 1. Valid pin succeeds
+    let pool = NodeLanePool::new(node_cfg.clone(), LanePoolOptions::default());
+    let rtt = pool.probe_ping(Duration::from_secs(3)).await.expect("valid pin ping");
+    assert!(rtt < Duration::from_secs(2));
+    let mut stream = pool
+        .dial_tcp(target_addr, None, Duration::from_secs(3))
+        .await
+        .expect("dial tcp with valid pin");
+    stream.write_all(b"hello-flit-lane").await.unwrap();
+    let mut reply = [0u8; 15];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"hello-flit-lane");
+
+    // 2. Tampered pin MUST fail TLS handshake
+    let mut bad_pin_cfg = node_cfg.clone();
+    bad_pin_cfg.pin_sha256 = Some([0xAA; 32]);
+    let bad_pool = NodeLanePool::new(bad_pin_cfg, LanePoolOptions::default());
+    assert!(
+        bad_pool.probe_ping(Duration::from_secs(2)).await.is_err(),
+        "wrong cert pin must fail TLS verification"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn unauthenticated_http_probe_and_replayed_handshake_transparently_fallback_to_decoy_server() {
+    // Decoy HTTP server simulating local Nginx
+    let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = decoy_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut req = vec![0u8; 1024];
+                let n = s.read(&mut req).await.unwrap_or(0);
+                let body = format!("DECOY_OK_LEN={n}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let (srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) =
+        spawn_test_server(Some(decoy_addr)).await;
+
+    // Build a raw TLS client trusting the pinned server cert to simulate GFW active prober & replay attacker
+    let tls_connector = node_cfg.build_tls_connector().unwrap();
+    let sni = rustls_pki_types::ServerName::try_from("lane.wwa.im".to_string()).unwrap();
+
+    // 1. Active HTTP GET probe -> receives exact decoy HTTP response
+    {
+        let tcp = TcpStream::connect(srv_addr).await.unwrap();
+        let mut tls = tls_connector.connect(sni.clone(), tcp).await.unwrap();
+        let probe = b"GET /index.html HTTP/1.1\r\nHost: lane.wwa.im\r\n\r\n";
+        tls.write_all(probe).await.unwrap();
+        let mut resp = String::new();
+        tls.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected fallback: {resp}");
+        assert!(
+            resp.contains(&format!("DECOY_OK_LEN={}", probe.len())),
+            "decoy did not receive exact initial probe bytes: {resp}"
+        );
+    }
+
+    // 2. Capture a genuine client auth record, verify first use succeeds, and second replay falls back to decoy!
+    let auth_record = flit_lane::wire::build_client_auth_record(&node_cfg.token, 0);
+    {
+        let tcp1 = TcpStream::connect(srv_addr).await.unwrap();
+        let mut tls1 = tls_connector.connect(sni.clone(), tcp1).await.unwrap();
+        tls1.write_all(&auth_record.wire).await.unwrap();
+        flit_lane::wire::read_and_verify_server_ack(&mut tls1, &node_cfg.token, &auth_record.nonce)
+            .await
+            .expect("first handshake must succeed");
+    }
+    {
+        let tcp2 = TcpStream::connect(srv_addr).await.unwrap();
+        let mut tls2 = tls_connector.connect(sni, tcp2).await.unwrap();
+        tls2.write_all(&auth_record.wire).await.unwrap();
+        let mut replay_resp = Vec::new();
+        tls2.read_to_end(&mut replay_resp).await.unwrap();
+        let text = String::from_utf8_lossy(&replay_resp);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK") && text.contains("DECOY_OK_LEN="),
+            "replayed handshake must be routed to decoy fallback, got: {text}"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn half_close_fin_allows_server_to_finish_streaming_large_response() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+
+    // Target server waits for client EOF (half-close) BEFORE streaming 1.5 MiB payload!
+    let payload: Arc<Vec<u8>> = Arc::new((0..(1536 * 1024)).map(|i| (i * 37 % 251) as u8).collect());
+    let exp_hash = Sha256::digest(payload.as_slice());
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let payload_srv = Arc::clone(&payload);
+    tokio::spawn(async move {
+        let (mut sock, _) = target_listener.accept().await.unwrap();
+        let mut req = Vec::new();
+        sock.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"START_VIDEO");
+        sock.write_all(&payload_srv).await.unwrap();
+        sock.shutdown().await.unwrap();
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let mut stream = pool
+        .dial_tcp(target_addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    stream.write_all(b"START_VIDEO").await.unwrap();
+    // Half-close write side while keeping read side open!
+    stream.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(Sha256::digest(&received), exp_hash);
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn per_stream_window_flow_control_prevents_stalled_reader_from_blocking_sibling_stream_on_same_lane() {
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    // Force single lane (lanes = 1) so Stream A and Stream B MUST share the exact same outer TCP socket!
+    node_cfg.lanes = 1;
+
+    // Target server blasts 3 MiB on every accepted connection
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let blob: Arc<Vec<u8>> = Arc::new((0..(3 * 1024 * 1024)).map(|i| (i * 13 % 253) as u8).collect());
+    let exp_hash = Sha256::digest(blob.as_slice());
+    let blob_srv = Arc::clone(&blob);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            let b = Arc::clone(&blob_srv);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                let _ = sock.read_exact(&mut hdr).await;
+                let _ = sock.write_all(&b).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+
+    // Stream A starts download, then NEVER reads!
+    let mut stream_a = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    stream_a.write_all(b"SA").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Stream B opens on the SAME single lane and reads all 3 MiB while Stream A sits completely stalled!
+    let mut stream_b = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    stream_b.write_all(b"SB").await.unwrap();
+    let mut got_b = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), stream_b.read_to_end(&mut got_b))
+        .await
+        .expect("Stream B must not deadlock behind stalled Stream A")
+        .unwrap();
+    assert_eq!(got_b.len(), blob.len());
+    assert_eq!(Sha256::digest(&got_b), exp_hash);
+
+    drop(stream_a);
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn five_lane_scheduler_isolates_express_udp_and_steers_new_tcp_away_from_active_bulk_lane() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    assert_eq!(node_cfg.lanes, 5);
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    pool.warm_all(Duration::from_secs(5)).await.expect("warm 5 lanes");
+    let st = pool.stats();
+    assert_eq!(st.floor, 5);
+    assert_eq!(st.live, 5);
+
+    // Open Stream 1 and push > 320 KiB so its lane becomes marked `bulk` (> 256 KiB)
+    let mut bulk_stream = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let bulk_lane = bulk_stream.lane_id();
+    assert!((1..5).contains(&bulk_lane), "TCP stream must use data lane 1..4, got {bulk_lane}");
+
+    let chunk = vec![0x5Au8; 320 * 1024];
+    let mut echo_back = vec![0u8; chunk.len()];
+    {
+        let (mut rd, mut wr) = tokio::io::split(&mut bulk_stream);
+        tokio::try_join!(wr.write_all(&chunk), rd.read_exact(&mut echo_back)).unwrap();
+    }
+
+    // Now keep bulk_stream alive and open 6 new interactive TCP streams: NONE should pick bulk_lane, and NONE should pick Express lane 0!
+    for _ in 0..6 {
+        let s = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+        assert_ne!(s.lane_id(), 0, "TCP must stay off Express Lane 0");
+        assert_ne!(
+            s.lane_id(),
+            bulk_lane,
+            "new interactive stream must avoid active bulk lane {bulk_lane}"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn make_before_break_rotation_drains_inflight_stream_without_loss() {
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.lanes = 2; // Lane 0 Express + Lane 1 single Data lane
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Configure tiny roll_bytes = 128 KiB so Lane 1 rotates mid-stream!
+    let opts = LanePoolOptions {
+        roll_bytes_min: 128 * 1024,
+        roll_bytes_max: 128 * 1024,
+        roll_age_min: Duration::from_secs(600),
+        roll_age_max: Duration::from_secs(900),
+    };
+    let pool = NodeLanePool::new(node_cfg, opts);
+
+    let mut stream_old = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let payload = vec![0x77u8; 200 * 1024];
+    let mut got_first = vec![0u8; payload.len()];
+    {
+        let (mut rd, mut wr) = tokio::io::split(&mut stream_old);
+        tokio::try_join!(wr.write_all(&payload), rd.read_exact(&mut got_first)).unwrap();
+    }
+    assert_eq!(got_first, payload);
+
+    // Wait briefly for background Make-Before-Break replacement dial to swap into Lane 1
+    let mut rotated = false;
+    for _ in 0..30 {
+        if pool.stats().rotations >= 1 {
+            rotated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rotated, "expected Make-Before-Break rotation to trigger");
+
+    // Open a new stream on the newly rotated Lane 1 while stream_old is STILL alive on the draining connection!
+    let mut stream_new = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    assert_ne!(
+        stream_old.conn_generation(),
+        stream_new.conn_generation(),
+        "new stream must land on freshly rotated connection"
+    );
+
+    // Both old draining stream and new stream continue transferring losslessly!
+    let msg_old = b"still-alive-on-draining-conn";
+    stream_old.write_all(msg_old).await.unwrap();
+    let mut buf_old = [0u8; 28];
+    stream_old.read_exact(&mut buf_old).await.unwrap();
+    assert_eq!(&buf_old, msg_old);
+
+    let msg_new = b"hello-from-fresh-rotated-conn";
+    stream_new.write_all(msg_new).await.unwrap();
+    let mut buf_new = [0u8; 29];
+    stream_new.read_exact(&mut buf_new).await.unwrap();
+    assert_eq!(&buf_new, msg_new);
+
+    drop(stream_old);
+    drop(stream_new);
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn udp_session_relays_bidirectional_datagrams_over_express_lane() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_target = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+            let mut out = b"UDP_ACK:".to_vec();
+            out.extend_from_slice(&buf[..n]);
+            let _ = udp_echo.send_to(&out, peer).await;
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    pool.warm_all(Duration::from_secs(5)).await.unwrap();
+
+    let udp_sess = pool
+        .dial_udp(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_target.port()),
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("dial udp session");
+    assert_eq!(udp_sess.lane_id(), 0, "UDP session must bind to Express Lane 0");
+
+    udp_sess.send_packet(b"dns-query-payload").await.unwrap();
+    let mut rbuf = [0u8; 512];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(3), udp_sess.recv_packet(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&rbuf[..n], b"UDP_ACK:dns-query-payload");
+    assert_eq!(from.port(), udp_target.port());
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn target_tcp_reset_propagates_rst_to_client_immediately_while_client_upload_idle() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (sock, _) = target_listener.accept().await.unwrap();
+        // Force immediate TCP RST on close (SO_LINGER = 0) without reading/writing
+        let sr = socket2::SockRef::from(&sock);
+        let _ = sr.set_linger(Some(Duration::ZERO));
+        drop(sock);
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    // Client opens stream and ONLY waits on read (never sends FIN on upload!)
+    let mut stream = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let mut buf = [0u8; 32];
+    let res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .expect("target TCP RST must propagate immediately without waiting for client upload");
+    assert!(
+        matches!(res, Err(_) | Ok(0)),
+        "expected EOF or Reset on target abort, got {res:?}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[test]
+fn cli_keygen_writes_valid_server_config_and_share_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = env!("CARGO_BIN_EXE_flit-lane-server");
+    let out = std::process::Command::new(exe)
+        .args([
+            "keygen",
+            "--host",
+            "bwg.wwa.im",
+            "--port",
+            "8443",
+            "--sni",
+            "bwg.wwa.im",
+            "--name",
+            "bwg_lane",
+            "--lanes",
+            "5",
+            "--fallback",
+            "127.0.0.1:8080",
+            "--out-dir",
+        ])
+        .arg(dir.path())
+        .output()
+        .expect("run flit-lane-server keygen");
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let link_line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("SHARE_LINK="))
+        .expect("SHARE_LINK= output");
+    let parsed_node = FlitLaneNodeConfig::parse_share_link(link_line).expect("parse CLI share link");
+    assert_eq!(parsed_node.name, "bwg_lane");
+    assert_eq!(parsed_node.host, "bwg.wwa.im");
+    assert_eq!(parsed_node.port, 8443);
+    assert_eq!(parsed_node.lanes, 5);
+    assert!(parsed_node.pin_sha256.is_some());
+
+    let loaded_srv = ServerConfig::load_file(&dir.path().join("server.json")).unwrap();
+    assert_eq!(loaded_srv.fallback_addr, Some("127.0.0.1:8080".parse().unwrap()));
+    loaded_srv.build_tls_acceptor().expect("build TLS acceptor from disk PEMs");
+}
