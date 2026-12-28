@@ -3528,15 +3528,15 @@ mod probe_status_tests {
     #[test]
     fn only_an_explicit_tcp_endpoint_refusal_reports_unreachable() {
         for host in ["192.0.2.1", "[2001:db8::1]"] {
-            let failure = tcp_endpoint_failure(host, NodeProtocol::VLess, ErrorKind::ConnectionRefused);
+            let failure = tcp_endpoint_failure(host, NodeProtocol::Flit, ErrorKind::ConnectionRefused);
             let sample = NodeHealth::measured(ProbeKind::TcpConnect, Err(failure)).result();
             assert_eq!(sample["probe_status"], "node_unreachable");
             assert_eq!(sample["reason"], "connection_refused");
         }
         for (host, protocol, error) in [
-            ("example.test", NodeProtocol::VLess, ErrorKind::ConnectionRefused),
+            ("example.test", NodeProtocol::Flit, ErrorKind::ConnectionRefused),
             ("192.0.2.1", NodeProtocol::Tuic, ErrorKind::ConnectionRefused),
-            ("192.0.2.1", NodeProtocol::VMess, ErrorKind::TimedOut),
+            ("192.0.2.1", NodeProtocol::Flit, ErrorKind::TimedOut),
         ] {
             assert_eq!(tcp_endpoint_failure(host, protocol, error).code(), "probe_failed");
         }
@@ -3555,12 +3555,17 @@ mod probe_status_tests {
     async fn tcp_probe_records_reachable_loopback_endpoint() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let sample = probe_tcp_endpoint("127.0.0.1", port, NodeProtocol::VMess).await;
+        let sample = probe_tcp_endpoint("127.0.0.1", port, NodeProtocol::Flit).await;
         assert!(sample.alive);
         let result = sample.result();
         assert_eq!(result["probe_status"], "succeeded");
         assert_eq!(result["probe_kind"], "tcp_connect");
         assert!(result["latency_ms"].as_u64().is_some());
+
+        // Legacy protocols are never reported alive even if TCP port is open
+        let legacy = probe_tcp_endpoint("127.0.0.1", port, NodeProtocol::VMess).await;
+        assert!(!legacy.alive);
+        assert_eq!(legacy.result()["reason"], "unsupported_protocol");
     }
 
     #[test]

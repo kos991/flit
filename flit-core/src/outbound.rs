@@ -585,15 +585,12 @@ impl Core7Outbound {
                     .iter()
                     .enumerate()
                     .map(|(idx, r)| {
-                        let expr = if !r.expression.is_empty() {
-                            r.expression.clone()
-                        } else {
-                            exprs
-                                .get(idx)
-                                .cloned()
-                                .filter(|e| !e.is_empty())
-                                .unwrap_or_else(|| r.name.clone())
-                        };
+                        let expr = exprs
+                            .get(idx)
+                            .cloned()
+                            .filter(|e| !e.is_empty())
+                            .or_else(|| (!r.expression.is_empty()).then(|| r.expression.clone()))
+                            .unwrap_or_else(|| r.name.clone());
                         (r.id, expr, r.action.outbound.clone(), r.action.must)
                     })
                     .collect();
@@ -658,19 +655,18 @@ impl Core7Outbound {
             let (action, hit) = router.route_action(flow);
             let rule_expr = hit
                 .map(|m| {
-                    let from_compiled = router
-                        .compiled_routes()
-                        .get(m.rule_id as usize)
-                        .map(|r| r.expression.clone())
-                        .filter(|e| !e.is_empty());
-                    if let Some(e) = from_compiled {
-                        return e;
-                    }
                     let exprs = self.rule_expressions.read().unwrap();
                     exprs
                         .get(m.rule_id as usize)
                         .cloned()
                         .filter(|e| !e.is_empty())
+                        .or_else(|| {
+                            router
+                                .compiled_routes()
+                                .get(m.rule_id as usize)
+                                .map(|r| r.expression.clone())
+                                .filter(|e| !e.is_empty())
+                        })
                         .unwrap_or_else(|| m.rule_name.to_string())
                 })
                 .unwrap_or_else(|| "fallback".to_string());
