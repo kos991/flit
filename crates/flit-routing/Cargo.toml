@@ -1,0 +1,19 @@
+[package]
+name = "flit-routing"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[dependencies]
+aho-corasick = "1"
+anyhow = "1"
+honk-config = { path = "../../honk-core/crates/honk-config" }
+ipnet = "2"
+regex = "1"
+serde_json = "1"
+sha2 = "0.10"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
