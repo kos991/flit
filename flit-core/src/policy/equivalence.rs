@@ -3,7 +3,7 @@
 //!
 //! The compiler is only allowed to claim `Direct` / `Block` / `Proxy` for a
 //! `(device, destination)` pair when the kernel fast path is provably
-//! identical to [`honk_core::routing::Router::route_action`].  Everything else
+//! identical to [`flit_routing::Router::route_action`].  Everything else
 //! is [`FastPathDecision::Userspace`] and therefore carries no claim.  These
 //! helpers make that contract executable: `differential_check` walks a probe
 //! matrix and records every case where a *claimed* plan decision disagrees
@@ -12,7 +12,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use honk_core::routing::{ConnectionInfo, Router};
+use flit_routing::{ConnectionInfo, Router};
 
 use crate::contracts::{FastPathDecision, FastPathPlan};
 

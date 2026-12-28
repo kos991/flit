@@ -480,7 +480,7 @@ async function saveEdit() {
 
     const escapedOld = escapeRegExp(oldNode.name)
     const reg = new RegExp(
-      `^([ \\t]*)(?:['"]${escapedOld}['"]|${escapedOld})[ \\t]*:[ \\t]*['"](?:vmess|vless|hysteria2|hysteria|hy2|trojan|ss|tuic|anytls|juicity|socks5|socks4a|socks4):\\/\\/[^'"]+['"]`,
+      `^([ \\t]*)(?:['"]${escapedOld}['"]|${escapedOld})[ \\t]*:[ \\t]*['"](?:flit|vmess|vless|hysteria2|hysteria|hy2|trojan|ss|tuic|anytls|juicity|socks5|socks4a|socks4):\\/\\/[^'"]+['"]`,
       'm'
     )
     const formattedName = /^[a-zA-Z0-9_-]+$/.test(newN) ? newN : `'${newN}'`
@@ -1288,7 +1288,7 @@ onBeforeUnmount(() => {
     <div v-if="showAdd" class="add-node-card">
       <div class="anc-head">
         <span class="anc-title">添加代理节点</span>
-        <span class="anc-hint">支持 VMess / VLESS / Hysteria2 / Trojan / SS / TUIC / AnyTLS / Juicity / SOCKS</span>
+        <span class="anc-hint">支持 Flit Lane (flit://) 多车道专有出站协议</span>
       </div>
       <div class="anc-body">
         <input v-model="newName" placeholder="节点名称（粘贴链接可自动读取备注名）" />
@@ -1553,7 +1553,7 @@ onBeforeUnmount(() => {
             <textarea
               v-model="editLink"
               rows="4"
-              placeholder="粘贴 vmess://、vless://、hysteria2:// (hy2://)、trojan://、ss://、tuic://、anytls://、juicity:// 或 socks5:// 链接…"
+              placeholder="粘贴 flit://<token>@host:port?sni=...&lanes=5&pin=...#name 链接…"
               style="width: 100%; box-sizing: border-box; font-family: monospace; font-size: var(--fs-sm);"
             />
             <div v-if="parsedEditLink" class="link-detect-bar" :class="parsedEditLink.valid ? 'ok' : 'bad'" style="margin-top: 8px;">

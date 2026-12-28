@@ -447,7 +447,7 @@ function finishWizard() {
         <input
           v-model="wizEntryValue"
           class="asus-input mono"
-          :placeholder="wizEntryType === 'subscription' ? 'https://... 订阅地址' : 'vless:// / ss:// / trojan:// 链接'"
+          :placeholder="wizEntryType === 'subscription' ? 'https://... 订阅地址' : 'flit:// 节点链接'"
           :disabled="busy"
         />
         <div v-if="localError" class="asus-alert" role="alert">{{ localError }}</div>

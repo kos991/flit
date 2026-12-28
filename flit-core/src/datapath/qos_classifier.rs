@@ -1,6 +1,6 @@
 //! CAKE diffserv4 flow policy. Only an exclusive outer socket may be marked.
 use crate::contracts::{FlowQosSummary, QOS_MARK_MASK, QosClass};
-use honk_core::routing::ConnectionInfo;
+use flit_routing::ConnectionInfo;
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},

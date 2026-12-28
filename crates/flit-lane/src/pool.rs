@@ -220,7 +220,9 @@ impl NodeLanePool {
             let sem_c = Arc::clone(&sem);
             set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok()?;
-                Self::ensure_slot_connected(&inner, idx, timeout).await.ok()
+                let conn = Self::ensure_slot_connected(&inner, idx, timeout).await.ok()?;
+                let _ = conn.ping(Duration::from_secs(2)).await;
+                Some(conn)
             });
         }
         let mut ok_count = 0usize;
@@ -241,6 +243,45 @@ impl NodeLanePool {
             let old = slot.active.write().unwrap().take();
             if let Some(c) = old {
                 Self::spawn_drain_cleanup(c);
+            }
+        }
+    }
+
+    /// Non-blocking hint to replenish any cold lane slots in the background.
+    pub fn hint_replenish(&self) {
+        let missing = self
+            .inner
+            .slots
+            .iter()
+            .any(|slot| slot.current_healthy().is_none());
+        if missing && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pool = self.clone();
+            handle.spawn(async move {
+                let _ = pool.warm_all(Duration::from_secs(8)).await;
+            });
+        }
+    }
+
+    /// Dials a one-off ephemeral carrier connection without inserting it into the warm pool.
+    /// Used for cold backup-node health checks so inactive backup servers do not hold idle sockets.
+    pub async fn dial_ephemeral_tcp(
+        &self,
+        target_addr: SocketAddr,
+        target_domain: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(LaneStream, Arc<LaneConnection>)> {
+        let roll_policy = RollPolicy {
+            max_bytes: u64::MAX,
+            max_age: Duration::from_secs(60),
+            on_threshold: None,
+        };
+        let conn = LaneConnection::connect(&self.inner.cfg, 0, 0, roll_policy, timeout).await?;
+        let target = TargetAddr::from_addr_and_domain(target_addr, target_domain);
+        match conn.open_tcp_stream(target).await {
+            Ok(stream) => Ok((stream, conn)),
+            Err(err) => {
+                conn.mark_closed();
+                Err(err).context("open ephemeral flit-lane TCP stream")
             }
         }
     }
@@ -284,7 +325,7 @@ impl NodeLanePool {
         conn.ping(timeout).await
     }
 
-    async fn pick_tcp_connection(&self, timeout: Duration) -> Result<Arc<LaneConnection>> {
+    async fn pick_tcp_connection(&self, timeout: Duration) -> Result<(Arc<LaneConnection>, bool)> {
         let total = self.inner.slots.len();
         let data_range = if total > 1 { 1..total } else { 0..1 };
         let rr = self.inner.rr_cursor.fetch_add(1, Ordering::Relaxed);
@@ -322,7 +363,7 @@ impl NodeLanePool {
             if need_sync_dial {
                 if let Ok(fresh) = Self::ensure_slot_connected(&self.inner, cold_idx, timeout).await
                 {
-                    return Ok(fresh);
+                    return Ok((fresh, false));
                 }
             } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let inner = Arc::clone(&self.inner);
@@ -333,13 +374,13 @@ impl NodeLanePool {
         }
 
         if let Some((_, conn)) = best {
-            return Ok(conn);
+            return Ok((conn, true));
         }
 
         // All data lanes cold/failed: try dialing each data lane, then Lane 0 as last resort
         for idx in data_range.chain(0..1) {
             if let Ok(conn) = Self::ensure_slot_connected(&self.inner, idx, timeout).await {
-                return Ok(conn);
+                return Ok((conn, false));
             }
         }
         bail!("all flit-lane carriers unreachable for node '{}'", self.inner.cfg.name)
@@ -363,17 +404,30 @@ impl NodeLanePool {
         target_domain: Option<&str>,
         timeout: Duration,
     ) -> Result<LaneStream> {
+        self.dial_tcp_with_source(target_addr, target_domain, timeout)
+            .await
+            .map(|(s, _)| s)
+    }
+
+    /// Returns `(LaneStream, from_warm_pool)`.
+    pub async fn dial_tcp_with_source(
+        &self,
+        target_addr: SocketAddr,
+        target_domain: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(LaneStream, bool)> {
         let target = TargetAddr::from_addr_and_domain(target_addr, target_domain);
-        let conn = self.pick_tcp_connection(timeout).await?;
+        let (conn, from_pool) = self.pick_tcp_connection(timeout).await?;
         match conn.open_tcp_stream(target.clone()).await {
-            Ok(s) => Ok(s),
+            Ok(s) => Ok((s, from_pool)),
             Err(_) => {
                 // Single transparent retry on a freshly dialed lane if the cached socket raced with EOF
-                let conn2 = self.pick_tcp_connection(timeout).await?;
-                conn2
+                let (conn2, from_pool2) = self.pick_tcp_connection(timeout).await?;
+                let s = conn2
                     .open_tcp_stream(target)
                     .await
-                    .context("open flit-lane TCP stream")
+                    .context("open flit-lane TCP stream")?;
+                Ok((s, from_pool2))
             }
         }
     }
@@ -462,6 +516,36 @@ impl LanePoolRegistry {
             .get(&id)
             .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
         pool.dial_tcp(target_addr, target_domain, timeout).await
+    }
+
+    pub async fn dial_tcp_with_source(
+        &self,
+        id: Uuid,
+        target_addr: SocketAddr,
+        target_domain: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(LaneStream, bool)> {
+        let pool = self
+            .pools
+            .get(&id)
+            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
+        pool.dial_tcp_with_source(target_addr, target_domain, timeout)
+            .await
+    }
+
+    pub async fn dial_ephemeral_tcp(
+        &self,
+        id: Uuid,
+        target_addr: SocketAddr,
+        target_domain: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(LaneStream, Arc<LaneConnection>)> {
+        let pool = self
+            .pools
+            .get(&id)
+            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
+        pool.dial_ephemeral_tcp(target_addr, target_domain, timeout)
+            .await
     }
 
     pub async fn dial_udp(

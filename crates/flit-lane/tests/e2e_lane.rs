@@ -499,3 +499,54 @@ fn cli_keygen_writes_valid_server_config_and_share_link() {
     assert_eq!(loaded_srv.fallback_addr, Some("127.0.0.1:8080".parse().unwrap()));
     loaded_srv.build_tls_acceptor().expect("build TLS acceptor from disk PEMs");
 }
+
+#[tokio::test]
+async fn ephemeral_tcp_probe_keeps_pool_cold_and_hint_replenish_warms_lanes_with_ping_rtt() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            let mut b = [0u8; 64];
+            let _ = sock.read(&mut b).await;
+            let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    assert_eq!(pool.stats().live, 0);
+
+    let (mut probe_stream, eph_conn) = pool
+        .dial_ephemeral_tcp(target_addr, None, Duration::from_secs(3))
+        .await
+        .expect("ephemeral probe dial");
+    probe_stream
+        .write_all(b"HEAD /generate_204 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut rbuf = [0u8; 64];
+    let n = probe_stream.read(&mut rbuf).await.unwrap();
+    assert!(std::str::from_utf8(&rbuf[..n]).unwrap().contains("204"));
+    drop(probe_stream);
+    eph_conn.mark_closed();
+
+    assert_eq!(
+        pool.stats().live,
+        0,
+        "ephemeral probe must not leave persistent warm carriers on cold backup nodes"
+    );
+
+    pool.hint_replenish();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while pool.stats().live < 5 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let st = pool.stats();
+    assert_eq!(st.live, 5);
+    assert!(st.ewma_rtt_ms.is_some());
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+

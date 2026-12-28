@@ -1109,12 +1109,12 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
                         let mut found = false;
                         if let Ok(Ok(addrs)) = tokio::time::timeout(
                             Duration::from_secs(3),
-                            honk_outbound::bootstrap::resolve(host),
+                            tokio::net::lookup_host((host.as_str(), 0)),
                         )
                         .await
                         {
                             for addr in addrs {
-                                if let std::net::IpAddr::V4(v4) = addr {
+                                if let std::net::IpAddr::V4(v4) = addr.ip() {
                                     let _ = bypass_bpf.add_bypass_ip4(v4);
                                     bypass_ob.record_resolved_ip(*node_id, v4);
                                     found = true;
@@ -1138,10 +1138,6 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             // 4. Hydrate 168h DomainRegistry snapshot into bpf_arena + start live OxiDNS :9526 bridge
             let arena_arc = Arc::new(unsafe { ArenaView::from_raw(bpf.arena.raw_ptr())? });
             bpf.arena.set_routing_mode(crate::arena::CORE7_ROUTE_MODE_RULE);
-            let checker_arena = Arc::clone(&arena_arc);
-            honk_outbound::runtime::set_carrier_degraded_checker(Arc::new(move |cookie| {
-                checker_arena.is_carrier_degraded(cookie)
-            }));
             if datapath::uring_relay::Core7UringPool::enabled() {
                 eprintln!("flit-core: io_uring relay: enabled (FLIT_ENABLE_URING=1)");
                 match datapath::uring_relay::Core7UringPool::new(
@@ -1723,8 +1719,8 @@ fn parse_qdisc_cli_args(args: &[String]) -> Result<QdiscCliCmd> {
     }
 }
 
-fn read_link_profile(config: &std::path::Path) -> Result<honk_outbound::util::ProxyTcpProfile> {
-    use honk_outbound::util::ProxyTcpProfile;
+fn read_link_profile(config: &std::path::Path) -> Result<crate::outbound::ProxyTcpProfile> {
+    use crate::outbound::ProxyTcpProfile;
 
     let path = config.with_file_name("link-profile");
     match std::fs::read_to_string(&path) {
@@ -1749,8 +1745,7 @@ fn format_cn_cidrs(cidrs: &[geodata::Ipv4Cidr]) -> String {
 
 fn activate_link_profile(config: &std::path::Path) -> Result<()> {
     let profile = read_link_profile(config)?;
-    honk_outbound::util::init_proxy_tcp_profile(profile)?;
-    honk_outbound::bootstrap::enable_endpoint_dns_cache();
+    crate::outbound::init_proxy_tcp_profile(profile)?;
     println!("Flit proxy TCP profile: {profile:?}");
     Ok(())
 }
@@ -1789,7 +1784,7 @@ fn sd_notify_to(socket_path: &std::ffi::OsStr, state: &str) -> bool {
 #[cfg(test)]
 mod link_profile_tests {
     use super::read_link_profile;
-    use honk_outbound::util::ProxyTcpProfile;
+    use crate::outbound::ProxyTcpProfile;
 
     #[test]
     fn read_link_profile_defaults_to_loss_tolerant_and_honors_explicit_values() {

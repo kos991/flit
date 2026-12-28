@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::arena::ArenaView;
 use crate::bpf_ffi::Core7Bpf;
-use honk_core::routing::ConnectionInfo;
+use flit_routing::ConnectionInfo;
 use honk_config::types::NodeProtocol;
 use crate::outbound::Core7Outbound;
 
@@ -434,11 +434,11 @@ fn next_pinned_recover_streak(current: u32, pref_alive: bool) -> (u32, bool) {
 
 fn should_destroy_old_node_sockets(
     flush_proxy_flows: bool,
-    profile: honk_outbound::util::ProxyTcpProfile,
+    profile: crate::outbound::ProxyTcpProfile,
     used_by_other_group: bool,
 ) -> bool {
     flush_proxy_flows
-        && profile == honk_outbound::util::ProxyTcpProfile::Configured
+        && profile == crate::outbound::ProxyTcpProfile::Configured
         && !used_by_other_group
 }
 
@@ -592,7 +592,7 @@ impl ControlPlane {
     }
 
     pub fn start_health_prober(self: &Arc<Self>) {
-        use honk_outbound::util::{ProxyTcpProfile, proxy_tcp_profile};
+        use crate::outbound::{ProxyTcpProfile, proxy_tcp_profile};
 
         let delay = match proxy_tcp_profile() {
             ProxyTcpProfile::Configured => Duration::from_secs(12),
@@ -645,18 +645,12 @@ impl ControlPlane {
         }
         let mut futs = Vec::new();
         for (id, _name, proto, host, port) in candidates.clone() {
-            let reg = Arc::clone(&self.outbound.registry);
             let gen_reg = self.outbound.current_generation();
             let is_active = id == active_id;
             futs.push(async move {
-                // Active node uses real end-to-end L7 proxy probe (HEAD /generate_204) to catch
-                // "fake-alive" outages where TCP:443 opens but VMess/VLESS/upstream egress is dead.
-                // UDP-only protocols (Hysteria2/TUIC/Juicity) have no TCP listener, so always use
-                // end-to-end HTTP probing and record into the UDP quadrant.
-                // Backup TCP nodes use lightweight TCP probe to avoid burning idle proxy connections.
                 let quadrant = probe_quadrant_for(&host, proto);
                 let (health, sample_latency, sample_alive) = if is_udp_only_protocol(proto) {
-                    let h = probe_http_target_with_mode(reg, gen_reg, id, is_active).await;
+                    let h = probe_http_target_with_mode(gen_reg, id, is_active).await;
                     let lat = h.latency_ms;
                     let alive = h.alive;
                     (h, lat, alive)
@@ -665,7 +659,7 @@ impl ControlPlane {
                     let tcp_latency = tcp.latency_ms;
                     let tcp_alive = tcp.alive;
                     let health = if is_active {
-                        probe_http_target_with_mode(reg, gen_reg, id, true).await
+                        probe_http_target_with_mode(gen_reg, id, true).await
                     } else {
                         tcp
                     };
@@ -765,7 +759,6 @@ impl ControlPlane {
                         };
                         if ready {
                             let l7 = probe_http_target(
-                                Arc::clone(&self.outbound.registry),
                                 self.outbound.current_generation(),
                                 pref_id,
                             )
@@ -821,7 +814,6 @@ impl ControlPlane {
                         continue;
                     }
                     let l7 = probe_http_target(
-                        Arc::clone(&self.outbound.registry),
                         self.outbound.current_generation(),
                         cand_id,
                     )
@@ -891,7 +883,7 @@ impl ControlPlane {
             .record_switch(Instant::now());
         if should_destroy_old_node_sockets(
             flush_proxy_flows,
-            honk_outbound::util::proxy_tcp_profile(),
+            crate::outbound::proxy_tcp_profile(),
             self.outbound.is_node_used_by_non_proxy_group(old_id),
         ) && let Some(ref bpf) = self.bpf
         {
@@ -924,7 +916,6 @@ impl ControlPlane {
             return false;
         };
         let l7 = probe_http_target(
-            Arc::clone(&self.outbound.registry),
             self.outbound.current_generation(),
             cand_id,
         )
@@ -1196,7 +1187,7 @@ impl ControlPlane {
         let h = self.arena.header();
         let (active_id, active_name, active_proto) = self.outbound.active_node();
         let (tx, rx, active_c, total_c) = self.outbound.traffic_snapshot();
-        let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode) =
+        let (wp_floor, wp_live, wp_idle, wp_busy, wp_rotations, wp_mode, wp_rtt_ms) =
             self.outbound.warm_pool_snapshot();
         let mode = self.runtime_mode.read().unwrap().clone();
         let (up_bps, down_bps) = self
@@ -1228,9 +1219,9 @@ impl ControlPlane {
             },
             "engine": "flit-core",
             "mode": mode,
-            "link_profile": match honk_outbound::util::proxy_tcp_profile() {
-                honk_outbound::util::ProxyTcpProfile::LossTolerant => "de-gwd",
-                honk_outbound::util::ProxyTcpProfile::Configured => "configured",
+            "link_profile": match crate::outbound::proxy_tcp_profile() {
+                crate::outbound::ProxyTcpProfile::LossTolerant => "de-gwd",
+                crate::outbound::ProxyTcpProfile::Configured => "configured",
             },
             "warm_pool": {
                 "floor": wp_floor,
@@ -1238,6 +1229,7 @@ impl ControlPlane {
                 "idle": wp_idle,
                 "busy": wp_busy,
                 "rotations": wp_rotations,
+                "ewma_rtt_ms": wp_rtt_ms,
                 "mode": wp_mode
             },
             "uptime_secs": uptime_secs,
@@ -1827,13 +1819,12 @@ impl ControlPlane {
         let active_id_now = self.outbound.active_node().0;
         let mut futs = Vec::with_capacity(targets.len());
         for (id, name, proto, host, port) in targets {
-            let reg = Arc::clone(&self.outbound.registry);
             let gen_c = self.outbound.current_generation();
             let use_prod = id == active_id_now;
             futs.push(tokio::spawn(async move {
                 let actual_kind = effective_probe_kind(kind, proto);
                 let nh = match actual_kind {
-                    ProbeKind::Http => probe_http_target_with_mode(reg, gen_c, id, use_prod).await,
+                    ProbeKind::Http => probe_http_target_with_mode(gen_c, id, use_prod).await,
                     ProbeKind::TcpConnect => probe_tcp_endpoint(&host, port, proto).await,
                 };
                 let quadrant = probe_quadrant_for(&host, proto);
@@ -2822,77 +2813,167 @@ fn probe_quadrant_for(host: &str, protocol: NodeProtocol) -> crate::health::Quad
 }
 
 pub(crate) async fn probe_http_target(
-    registry: Arc<honk_outbound::proxy::ProxyRegistry>,
-    generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    generation: Arc<flit_lane::LanePoolRegistry>,
     id: Uuid,
 ) -> NodeHealth {
-    probe_http_target_with_mode(registry, generation, id, false).await
+    probe_http_target_with_mode(generation, id, false).await
 }
 
 pub(crate) async fn probe_http_target_with_mode(
-    registry: Arc<honk_outbound::proxy::ProxyRegistry>,
-    generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    generation: Arc<flit_lane::LanePoolRegistry>,
     id: Uuid,
     use_production_pool: bool,
 ) -> NodeHealth {
-    use honk_outbound::urltest::{http_probe_request, validate_routed_http_probe};
-
     let result = tokio::time::timeout(HTTP_PROBE_BUDGET, async {
+        let pool = generation
+            .get(&id)
+            .cloned()
+            .ok_or(ProbeFailure::Failed("unsupported_protocol"))?;
         let custom = std::env::var("FLIT_HTTP_PROBE_URL").ok();
-        let request = http_probe_request(custom.as_deref().unwrap_or(HTTP_PROBE_URL), "HEAD")
+        let raw_url = custom.as_deref().unwrap_or(HTTP_PROBE_URL);
+        let parsed = url::Url::parse(raw_url)
             .map_err(|_| ProbeFailure::Failed("invalid_probe_target"))?;
-        let host = request.uri().host().ok_or(ProbeFailure::Failed("invalid_probe_target"))?;
-        let port = request.uri().port_u16().unwrap_or(if request.uri().scheme_str() == Some("http") {80} else {443});
-        let addresses = honk_outbound::bootstrap::resolve(host)
+        let is_https = match parsed.scheme() {
+            "https" => true,
+            "http" => false,
+            _ => return Err(ProbeFailure::Failed("invalid_probe_target")),
+        };
+        let host = parsed
+            .host_str()
+            .ok_or(ProbeFailure::Failed("invalid_probe_target"))?
+            .to_string();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or(ProbeFailure::Failed("invalid_probe_target"))?;
+        let authority = match parsed.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.clone(),
+        };
+        let path_and_query = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => {
+                let p = parsed.path();
+                if p.is_empty() { "/".to_string() } else { p.to_string() }
+            }
+        };
+
+        let mut addrs = tokio::net::lookup_host((host.as_str(), port))
             .await
             .map_err(|_| ProbeFailure::Failed("target_resolution"))?;
-        let ip = addresses
-            .into_iter()
+        let target_addr = addrs
             .next()
             .ok_or(ProbeFailure::Failed("target_resolution"))?;
-        let node = generation
-            .get(&id)
-            .map(|rt| rt.node.as_ref().clone())
-            .ok_or(ProbeFailure::Failed("node_not_found"))?;
-        let (proxy, ephemeral_guard) = if !use_production_pool
-            && node.protocol() != NodeProtocol::Chain
-            && let Ok(guard) = honk_outbound::runtime::NodeRuntime::try_ephemeral_guarded(&node)
-            && let Some(entry) = registry.find(node.protocol())
-        {
-            let tcp = Arc::clone(&entry.tcp);
-            let stream = honk_outbound::runtime::tls_warm::without_pool(tcp.dial_runtime(
-                guard.runtime(),
-                SocketAddr::new(ip, port),
-                Some(host),
-                Duration::from_secs(4),
-            ))
-            .await
-            .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
-            (stream, Some(guard))
+
+        let (stream, eph_conn) = if use_production_pool {
+            let _ = pool.probe_ping(Duration::from_secs(2)).await;
+            let s = pool
+                .dial_tcp(target_addr, Some(&host), Duration::from_secs(4))
+                .await
+                .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
+            (s, None)
         } else {
-            let stream = honk_outbound::runtime::tls_warm::without_pool(registry.dial_runtime(
-                generation,
-                id,
-                SocketAddr::new(ip, port),
-                Some(host),
-                Duration::from_secs(4),
-            ))
-            .await
-            .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
-            (stream, None)
+            let (s, c) = pool
+                .dial_ephemeral_tcp(target_addr, Some(&host), Duration::from_secs(4))
+                .await
+                .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
+            (s, Some(c))
         };
-        // TLS SNI, certificate verification and authority all use the probe URL.
-        let measurement = validate_routed_http_probe(proxy, &request, HTTP_PROBE_BUDGET)
-            .await
-            .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
-        if let Some(mut guard) = ephemeral_guard {
-            let _ = guard.close().await;
+
+        let req_bytes = format!(
+            "HEAD {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: flit-http-probe/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+        let exchange_res = if is_https {
+            exchange_https_probe(stream, &host, req_bytes.as_bytes()).await
+        } else {
+            exchange_plain_http_probe(stream, req_bytes.as_bytes()).await
+        };
+        if let Some(c) = eph_conn {
+            c.mark_closed();
         }
-        Ok(measurement.latency)
+        exchange_res
     })
     .await
     .unwrap_or(Err(ProbeFailure::Failed("timeout")));
     NodeHealth::measured(ProbeKind::Http, result)
+}
+
+async fn exchange_https_probe(
+    stream: flit_lane::LaneStream,
+    host: &str,
+    req_bytes: &[u8],
+) -> Result<Duration, ProbeFailure> {
+    static CONNECTOR: std::sync::OnceLock<tokio_rustls::TlsConnector> =
+        std::sync::OnceLock::new();
+    let connector = CONNECTOR.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    });
+    let sni = rustls_pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_string())
+        .map_err(|_| ProbeFailure::Failed("invalid_probe_target"))?;
+    let tls = connector
+        .connect(sni, stream)
+        .await
+        .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
+    exchange_plain_http_probe(tls, req_bytes).await
+}
+
+async fn exchange_plain_http_probe<S>(
+    mut stream: S,
+    req_bytes: &[u8],
+) -> Result<Duration, ProbeFailure>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let t0 = Instant::now();
+    stream
+        .write_all(req_bytes)
+        .await
+        .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
+
+    let mut buf = [0u8; 512];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = stream
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        if buf[..filled].windows(2).any(|w| w == b"\r\n") {
+            break;
+        }
+    }
+    let elapsed = t0.elapsed();
+    let head = std::str::from_utf8(&buf[..filled])
+        .map_err(|_| ProbeFailure::Failed("target_exchange"))?;
+    let line = head
+        .lines()
+        .next()
+        .ok_or(ProbeFailure::Failed("target_exchange"))?;
+    let code: u16 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or(ProbeFailure::Failed("target_exchange"))?;
+    if (200..400).contains(&code) {
+        Ok(elapsed)
+    } else {
+        Err(ProbeFailure::Failed("target_exchange"))
+    }
 }
 
 fn tcp_endpoint_failure(host: &str, protocol: NodeProtocol, kind: std::io::ErrorKind) -> ProbeFailure {
@@ -2900,9 +2981,12 @@ fn tcp_endpoint_failure(host: &str, protocol: NodeProtocol, kind: std::io::Error
 
     // A named endpoint may have several addresses, while the shared dialer reports
     // one error. Only classify a refusal for one explicit TCP endpoint as unreachable.
-    let single_tcp_endpoint = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok()
-        && matches!(protocol, NodeProtocol::VLess | NodeProtocol::VMess | NodeProtocol::SS
-            | NodeProtocol::Socks5 | NodeProtocol::Trojan | NodeProtocol::AnyTLS);
+    let single_tcp_endpoint = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok()
+        && matches!(protocol, NodeProtocol::Flit);
     match kind {
         ErrorKind::ConnectionRefused if single_tcp_endpoint => ProbeFailure::EndpointRefused,
         ErrorKind::ConnectionRefused => ProbeFailure::Failed("connection_refused"),
@@ -2912,11 +2996,17 @@ fn tcp_endpoint_failure(host: &str, protocol: NodeProtocol, kind: std::io::Error
 }
 
 async fn probe_tcp_endpoint(host: &str, port: u16, protocol: NodeProtocol) -> NodeHealth {
+    if protocol != NodeProtocol::Flit {
+        return NodeHealth::measured(
+            ProbeKind::TcpConnect,
+            Err(ProbeFailure::Failed("unsupported_protocol")),
+        );
+    }
     let address = format!("{host}:{port}");
     let start = Instant::now();
     let result = match tokio::time::timeout(
         TCP_PROBE_BUDGET,
-        honk_outbound::util::connect_outbound(&address, TCP_PROBE_BUDGET),
+        tokio::net::TcpStream::connect(&address),
     )
     .await
     {
@@ -4170,7 +4260,7 @@ mod auto_selector_tests {
             provider_fetches: tokio::sync::Semaphore::new(4),
         });
 
-        let flow = honk_core::routing::ConnectionInfo {
+        let flow = flit_routing::ConnectionInfo {
             src_ip: "192.168.0.28".parse().unwrap(),
             src_port: 50001,
             dst_ip: "1.1.1.1".parse().unwrap(),
@@ -4334,7 +4424,7 @@ mod auto_selector_tests {
 
     #[test]
     fn graceful_quality_switch_does_not_destroy_old_node_sockets() {
-        use honk_outbound::util::ProxyTcpProfile;
+        use crate::outbound::ProxyTcpProfile;
         assert!(!should_destroy_old_node_sockets(
             false,
             ProxyTcpProfile::Configured,

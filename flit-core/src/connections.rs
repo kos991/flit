@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::contracts::FlowQosSummary;
 use crate::datapath::qos_classifier::{self, Binding, FlowQos};
 use crate::fingerprint::FlowFingerprint;
-use honk_core::routing::ConnectionInfo;
+use flit_routing::ConnectionInfo;
 use serde::Serialize;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -751,11 +751,7 @@ mod tests {
         let outer = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (_server, _) = listener.accept().await.unwrap();
         let probe = socket2::SockRef::from(&outer).try_clone().unwrap();
-        let ps = honk_outbound::proxy::ProxyStream {
-            stream: Box::new(outer),
-            target_addr: addr,
-            target_domain: None,
-        };
+        let outer_fd = Some(outer.as_raw_fd());
         let owner = Connections::default();
         let mut flow = ConnectionInfo {
             src_ip: addr.ip(),
@@ -775,7 +771,7 @@ mod tests {
             vec![],
             "test",
             None,
-            Binding::new(&flow, None, ps.raw_fd()),
+            Binding::new(&flow, None, outer_fd),
         );
         let id = guard.id.to_string();
         let json = || serde_json::to_value(owner.get_flow(&id).unwrap()).unwrap();

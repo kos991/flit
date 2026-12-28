@@ -1,10 +1,10 @@
 //! Deterministic per-device / per-CIDR `FastPathPlan` compiler.
 //!
-//! Input is the public Honk routing IR (`honk_core::routing::{CompiledRoute,
+//! Input is the routing IR (`flit_routing::{CompiledRoute,
 //! CompiledPredicate, ...}`) — no `.dae` re-parser lives here.  Each compiled
 //! route is lowered into zero or more [`DeviceFastPathRule`] entries in
 //! *compiled route order*, which is the same order
-//! [`honk_core::routing::Router::route_action`] evaluates, so the kernel plan
+//! [`flit_routing::Router::route_action`] evaluates, so the kernel plan
 //! reproduces the Rust adjudication for the representable subset.
 //!
 //! Safety rule: a predicate is only lowered when its kernel meaning is
@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-use honk_core::routing::{CompiledPredicate, CompiledRoute, Router};
+use flit_routing::{CompiledPredicate, CompiledRoute, Router};
 
 use crate::contracts::{DeviceFastPathRule, FastPathDecision, FastPathPlan};
 

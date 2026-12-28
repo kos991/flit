@@ -78,7 +78,7 @@ jobs:
         run: |
           set -uo pipefail
           status=0
-          for project in crates/flit-auth crates/flit-config flit flit-core; do
+          for project in crates/flit-auth crates/flit-config crates/flit-routing crates/flit-lane flit flit-core; do
             echo "::group::cargo fmt --check ($project)"
             if ! cargo fmt --check --manifest-path "$project/Cargo.toml"; then
               echo "::warning file=$project::rustfmt differences (advisory only)"
@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for project in crates/flit-auth crates/flit-config flit flit-core; do
+          for project in crates/flit-auth crates/flit-config crates/flit-routing crates/flit-lane flit flit-core; do
             echo "::group::cargo clippy ($project)"
             cargo clippy --locked --all-targets \
               --manifest-path "$project/Cargo.toml"
@@ -122,7 +122,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for project in crates/flit-auth crates/flit-config flit flit-core; do
+          for project in crates/flit-auth crates/flit-config crates/flit-routing crates/flit-lane flit flit-core; do
             echo "::group::cargo test ($project)"
             if [ "$project" = "flit-core" ]; then
               # GitHub-hosted Docker lacks CAP_BPF and seccomp blocks io_uring_setup;
@@ -147,26 +147,6 @@ jobs:
             fi
             echo "::endgroup::"
           done
-          echo "::group::cargo test (honk-outbound reuse, mux, quic, tls_warm & session pools)"
-          cargo test --locked --manifest-path honk-core/Cargo.toml \
-            -p honk-outbound --features rprx,flow-observation --lib -- \
-            tls::tests::tls13_session_resumption_reuses_ticket_and_isolates_policy \
-            tls::tests::failed_handshake_evicts_cached_tcp_session_ticket \
-            tls::record:: \
-            tls::batch_read_tests:: \
-            runtime::tls_warm::tests \
-            descriptor::tests \
-            util:: \
-            session::tests:: \
-            quic::path_health_tests:: \
-            quic::client_tests:: \
-            proxy::vless::cool:: \
-            proxy::vless::mux::tests:: \
-            proxy::vmess::tests::vmess_mux:: \
-            proxy::transport::xhttp:: \
-            proxy::anytls::tests:: \
-            proxy::anytls::uot::uot_transport_tests::
-          echo "::endgroup::"
 
       - name: Build Linux release binaries
         shell: bash
@@ -181,6 +161,10 @@ jobs:
             cp "$CARGO_TARGET_DIR/release/$project" "out-release/$project"
             echo "::endgroup::"
           done
+          echo "::group::cargo build --release (flit-lane-server)"
+          cargo build --locked --release --manifest-path crates/flit-lane/Cargo.toml --bin flit-lane-server
+          cp "$CARGO_TARGET_DIR/release/flit-lane-server" "out-release/flit-lane-server"
+          echo "::endgroup::"
           echo "::group::build flit-core privileged test binary"
           TEST_EXE="$(env -u RUSTFLAGS cargo test --locked --no-run --bin flit-core --manifest-path flit-core/Cargo.toml --message-format=json \
             | grep '"reason":"compiler-artifact"' \
@@ -191,7 +175,7 @@ jobs:
           cp "$TEST_EXE" out-release/flit-core-tests
           chmod +x out-release/flit-core-tests
           echo "::endgroup::"
-          (cd out-release && sha256sum flit flit-core flit-core-tests > SHA256SUMS && sha256sum -c SHA256SUMS)
+          (cd out-release && sha256sum flit flit-core flit-core-tests flit-lane-server > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - name: Upload release binaries
         uses: actions/upload-artifact@v4

@@ -1,6 +1,6 @@
-//! Outbound engine adapter reusing `honk-config` + `honk-core::routing::Router` +
-//! `honk-outbound` (VLESS/VMess Reality + Mux.Cool + XUDP + Hysteria2 + AnyTLS + ECH)
-//! backed by `flit-core`'s Linux eBPF `bpf_arena` 4-quadrant kernel health table.
+//! Outbound engine adapter pairing `honk-config` + `flit-routing::Router` +
+//! `flit-lane` (Express + 4 Data TLS 1.3 lanes with per-stream credit flow control
+//! and Make-Before-Break rotation) backed by `flit-core`'s Linux eBPF `bpf_arena`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -12,15 +12,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use flit_lane::{LanePoolOptions, LanePoolRegistry, LaneStream};
+use flit_routing::{CompiledPredicate, ConnectionInfo, RouteAction, Router};
 use honk_config::parser::LoadedConfig;
 use honk_config::types::NodeProtocol;
-use honk_core::routing::{CompiledPredicate, ConnectionInfo, RouteAction, Router};
-use honk_outbound::group::GroupManager;
-use honk_outbound::alive::{IpVersion, ProbeDomain};
-use honk_outbound::proxy::ProxyRegistry;
-use honk_outbound::runtime::{OutboundRuntimeRegistry, set_mux_warm_carriers};
-use honk_outbound::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, SessionEvent};
-use honk_outbound::util::{ProxyTcpProfile, proxy_tcp_profile};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -34,6 +29,143 @@ use crate::datapath::qos_classifier::Binding;
 use crate::fingerprint::{self, FlowFingerprint};
 use crate::geodata::CnDomainMatcher;
 use crate::projection::{ProjectionBridge, monotonic_now_ns};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyTcpProfile {
+    LossTolerant,
+    Configured,
+}
+
+static PROXY_TCP_PROFILE: std::sync::OnceLock<ProxyTcpProfile> = std::sync::OnceLock::new();
+
+pub fn init_proxy_tcp_profile(profile: ProxyTcpProfile) -> Result<()> {
+    let _ = PROXY_TCP_PROFILE.set(profile);
+    Ok(())
+}
+
+pub fn proxy_tcp_profile() -> ProxyTcpProfile {
+    *PROXY_TCP_PROFILE.get_or_init(|| ProxyTcpProfile::LossTolerant)
+}
+
+pub struct FlitGroupManager {
+    nodes: HashMap<Uuid, honk_config::node::Node>,
+    nodes_by_name: HashMap<String, Uuid>,
+    groups: HashMap<String, honk_config::node::Group>,
+}
+
+impl FlitGroupManager {
+    pub fn new(
+        groups: &[honk_config::node::Group],
+        nodes: &[honk_config::node::Node],
+    ) -> Self {
+        let mut node_map = HashMap::with_capacity(nodes.len());
+        let mut name_map = HashMap::with_capacity(nodes.len());
+        for node in nodes {
+            node_map.insert(node.id, node.clone());
+            name_map
+                .entry(node.name.to_ascii_lowercase())
+                .or_insert(node.id);
+        }
+        let mut group_map: HashMap<String, honk_config::node::Group> = groups
+            .iter()
+            .map(|g| (g.name.clone(), g.clone()))
+            .collect();
+        honk_config::group_graph::cut_cycles(&mut group_map);
+        Self {
+            nodes: node_map,
+            nodes_by_name: name_map,
+            groups: group_map,
+        }
+    }
+
+    pub fn select_node(&self, target: &str) -> Option<&honk_config::node::Node> {
+        self.resolve_group(target, 0, &mut Vec::new())
+    }
+
+    fn find_group(&self, name: &str) -> Option<&honk_config::node::Group> {
+        self.groups.get(name).or_else(|| {
+            self.groups
+                .values()
+                .find(|g| g.name.eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn find_node_by_name(&self, name: &str) -> Option<&honk_config::node::Node> {
+        if name.eq_ignore_ascii_case(honk_config::Config::BUILTIN_DIRECT_NODE) {
+            static DIRECT: std::sync::LazyLock<honk_config::node::Node> =
+                std::sync::LazyLock::new(honk_config::Config::builtin_direct_node);
+            return Some(&DIRECT);
+        }
+        if name.eq_ignore_ascii_case(honk_config::Config::BUILTIN_BLOCK_NODE) {
+            static BLOCK: std::sync::LazyLock<honk_config::node::Node> =
+                std::sync::LazyLock::new(honk_config::Config::builtin_block_node);
+            return Some(&BLOCK);
+        }
+        self.nodes_by_name
+            .get(&name.to_ascii_lowercase())
+            .and_then(|id| self.nodes.get(id))
+    }
+
+    fn resolve_group<'a>(
+        &'a self,
+        name: &str,
+        depth: usize,
+        visited: &mut Vec<&'a str>,
+    ) -> Option<&'a honk_config::node::Node> {
+        if depth >= 8 {
+            return None;
+        }
+        let group = self.find_group(name)?;
+        if visited.contains(&group.name.as_str()) {
+            return None;
+        }
+        visited.push(group.name.as_str());
+
+        let picked = (|| {
+            if let Some(def_tag) = group.default.as_deref() {
+                if let Some(n) = group
+                    .nodes
+                    .iter()
+                    .filter_map(|id| self.nodes.get(id))
+                    .find(|n| n.name.eq_ignore_ascii_case(def_tag))
+                {
+                    return Some(n);
+                }
+                if group.groups.iter().any(|g| g.eq_ignore_ascii_case(def_tag))
+                    && let Some(n) = self.resolve_group(def_tag, depth + 1, visited)
+                {
+                    return Some(n);
+                }
+            }
+            if let Some(n) = group
+                .nodes
+                .iter()
+                .filter_map(|id| self.nodes.get(id))
+                .find(|n| n.protocol() == NodeProtocol::Flit)
+                .or_else(|| group.nodes.iter().find_map(|id| self.nodes.get(id)))
+            {
+                return Some(n);
+            }
+            for sub in &group.groups {
+                if let Some(n) = self.resolve_group(sub, depth + 1, visited) {
+                    return Some(n);
+                }
+            }
+            if let Some(final_out) = group.final_outbound.as_deref() {
+                if let Some(n) = self.find_node_by_name(final_out) {
+                    return Some(n);
+                }
+                if let Some(n) = self.resolve_group(final_out, depth + 1, visited) {
+                    return Some(n);
+                }
+            }
+            None
+        })();
+
+        visited.pop();
+        picked
+    }
+}
 
 pub type CandidateNode = (Uuid, String, NodeProtocol, String, u16);
 
@@ -63,8 +195,8 @@ fn is_builtin_cn_dns_ip(ip: Ipv4Addr) -> bool {
 pub struct PreparedGateway {
     router: Arc<Router>,
     expressions: Vec<String>,
-    groups: Arc<GroupManager>,
-    generation: Arc<OutboundRuntimeRegistry>,
+    groups: Arc<FlitGroupManager>,
+    generation: Arc<LanePoolRegistry>,
     candidates: Vec<CandidateNode>,
     direct_id: Uuid,
 }
@@ -134,8 +266,7 @@ fn reconcile_bypass_ip4s(
 }
 
 pub struct Core7Outbound {
-    pub registry: Arc<ProxyRegistry>,
-    generation: RwLock<Arc<OutboundRuntimeRegistry>>,
+    generation: RwLock<Arc<LanePoolRegistry>>,
     active: Arc<RwLock<(Uuid, String, NodeProtocol)>>,
     selector_warm_lock: Arc<tokio::sync::Mutex<()>>,
     healthy_order: RwLock<Vec<Uuid>>,
@@ -155,7 +286,7 @@ pub struct Core7Outbound {
     pub connections: Connections,
     router: RwLock<Option<Arc<Router>>>,
     rule_expressions: RwLock<Vec<String>>,
-    groups: RwLock<Arc<GroupManager>>,
+    groups: RwLock<Arc<FlitGroupManager>>,
     mode: AtomicU32,
     config_gen: AtomicU64,
     arp_cache: Mutex<(Instant, HashMap<Ipv4Addr, String>)>,
@@ -201,11 +332,17 @@ impl Core7Outbound {
             .map(|n| (n.id, n.name.clone(), n.protocol(), n.host.clone(), n.port))
             .collect();
 
+        let (reg, skipped) =
+            LanePoolRegistry::from_honk_nodes(&config.nodes, LanePoolOptions::default());
+        for warn in skipped {
+            eprintln!("flit-core: {warn}");
+        }
+
         Ok(PreparedGateway {
             router: Arc::new(Router::from_config(&config.routing).context("compile routing rules")?),
             expressions,
-            groups: Arc::new(GroupManager::new(&config.groups, &config.nodes)),
-            generation: Arc::new(OutboundRuntimeRegistry::build(&config.nodes)?),
+            groups: Arc::new(FlitGroupManager::new(&config.groups, &config.nodes)),
+            generation: Arc::new(reg),
             candidates,
             direct_id,
         })
@@ -246,6 +383,12 @@ impl Core7Outbound {
                     .candidates
                     .iter()
                     .find(|(_, name, _, _, _)| name.eq_ignore_ascii_case(&cur_name))
+                    .or_else(|| {
+                        prepared
+                            .candidates
+                            .iter()
+                            .find(|(_, _, proto, _, _)| *proto == NodeProtocol::Flit)
+                    })
                     .or_else(|| prepared.candidates.first())
                     .map(|(id, name, proto, _, _)| (*id, name.clone(), *proto))
                     .unwrap()
@@ -268,7 +411,7 @@ impl Core7Outbound {
         let _ = (bpf, stale_bypass_ips);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                old_gen.retire_reusable_state().await;
+                old_gen.retire_all().await;
             });
         }
         let gen_num = self.config_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -285,7 +428,6 @@ impl Core7Outbound {
         config.ensure_builtin_nodes();
 
         let mux_warm = config.global.mux_warm_carriers.clamp(1, MAX_MUX_WARM_CARRIERS);
-        set_mux_warm_carriers(mux_warm);
 
         let proxy_nodes: Vec<_> = config
             .nodes
@@ -317,14 +459,19 @@ impl Core7Outbound {
             let n = proxy_nodes
                 .iter()
                 .copied()
-                .find(|n| n.name == "bwg_vless")
+                .find(|n| n.protocol() == NodeProtocol::Flit)
+                .or_else(|| proxy_nodes.iter().copied().find(|n| n.name == "bwg_vless"))
                 .or_else(|| proxy_nodes.iter().copied().find(|n| n.name == "dmit"))
                 .unwrap_or(proxy_nodes[0]);
             (n.id, n.name.clone(), n.protocol())
         };
 
-        let registry = Arc::new(ProxyRegistry::default_resolver()?);
-        let generation = Arc::new(OutboundRuntimeRegistry::build(&config.nodes)?);
+        let (reg, skipped) =
+            LanePoolRegistry::from_honk_nodes(&config.nodes, LanePoolOptions::default());
+        for warn in skipped {
+            eprintln!("flit-core: {warn}");
+        }
+        let generation = Arc::new(reg);
         let mut rule_expressions = if route {
             let files = flit_config::ConfigFiles::open(config_path)?.load()?.sources;
             extract_routing_expressions(files.iter().map(|source| source.content.as_ref()))
@@ -337,7 +484,7 @@ impl Core7Outbound {
         let router = route
             .then(|| Router::from_config(&config.routing).map(Arc::new))
             .transpose()?;
-        let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+        let groups = Arc::new(FlitGroupManager::new(&config.groups, &config.nodes));
 
         let mut proxy_server_ips = Vec::new();
         let mut candidate_nodes = Vec::new();
@@ -361,7 +508,6 @@ impl Core7Outbound {
         };
 
         Ok(Self {
-            registry,
             generation: RwLock::new(generation),
             active: Arc::new(RwLock::new((selected_id, selected_name, selected_proto))),
             selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -398,7 +544,7 @@ impl Core7Outbound {
         self.uring_pool.read().unwrap().clone()
     }
 
-    pub fn current_generation(&self) -> Arc<OutboundRuntimeRegistry> {
+    pub fn current_generation(&self) -> Arc<LanePoolRegistry> {
         Arc::clone(&self.generation.read().unwrap())
     }
 
@@ -565,18 +711,7 @@ impl Core7Outbound {
     }
 
     pub fn peek_route_node(&self, target: &str) -> Option<(Uuid, String, NodeProtocol)> {
-        if target.eq_ignore_ascii_case("Proxy") {
-            return Some(self.active_node());
-        }
-        let groups = Arc::clone(&self.groups.read().unwrap());
-        // Core7's production route_node uses the group's TCP/IPv4 selection.
-        let plan = groups.peek_selection_plan_for_domain(target, ProbeDomain::Tcp, IpVersion::V4);
-        if let Some(node) = plan.nodes.first() {
-            return Some((node.id, node.name.clone(), node.protocol()));
-        }
-        self.candidate_nodes.read().unwrap().iter()
-            .find(|(_, name, _, _, _)| name.eq_ignore_ascii_case(target))
-            .map(|(id, name, proto, _, _)| (*id, name.clone(), *proto))
+        self.route_node(target)
     }
 
     /// Resolve LAN client L2 MAC & DSCP: primary source is eBPF `flit_src_l2`, with a
@@ -657,7 +792,7 @@ impl Core7Outbound {
                 };
                 self.active_dial_fail_streak.store(0, Ordering::Relaxed);
                 if prev_id != *id
-                    && let Some(old_rt) = self.current_generation().get(&prev_id)
+                    && let Some(old_pool) = self.current_generation().get(&prev_id).cloned()
                     && let Ok(handle) = tokio::runtime::Handle::try_current()
                 {
                     let active_ref = Arc::clone(&self.active);
@@ -668,9 +803,7 @@ impl Core7Outbound {
                         if active_ref.read().unwrap().0 == prev_id {
                             return;
                         }
-                        old_rt
-                            .release_warm(honk_outbound::runtime::WarmRetention::Selector)
-                            .await;
+                        old_pool.release_warm().await;
                     });
                 }
                 eprintln!("flit-core live switched active node -> {name} ({proto:?})");
@@ -762,13 +895,12 @@ impl Core7Outbound {
         );
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let warm_reg = self.current_generation();
-            let reg = Arc::clone(&self.registry);
             let active = Arc::clone(&self.active);
             let lock = Arc::clone(&self.selector_warm_lock);
             handle.spawn(async move {
                 let _g = lock.lock().await;
                 if active.read().unwrap().0 == fb_id {
-                    let _ = reg.warm_session(warm_reg, fb_id, Duration::from_secs(10)).await;
+                    let _ = warm_reg.warm_node(fb_id, Duration::from_secs(10)).await;
                 }
             });
         }
@@ -938,28 +1070,16 @@ impl Core7Outbound {
         let (pref_id, _, _) = self.active_node();
         let mut futs = Vec::new();
         for (id, name, proto, host, port) in snapshots {
-            let reg = Arc::clone(&self.registry);
-            let gen_reg = self.current_generation();
             futs.push(tokio::spawn(async move {
-                if crate::api::is_udp_only_protocol(proto) {
-                    let nh = crate::api::probe_http_target(reg, gen_reg, id).await;
-                    return (
-                        nh.alive,
-                        Duration::from_millis(nh.latency_ms.unwrap_or(1)),
-                        id,
-                        name,
-                        proto,
-                    );
+                if proto != NodeProtocol::Flit {
+                    return (false, Duration::ZERO, id, name, proto);
                 }
                 let t0 = Instant::now();
                 let addr_str = format!("{host}:{port}");
                 let timeout = Duration::from_millis(1500);
-                let ok = tokio::time::timeout(
-                    timeout,
-                    honk_outbound::util::connect_outbound(&addr_str, timeout),
-                )
-                .await
-                .is_ok_and(|r| r.is_ok());
+                let ok = tokio::time::timeout(timeout, TcpStream::connect(&addr_str))
+                    .await
+                    .is_ok_and(|r| r.is_ok());
                 (ok, t0.elapsed(), id, name, proto)
             }));
         }
@@ -995,58 +1115,50 @@ impl Core7Outbound {
         }
     }
 
-    pub fn warm_pool_snapshot(&self) -> (usize, usize, usize, usize, u64, &'static str) {
-        let (active_id, _, active_proto) = self.active_node();
-        let Some(runtime) = self.current_generation().get(&active_id) else {
-            return (0, 0, 0, 0, 0, "direct");
+    pub fn warm_pool_snapshot(&self) -> (usize, usize, usize, usize, u64, &'static str, Option<u32>) {
+        let (active_id, _, _) = self.active_node();
+        let gen_reg = self.current_generation();
+        let Some(pool) = gen_reg.get(&active_id) else {
+            return (0, 0, 0, 0, 0, "direct", None);
         };
-        let Some((floor, live, idle, busy)) = runtime.warm_pool_stats() else {
-            return (0, 0, 0, 0, 0, "direct");
-        };
-        let rotations = runtime.warm_pool_rotations();
-        let mode = if runtime.is_tls_warm_active() {
-            "tls_warm"
-        } else {
-            match (proxy_tcp_profile(), active_proto) {
-                (ProxyTcpProfile::LossTolerant, NodeProtocol::VLess | NodeProtocol::VMess) => "mux1",
-                (_, NodeProtocol::AnyTLS) => "anytls",
-                (ProxyTcpProfile::Configured, _) => "mux",
-                _ => "direct",
-            }
-        };
-        (floor, live, idle, busy, rotations, mode)
+        let st = pool.stats();
+        (
+            st.floor,
+            st.live,
+            st.idle,
+            st.busy,
+            st.rotations,
+            "flit-lane",
+            st.ewma_rtt_ms,
+        )
     }
 
     pub fn hint_overseas_activity(&self) {
         let (active_id, _, _) = self.active_node();
-        if let Some(runtime) = self.current_generation().get(&active_id) {
-            runtime.hint_replenish();
+        if let Some(pool) = self.current_generation().get(&active_id) {
+            pool.hint_replenish();
         }
     }
 
     async fn warm_carriers_once(&self) -> usize {
         let _guard = self.selector_warm_lock.lock().await;
-        let floor = self.mux_warm_carriers.min(MAX_MUX_WARM_CARRIERS);
         let (active_id, active_name, active_proto) = self.active_node();
         if matches!(active_proto, NodeProtocol::Direct | NodeProtocol::Block) {
             return 1;
         }
         let gen_reg = self.current_generation();
-        let res = self
-            .registry
-            .warm_session(Arc::clone(&gen_reg), active_id, Duration::from_secs(10))
-            .await;
-        if self.active_node().0 != active_id
-            && let Some(stale_rt) = gen_reg.get(&active_id)
-        {
-            stale_rt
-                .release_warm(honk_outbound::runtime::WarmRetention::Selector)
-                .await;
+        let Some(pool) = gen_reg.get(&active_id).cloned() else {
+            return 0;
+        };
+        let floor = pool.config().lanes;
+        let res = pool.warm_all(Duration::from_secs(10)).await;
+        if self.active_node().0 != active_id {
+            pool.release_warm().await;
         }
         match res {
-            Ok(outcome) => {
-                eprintln!("flit-core warm({active_name}, floor={floor}): {outcome:?}");
-                1
+            Ok(live_lanes) => {
+                eprintln!("flit-core warm({active_name}, lanes={live_lanes}/{floor}): ready");
+                live_lanes
             }
             Err(err) => {
                 eprintln!("flit-core warm({active_name}, floor={floor}) err: {err:#}");
@@ -1160,9 +1272,8 @@ async fn handle_socks5_client(
     let t0 = Instant::now();
     let (active_id, _, _) = outbound.active_node();
     let dial_res = outbound
-        .registry
-        .dial_runtime(
-            outbound.current_generation(),
+        .current_generation()
+        .dial_tcp(
             active_id,
             target_addr,
             target_domain.as_deref(),
@@ -1261,9 +1372,8 @@ async fn handle_tproxy_client(
     let t0 = Instant::now();
     let (active_id, _, _) = outbound.active_node();
     let ps = outbound
-        .registry
-        .dial_runtime(
-            outbound.current_generation(),
+        .current_generation()
+        .dial_tcp(
             active_id,
             orig_dst,
             sni.as_deref(),
@@ -1281,7 +1391,7 @@ async fn handle_tproxy_client(
 
 async fn relay_proxy_listener(
     client: TcpStream,
-    mut ps: honk_outbound::proxy::ProxyStream,
+    mut ps: LaneStream,
     dst: SocketAddr,
     domain: Option<String>,
     outbound: &Core7Outbound,
@@ -1298,18 +1408,18 @@ async fn relay_proxy_listener(
         mac: None,
         dscp: None,
     };
-    let binding = Binding::new(&flow, None, ps.raw_fd());
+    let binding = Binding::new(&flow, None, None);
     let fp = fingerprint::inspect_tcp(None, flow.domain.as_deref(), dst.ip(), dst.port());
     let (guard, cancel) = outbound.connections.track_with_fingerprint(
         &flow, "Proxy", vec!["Proxy".into()], "listener", None, binding, fp,
     );
     #[cfg(target_os = "linux")]
     if let Some(pool) = outbound.uring_pool().filter(|p| p.is_available()) {
-        copy_bidirectional_uring(client, &mut ps.stream, &guard, outbound, false, &pool, cancel)
+        copy_bidirectional_uring(client, &mut ps, &guard, outbound, false, &pool, cancel)
             .await?;
         return Ok(());
     }
-    copy_bidirectional_counted(client, &mut ps.stream, &guard, outbound, false, cancel).await?;
+    copy_bidirectional_counted(client, &mut ps, &guard, outbound, false, cancel).await?;
     Ok(())
 }
 
@@ -1543,31 +1653,16 @@ async fn handle_gateway_tcp(
     let (node_id, node_name, _) = preferred.unwrap_or_else(|| outbound.active_node());
     let t0 = Instant::now();
     let dial_dom = domain.as_deref();
-    let carrier = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let observed_carrier = Arc::clone(&carrier);
-    let observer = FlowObserver::new(
-        FlowContext {
-            flow_id: Uuid::new_v4(),
-            generation: outbound.config_gen.load(Ordering::Acquire),
-            attempt_id: None,
-            lookup_id: None,
-            dns_purpose: "proxy_dial",
-        },
-        Arc::new(move |_, event| match event {
-            FlowEvent::Session(SessionEvent::CarrierFromPool) => observed_carrier.store(1, Ordering::Relaxed),
-            FlowEvent::Session(SessionEvent::CarrierNewDial) => observed_carrier.store(2, Ordering::Relaxed),
-            _ => {}
-        }),
-    ).with_carrier_source();
-    let attempt = observer.scope(outbound.registry.dial_runtime(
-        outbound.current_generation(), node_id, orig_dst, dial_dom, Duration::from_secs(8),
-    )).await;
-    let (mut ps, used_name) = match attempt {
-        Ok(ps) => {
+    let gen_reg = outbound.current_generation();
+    let attempt = gen_reg
+        .dial_tcp_with_source(node_id, orig_dst, dial_dom, Duration::from_secs(8))
+        .await;
+    let (mut ps, from_pool, used_name) = match attempt {
+        Ok((ps, from_pool)) => {
             if use_active {
                 outbound.record_active_dial_success();
             }
-            (ps, node_name)
+            (ps, from_pool, node_name)
         }
         Err(first_err) if use_active => {
             let streak = outbound.record_active_dial_failure();
@@ -1575,22 +1670,18 @@ async fn handle_gateway_tcp(
             let mut recovered = None;
             let mut last_err = first_err;
             for (fb_id, fb_name) in fallbacks.into_iter().take(2) {
+                if !gen_reg.contains(&fb_id) {
+                    continue;
+                }
                 eprintln!(
                     "flit-core primary dial failed (streak={streak}: {last_err:#}), retrying via fallback node {fb_name}"
                 );
-                carrier.store(0, Ordering::Relaxed);
-                match observer
-                    .scope(outbound.registry.dial_runtime(
-                        outbound.current_generation(),
-                        fb_id,
-                        orig_dst,
-                        dial_dom,
-                        Duration::from_secs(6),
-                    ))
+                match gen_reg
+                    .dial_tcp_with_source(fb_id, orig_dst, dial_dom, Duration::from_secs(6))
                     .await
                 {
-                    Ok(ps) => {
-                        recovered = Some((ps, fb_id, fb_name));
+                    Ok((ps, from_pool)) => {
+                        recovered = Some((ps, from_pool, fb_id, fb_name));
                         break;
                     }
                     Err(err) => {
@@ -1598,7 +1689,7 @@ async fn handle_gateway_tcp(
                     }
                 }
             }
-            if let Some((ps, fb_id, fb_name)) = recovered {
+            if let Some((ps, from_pool, fb_id, fb_name)) = recovered {
                 if streak >= 3
                     && outbound.active_node().0 == node_id
                     && outbound.switch_active_node(&fb_id.to_string())
@@ -1618,7 +1709,7 @@ async fn handle_gateway_tcp(
                         warm_ob.warm_carriers_with_retry().await;
                     });
                 }
-                (ps, fb_name)
+                (ps, from_pool, fb_name)
             } else {
                 return Err(last_err);
             }
@@ -1627,7 +1718,6 @@ async fn handle_gateway_tcp(
     };
 
     let elapsed = t0.elapsed();
-    drop(observer);
     let rtt_us = elapsed.as_micros().min(u32::MAX as u128) as u32;
     bpf.arena
         .set_health_quadrant(CORE7_OUT_PROXY_BASE, true, true, true, true, 1, rtt_us);
@@ -1648,16 +1738,10 @@ async fn handle_gateway_tcp(
     };
     let dial = crate::connections::DialEvidence {
         elapsed_ms: elapsed.as_millis() as u64,
-        carrier_source: match carrier.load(Ordering::Relaxed) {
-            1 => Some("pool"),
-            2 => Some("new_dial"),
-            _ => None,
-        },
+        carrier_source: Some(if from_pool { "pool" } else { "new_dial" }),
     };
-    drop(carrier);
-    // Borrow the stream during relay. The guard resets the outer socket
-    // before dropping the stream can return its owner to a pool.
-    let binding = Binding::new(&connection, None, ps.raw_fd());
+    // Multiplexed flit-lane streams share a carrier connection and do not mark an exclusive outer socket.
+    let binding = Binding::new(&connection, None, None);
     let (conn_guard, cancel) = outbound.connections.track_with_fingerprint(
         &connection, &target, chain, &matched_rule, Some(dial), binding, fp,
     );
@@ -1666,7 +1750,7 @@ async fn handle_gateway_tcp(
     let relay_res = if let Some(pool) = outbound.uring_pool().filter(|p| p.is_available()) {
         copy_bidirectional_uring(
             client,
-            &mut ps.stream,
+            &mut ps,
             &conn_guard,
             &outbound,
             false,
@@ -1675,23 +1759,21 @@ async fn handle_gateway_tcp(
         )
         .await
     } else {
-        copy_bidirectional_counted(client, &mut ps.stream, &conn_guard, &outbound, false, cancel)
+        copy_bidirectional_counted(client, &mut ps, &conn_guard, &outbound, false, cancel)
             .await
     };
     #[cfg(not(target_os = "linux"))]
     let relay_res =
-        copy_bidirectional_counted(client, &mut ps.stream, &conn_guard, &outbound, false, cancel)
+        copy_bidirectional_counted(client, &mut ps, &conn_guard, &outbound, false, cancel)
             .await;
-    if let Err(err) = relay_res
-    {
-        let is_routine_client_close = honk_outbound::proxy::is_quic_stopped_zero(&err)
-            || (err.get_ref().is_none()
-                && matches!(
-                    err.kind(),
-                    std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                ));
+    if let Err(err) = relay_res {
+        let is_routine_client_close = err.get_ref().is_none()
+            && matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            );
         if !is_routine_client_close {
             eprintln!(
                 "flit-core relay err ({orig_dst} dom={} node={used_name}): {err}",
@@ -1850,9 +1932,7 @@ where
                 }
                 res = &mut c_to_r, if !c_done => {
                     c_done = true;
-                    if let Err(e) = res
-                        && !honk_outbound::proxy::is_quic_stopped_zero(&e)
-                    {
+                    if let Err(e) = res {
                         first_err.get_or_insert(e);
                         break;
                     }
@@ -1960,9 +2040,7 @@ where
             }
             res = &mut c_to_r, if !c_done => {
                 c_done = true;
-                if let Err(e) = res
-                    && !honk_outbound::proxy::is_quic_stopped_zero(&e)
-                {
+                if let Err(e) = res {
                     first_err.get_or_insert(e);
                     break;
                 }
@@ -2818,29 +2896,20 @@ async fn run_lan_udp_proxy_session(
 ) {
     let (client_addr, orig_dst) = key;
     let dial_dom = conn_info.domain.as_deref();
-    let (transport, used_name) = match outbound
-        .registry
-        .dial_udp_transport_runtime(
-            outbound.current_generation(),
-            node_id,
-            orig_dst,
-            dial_dom,
-            Duration::from_secs(6),
-        )
+    let gen_reg = outbound.current_generation();
+    let (transport, used_name) = match gen_reg
+        .dial_udp(node_id, orig_dst, dial_dom, Duration::from_secs(6))
         .await
     {
         Ok(t) => (t, node_name),
         Err(first_err) if allow_fallback => {
-            if let Some((fb_id, fb_name)) = outbound.fallback_node_after(node_id) {
-                match outbound
-                    .registry
-                    .dial_udp_transport_runtime(
-                        outbound.current_generation(),
-                        fb_id,
-                        orig_dst,
-                        dial_dom,
-                        Duration::from_secs(6),
-                    )
+            if let Some((fb_id, fb_name)) = outbound
+                .fallback_candidates_after(node_id)
+                .into_iter()
+                .find(|(id, _)| gen_reg.contains(id))
+            {
+                match gen_reg
+                    .dial_udp(fb_id, orig_dst, dial_dom, Duration::from_secs(6))
                     .await
                 {
                     Ok(t) => {
@@ -2962,7 +3031,7 @@ fn cached_geosite_cardinalities() -> Option<&'static std::collections::BTreeMap<
                     .map(|d| std::path::PathBuf::from(d).join("geosite.dat")),
                 Some(std::path::PathBuf::from("/var/lib/flit/geosite.dat")),
                 Some(std::path::PathBuf::from("/usr/share/flit/geosite.dat")),
-                honk_core::routing::find_geosite_dat(),
+                flit_routing::find_geosite_dat(),
             ];
             for path in candidates.into_iter().flatten() {
                 if let Ok(tags) = flit_config::app_catalog::list_geosite_tags(&path)
@@ -3423,9 +3492,10 @@ routing {
         .config;
         let node = config.nodes[0].clone();
         let (router, _) = compile_test_router("routing {\n fallback: Proxy\n}");
+        let (reg, _) =
+            LanePoolRegistry::from_honk_nodes(&config.nodes, LanePoolOptions::default());
         let outbound = Core7Outbound {
-            registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            generation: RwLock::new(Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap())),
+            generation: RwLock::new(Arc::new(reg)),
             active: Arc::new(RwLock::new((node.id, node.name.clone(), node.protocol()))),
             selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
             healthy_order: RwLock::new(vec![node.id]),
@@ -3451,7 +3521,7 @@ routing {
             connections: Connections::default(),
             router: RwLock::new(Some(Arc::new(router))),
             rule_expressions: RwLock::new(Vec::new()),
-            groups: RwLock::new(Arc::new(GroupManager::new(&config.groups, &config.nodes))),
+            groups: RwLock::new(Arc::new(FlitGroupManager::new(&config.groups, &config.nodes))),
             mode: AtomicU32::new(2), // global proxy mode
             config_gen: AtomicU64::new(1),
             arp_cache: Mutex::new((Instant::now(), HashMap::new())),
@@ -4181,9 +4251,10 @@ routing {
         .config;
         let node = config.nodes[0].clone();
         let (router, _) = compile_test_router("routing {\n fallback: Proxy\n}");
+        let (reg, _) =
+            LanePoolRegistry::from_honk_nodes(&config.nodes, LanePoolOptions::default());
         let outbound = Core7Outbound {
-            registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            generation: RwLock::new(Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap())),
+            generation: RwLock::new(Arc::new(reg)),
             active: Arc::new(RwLock::new((node.id, node.name.clone(), node.protocol()))),
             selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
             healthy_order: RwLock::new(vec![node.id]),
@@ -4209,7 +4280,7 @@ routing {
             connections: Connections::default(),
             router: RwLock::new(Some(Arc::new(router))),
             rule_expressions: RwLock::new(Vec::new()),
-            groups: RwLock::new(Arc::new(GroupManager::new(&config.groups, &config.nodes))),
+            groups: RwLock::new(Arc::new(FlitGroupManager::new(&config.groups, &config.nodes))),
             mode: AtomicU32::new(0),
             config_gen: AtomicU64::new(1),
             arp_cache: Mutex::new((Instant::now(), HashMap::new())),
@@ -4279,121 +4350,67 @@ routing {
         assert_eq!(tb.view.header().udp_fastpath_proxy_pkts, 1);
     }
 
-    #[test]
-    fn tls_warm_runtime_eligibility_and_snapshot_mode() {
-        let tls_vless_config = honk_config::node::VlessConfig {
-            uuid: Some("11111111-1111-4111-8111-111111111111".into()),
-            tls: honk_config::node::TlsOptions {
-                enabled: true,
-                sni: Some("example.com".into()),
-                skip_cert_verify: true,
-                ..Default::default()
-            },
-            multiplex: honk_config::node::VlessMultiplex::Off,
-            ..Default::default()
-        };
-        let mut tls_vless = honk_config::node::Node {
-            name: "vless-tls".into(),
-            address: "203.0.113.10:443".into(),
-            host: "203.0.113.10".into(),
-            port: 443,
-            outbound: honk_config::node::OutboundConfig::Vless(tls_vless_config),
-            ..Default::default()
-        };
-        tls_vless.id = tls_vless.derive_id();
+    #[tokio::test]
+    async fn flit_lane_warm_pool_snapshot_and_legacy_node_graceful_skip() {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = std_listener.local_addr().unwrap();
+        drop(std_listener);
 
-        let mut cleartext_vless = tls_vless.clone();
-        cleartext_vless.name = "vless-plain".into();
-        cleartext_vless.tls_mut().unwrap().enabled = false;
-        cleartext_vless.id = cleartext_vless.derive_id();
+        let bundle = flit_lane::config::generate_server_bundle(
+            "127.0.0.1",
+            srv_addr.port(),
+            "localhost",
+            "bwg_lane",
+            5,
+            None,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind(srv_addr).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let srv_cfg = bundle.server_config.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = flit_lane::server::serve_with_shutdown(listener, srv_cfg, shutdown_rx).await;
+        });
 
-        let mut xhttp_vless = tls_vless.clone();
-        xhttp_vless.name = "vless-xhttp".into();
-        xhttp_vless.tls_mut().unwrap().alpn = vec!["h2".into()];
-        let transport = xhttp_vless.transport_mut().unwrap();
-        transport.transport = "xhttp".into();
-        transport.xhttp = Some(Default::default());
-        xhttp_vless.id = xhttp_vless.derive_id();
-
-        let mut trojan_tls = honk_config::node::Node {
-            name: "trojan-tls".into(),
-            address: "203.0.113.11:443".into(),
-            host: "203.0.113.11".into(),
-            port: 443,
-            outbound: honk_config::node::OutboundConfig::Trojan(honk_config::node::TrojanConfig {
-                password: Some("secret".into()),
-                tls: honk_config::node::TlsOptions {
-                    enabled: true,
-                    sni: Some("example.com".into()),
-                    skip_cert_verify: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        trojan_tls.id = trojan_tls.derive_id();
-
-        let reg = OutboundRuntimeRegistry::build(&[
-            tls_vless.clone(),
-            cleartext_vless.clone(),
-            xhttp_vless.clone(),
-            trojan_tls.clone(),
-        ])
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        std::fs::write(
+            &cfg,
+            format!(
+                "node {{\n    legacy_vless: 'vless://11111111-1111-4111-8111-111111111111@203.0.113.10:443?encryption=none&security=tls&sni=example.com#legacy'\n    bwg_lane: '{}'\n}}\ngroup {{\n    Proxy {{\n        filter: name(legacy_vless, bwg_lane)\n    }}\n    G_bwg_lane {{\n        filter: name(bwg_lane)\n    }}\n}}\nrouting {{\n    fallback: Proxy\n}}\n",
+                bundle.share_link
+            ),
+        )
         .unwrap();
 
-        let vless_rt = reg.get(&tls_vless.id).unwrap();
-        let plain_rt = reg.get(&cleartext_vless.id).unwrap();
-        let xhttp_rt = reg.get(&xhttp_vless.id).unwrap();
-        let trojan_rt = reg.get(&trojan_tls.id).unwrap();
-
-        assert!(vless_rt.is_tls_warm_active());
-        assert!(trojan_rt.is_tls_warm_active());
-        assert!(!plain_rt.is_tls_warm_active());
-        assert!(!xhttp_rt.is_tls_warm_active());
-        let expected_idle_floor = honk_outbound::runtime::tls_warm::DEFAULT_TLS_WARM_IDLE_FLOOR
-            .min(honk_outbound::runtime::tls_warm_floor());
+        // Default selection prefers the flit:// node while gracefully skipping legacy_vless!
+        let ob = Core7Outbound::load_from_dae(&cfg, None).unwrap();
+        let (_, active_name, active_proto) = ob.active_node();
+        assert_eq!(active_name, "bwg_lane");
+        assert_eq!(active_proto, NodeProtocol::Flit);
         assert_eq!(
-            vless_rt.warm_pool_stats(),
-            Some((expected_idle_floor, 0, 0, 0))
+            ob.route_node("G_bwg_lane").map(|(_, n, _)| n),
+            Some("bwg_lane".to_string())
         );
 
-        let outbound = Core7Outbound {
-            registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            generation: RwLock::new(Arc::new(reg)),
-            active: Arc::new(RwLock::new((
-                tls_vless.id,
-                tls_vless.name.clone(),
-                tls_vless.protocol(),
-            ))),
-            selector_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
-            healthy_order: RwLock::new(vec![tls_vless.id]),
-            mux_warm_carriers: 1,
-            proxy_server_ips: RwLock::new(Vec::new()),
-            candidate_nodes: RwLock::new(Vec::new()),
-            resolved_node_ips: RwLock::new(HashMap::new()),
-            active_dial_fail_streak: AtomicU32::new(0),
-            manual_pinned: AtomicBool::new(false),
-            on_dataplane_failover: RwLock::new(None),
-            tx_bytes: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
-            direct_tx_bytes: AtomicU64::new(0),
-            direct_rx_bytes: AtomicU64::new(0),
-            active_conns: AtomicU64::new(0),
-            total_conns: AtomicU64::new(0),
-            connections: Connections::default(),
-            router: RwLock::new(None),
-            rule_expressions: RwLock::new(Vec::new()),
-            groups: RwLock::new(Arc::new(GroupManager::new(&[], &[tls_vless.clone()]))),
-            mode: AtomicU32::new(0),
-            config_gen: AtomicU64::new(1),
-            arp_cache: Mutex::new((Instant::now(), HashMap::new())),
-            uring_pool: RwLock::new(None),
-        };
-        let (floor, live, idle, busy, rotations, mode) = outbound.warm_pool_snapshot();
-        assert_eq!(floor, expected_idle_floor);
+        let (floor, live, idle, busy, rotations, mode, rtt0) = ob.warm_pool_snapshot();
+        assert_eq!(floor, 5);
         assert_eq!((live, idle, busy, rotations), (0, 0, 0, 0));
-        assert_eq!(mode, "tls_warm");
+        assert_eq!(mode, "flit-lane");
+        assert!(rtt0.is_none());
+
+        ob.warm_carriers().await.unwrap();
+        let (floor, live, idle, busy, _rotations, mode, rtt_warm) = ob.warm_pool_snapshot();
+        assert_eq!((floor, live, idle, busy), (5, 5, 5, 0));
+        assert_eq!(mode, "flit-lane");
+        assert!(rtt_warm.is_some());
+
+        // Switching to a skipped legacy node reports mode="direct" without crashing
+        assert!(ob.switch_active_node("legacy_vless"));
+        assert_eq!(ob.warm_pool_snapshot().5, "direct");
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv_task.await;
     }
 
     #[tokio::test]

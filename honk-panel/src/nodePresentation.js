@@ -418,6 +418,8 @@ function makeParsedNode(fields) {
     obfsPassword: '',
     uot: false,
     congestionControl: '',
+    lanes: null,
+    pin: '',
     insecure: false,
     name: '',
     ...fields,
@@ -425,6 +427,7 @@ function makeParsedNode(fields) {
 }
 
 export const SUPPORTED_NODE_SCHEMES = [
+  'flit',
   'vmess',
   'vless',
   'hysteria2',
@@ -447,6 +450,46 @@ export function parseNodeLink(link) {
   const schemeMatch = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//)
   if (!schemeMatch) return null
   const scheme = schemeMatch[1].toLowerCase()
+
+  // 0. Flit Lane (flit://<64-hex-token>@host:port?sni=...&lanes=5&pin=<64-hex>&insecure=0#name)
+  if (scheme === 'flit') {
+    try {
+      const u = new URL(raw)
+      const token = safeDecodeURIComponent(u.username || '').trim()
+      if (!u.hostname || !/^[0-9a-fA-F]{64}$/.test(token)) return null
+      const q = u.searchParams
+      let lanes = 5
+      if (q.has('lanes') && q.get('lanes') !== '') {
+        const parsedLanes = parseIntOrNull(q.get('lanes'))
+        if (parsedLanes === null || parsedLanes < 1 || parsedLanes > 8) return null
+        lanes = parsedLanes
+      }
+      const rawPin = (q.get('pin') || q.get('pinSHA256') || '').trim().replace(/:/g, '')
+      if (rawPin && !/^[0-9a-fA-F]{64}$/.test(rawPin)) return null
+      return makeParsedNode({
+        proto: 'flit',
+        host: u.hostname,
+        port: Number(u.port) || 443,
+        sni: q.get('sni') || q.get('peer') || u.hostname || '',
+        path: '',
+        type: 'tcp',
+        transport: 'tcp',
+        tls: true,
+        security: 'tls',
+        lanes,
+        pin: rawPin.toLowerCase(),
+        alpn: q.get('alpn') || '',
+        insecure:
+          q.get('insecure') === '1' ||
+          q.get('insecure') === 'true' ||
+          q.get('allow_insecure') === '1' ||
+          q.get('allow_insecure') === 'true',
+        name: u.hash ? safeDecodeURIComponent(u.hash.slice(1)) : '',
+      })
+    } catch {
+      return null
+    }
+  }
 
   // 1. VMess (supports standard base64 JSON + trailing ?mux=xray&concurrency=8#remark, and URI style)
   if (scheme === 'vmess') {
@@ -801,6 +844,7 @@ export function describeNodeProtocol(node, cfg = null, opts = null) {
   const proto = String(parsed?.proto || node?.protocol || '').toLowerCase()
   const isDeGwdProfile = String(opts?.linkProfile || '').toLowerCase() === 'de-gwd'
   const protoNames = {
+    flit: 'Flit',
     vmess: 'VMess',
     vless: 'VLESS',
     hysteria2: 'HY2',
@@ -829,12 +873,18 @@ export function describeNodeProtocol(node, cfg = null, opts = null) {
   }
   const transportLabel =
     transportMap[transportRaw] ||
-    (['hysteria2', 'hy2', 'hysteria', 'tuic', 'juicity'].includes(proto) ? 'QUIC' : transportRaw ? transportRaw.toUpperCase() : '')
+    (proto === 'flit'
+      ? 'TCP'
+      : ['hysteria2', 'hy2', 'hysteria', 'tuic', 'juicity'].includes(proto)
+        ? 'QUIC'
+        : transportRaw
+          ? transportRaw.toUpperCase()
+          : '')
 
   let securityLabel = ''
   if (parsed?.reality || /reality/i.test(node?.name || '')) securityLabel = 'REALITY'
   else if (parsed?.ech) securityLabel = 'TLS+ECH'
-  else if (parsed?.tls || ['hysteria2', 'hy2', 'hysteria', 'tuic', 'juicity', 'anytls', 'trojan'].includes(proto)) securityLabel = 'TLS'
+  else if (parsed?.tls || ['flit', 'hysteria2', 'hy2', 'hysteria', 'tuic', 'juicity', 'anytls', 'trojan'].includes(proto)) securityLabel = 'TLS'
   else if (proto === 'ss' && /^2022-/i.test(parsed?.cipher || '')) securityLabel = 'SS-2022'
 
   const configuredMux = String(parsed?.mux || '').toLowerCase()
@@ -885,6 +935,7 @@ export function describeNodeProtocol(node, cfg = null, opts = null) {
         : true
 
   const warmCapable =
+    proto === 'flit' ||
     muxActive ||
     (xudpLabel !== 'XUDP' && Boolean(xudpLabel)) ||
     transportLabel === 'XHTTP' ||
@@ -892,6 +943,11 @@ export function describeNodeProtocol(node, cfg = null, opts = null) {
     (proto === 'trojan' && (!transportLabel || transportLabel === 'TCP'))
 
   const featureBadges = []
+  if (proto === 'flit') {
+    const lanes = Number.isInteger(parsed?.lanes) && parsed.lanes > 0 ? parsed.lanes : 5
+    featureBadges.push(`Lane×${lanes}`)
+    if (parsed?.pin) featureBadges.push('Pin')
+  }
   if (isVision) featureBadges.push('Vision')
   if (muxLabel) featureBadges.push(muxLabel)
   if (xudpLabel) featureBadges.push(xudpLabel)
@@ -904,7 +960,9 @@ export function describeNodeProtocol(node, cfg = null, opts = null) {
   const stackParts = [protoLabel, securityLabel, transportLabel, ...featureBadges].filter(Boolean)
 
   let capabilitiesNote = ''
-  if (isQuicProto) {
+  if (proto === 'flit') {
+    capabilitiesNote = 'Flit 多车道热连接池（Express + Data 分离 · 无阻塞热轮换）'
+  } else if (isQuicProto) {
     capabilitiesNote = udp443
       ? 'QUIC 原生并发 · UDP/443（自动避让 QUIC 阻断）'
       : 'QUIC 原生多路复用与原生 UDP 转发'
@@ -975,7 +1033,7 @@ export function extractNodesFromConfig(config) {
   }
 
   const NODE_LINK_RE =
-    /^(?:['"]([^'"]+)['"]|([a-zA-Z0-9_.一-龥-]+))\s*:\s*['"]((?:vmess|vless|hysteria2|hysteria|hy2|trojan|ss|tuic|anytls|juicity|socks5|socks4a|socks4):\/\/[^'"]+)['"]/i
+    /^(?:['"]([^'"]+)['"]|([a-zA-Z0-9_.一-龥-]+))\s*:\s*['"]((?:flit|vmess|vless|hysteria2|hysteria|hy2|trojan|ss|tuic|anytls|juicity|socks5|socks4a|socks4):\/\/[^'"]+)['"]/i
 
   for (const src of sourcesToScan) {
     const lines = src.content.split(/\r?\n/)

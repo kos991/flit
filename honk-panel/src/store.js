@@ -153,7 +153,7 @@ export function removeNodeLineFromContent(content, nodeName) {
   if (!content || !nodeName) return content
   const escaped = escapeRegExp(nodeName)
   const lineRe = new RegExp(
-    `^[ \\t]*(?:['"]${escaped}['"]|${escaped})[ \\t]*:[ \\t]*['"](?:vmess|vless|hysteria2|hysteria|hy2|trojan|ss|tuic|anytls|juicity|socks5|socks4a|socks4):\\/\\/[^'"]+['"][ \\t]*(?:#.*)?(?:\\r?\\n|$)`,
+    `^[ \\t]*(?:['"]${escaped}['"]|${escaped})[ \\t]*:[ \\t]*['"](?:flit|vmess|vless|hysteria2|hysteria|hy2|trojan|ss|tuic|anytls|juicity|socks5|socks4a|socks4):\\/\\/[^'"]+['"][ \\t]*(?:#.*)?(?:\\r?\\n|$)`,
     'm'
   )
   return content.replace(lineRe, '')

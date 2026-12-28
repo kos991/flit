@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mapTiles, probeResults, backgroundHealth, nodePresentation, presentationSource, parseNodeLink, normalizeNodeLinkForGateway, describeNodeProtocol, parseMistgateNodeMeta, extractNodesFromConfig, insertNodeIntoDaeContent } from '../src/nodePresentation.js'
-import { performRemoveNode, buildGroupsConfigContent } from '../src/store.js'
+import { mapTiles, probeResults, backgroundHealth, nodePresentation, presentationSource, SUPPORTED_NODE_SCHEMES, parseNodeLink, normalizeNodeLinkForGateway, describeNodeProtocol, parseMistgateNodeMeta, extractNodesFromConfig, insertNodeIntoDaeContent } from '../src/nodePresentation.js'
+import { performRemoveNode, removeNodeLineFromContent, buildGroupsConfigContent } from '../src/store.js'
 
 test('failed and cancelled operations cannot publish a successful latency', () => {
   for (const status of ['failed', 'cancelled']) {
@@ -592,3 +592,59 @@ test('insertNodeIntoDaeContent inserts into node {} block and never touches trai
   const onlyComment = '# node {\n# }\nsubscription {\n}\n'
   assert.equal(insertNodeIntoDaeContent(onlyComment, 'cao_hy2', hy2), null)
 })
+
+test('parseNodeLink, describeNodeProtocol, extractNodesFromConfig and removeNodeLineFromContent support flit:// nodes', () => {
+  assert.ok(SUPPORTED_NODE_SCHEMES.includes('flit'))
+  const token = '0123456789abcdef'.repeat(4)
+  const pin = 'fedcba9876543210'.repeat(4)
+  const link = `flit://${token}@bwg.wwa.im:8443?sni=bwg.wwa.im&lanes=5&pin=${pin}#bwg_lane`
+
+  assert.equal(normalizeNodeLinkForGateway(link), link)
+
+  const parsed = parseNodeLink(link)
+  assert.ok(parsed)
+  assert.equal(parsed.proto, 'flit')
+  assert.equal(parsed.host, 'bwg.wwa.im')
+  assert.equal(parsed.port, 8443)
+  assert.equal(parsed.sni, 'bwg.wwa.im')
+  assert.equal(parsed.lanes, 5)
+  assert.equal(parsed.pin, pin)
+  assert.equal(parsed.tls, true)
+  assert.equal(parsed.security, 'tls')
+  assert.equal(parsed.insecure, false)
+  assert.equal(parsed.name, 'bwg_lane')
+
+  const spec = describeNodeProtocol(null, parsed)
+  assert.equal(spec.proto, 'flit')
+  assert.equal(spec.protoLabel, 'Flit')
+  assert.equal(spec.securityLabel, 'TLS')
+  assert.equal(spec.transportLabel, 'TCP')
+  assert.equal(spec.warmCapable, true)
+  assert.equal(spec.udpCapable, true)
+  assert.ok(spec.featureBadges.includes('Lane×5'))
+  assert.ok(spec.featureBadges.includes('Pin'))
+
+  const cfg = {
+    sources: [
+      {
+        id: 'src-nodes',
+        path: 'config.d/10-nodes.dae',
+        content: `# managed: nodes\nnode {\n    bwg_lane: '${link}'\n}\n`,
+      },
+    ],
+  }
+  const extracted = extractNodesFromConfig(cfg)
+  assert.ok(extracted.bwg_lane)
+  assert.equal(extracted.bwg_lane.proto, 'flit')
+  assert.equal(extracted.bwg_lane.lanes, 5)
+
+  const removed = removeNodeLineFromContent(cfg.sources[0].content, 'bwg_lane')
+  assert.ok(!removed.includes('bwg_lane'))
+
+  // Invalid flit:// links are rejected cleanly
+  assert.equal(parseNodeLink('flit://shorttoken@bwg.wwa.im:8443#bad'), null)
+  assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?lanes=0#bad`), null)
+  assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?lanes=9#bad`), null)
+  assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?pin=not64hex#bad`), null)
+})
+
