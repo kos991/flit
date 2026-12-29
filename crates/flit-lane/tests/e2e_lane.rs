@@ -1008,3 +1008,137 @@ async fn aborted_midstream_download_retires_dirty_lane_immediately_so_followup_r
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+
+#[tokio::test]
+async fn default_flit_share_link_without_lanes_query_uses_8_lanes() {
+    let tok = "11".repeat(32);
+    let link = format!("flit://{tok}@flit.wwa.im:443#flit_wwa");
+    let cfg = FlitLaneNodeConfig::parse_share_link(&link).expect("parse default flit:// link");
+    assert_eq!(
+        cfg.lanes, 8,
+        "default flit:// lanes should be 8 (1 Express + 7 Data lanes)"
+    );
+    assert_eq!(cfg.sni, "flit.wwa.im");
+    assert!(cfg.pin_sha256.is_none());
+    assert!(!cfg.skip_cert_verify);
+}
+
+#[tokio::test]
+async fn idle_udp_and_cold_slot_never_block_foreground_tcp_when_warm_lane_exists() {
+    let (srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.lanes = 3; // Slot 0 Express + Slot 1 Data + Slot 2 Data
+
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_target = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+            let _ = udp_echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut cmd = [0u8; 5];
+                if sock.read_exact(&mut cmd).await.is_err() {
+                    return;
+                }
+                if &cmd == b"FLOOD" {
+                    let block = vec![0x61u8; 256 * 1024];
+                    for _ in 0..32 {
+                        if sock.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
+                } else if &cmd == b"FAST!" {
+                    let _ = sock.write_all(b"0RTT_OK!").await;
+                    let _ = sock.shutdown().await;
+                } else if &cmd == b"CTRL!" {
+                    let _ = sock.write_all(b"ACK").await;
+                    // Keep control socket open (simulating iperf3 control stream)
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    pool.warm_all(Duration::from_secs(5)).await.unwrap();
+
+    // 1. Open 3 UDP sessions (simulating 60s UDP NAT keepalive across all standing lanes 0, 1, 2)
+    let udp_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_target.port());
+    let mut _held_udp = Vec::new();
+    for _ in 0..3 {
+        _held_udp.push(pool.dial_udp(udp_dst, None, Duration::from_secs(3)).await.unwrap());
+    }
+
+    // 2. Abort a mid-stream download on one data lane so there is ALSO a cold/retired standing slot!
+    let mut dirty = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    dirty.write_all(b"FLOOD").await.unwrap();
+    let mut head = vec![0u8; 128 * 1024];
+    dirty.read_exact(&mut head).await.unwrap();
+
+    // 3. Replace server accept loop with a stalling blackhole TCP listener BEFORE retiring `dirty`
+    //    so any attempt to block foreground TCP on a cold slot/overflow handshake will stall!
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+    let blackhole = TcpListener::bind(srv_addr).await.unwrap();
+    let _bh_hold = tokio::spawn(async move {
+        let mut parked = Vec::new();
+        while let Ok((sock, _)) = blackhole.accept().await {
+            parked.push(sock);
+        }
+    });
+
+    // Now drop `dirty`: its data lane retires immediately, leaving 1 cold data slot + 1 healthy warm data lane
+    // (which still holds an idle UDP session!).
+    drop(dirty);
+
+    // 4. Case A: Foreground short TCP request MUST reuse the warm data lane in 0-RTT (<200ms),
+    //    NOT block waiting on the stalled cold slot / overflow TLS handshake!
+    let (mut s_fast, from_pool_a) = tokio::time::timeout(
+        Duration::from_millis(250),
+        pool.dial_tcp_with_source(target_addr, None, Duration::from_secs(3)),
+    )
+    .await
+    .expect("foreground TCP stalled on cold handshake instead of 0-RTT warm lane reuse!")
+    .unwrap();
+    assert!(from_pool_a, "expected 0-RTT warm pool hit");
+    s_fast.write_all(b"FAST!").await.unwrap();
+    let mut out = [0u8; 8];
+    s_fast.read_exact(&mut out).await.unwrap();
+    assert_eq!(&out, b"0RTT_OK!");
+    drop(s_fast);
+
+    // 5. Case B: Keep a non-bulk control TCP stream (e.g. iperf3 control socket) open on the remaining
+    //    warm data lane; a second foreground TCP stream MUST STILL reuse the non-bulk warm lane in 0-RTT
+    //    instead of blocking synchronously on `dial_overflow_lane`!
+    let mut s_ctrl = tokio::time::timeout(
+        Duration::from_millis(250),
+        pool.dial_tcp(target_addr, None, Duration::from_secs(3)),
+    )
+    .await
+    .expect("control stream stalled")
+    .unwrap();
+    s_ctrl.write_all(b"CTRL!").await.unwrap();
+    let mut ack = [0u8; 3];
+    s_ctrl.read_exact(&mut ack).await.unwrap();
+    assert_eq!(&ack, b"ACK");
+
+    let (mut s_fast2, from_pool_b) = tokio::time::timeout(
+        Duration::from_millis(250),
+        pool.dial_tcp_with_source(target_addr, None, Duration::from_secs(3)),
+    )
+    .await
+    .expect("second stream stalled in dial_overflow_lane instead of 0-RTT mux onto non-bulk warm lane!")
+    .unwrap();
+    assert!(from_pool_b, "expected 0-RTT warm pool hit on non-bulk warm lane");
+    s_fast2.write_all(b"FAST!").await.unwrap();
+    s_fast2.read_exact(&mut out).await.unwrap();
+    assert_eq!(&out, b"0RTT_OK!");
+}

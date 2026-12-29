@@ -9,7 +9,7 @@ use flit_lane::{KeygenOptions, ServerConfig, generate_server_bundle, serve_with_
 
 fn usage() -> &'static str {
     "Usage:
-  flit-lane-server keygen --host <HOST_OR_IP> [--port 443] [--sni <SNI>] [--name <NODE_NAME>] [--lanes 5] [--fallback 127.0.0.1:8080] [--out-dir /etc/flit-lane]
+  flit-lane-server keygen --host <HOST_OR_IP> [--port 443] [--sni <SNI>] [--name <NODE_NAME>] [--lanes 8] [--fallback 127.0.0.1:8080] [--out-dir /etc/flit-lane]
   flit-lane-server run --config /etc/flit-lane/server.json"
 }
 
@@ -37,7 +37,7 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
     let mut port: u16 = 443;
     let mut sni: Option<String> = None;
     let mut name: String = "flit_vps".to_string();
-    let mut lanes: u8 = 5;
+    let mut lanes: u8 = 8;
     let mut fallback: Option<SocketAddr> = None;
     let mut out_dir: Option<PathBuf> = None;
 

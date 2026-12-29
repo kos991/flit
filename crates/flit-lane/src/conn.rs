@@ -119,6 +119,7 @@ pub struct LaneConnection {
 
     next_stream_id: AtomicU32,
     active_streams: AtomicUsize,
+    active_tcp_streams: AtomicUsize,
     bulk_streams: AtomicUsize,
     queued_bytes: AtomicUsize,
     total_bytes: AtomicU64,
@@ -198,6 +199,7 @@ impl LaneConnection {
             closed: AtomicBool::new(false),
             next_stream_id: AtomicU32::new(1),
             active_streams: AtomicUsize::new(0),
+            active_tcp_streams: AtomicUsize::new(0),
             bulk_streams: AtomicUsize::new(0),
             queued_bytes: AtomicUsize::new(0),
             total_bytes: AtomicU64::new(0),
@@ -482,6 +484,10 @@ impl LaneConnection {
         self.active_streams.load(Ordering::Acquire)
     }
 
+    pub fn active_tcp_streams(&self) -> usize {
+        self.active_tcp_streams.load(Ordering::Acquire)
+    }
+
     pub fn bulk_streams(&self) -> usize {
         self.bulk_streams.load(Ordering::Acquire)
     }
@@ -549,6 +555,7 @@ impl LaneConnection {
             },
         );
         self.active_streams.fetch_add(1, Ordering::AcqRel);
+        self.active_tcp_streams.fetch_add(1, Ordering::AcqRel);
         self.touch_activity();
 
         let mut payload = Vec::with_capacity(32);
@@ -556,6 +563,7 @@ impl LaneConnection {
         let open_frame = Frame::new(KIND_OPEN_TCP, stream_id, Bytes::from(payload));
         if self.ctrl_tx.send(open_frame).is_err() {
             self.streams.lock().unwrap().remove(&stream_id);
+            self.active_tcp_streams.fetch_sub(1, Ordering::AcqRel);
             self.active_streams.fetch_sub(1, Ordering::AcqRel);
             self.touch_activity();
             self.mark_closed();
@@ -873,6 +881,7 @@ impl Drop for LaneStream {
         if self.promoted_bulk.load(Ordering::Acquire) {
             self.conn.bulk_streams.fetch_sub(1, Ordering::AcqRel);
         }
+        self.conn.active_tcp_streams.fetch_sub(1, Ordering::AcqRel);
         let prev_active = self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
         let remaining_active = prev_active.saturating_sub(1);
         self.conn.touch_activity();

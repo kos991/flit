@@ -518,6 +518,15 @@ impl NodeLanePool {
         conn.ping(timeout).await
     }
 
+    fn spawn_replenish_slot(inner: &Arc<PoolInner>, slot_id: usize) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner_bg = Arc::clone(inner);
+            handle.spawn(async move {
+                let _ = Self::ensure_slot_connected(&inner_bg, slot_id, Duration::from_secs(10)).await;
+            });
+        }
+    }
+
     async fn pick_tcp_connection(&self, timeout: Duration) -> Result<(Arc<LaneConnection>, bool)> {
         let total = self.inner.slots.len();
         if total <= 1 {
@@ -531,13 +540,17 @@ impl NodeLanePool {
         let data_len = data_range.len();
 
         let mut idle_warm: Option<Arc<LaneConnection>> = None;
+        let mut best_non_bulk: Option<(f64, Arc<LaneConnection>)> = None;
         let mut best: Option<(f64, Arc<LaneConnection>)> = None;
-        let mut first_cold: Option<usize> = None;
+        let mut cold_slots: Vec<usize> = Vec::new();
 
         let score_of = |conn: &LaneConnection, tie: usize| -> f64 {
+            let tcp_active = conn.active_tcp_streams();
+            let udp_extra = conn.active_streams().saturating_sub(tcp_active);
             conn.ewma_rtt_ms()
                 + (conn.bulk_streams() as f64) * 250.0
-                + (conn.active_streams() as f64) * 12.0
+                + (tcp_active as f64) * 12.0
+                + (udp_extra as f64) * 0.5
                 + (conn.queued_bytes() as f64) / 4096.0
                 + (tie as f64) * 0.01
         };
@@ -546,71 +559,71 @@ impl NodeLanePool {
             let idx = data_range.start + ((rr + offset) % data_len);
             match self.inner.slots[idx].current_healthy() {
                 Some(conn) => {
-                    if idle_warm.is_none() && conn.active_streams() == 0 {
+                    if idle_warm.is_none() && conn.active_tcp_streams() == 0 {
                         idle_warm = Some(Arc::clone(&conn));
                     }
                     let score = score_of(&conn, offset);
+                    if conn.bulk_streams() == 0
+                        && best_non_bulk.as_ref().is_none_or(|(b_sc, _)| score < *b_sc)
+                    {
+                        best_non_bulk = Some((score, Arc::clone(&conn)));
+                    }
                     if best.as_ref().is_none_or(|(b_sc, _)| score < *b_sc) {
                         best = Some((score, conn));
                     }
                 }
                 None => {
-                    if first_cold.is_none() {
-                        first_cold = Some(idx);
-                    }
+                    cold_slots.push(idx);
                 }
             }
         }
 
-        // Tier 1a: Completely idle standing warm data lane -> 0-RTT, zero TCP-over-TCP HoL contention!
+        // Asynchronously heal any cold/retired standing data slots without stalling foreground traffic!
+        for &cold_idx in &cold_slots {
+            Self::spawn_replenish_slot(&self.inner, cold_idx);
+        }
+
+        // Tier 1a: Standing warm data lane with zero active TCP streams -> 0-RTT, zero TCP HoL contention!
         if let Some(conn) = idle_warm {
-            if let Some(cold_idx) = first_cold
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                let inner = Arc::clone(&self.inner);
-                handle.spawn(async move {
-                    let _ = Self::ensure_slot_connected(&inner, cold_idx, Duration::from_secs(8)).await;
-                });
-            }
             return Ok((conn, true));
         }
 
-        // Tier 1b: Completely idle already-open elastic overflow lane -> 0-RTT reuse!
+        // Tier 1b: Already-open elastic overflow lane with zero active TCP streams -> 0-RTT reuse!
         {
             let ov = self.inner.overflow.read().unwrap();
             for (i, conn) in ov.iter().enumerate() {
                 if !conn.is_healthy() {
                     continue;
                 }
-                if conn.active_streams() == 0 {
+                if conn.active_tcp_streams() == 0 {
                     return Ok((Arc::clone(conn), true));
                 }
                 let score = score_of(conn, data_len + i);
+                if conn.bulk_streams() == 0
+                    && best_non_bulk.as_ref().is_none_or(|(b_sc, _)| score < *b_sc)
+                {
+                    best_non_bulk = Some((score, Arc::clone(conn)));
+                }
                 if best.as_ref().is_none_or(|(b_sc, _)| score < *b_sc) {
                     best = Some((score, Arc::clone(conn)));
                 }
             }
         }
 
-        // Tier 2a: Any unwarmed standing data slot -> bring it online so all standing lanes are utilized first
-        if let Some(cold_idx) = first_cold
-            && let Ok(fresh) = Self::ensure_slot_connected(&self.inner, cold_idx, timeout).await
-        {
-            return Ok((fresh, false));
-        }
-
-        // Tier 2b: Every standing warm data lane currently holds >= 1 active stream.
-        // Burst onto an isolated elastic overflow TCP socket (bounded by MAX_OVERFLOW_LANES and
-        // non-blocking semaphore permit cap = 4 so 1000-conn wrk bursts fall straight through to 0-RTT mux!).
-        // If heavy WAN SYN loss delays the handshake past 2.5s, let the overflow dial finish in the
-        // background (entering Tier 1b idle pool for the next request) while falling back to `best` immediately.
+        // Tier 2a: Every currently-live data & overflow lane holds >= 1 active TCP stream.
+        // Hedge an elastic overflow dial with a tight RTT-adaptive cap (80..650ms) so healthy links
+        // isolate concurrent TCP streams onto dedicated sockets, while any lossy SYN stall immediately
+        // falls through to an already-warm lane while the overflow handshake completes in the background!
         let can_overflow = self.inner.overflow.read().unwrap().len() < MAX_OVERFLOW_LANES;
-        if can_overflow
+        if best.is_some()
+            && can_overflow
             && let Ok(permit) = Arc::clone(&self.inner.overflow_dial_sem).try_acquire_owned()
         {
+            let sample_rtt_ms = best.as_ref().map(|(_, c)| c.ewma_rtt_ms()).unwrap_or(80.0);
+            let hedge_ms = ((sample_rtt_ms * 2.5) + 75.0).clamp(80.0, 650.0) as u64;
+            let wait_cap = timeout.min(Duration::from_millis(hedge_ms));
             let inner_bg = Arc::clone(&self.inner);
-            let bg_budget = timeout.max(Duration::from_secs(8));
-            let wait_cap = timeout.min(Duration::from_millis(2500));
+            let bg_budget = timeout.max(Duration::from_secs(10));
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -622,12 +635,17 @@ impl NodeLanePool {
             }
         }
 
-        // Tier 3: Overflow cap or concurrent-dial permit cap reached -> multiplex onto lowest-score lane
+        // Tier 2b: Reuse lowest-score warm lane that carries zero bulk streams (0-RTT, no bulk HoL contention!)
+        if let Some((_, conn)) = best_non_bulk {
+            return Ok((conn, true));
+        }
+
+        // Tier 3: All warm lanes carry bulk traffic -> multiplex onto lowest-score warm BBR carrier
         if let Some((_, conn)) = best {
             return Ok((conn, true));
         }
 
-        // All data lanes cold/failed: try dialing each data lane, then Lane 0 as last resort
+        // Tier 4: Cold-start fallback ONLY when zero healthy warm data/overflow lanes exist
         for idx in data_range.chain(0..1) {
             if let Ok(conn) = Self::ensure_slot_connected(&self.inner, idx, timeout).await {
                 return Ok((conn, false));

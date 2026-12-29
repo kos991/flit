@@ -424,7 +424,7 @@ pub struct AnyTlsConfig {
     pub tls: TlsOptions,
 }
 
-pub const DEFAULT_FLIT_LANES: u8 = 5;
+pub const DEFAULT_FLIT_LANES: u8 = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlitConfig {
