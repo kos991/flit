@@ -1613,3 +1613,70 @@ async fn dual_stack_ipv6_listener_accepts_both_ipv4_and_ipv6_with_pqc_aes128_and
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn happy_eyeballs_interleaves_families_and_falls_back_when_primary_stalls() {
+    use flit_lane::server::{
+        HAPPY_EYEBALLS_DELAY, connect_happy_eyeballs, connect_happy_eyeballs_with,
+        interleave_happy_eyeballs,
+    };
+
+    let v6_1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let v6_2: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+    let v4_1: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    let v4_2: SocketAddr = "198.51.100.2:443".parse().unwrap();
+    let ordered = interleave_happy_eyeballs(vec![v6_1, v6_2, v4_1, v4_2]);
+    assert_eq!(ordered, vec![v6_1, v4_1, v6_2, v4_2]);
+
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+    let stalled_v6: SocketAddr = "[2001:db8::dead]:443".parse().unwrap();
+    let t0 = std::time::Instant::now();
+    let mut stream = connect_happy_eyeballs_with(
+        &[stalled_v6, echo_addr],
+        HAPPY_EYEBALLS_DELAY,
+        Duration::from_secs(5),
+        |addr| async move {
+            if addr.is_ipv6() {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "v6 blackhole"))
+            } else {
+                TcpStream::connect(addr).await
+            }
+        },
+    )
+    .await
+    .expect("Happy Eyeballs should fall back to working IPv4 candidate");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(900),
+        "expected ~200ms staggered fallback, got {elapsed:?}"
+    );
+    stream.write_all(b"HE_OK").await.unwrap();
+    let mut buf = [0u8; 5];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"HE_OK");
+
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let mut s2 = connect_happy_eyeballs(&[closed_addr, echo_addr], Duration::from_secs(4))
+        .await
+        .expect("immediate ECONNREFUSED should fall back to working second candidate");
+    s2.write_all(b"FAST").await.unwrap();
+    let mut b2 = [0u8; 4];
+    s2.read_exact(&mut b2).await.unwrap();
+    assert_eq!(&b2, b"FAST");
+}

@@ -790,6 +790,7 @@ impl NodeLanePool {
 #[derive(Default, Clone)]
 pub struct LanePoolRegistry {
     pools: Arc<HashMap<Uuid, NodeLanePool>>,
+    legacy: Arc<HashMap<Uuid, Arc<crate::legacy::LegacyNodeDialer>>>,
 }
 
 impl LanePoolRegistry {
@@ -798,6 +799,7 @@ impl LanePoolRegistry {
         opts: LanePoolOptions,
     ) -> (Self, Vec<String>) {
         let mut map = HashMap::new();
+        let mut legacy_map = HashMap::new();
         let mut skipped_warnings = Vec::new();
         for node in nodes {
             match node.protocol() {
@@ -814,17 +816,24 @@ impl LanePoolRegistry {
                         ));
                     }
                 },
-                legacy => {
-                    skipped_warnings.push(format!(
-                        "skipping legacy {:?} node '{}' (honk-outbound removed; replace with flit://)",
-                        legacy, node.name
-                    ));
-                }
+                _ => match crate::legacy::LegacyNodeDialer::from_honk_node(node) {
+                    Ok(dialer) => {
+                        legacy_map.insert(node.id, Arc::new(dialer));
+                    }
+                    Err(err) => {
+                        skipped_warnings.push(format!(
+                            "skipping unsupported node '{}' ({:?}): {err}",
+                            node.name,
+                            node.protocol()
+                        ));
+                    }
+                },
             }
         }
         (
             Self {
                 pools: Arc::new(map),
+                legacy: Arc::new(legacy_map),
             },
             skipped_warnings,
         )
@@ -834,8 +843,20 @@ impl LanePoolRegistry {
         self.pools.get(id)
     }
 
+    pub fn get_legacy(&self, id: &Uuid) -> Option<&Arc<crate::legacy::LegacyNodeDialer>> {
+        self.legacy.get(id)
+    }
+
     pub fn contains(&self, id: &Uuid) -> bool {
-        self.pools.contains_key(id)
+        self.pools.contains_key(id) || self.legacy.contains_key(id)
+    }
+
+    pub fn node_stats(&self, id: &Uuid) -> Option<LanePoolStats> {
+        if let Some(p) = self.pools.get(id) {
+            Some(p.stats())
+        } else {
+            self.legacy.get(id).map(|l| l.stats())
+        }
     }
 
     pub async fn dial_tcp(
@@ -845,11 +866,14 @@ impl LanePoolRegistry {
         target_domain: Option<&str>,
         timeout: Duration,
     ) -> Result<LaneStream> {
-        let pool = self
-            .pools
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
-        pool.dial_tcp(target_addr, target_domain, timeout).await
+        if let Some(pool) = self.pools.get(&id) {
+            return pool.dial_tcp(target_addr, target_domain, timeout).await;
+        }
+        if let Some(leg) = self.legacy.get(&id) {
+            let s = leg.dial_tcp(target_addr, target_domain, timeout).await?;
+            return Ok(LaneStream::from_legacy(s));
+        }
+        bail!("outbound node {id} not found in registry")
     }
 
     pub async fn dial_tcp_with_source(
@@ -859,12 +883,16 @@ impl LanePoolRegistry {
         target_domain: Option<&str>,
         timeout: Duration,
     ) -> Result<(LaneStream, bool)> {
-        let pool = self
-            .pools
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
-        pool.dial_tcp_with_source(target_addr, target_domain, timeout)
-            .await
+        if let Some(pool) = self.pools.get(&id) {
+            return pool
+                .dial_tcp_with_source(target_addr, target_domain, timeout)
+                .await;
+        }
+        if let Some(leg) = self.legacy.get(&id) {
+            let s = leg.dial_tcp(target_addr, target_domain, timeout).await?;
+            return Ok((LaneStream::from_legacy(s), false));
+        }
+        bail!("outbound node {id} not found in registry")
     }
 
     pub async fn dial_ephemeral_tcp(
@@ -873,13 +901,18 @@ impl LanePoolRegistry {
         target_addr: SocketAddr,
         target_domain: Option<&str>,
         timeout: Duration,
-    ) -> Result<(LaneStream, Arc<LaneConnection>)> {
-        let pool = self
-            .pools
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
-        pool.dial_ephemeral_tcp(target_addr, target_domain, timeout)
-            .await
+    ) -> Result<(LaneStream, Option<Arc<LaneConnection>>)> {
+        if let Some(pool) = self.pools.get(&id) {
+            let (s, conn) = pool
+                .dial_ephemeral_tcp(target_addr, target_domain, timeout)
+                .await?;
+            return Ok((s, Some(conn)));
+        }
+        if let Some(leg) = self.legacy.get(&id) {
+            let s = leg.dial_tcp(target_addr, target_domain, timeout).await?;
+            return Ok((LaneStream::from_legacy(s), None));
+        }
+        bail!("outbound node {id} not found in registry")
     }
 
     pub async fn dial_udp(
@@ -889,27 +922,34 @@ impl LanePoolRegistry {
         target_domain: Option<&str>,
         timeout: Duration,
     ) -> Result<LaneUdpSession> {
-        let pool = self
-            .pools
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
-        pool.dial_udp(target_addr, target_domain, timeout).await
+        if let Some(pool) = self.pools.get(&id) {
+            return pool.dial_udp(target_addr, target_domain, timeout).await;
+        }
+        if let Some(leg) = self.legacy.get(&id) {
+            let u = leg.dial_udp(target_addr, target_domain, timeout).await?;
+            return Ok(LaneUdpSession::from_legacy(u));
+        }
+        bail!("outbound node {id} not found in registry")
     }
 
     pub async fn warm_node(&self, id: Uuid, timeout: Duration) -> Result<usize> {
-        let pool = self
-            .pools
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
-        pool.warm_all(timeout).await
+        if let Some(pool) = self.pools.get(&id) {
+            return pool.warm_all(timeout).await;
+        }
+        if self.legacy.contains_key(&id) {
+            return Ok(1);
+        }
+        bail!("outbound node {id} not found in registry")
     }
 
     pub async fn probe_ping(&self, id: Uuid, timeout: Duration) -> Result<Duration> {
-        let pool = self
-            .pools
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("flit-lane node {id} not found in registry"))?;
-        pool.probe_ping(timeout).await
+        if let Some(pool) = self.pools.get(&id) {
+            return pool.probe_ping(timeout).await;
+        }
+        if let Some(leg) = self.legacy.get(&id) {
+            return leg.probe_ping(timeout).await;
+        }
+        bail!("outbound node {id} not found in registry")
     }
 
     pub async fn retire_all(&self) {

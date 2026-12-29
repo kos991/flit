@@ -164,17 +164,169 @@ async fn handle_transparent_fallback(
     Ok(())
 }
 
-async fn resolve_target(target: &TargetAddr) -> Result<SocketAddr> {
-    match target {
-        TargetAddr::Socket(sa) => Ok(*sa),
-        TargetAddr::Domain(host, port) => {
-            let clean = host.trim().trim_matches(['[', ']']);
-            let mut addrs = lookup_host((clean, *port)).await?;
-            addrs
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("DNS resolved zero addresses for {clean}:{port}"))
+pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(200);
+
+/// RFC 8305 family interleaving: keeps the resolver's preferred address family in slot #0
+/// (e.g. IPv6 `AAAA` from local Unbound) while alternating the opposite family in slot #1
+/// so a broken IPv6 path falls back to IPv4 in 200ms instead of queueing behind 8 `AAAA` records.
+pub fn interleave_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first() else {
+        return Vec::new();
+    };
+    let prefer_v6 = first.is_ipv6();
+    let mut primary = Vec::with_capacity(addrs.len());
+    let mut secondary = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if addr.is_ipv6() == prefer_v6 {
+            if !primary.contains(&addr) {
+                primary.push(addr);
+            }
+        } else if !secondary.contains(&addr) {
+            secondary.push(addr);
         }
     }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut p_it = primary.into_iter();
+    let mut s_it = secondary.into_iter();
+    loop {
+        match (p_it.next(), s_it.next()) {
+            (Some(p), Some(s)) => {
+                out.push(p);
+                out.push(s);
+            }
+            (Some(p), None) => {
+                out.push(p);
+                out.extend(p_it);
+                break;
+            }
+            (None, Some(s)) => {
+                out.push(s);
+                out.extend(s_it);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+pub async fn connect_happy_eyeballs_with<F, Fut, S>(
+    candidates: &[SocketAddr],
+    stagger: Duration,
+    total_timeout: Duration,
+    dial_fn: F,
+) -> Result<S>
+where
+    F: Fn(SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::io::Result<S>> + Send + 'static,
+    S: Send + 'static,
+{
+    if candidates.is_empty() {
+        anyhow::bail!("no candidate addresses to connect");
+    }
+    if candidates.len() == 1 {
+        let addr = candidates[0];
+        let s = tokio::time::timeout(total_timeout, dial_fn(addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("connect to {addr} timed out"))??;
+        return Ok(s);
+    }
+
+    let dial_fn = Arc::new(dial_fn);
+    let cand_vec = candidates.to_vec();
+    tokio::time::timeout(total_timeout, async move {
+        let mut set = tokio::task::JoinSet::new();
+        let mut next_idx = 0usize;
+        let mut last_err: Option<std::io::Error> = None;
+
+        let df = Arc::clone(&dial_fn);
+        let first_addr = cand_vec[0];
+        next_idx += 1;
+        set.spawn(async move { df(first_addr).await });
+
+        let stagger_sleep = tokio::time::sleep(stagger);
+        tokio::pin!(stagger_sleep);
+
+        loop {
+            tokio::select! {
+                () = &mut stagger_sleep, if next_idx < cand_vec.len() => {
+                    let df = Arc::clone(&dial_fn);
+                    let addr = cand_vec[next_idx];
+                    next_idx += 1;
+                    set.spawn(async move { df(addr).await });
+                    if next_idx < cand_vec.len() {
+                        stagger_sleep.as_mut().reset(tokio::time::Instant::now() + stagger);
+                    }
+                }
+                res = set.join_next() => {
+                    match res {
+                        Some(Ok(Ok(stream))) => {
+                            set.abort_all();
+                            return Ok(stream);
+                        }
+                        Some(Ok(Err(e))) => {
+                            last_err = Some(e);
+                            // Launch next candidate immediately on fast failure (e.g. ECONNREFUSED / ENETUNREACH)
+                            if next_idx < cand_vec.len() {
+                                let df = Arc::clone(&dial_fn);
+                                let addr = cand_vec[next_idx];
+                                next_idx += 1;
+                                set.spawn(async move { df(addr).await });
+                                if next_idx < cand_vec.len() {
+                                    stagger_sleep.as_mut().reset(tokio::time::Instant::now() + stagger);
+                                }
+                            } else if set.is_empty() {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) => {
+                            if next_idx >= cand_vec.len() && set.is_empty() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        Err(anyhow::Error::from(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "all candidate addresses failed")
+        })))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Happy Eyeballs connect timed out"))?
+}
+
+pub async fn connect_happy_eyeballs(
+    candidates: &[SocketAddr],
+    total_timeout: Duration,
+) -> Result<TcpStream> {
+    connect_happy_eyeballs_with(candidates, HAPPY_EYEBALLS_DELAY, total_timeout, |addr| {
+        TcpStream::connect(addr)
+    })
+    .await
+}
+
+async fn resolve_target_candidates(target: &TargetAddr) -> Result<Vec<SocketAddr>> {
+    match target {
+        TargetAddr::Socket(sa) => Ok(vec![*sa]),
+        TargetAddr::Domain(host, port) => {
+            let clean = host.trim().trim_matches(['[', ']']);
+            let addrs: Vec<SocketAddr> = lookup_host((clean, *port)).await?.collect();
+            if addrs.is_empty() {
+                anyhow::bail!("DNS resolved zero addresses for {clean}:{port}");
+            }
+            Ok(interleave_happy_eyeballs(addrs))
+        }
+    }
+}
+
+async fn resolve_target(target: &TargetAddr) -> Result<SocketAddr> {
+    resolve_target_candidates(target)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty target candidates"))
 }
 
 async fn run_authenticated_lane(
@@ -487,19 +639,18 @@ async fn spawn_server_tcp_relay(
     bulk_data_tx: mpsc::Sender<ServerDataItem>,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
-    let sock_addr = match tokio::time::timeout(Duration::from_secs(6), resolve_target(&target)).await
+    let candidates = match tokio::time::timeout(Duration::from_secs(6), resolve_target_candidates(&target)).await
     {
-        Ok(Ok(a)) => a,
+        Ok(Ok(c)) => c,
         _ => {
             streams.lock().unwrap().remove(&stream_id);
             let _ = ctrl_tx.send(Frame::rst(stream_id, 4));
             return;
         }
     };
-    let upstream = match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(sock_addr)).await
-    {
-        Ok(Ok(s)) => s,
-        _ => {
+    let upstream = match connect_happy_eyeballs(&candidates, Duration::from_secs(8)).await {
+        Ok(s) => s,
+        Err(_) => {
             streams.lock().unwrap().remove(&stream_id);
             let _ = ctrl_tx.send(Frame::rst(stream_id, 5));
             return;

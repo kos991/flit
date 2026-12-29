@@ -2835,10 +2835,9 @@ pub(crate) async fn probe_http_target_with_mode(
     use_production_pool: bool,
 ) -> NodeHealth {
     let result = tokio::time::timeout(HTTP_PROBE_BUDGET, async {
-        let pool = generation
-            .get(&id)
-            .cloned()
-            .ok_or(ProbeFailure::Failed("unsupported_protocol"))?;
+        if !generation.contains(&id) {
+            return Err(ProbeFailure::Failed("unsupported_protocol"));
+        }
         let custom = std::env::var("FLIT_HTTP_PROBE_URL").ok();
         let raw_url = custom.as_deref().unwrap_or(HTTP_PROBE_URL);
         let parsed = url::Url::parse(raw_url)
@@ -2877,18 +2876,20 @@ pub(crate) async fn probe_http_target_with_mode(
         };
 
         let (stream, _eph_guard) = if use_production_pool {
-            let _ = pool.probe_ping(Duration::from_secs(2)).await;
-            let s = pool
-                .dial_tcp(target_addr, target_domain, Duration::from_secs(4))
+            if generation.get(&id).is_some() {
+                let _ = generation.probe_ping(id, Duration::from_secs(2)).await;
+            }
+            let s = generation
+                .dial_tcp(id, target_addr, target_domain, Duration::from_secs(4))
                 .await
                 .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
             (s, EphemeralConnGuard(None))
         } else {
-            let (s, c) = pool
-                .dial_ephemeral_tcp(target_addr, target_domain, Duration::from_secs(4))
+            let (s, c) = generation
+                .dial_ephemeral_tcp(id, target_addr, target_domain, Duration::from_secs(4))
                 .await
                 .map_err(|_| ProbeFailure::Failed("carrier_dial"))?;
-            (s, EphemeralConnGuard(Some(c)))
+            (s, EphemeralConnGuard(c))
         };
 
         let req_bytes = format!(
@@ -2984,6 +2985,19 @@ where
     }
 }
 
+fn is_supported_tcp_probe_protocol(protocol: NodeProtocol) -> bool {
+    matches!(
+        protocol,
+        NodeProtocol::Flit
+            | NodeProtocol::VLess
+            | NodeProtocol::VMess
+            | NodeProtocol::Trojan
+            | NodeProtocol::SS
+            | NodeProtocol::Socks5
+            | NodeProtocol::AnyTLS
+    )
+}
+
 fn tcp_endpoint_failure(host: &str, protocol: NodeProtocol, kind: std::io::ErrorKind) -> ProbeFailure {
     use std::io::ErrorKind;
 
@@ -2994,7 +3008,7 @@ fn tcp_endpoint_failure(host: &str, protocol: NodeProtocol, kind: std::io::Error
         .trim_end_matches(']')
         .parse::<IpAddr>()
         .is_ok()
-        && matches!(protocol, NodeProtocol::Flit);
+        && is_supported_tcp_probe_protocol(protocol);
     match kind {
         ErrorKind::ConnectionRefused if single_tcp_endpoint => ProbeFailure::EndpointRefused,
         ErrorKind::ConnectionRefused => ProbeFailure::Failed("connection_refused"),
@@ -3004,7 +3018,7 @@ fn tcp_endpoint_failure(host: &str, protocol: NodeProtocol, kind: std::io::Error
 }
 
 async fn probe_tcp_endpoint(host: &str, port: u16, protocol: NodeProtocol) -> NodeHealth {
-    if protocol != NodeProtocol::Flit {
+    if !is_supported_tcp_probe_protocol(protocol) {
         return NodeHealth::measured(
             ProbeKind::TcpConnect,
             Err(ProbeFailure::Failed("unsupported_protocol")),
@@ -3562,10 +3576,15 @@ mod probe_status_tests {
         assert_eq!(result["probe_kind"], "tcp_connect");
         assert!(result["latency_ms"].as_u64().is_some());
 
-        // Legacy protocols are never reported alive even if TCP port is open
+        // Supported legacy TCP protocols probe alive cleanly
         let legacy = probe_tcp_endpoint("127.0.0.1", port, NodeProtocol::VMess).await;
-        assert!(!legacy.alive);
-        assert_eq!(legacy.result()["reason"], "unsupported_protocol");
+        assert!(legacy.alive);
+        assert_eq!(legacy.result()["probe_status"], "succeeded");
+
+        // Unsupported protocols still report unsupported_protocol
+        let unsupported = probe_tcp_endpoint("127.0.0.1", port, NodeProtocol::Juicity).await;
+        assert!(!unsupported.alive);
+        assert_eq!(unsupported.result()["reason"], "unsupported_protocol");
     }
 
     #[test]

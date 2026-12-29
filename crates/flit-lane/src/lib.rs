@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod conn;
+pub mod legacy;
 pub mod pool;
 pub mod pqc;
 pub mod server;

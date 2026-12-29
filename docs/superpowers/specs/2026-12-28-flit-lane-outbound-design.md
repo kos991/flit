@@ -23,12 +23,15 @@
 1. **发版纪律红线（防遗忘固化）**：
    - 日常功能开发、修 Bug 与测试验证**严禁**“一修一发版”：禁止擅自递增 `0.2.0~alpha.1-N` 版本号、禁止未经明确发版指令推送 `192.168.0.111` 发布源。
    - 测试验证走本地 `cargo test` + CI 编译 + `192.168.0.128` 测试网关直接替换/运行二进制实机压测。
-2. **主力网关保护红线**：
-   - `192.168.0.138` 当前承载现网流量，在远端 `bwg / dmit` 尚未部署 `flit-lane-server` 前，**严禁**将拔除了旧协议拨号器的 `flit-core` 覆盖到 `138`，所有实机端到端与内核测试均在 `192.168.0.128` 完成。
+2. **主力网关接入与一键互切红线（2026-12-29 用户更新）**：
+   - `192.168.0.138` 现网存有 `VLESS+REALITY`（`bwg_vless`）、`VMess+WS+TLS`（`dmit` / `bwg`）及日常使用的 `Hysteria2 (hy2://)` 等节点；严禁把 `honk-outbound`、`boring-sys` 或 `Mux.Cool` 旧包袱引回 `flit-core`，必须直接在 `crates/flit-lane` 内以 **100% 纯 Rust** 原生实现上述旧协议直拨兼容（旧协议走 1 流 1 连接无复用或原生 QUIC，`flit://` 走 8 车道后量子池），确保面板内新旧节点同屏测活、毫秒级一键互切与按应用混跑。
+   - 先在 `192.168.0.128` 完成 `flit://` + `VLESS+REALITY` + `VMess+WS+TLS` + `Hysteria2` 多协议互操作实测，再带完整备份（`/opt/flit-backup-pre-lane/`）更新接入 `192.168.0.138` 供晚高峰实测。
 3. **零 C/C++ TLS 依赖**：
-   - 统一采用 `tokio-rustls`（`ring` crypto provider），零 `cmake` / `boring-sys`，支持 Windows 本机秒级 `cargo test` 与 Linux 极速编译。
-4. **平滑配置兼容**：
-   - 保留 `.dae` 路由语法与 Vault 存取（将纯路由匹配器提取为独立无网络依赖的 `crates/flit-routing`）；`honk-config` 新增 `flit://` 节点协议，同时保留旧节点语法解析能力（`flit-core` 对非 `flit://` 遗留节点仅打印告警并跳过，绝不因旧配置导致启动崩溃或面板打不开）。
+   - 统一采用 `tokio-rustls` + `ring` + 纯 Rust `quinn`（`rustls-ring`），零 `cmake` / `boring-sys`，支持 Windows 本机秒级 `cargo test` 与 Linux 极速编译。
+4. **平滑全协议兼容与服务端双栈 / 伪装页红线**：
+   - 保留 `.dae` 路由语法与 Vault 存取（`crates/flit-routing`）；`LanePoolRegistry` 统一纳管 `flit://` 多车道池与纯 Rust 原生兼容协议（`VLESS+REALITY/TLS/WS/TCP`、`VMess AEAD+WS/TLS/TCP`、`Hysteria2`、`Trojan`、`Shadowsocks AEAD`、`Socks5`、`TUIC v5`、`AnyTLS`）。
+   - `flit-lane-server` 出站域名解析配合 VPS 本机 Unbound 双栈输出，必须实现 **Happy Eyeballs 双栈竞速回退**（`IPv6/IPv4` 交错，首地址 `200ms` 未连通立即并发拨备用协议栈地址）。
+   - `flit.wwa.im` 伪装回落页采用无任何 `Decoy / Proxy / Edge / Flit` 敏感字样的真实可玩 HTML5 单页街机小游戏（键鼠 + 手机触屏双适配）。
 
 ---
 

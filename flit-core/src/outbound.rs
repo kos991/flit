@@ -1064,11 +1064,19 @@ impl Core7Outbound {
             return;
         }
         let (pref_id, _, _) = self.active_node();
+        let gen_reg = self.current_generation();
         let mut futs = Vec::new();
         for (id, name, proto, host, port) in snapshots {
+            let reg = Arc::clone(&gen_reg);
             futs.push(tokio::spawn(async move {
-                if proto != NodeProtocol::Flit {
+                if !reg.contains(&id) {
                     return (false, Duration::ZERO, id, name, proto);
+                }
+                if proto == NodeProtocol::Hysteria2 {
+                    return match reg.probe_ping(id, Duration::from_millis(1800)).await {
+                        Ok(rtt) => (true, rtt, id, name, proto),
+                        Err(_) => (false, Duration::ZERO, id, name, proto),
+                    };
                 }
                 let t0 = Instant::now();
                 let bare = host.trim().trim_matches(['[', ']']);
@@ -1119,19 +1127,31 @@ impl Core7Outbound {
     pub fn warm_pool_snapshot(&self) -> (usize, usize, usize, usize, u64, &'static str, Option<u32>) {
         let (active_id, _, _) = self.active_node();
         let gen_reg = self.current_generation();
-        let Some(pool) = gen_reg.get(&active_id) else {
-            return (0, 0, 0, 0, 0, "direct", None);
-        };
-        let st = pool.stats();
-        (
-            st.floor,
-            st.live,
-            st.idle,
-            st.busy,
-            st.rotations,
-            "flit-lane",
-            st.ewma_rtt_ms,
-        )
+        if let Some(pool) = gen_reg.get(&active_id) {
+            let st = pool.stats();
+            return (
+                st.floor,
+                st.live,
+                st.idle,
+                st.busy,
+                st.rotations,
+                "flit-lane",
+                st.ewma_rtt_ms,
+            );
+        }
+        if let Some(leg) = gen_reg.get_legacy(&active_id) {
+            let st = leg.stats();
+            return (
+                st.floor,
+                st.live,
+                st.idle,
+                st.busy,
+                st.rotations,
+                "flit-legacy",
+                st.ewma_rtt_ms,
+            );
+        }
+        (0, 0, 0, 0, 0, "direct", None)
     }
 
     pub fn hint_overseas_activity(&self) {
@@ -1148,24 +1168,40 @@ impl Core7Outbound {
             return 1;
         }
         let gen_reg = self.current_generation();
-        let Some(pool) = gen_reg.get(&active_id).cloned() else {
-            return 0;
-        };
-        let floor = pool.config().lanes;
-        let res = pool.warm_all(Duration::from_secs(10)).await;
-        if self.active_node().0 != active_id {
-            pool.release_warm().await;
-        }
-        match res {
-            Ok(live_lanes) => {
-                eprintln!("flit-core warm({active_name}, lanes={live_lanes}/{floor}): ready");
-                live_lanes
+        if let Some(pool) = gen_reg.get(&active_id).cloned() {
+            let floor = pool.config().lanes;
+            let res = pool.warm_all(Duration::from_secs(10)).await;
+            if self.active_node().0 != active_id {
+                pool.release_warm().await;
             }
-            Err(err) => {
-                eprintln!("flit-core warm({active_name}, floor={floor}) err: {err:#}");
-                0
-            }
+            return match res {
+                Ok(live_lanes) => {
+                    eprintln!("flit-core warm({active_name}, lanes={live_lanes}/{floor}): ready");
+                    live_lanes
+                }
+                Err(err) => {
+                    eprintln!("flit-core warm({active_name}, floor={floor}) err: {err:#}");
+                    0
+                }
+            };
         }
+        if let Some(leg) = gen_reg.get_legacy(&active_id).cloned() {
+            return match leg.probe_ping(Duration::from_secs(5)).await {
+                Ok(rtt) => {
+                    eprintln!(
+                        "flit-core warm({active_name}, legacy={:?}, rtt={:.1}ms): ready",
+                        leg.protocol(),
+                        rtt.as_secs_f64() * 1000.0
+                    );
+                    1
+                }
+                Err(err) => {
+                    eprintln!("flit-core warm({active_name}, legacy={:?}) err: {err:#}", leg.protocol());
+                    0
+                }
+            };
+        }
+        0
     }
 
     pub async fn warm_carriers(&self) -> Result<()> {
@@ -4377,13 +4413,13 @@ routing {
         std::fs::write(
             &cfg,
             format!(
-                "node {{\n    legacy_vless: 'vless://11111111-1111-4111-8111-111111111111@203.0.113.10:443?encryption=none&security=tls&sni=example.com#legacy'\n    bwg_lane: '{}'\n}}\ngroup {{\n    Proxy {{\n        filter: name(legacy_vless, bwg_lane)\n    }}\n    G_bwg_lane {{\n        filter: name(bwg_lane)\n    }}\n}}\nrouting {{\n    fallback: Proxy\n}}\n",
+                "node {{\n    legacy_vless: 'vless://11111111-1111-4111-8111-111111111111@203.0.113.10:443?encryption=none&security=tls&sni=example.com#legacy'\n    unsupported_juicity: 'juicity://00000000-0000-0000-0000-000000000000:pass@203.0.113.11:443?sni=example.com#juicity'\n    bwg_lane: '{}'\n}}\ngroup {{\n    Proxy {{\n        filter: name(legacy_vless, unsupported_juicity, bwg_lane)\n    }}\n    G_bwg_lane {{\n        filter: name(bwg_lane)\n    }}\n}}\nrouting {{\n    fallback: Proxy\n}}\n",
                 bundle.share_link
             ),
         )
         .unwrap();
 
-        // Default selection prefers the flit:// node while gracefully skipping legacy_vless!
+        // Default selection prefers the flit:// node while registering supported legacy nodes!
         let ob = Core7Outbound::load_from_dae(&cfg, None).unwrap();
         let (_, active_name, active_proto) = ob.active_node();
         assert_eq!(active_name, "bwg_lane");
@@ -4405,8 +4441,12 @@ routing {
         assert_eq!(mode, "flit-lane");
         assert!(rtt_warm.is_some());
 
-        // Switching to a skipped legacy node reports mode="direct" without crashing
+        // Switching to a supported pure-Rust legacy node reports mode="flit-legacy"
         assert!(ob.switch_active_node("legacy_vless"));
+        assert_eq!(ob.warm_pool_snapshot().5, "flit-legacy");
+
+        // Switching to an unsupported protocol node reports mode="direct" without crashing
+        assert!(ob.switch_active_node("unsupported_juicity"));
         assert_eq!(ob.warm_pool_snapshot().5, "direct");
 
         let _ = shutdown_tx.send(true);

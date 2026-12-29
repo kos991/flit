@@ -678,7 +678,7 @@ impl LaneConnection {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
         }
 
-        Ok(LaneStream {
+        Ok(LaneStream::Native(NativeLaneStream {
             conn: Arc::clone(self),
             stream_id,
             rx,
@@ -697,7 +697,7 @@ impl LaneConnection {
             remote_fin_seen: false,
             write_fut: None,
             shutdown_fut: None,
-        })
+        }))
     }
 
     pub async fn open_udp_session(
@@ -735,14 +735,14 @@ impl LaneConnection {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
         }
 
-        Ok(LaneUdpSession {
+        Ok(LaneUdpSession::Native(NativeLaneUdpSession {
             conn: Arc::clone(self),
             stream_id,
             default_target: target,
             rx: tokio::sync::Mutex::new(rx),
             inbound_buffered,
             consumed_unacked: AtomicUsize::new(0),
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -818,7 +818,79 @@ impl LaneConnection {
 type WriteFut = Pin<Box<dyn Future<Output = io::Result<usize>> + Send>>;
 type ShutdownFut = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
-pub struct LaneStream {
+pub enum LaneStream {
+    Native(NativeLaneStream),
+    Legacy(Box<dyn crate::legacy::AsyncStream>),
+}
+
+impl LaneStream {
+    pub fn from_legacy(stream: Box<dyn crate::legacy::AsyncStream>) -> Self {
+        Self::Legacy(stream)
+    }
+
+    pub fn lane_id(&self) -> usize {
+        match self {
+            Self::Native(s) => s.lane_id(),
+            Self::Legacy(_) => 0,
+        }
+    }
+
+    pub fn conn_generation(&self) -> u64 {
+        match self {
+            Self::Native(s) => s.conn_generation(),
+            Self::Legacy(_) => 1,
+        }
+    }
+
+    pub fn carrier_fd(&self) -> Option<i32> {
+        match self {
+            Self::Native(s) => s.carrier_fd(),
+            Self::Legacy(_) => None,
+        }
+    }
+}
+
+impl AsyncRead for LaneStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Native(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Legacy(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for LaneStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Native(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Legacy(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Native(s) => Pin::new(s).poll_flush(cx),
+            Self::Legacy(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Native(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Legacy(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub struct NativeLaneStream {
     conn: Arc<LaneConnection>,
     stream_id: u32,
     rx: mpsc::UnboundedReceiver<InboundEvent>,
@@ -839,7 +911,7 @@ pub struct LaneStream {
     shutdown_fut: Option<ShutdownFut>,
 }
 
-impl LaneStream {
+impl NativeLaneStream {
     pub fn lane_id(&self) -> usize {
         self.conn.lane_id()
     }
@@ -879,7 +951,7 @@ impl LaneStream {
     }
 }
 
-impl AsyncRead for LaneStream {
+impl AsyncRead for NativeLaneStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -927,7 +999,7 @@ impl AsyncRead for LaneStream {
     }
 }
 
-impl AsyncWrite for LaneStream {
+impl AsyncWrite for NativeLaneStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1014,7 +1086,7 @@ impl AsyncWrite for LaneStream {
     }
 }
 
-impl Drop for LaneStream {
+impl Drop for NativeLaneStream {
     fn drop(&mut self) {
         self.conn.streams.lock().unwrap().remove(&self.stream_id);
         if self.promoted_bulk.load(Ordering::Acquire) {
@@ -1048,7 +1120,39 @@ impl Drop for LaneStream {
     }
 }
 
-pub struct LaneUdpSession {
+pub enum LaneUdpSession {
+    Native(NativeLaneUdpSession),
+    Legacy(Box<dyn crate::legacy::LegacyUdpBackend>),
+}
+
+impl LaneUdpSession {
+    pub fn from_legacy(backend: Box<dyn crate::legacy::LegacyUdpBackend>) -> Self {
+        Self::Legacy(backend)
+    }
+
+    pub fn lane_id(&self) -> usize {
+        match self {
+            Self::Native(u) => u.lane_id(),
+            Self::Legacy(_) => 0,
+        }
+    }
+
+    pub async fn send_packet(&self, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Native(u) => u.send_packet(payload).await,
+            Self::Legacy(u) => u.send_packet(payload).await,
+        }
+    }
+
+    pub async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Native(u) => u.recv_packet(buf).await,
+            Self::Legacy(u) => u.recv_packet(buf).await,
+        }
+    }
+}
+
+pub struct NativeLaneUdpSession {
     conn: Arc<LaneConnection>,
     stream_id: u32,
     default_target: TargetAddr,
@@ -1057,7 +1161,7 @@ pub struct LaneUdpSession {
     consumed_unacked: AtomicUsize,
 }
 
-impl LaneUdpSession {
+impl NativeLaneUdpSession {
     pub fn lane_id(&self) -> usize {
         self.conn.lane_id()
     }
@@ -1134,7 +1238,7 @@ impl LaneUdpSession {
     }
 }
 
-impl Drop for LaneUdpSession {
+impl Drop for NativeLaneUdpSession {
     fn drop(&mut self) {
         self.conn.streams.lock().unwrap().remove(&self.stream_id);
         self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
