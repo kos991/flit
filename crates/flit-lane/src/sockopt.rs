@@ -1,9 +1,10 @@
 use std::time::Duration;
 use socket2::SockRef;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 pub const EXPRESS_LANE_NOTSENT_LOWAT_BYTES: usize = 16 * 1024;
 pub const DATA_LANE_NOTSENT_LOWAT_BYTES: usize = 128 * 1024;
+pub const SERVER_DATA_LANE_NOTSENT_LOWAT_BYTES: usize = 768 * 1024;
 
 pub const fn lane_notsent_lowat_bytes(is_express_lane: bool) -> usize {
     if is_express_lane {
@@ -13,7 +14,40 @@ pub const fn lane_notsent_lowat_bytes(is_express_lane: bool) -> usize {
     }
 }
 
+pub const fn server_lane_notsent_lowat_bytes(is_express_lane: bool) -> usize {
+    if is_express_lane {
+        EXPRESS_LANE_NOTSENT_LOWAT_BYTES
+    } else {
+        SERVER_DATA_LANE_NOTSENT_LOWAT_BYTES
+    }
+}
+
+pub fn bind_dual_stack_tcp_listener(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let _ = sock.set_only_v6(false);
+    }
+    let _ = sock.set_reuse_address(true);
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    sock.set_nonblocking(true)?;
+    TcpListener::from_std(sock.into())
+}
+
 pub fn tune_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
+    tune_lane_tcp_with_lowat(stream, lane_notsent_lowat_bytes(is_express_lane));
+}
+
+pub fn tune_server_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
+    tune_lane_tcp_with_lowat(stream, server_lane_notsent_lowat_bytes(is_express_lane));
+}
+
+fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize) {
     let _ = stream.set_nodelay(true);
     let sock = SockRef::from(stream);
     let ka = socket2::TcpKeepalive::new()
@@ -25,7 +59,7 @@ pub fn tune_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
     {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        let lowat = lane_notsent_lowat_bytes(is_express_lane) as libc::c_int;
+        let lowat = lowat_bytes as libc::c_int;
         let user_timeout_ms: libc::c_int = 45_000;
         unsafe {
             let _ = libc::setsockopt(
@@ -53,7 +87,7 @@ pub fn tune_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = is_express_lane;
+    let _ = lowat_bytes;
 }
 
 pub fn raw_socket_fd(stream: &TcpStream) -> Option<i32> {

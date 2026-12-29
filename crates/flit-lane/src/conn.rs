@@ -186,9 +186,12 @@ impl LaneConnection {
 
         let init_rtt_us = (t0.elapsed().as_micros() as u64 / 2).max(200);
         let (mut rd, mut wr) = tokio::io::split(tls);
+        // Bound client userspace upload channels tightly (`32` prio / `8` bulk = `256 KiB` max per lane)
+        // so TCP backpressure reaches LAN uploaders immediately instead of buffering tens of MiB
+        // that choke asymmetric 50 Mbps home optical-modem uplinks after a burst ends!
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
-        let (prio_data_tx, mut prio_data_rx) = mpsc::channel::<OutboundDataItem>(256);
-        let (bulk_data_tx, mut bulk_data_rx) = mpsc::channel::<OutboundDataItem>(512);
+        let (prio_data_tx, mut prio_data_rx) = mpsc::channel::<OutboundDataItem>(32);
+        let (bulk_data_tx, mut bulk_data_rx) = mpsc::channel::<OutboundDataItem>(8);
         let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(false);
 
         let conn = Arc::new(Self {
@@ -238,6 +241,7 @@ impl LaneConnection {
             while (ctrl_open || prio_open || bulk_open) && !*closed_rx.borrow() {
                 coalesce_buf.clear();
                 let mut batch_data_bytes: usize = 0;
+                let mut first_was_open_tcp = false;
 
                 tokio::select! {
                     biased;
@@ -245,6 +249,7 @@ impl LaneConnection {
                     mc = ctrl_rx.recv(), if ctrl_open => {
                         match mc {
                             Some(frame) => {
+                                first_was_open_tcp = frame.kind == KIND_OPEN_TCP;
                                 if encode_frame_into(&mut coalesce_buf, &frame).is_err() {
                                     break;
                                 }
@@ -295,6 +300,12 @@ impl LaneConnection {
                             }
                         }
                     }
+                }
+
+                // Micro-yield once after `OPEN_TCP` so an immediately-following `ClientHello` / `HTTP GET`
+                // from the relay task fuses into the exact same outer TLS 1.3 record and single WAN TCP packet!
+                if first_was_open_tcp && prio_data_rx.is_empty() {
+                    tokio::task::yield_now().await;
                 }
 
                 // Coalesce any immediately-ready frames up to COALESCE_RECORD_TARGET (16 KiB = 1 TLS record)
@@ -581,6 +592,10 @@ impl LaneConnection {
 
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes.load(Ordering::Relaxed)
     }
 
     pub fn pending_outbound_bytes(&self) -> usize {
@@ -1016,7 +1031,11 @@ impl Drop for LaneStream {
         let total_downstream = self
             .inbound_rx_bytes
             .saturating_add((self.read_cur.len() + self.inbound_buffered.load(Ordering::Relaxed)) as u64);
-        let dirty_download_abort = !self.remote_fin_seen && total_downstream >= 64 * 1024;
+        let has_unconsumed_flood =
+            !self.read_cur.is_empty() || self.inbound_buffered.load(Ordering::Acquire) > 0;
+        let dirty_download_abort = !self.remote_fin_seen
+            && total_downstream >= 64 * 1024
+            && (!self.local_fin_sent || has_unconsumed_flood);
 
         if dirty_download_abort && !self.conn.is_closed() {
             if remaining_active > 0 {

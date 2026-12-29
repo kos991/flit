@@ -2,9 +2,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use flit_lane::sockopt::bind_dual_stack_tcp_listener;
 use flit_lane::{KeygenOptions, ServerConfig, generate_server_bundle, serve_with_shutdown};
 
 fn usage() -> &'static str {
@@ -127,8 +127,7 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     }
     let cfg_path = cfg_path.ok_or_else(|| anyhow::anyhow!("--config is required\n{}", usage()))?;
     let cfg = ServerConfig::load_file(&cfg_path)?;
-    let listener = TcpListener::bind(cfg.listen_addr)
-        .await
+    let listener = bind_dual_stack_tcp_listener(cfg.listen_addr)
         .with_context(|| format!("bind {}", cfg.listen_addr))?;
     let local = listener.local_addr()?;
     eprintln!(

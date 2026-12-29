@@ -13,7 +13,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::ServerConfig;
 use crate::conn::StreamSendWindow;
-use crate::sockopt::tune_lane_tcp;
+use crate::sockopt::tune_server_lane_tcp;
 use crate::wire::{
     AUTH_HEADER_LEN, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES, Frame, INITIAL_STREAM_WINDOW,
     KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP, KIND_OPEN_UDP, KIND_PING, KIND_RST,
@@ -85,7 +85,7 @@ pub async fn serve_with_shutdown(
 }
 
 async fn handle_client_socket(tcp: TcpStream, state: Arc<SharedServerState>) -> Result<()> {
-    tune_lane_tcp(&tcp, false);
+    tune_server_lane_tcp(&tcp, false);
     let mut tls = match tokio::time::timeout(Duration::from_secs(10), state.acceptor.accept(tcp)).await {
         Ok(Ok(s)) => s,
         _ => return Ok(()),
@@ -116,7 +116,7 @@ async fn handle_client_socket(tcp: TcpStream, state: Arc<SharedServerState>) -> 
         return handle_transparent_fallback(tls, init_buf, state.fallback_addr).await;
     };
 
-    tune_lane_tcp(tls.get_ref().0, verified.lane_role == 0);
+    tune_server_lane_tcp(tls.get_ref().0, verified.lane_role == 0);
 
     // Read any remaining random padding bytes of the authenticated client auth record
     while init_buf.len() < verified.total_auth_len {
@@ -283,7 +283,7 @@ async fn run_authenticated_lane(
                         Err(mpsc::error::TryRecvError::Disconnected) => prio_open = false,
                     }
                 }
-                if bulk_open && coalesce_buf.len() < 4096 {
+                if bulk_open && coalesce_buf.len() < 32 * 1024 {
                     match bulk_data_rx.try_recv() {
                         Ok(item) => {
                             if !is_cancelled(&item) {

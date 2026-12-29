@@ -539,12 +539,14 @@ impl NodeLanePool {
         let rr = self.inner.rr_cursor.fetch_add(1, Ordering::Relaxed);
         let data_len = data_range.len();
 
+        let mut idle_bbr_primed: Option<Arc<LaneConnection>> = None;
         let mut idle_warm: Option<Arc<LaneConnection>> = None;
         let mut best_non_bulk: Option<(f64, Arc<LaneConnection>)> = None;
         let mut best: Option<(f64, Arc<LaneConnection>)> = None;
         let mut cold_slots: Vec<usize> = Vec::new();
 
         const CLEAN_IDLE_OUTQ_CAP: usize = 16 * 1024;
+        const BBR_PRIMED_MIN_BYTES: u64 = 64 * 1024;
         let score_of = |conn: &LaneConnection, tie: usize| -> f64 {
             let tcp_active = conn.active_tcp_streams();
             let udp_extra = conn.active_streams().saturating_sub(tcp_active);
@@ -562,11 +564,13 @@ impl NodeLanePool {
             match self.inner.slots[idx].current_healthy() {
                 Some(conn) => {
                     let pending_out = conn.pending_outbound_bytes();
-                    if idle_warm.is_none()
-                        && conn.active_tcp_streams() == 0
-                        && pending_out <= CLEAN_IDLE_OUTQ_CAP
-                    {
-                        idle_warm = Some(Arc::clone(&conn));
+                    if conn.active_tcp_streams() == 0 && pending_out <= CLEAN_IDLE_OUTQ_CAP {
+                        if idle_bbr_primed.is_none() && conn.total_bytes() >= BBR_PRIMED_MIN_BYTES {
+                            idle_bbr_primed = Some(Arc::clone(&conn));
+                        }
+                        if idle_warm.is_none() {
+                            idle_warm = Some(Arc::clone(&conn));
+                        }
                     }
                     let score = score_of(&conn, offset);
                     if conn.bulk_streams() == 0
@@ -590,7 +594,12 @@ impl NodeLanePool {
             Self::spawn_replenish_slot(&self.inner, cold_idx);
         }
 
-        // Tier 1a: Standing warm data lane with zero active TCP streams and clean send queue -> 0-RTT!
+        // Tier 1a-Hot: Clean idle standing lane whose BBR window is ALREADY primed (`cwnd >> 10`) -> instant high-BDP start!
+        if let Some(conn) = idle_bbr_primed {
+            return Ok((conn, true));
+        }
+
+        // Tier 1a-Cold: Clean idle standing warm data lane -> 0-RTT!
         if let Some(conn) = idle_warm {
             return Ok((conn, true));
         }

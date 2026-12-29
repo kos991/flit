@@ -155,8 +155,19 @@ impl ActiveKeyExchange for ActiveX25519MlKem768 {
 }
 
 #[allow(deprecated)]
+fn chrome_order_tls13_ciphers() -> Vec<rustls::SupportedCipherSuite> {
+    use rustls::crypto::ring::cipher_suite;
+    vec![
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ]
+}
+
+#[allow(deprecated)]
 pub fn pqc_ring_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = chrome_order_tls13_ciphers();
     provider.kx_groups = vec![
         &X25519MLKEM768,
         rustls::crypto::ring::kx_group::X25519,
@@ -168,6 +179,7 @@ pub fn pqc_ring_provider() -> Arc<CryptoProvider> {
 #[allow(deprecated)]
 pub fn classical_ring_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = chrome_order_tls13_ciphers();
     provider.kx_groups = vec![
         rustls::crypto::ring::kx_group::X25519,
         rustls::crypto::ring::kx_group::SECP256R1,

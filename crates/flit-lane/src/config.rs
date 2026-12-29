@@ -362,7 +362,7 @@ pub fn generate_server_bundle(opts: &KeygenOptions) -> Result<GeneratedServerBun
         url::form_urlencoded::byte_serialize(opts.node_name.as_bytes()).collect::<String>(),
     );
 
-    let listen_addr: SocketAddr = format!("0.0.0.0:{}", opts.port).parse()?;
+    let listen_addr: SocketAddr = format!("[::]:{}", opts.port).parse()?;
     let server_config = ServerConfig {
         listen_addr,
         cert_pem,

@@ -1498,3 +1498,118 @@ async fn bidirectional_first_32kib_priority_lets_interactive_stream_jump_ahead_o
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+
+#[tokio::test]
+async fn dual_stack_ipv6_listener_accepts_both_ipv4_and_ipv6_with_pqc_aes128_and_bbr_hot_lane_reuse() {
+    assert_eq!(flit_lane::sockopt::lane_notsent_lowat_bytes(false), 128 * 1024);
+    assert_eq!(flit_lane::sockopt::server_lane_notsent_lowat_bytes(false), 768 * 1024);
+
+    // 1. Keygen default listen_addr MUST be dual-stack `[::]:port`
+    let bundle = generate_server_bundle(&KeygenOptions {
+        host: "flit.wwa.im".to_string(),
+        port: 443,
+        sni: "flit.wwa.im".to_string(),
+        node_name: "dual_stack".to_string(),
+        lanes: 8,
+    })
+    .unwrap();
+    assert!(
+        bundle.server_config.listen_addr.is_ipv6(),
+        "default server listen_addr must be dual-stack IPv6 [::]:port, got {}",
+        bundle.server_config.listen_addr
+    );
+
+    // 2. Bind dual-stack `[::]:0` listener (`IPV6_V6ONLY = 0`) and verify BOTH IPv4 (127.0.0.1)
+    //    and IPv6 ([::1]) clients connect with X25519MLKEM768 + TLS13_AES_128_GCM_SHA256!
+    let bind_addr: SocketAddr = "[::]:0".parse().unwrap();
+    let listener = flit_lane::sockopt::bind_dual_stack_tcp_listener(bind_addr).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut srv_cfg = bundle.server_config.clone();
+    srv_cfg.listen_addr = SocketAddr::from(([0u16; 8], port));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv_task = tokio::spawn(async move {
+        serve_with_shutdown(listener, srv_cfg, shutdown_rx).await
+    });
+
+    let echo_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_lis.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Verify cipher suite priority = TLS13_AES_128_GCM_SHA256 over both IPv4 and IPv6
+    let mut base_node = FlitLaneNodeConfig::parse_share_link(&bundle.share_link).unwrap();
+    base_node.port = port;
+    for host in ["127.0.0.1", "::1"] {
+        let mut cfg = base_node.clone();
+        cfg.host = host.to_string();
+        let connector = cfg.build_tls_connector().unwrap();
+        let connect_addr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let tcp = TcpStream::connect(&connect_addr).await.unwrap();
+        let sni = rustls_pki_types::ServerName::try_from("flit.wwa.im".to_string()).unwrap();
+        let mut tls = connector.connect(sni, tcp).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            tls.get_ref().1.negotiated_cipher_suite().unwrap().suite(),
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            "must prefer Chrome-order TLS13_AES_128_GCM_SHA256 for 30% faster 1-vCPU AEAD"
+        );
+        let _ = tls.shutdown().await;
+    }
+
+    // 3. Verify BBR-hot idle lane reuse over IPv6 carrier (`[::1]`):
+    //    Warm 4 lanes (0 Express + 1, 2, 3 Data). Prime one data lane with 128 KiB so its BBR window
+    //    is hot (`total_bytes >= 64 KiB`), let it return to clean idle, and confirm 3 sequential
+    //    bursts all reuse that primed lane instead of stepping onto cold `0-byte` lanes!
+    let mut v6_cfg = base_node;
+    v6_cfg.host = "::1".to_string();
+    v6_cfg.lanes = 4;
+    let pool = NodeLanePool::new(v6_cfg, LanePoolOptions::default());
+    pool.warm_all(Duration::from_secs(5)).await.unwrap();
+
+    let mut s_prime = pool.dial_tcp(echo_addr, None, Duration::from_secs(3)).await.unwrap();
+    let primed_lane = s_prime.lane_id();
+    let blob = vec![0x77u8; 96 * 1024];
+    s_prime.write_all(&blob).await.unwrap();
+    let mut back = vec![0u8; 96 * 1024];
+    s_prime.read_exact(&mut back).await.unwrap();
+    s_prime.shutdown().await.unwrap();
+    drop(s_prime);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    for _ in 0..3 {
+        let mut s_seq = pool.dial_tcp(echo_addr, None, Duration::from_secs(3)).await.unwrap();
+        assert_eq!(
+            s_seq.lane_id(),
+            primed_lane,
+            "sequential requests must reuse BBR-primed clean idle lane instead of cold cwnd=10 sibling!"
+        );
+        s_seq.write_all(b"HI").await.unwrap();
+        let mut r = [0u8; 2];
+        s_seq.read_exact(&mut r).await.unwrap();
+        s_seq.shutdown().await.unwrap();
+        drop(s_seq);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
