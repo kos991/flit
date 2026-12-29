@@ -18,10 +18,11 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::config::FlitLaneNodeConfig;
 use crate::sockopt::{raw_socket_fd, tune_lane_tcp};
 use crate::wire::{
-    BULK_PROMOTION_BYTES, Frame, INITIAL_STREAM_WINDOW, KIND_DATA, KIND_FIN, KIND_OPEN_TCP,
-    KIND_OPEN_UDP, KIND_PING, KIND_PONG, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD,
-    MAX_UDP_DATAGRAM, TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_client_auth_record,
-    read_and_verify_server_ack, read_frame, write_frame,
+    BULK_PROMOTION_BYTES, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES, Frame,
+    INITIAL_STREAM_WINDOW, KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP, KIND_OPEN_UDP,
+    KIND_PING, KIND_PONG, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM,
+    TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_client_auth_record, build_shaped_data_frame,
+    encode_frame_into, extract_data_payload, read_and_verify_server_ack, read_frame,
 };
 
 pub struct StreamSendWindow {
@@ -129,7 +130,8 @@ pub struct LaneConnection {
 
     closed_tx: tokio::sync::watch::Sender<bool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
-    data_tx: mpsc::Sender<OutboundDataItem>,
+    prio_data_tx: mpsc::Sender<OutboundDataItem>,
+    bulk_data_tx: mpsc::Sender<OutboundDataItem>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     pings: Mutex<HashMap<u64, (Instant, oneshot::Sender<u64>)>>,
 }
@@ -185,7 +187,8 @@ impl LaneConnection {
         let init_rtt_us = (t0.elapsed().as_micros() as u64 / 2).max(200);
         let (mut rd, mut wr) = tokio::io::split(tls);
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
-        let (data_tx, mut data_rx) = mpsc::channel::<OutboundDataItem>(512);
+        let (prio_data_tx, mut prio_data_rx) = mpsc::channel::<OutboundDataItem>(256);
+        let (bulk_data_tx, mut bulk_data_rx) = mpsc::channel::<OutboundDataItem>(512);
         let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(false);
 
         let conn = Arc::new(Self {
@@ -208,86 +211,163 @@ impl LaneConnection {
             last_activity_ms: AtomicU64::new(0),
             closed_tx,
             ctrl_tx,
-            data_tx,
+            prio_data_tx,
+            bulk_data_tx,
             streams: Mutex::new(HashMap::new()),
             pings: Mutex::new(HashMap::new()),
         });
 
-        // Writer loop: holds Weak<Self> (zero Arc reference cycle!) and exits immediately on closed_rx!
+        // Coalescing 3-tier priority writer loop (`ctrl > prio_first_32k > bulk`):
+        // packs ready frames into clean outer TLS 1.3 records, eliminating 7B standalone header records
+        // and Mux-over-TLS tail-fragment sawtooth while letting interactive streams preempt bulk queues!
         let weak_w = Arc::downgrade(&conn);
         tokio::spawn(async move {
             let mut ctrl_open = true;
-            let mut data_open = true;
-            while (ctrl_open || data_open) && !*closed_rx.borrow() {
-                while ctrl_open && !*closed_rx.borrow() {
-                    match ctrl_rx.try_recv() {
-                        Ok(frame) => {
-                            if write_frame(&mut wr, &frame).await.is_err() {
-                                if let Some(c) = weak_w.upgrade() {
-                                    c.mark_closed();
-                                }
-                                return;
-                            }
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            ctrl_open = false;
-                            break;
-                        }
-                    }
-                }
-                if (!ctrl_open && !data_open) || *closed_rx.borrow() {
-                    break;
-                }
+            let mut prio_open = true;
+            let mut bulk_open = true;
+            let mut coalesce_buf = Vec::with_capacity(MAX_FRAME_PAYLOAD + 1024);
+
+            let is_cancelled = |item: &OutboundDataItem| -> bool {
+                matches!(item.frame.kind, KIND_DATA | KIND_DATA_PAD)
+                    && item
+                        .cancelled
+                        .as_ref()
+                        .is_some_and(|ab| ab.load(Ordering::Acquire))
+            };
+
+            while (ctrl_open || prio_open || bulk_open) && !*closed_rx.borrow() {
+                coalesce_buf.clear();
+                let mut batch_data_bytes: usize = 0;
+
                 tokio::select! {
                     biased;
-                    _ = closed_rx.changed() => {
-                        break;
-                    }
-                    maybe_ctrl = ctrl_rx.recv(), if ctrl_open => {
-                        match maybe_ctrl {
+                    _ = closed_rx.changed() => break,
+                    mc = ctrl_rx.recv(), if ctrl_open => {
+                        match mc {
                             Some(frame) => {
-                                if write_frame(&mut wr, &frame).await.is_err() {
-                                    if let Some(c) = weak_w.upgrade() {
-                                        c.mark_closed();
-                                    }
-                                    return;
+                                if encode_frame_into(&mut coalesce_buf, &frame).is_err() {
+                                    break;
                                 }
-                                let _ = wr.flush().await;
                             }
-                            None => ctrl_open = false,
+                            None => {
+                                ctrl_open = false;
+                                continue;
+                            }
                         }
                     }
-                    maybe_data = data_rx.recv(), if data_open => {
-                        match maybe_data {
+                    mp = prio_data_rx.recv(), if prio_open => {
+                        match mp {
                             Some(item) => {
-                                if let Some(c) = weak_w.upgrade() {
-                                    c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
-                                }
-                                if item.frame.kind == KIND_DATA
-                                    && item
-                                        .cancelled
-                                        .as_ref()
-                                        .is_some_and(|ab| ab.load(Ordering::Acquire))
-                                {
+                                if is_cancelled(&item) {
+                                    if let Some(c) = weak_w.upgrade() {
+                                        c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
+                                    }
                                     continue;
                                 }
-                                if write_frame(&mut wr, &item.frame).await.is_err() {
-                                    if let Some(c) = weak_w.upgrade() {
-                                        c.mark_closed();
-                                    }
-                                    return;
+                                if encode_frame_into(&mut coalesce_buf, &item.frame).is_err() {
+                                    break;
                                 }
-                                if let Some(c) = weak_w.upgrade() {
-                                    c.record_bytes(item.queued_len as u64);
-                                }
-                                if ctrl_rx.is_empty() && data_rx.is_empty() {
-                                    let _ = wr.flush().await;
-                                }
+                                batch_data_bytes += item.queued_len;
                             }
-                            None => data_open = false,
+                            None => {
+                                prio_open = false;
+                                continue;
+                            }
                         }
                     }
+                    mb = bulk_data_rx.recv(), if bulk_open => {
+                        match mb {
+                            Some(item) => {
+                                if is_cancelled(&item) {
+                                    if let Some(c) = weak_w.upgrade() {
+                                        c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
+                                    }
+                                    continue;
+                                }
+                                if encode_frame_into(&mut coalesce_buf, &item.frame).is_err() {
+                                    break;
+                                }
+                                batch_data_bytes += item.queued_len;
+                            }
+                            None => {
+                                bulk_open = false;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Coalesce any immediately-ready frames up to COALESCE_RECORD_TARGET (16 KiB = 1 TLS record)
+                while coalesce_buf.len() < COALESCE_RECORD_TARGET && !*closed_rx.borrow() {
+                    if ctrl_open {
+                        match ctrl_rx.try_recv() {
+                            Ok(frame) => {
+                                let _ = encode_frame_into(&mut coalesce_buf, &frame);
+                                continue;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {}
+                            Err(mpsc::error::TryRecvError::Disconnected) => ctrl_open = false,
+                        }
+                    }
+                    if prio_open {
+                        match prio_data_rx.try_recv() {
+                            Ok(item) => {
+                                if is_cancelled(&item) {
+                                    if let Some(c) = weak_w.upgrade() {
+                                        c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
+                                    batch_data_bytes += item.queued_len;
+                                }
+                                continue;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {}
+                            Err(mpsc::error::TryRecvError::Disconnected) => prio_open = false,
+                        }
+                    }
+                    if bulk_open && coalesce_buf.len() < 4096 {
+                        match bulk_data_rx.try_recv() {
+                            Ok(item) => {
+                                if is_cancelled(&item) {
+                                    if let Some(c) = weak_w.upgrade() {
+                                        c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
+                                    batch_data_bytes += item.queued_len;
+                                }
+                                continue;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {}
+                            Err(mpsc::error::TryRecvError::Disconnected) => bulk_open = false,
+                        }
+                    }
+                    break;
+                }
+
+                if coalesce_buf.is_empty() {
+                    continue;
+                }
+                let mut write_res = wr.write_all(&coalesce_buf).await;
+                if write_res.is_ok() {
+                    write_res = wr.flush().await;
+                }
+                if batch_data_bytes > 0
+                    && let Some(c) = weak_w.upgrade()
+                {
+                    c.queued_bytes.fetch_sub(batch_data_bytes, Ordering::Relaxed);
+                }
+                if write_res.is_err() {
+                    if let Some(c) = weak_w.upgrade() {
+                        c.mark_closed();
+                    }
+                    return;
+                }
+                if batch_data_bytes > 0
+                    && let Some(c) = weak_w.upgrade()
+                {
+                    c.record_bytes(batch_data_bytes as u64);
                 }
             }
             let _ = wr.shutdown().await;
@@ -342,24 +422,31 @@ impl LaneConnection {
                             }
                         }
                     }
-                    KIND_DATA => {
-                        let len = frame.payload.len();
-                        conn_r.record_bytes(len as u64);
+                    KIND_DATA | KIND_DATA_PAD => {
+                        let stream_id = frame.stream_id;
+                        let wire_len = frame.payload.len();
+                        conn_r.record_bytes(wire_len as u64);
+                        let payload = match extract_data_payload(frame) {
+                            Ok(Some(p)) => p,
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        };
+                        let len = payload.len();
                         let target = {
                             let map = conn_r.streams.lock().unwrap();
-                            map.get(&frame.stream_id)
+                            map.get(&stream_id)
                                 .map(|s| (s.tx.clone(), Arc::clone(&s.inbound_buffered)))
                         };
                         if let Some((tx, buffered)) = target {
                             let prev = buffered.fetch_add(len, Ordering::Relaxed);
                             if prev + len > (INITIAL_STREAM_WINDOW as usize) * 2 {
                                 // Hard protocol guard against misbehaving peer ignoring window
-                                conn_r.streams.lock().unwrap().remove(&frame.stream_id);
-                                let _ = conn_r.ctrl_tx.send(Frame::rst(frame.stream_id, 2));
-                            } else if tx.send(InboundEvent::Data(frame.payload)).is_err() {
+                                conn_r.streams.lock().unwrap().remove(&stream_id);
+                                let _ = conn_r.ctrl_tx.send(Frame::rst(stream_id, 2));
+                            } else if tx.send(InboundEvent::Data(payload)).is_err() {
                                 buffered.fetch_sub(len, Ordering::Relaxed);
-                                conn_r.streams.lock().unwrap().remove(&frame.stream_id);
-                                let _ = conn_r.ctrl_tx.send(Frame::rst(frame.stream_id, 1));
+                                conn_r.streams.lock().unwrap().remove(&stream_id);
+                                let _ = conn_r.ctrl_tx.send(Frame::rst(stream_id, 1));
                             }
                         }
                     }
@@ -496,6 +583,12 @@ impl LaneConnection {
         self.queued_bytes.load(Ordering::Relaxed)
     }
 
+    pub fn pending_outbound_bytes(&self) -> usize {
+        self.queued_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(crate::sockopt::socket_unsent_bytes(self.raw_fd))
+    }
+
     pub fn ewma_rtt_ms(&self) -> f64 {
         (self.ewma_rtt_us.load(Ordering::Relaxed) as f64) / 1000.0
     }
@@ -581,6 +674,9 @@ impl LaneConnection {
             send_window,
             cancelled,
             transferred_bytes: Arc::new(AtomicU64::new(0)),
+            outbound_bytes: Arc::new(AtomicU64::new(0)),
+            outbound_frames: Arc::new(AtomicU32::new(0)),
+            used_bulk_tx: Arc::new(AtomicBool::new(false)),
             promoted_bulk: Arc::new(AtomicBool::new(false)),
             local_fin_sent: false,
             remote_fin_seen: false,
@@ -634,22 +730,39 @@ impl LaneConnection {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_stream_chunk(
         self: Arc<Self>,
         stream_id: u32,
         send_window: Arc<StreamSendWindow>,
         data: Bytes,
         transferred: Arc<AtomicU64>,
+        outbound_bytes: Arc<AtomicU64>,
+        outbound_frames: Arc<AtomicU32>,
+        used_bulk_tx: Arc<AtomicBool>,
         promoted_bulk: Arc<AtomicBool>,
         cancelled: Arc<AtomicBool>,
     ) -> io::Result<usize> {
         let allowed = send_window.acquire(data.len()).await?;
         let slice = data.slice(0..allowed);
+        let prior_out = outbound_bytes.fetch_add(allowed as u64, Ordering::Relaxed);
+        let fidx = outbound_frames.fetch_add(1, Ordering::Relaxed);
+        let frame = build_shaped_data_frame(stream_id, slice, prior_out, fidx);
+
+        let use_prio = !used_bulk_tx.load(Ordering::Acquire) && prior_out < FIRST_BURST_PRIO_BYTES;
+        if !use_prio {
+            used_bulk_tx.store(true, Ordering::Release);
+        }
+        let target_tx = if use_prio {
+            &self.prio_data_tx
+        } else {
+            &self.bulk_data_tx
+        };
+
         self.queued_bytes.fetch_add(allowed, Ordering::Relaxed);
-        if self
-            .data_tx
+        if target_tx
             .send(OutboundDataItem {
-                frame: Frame::new(KIND_DATA, stream_id, slice),
+                frame,
                 queued_len: allowed,
                 cancelled: Some(cancelled),
             })
@@ -671,15 +784,19 @@ impl LaneConnection {
         Ok(allowed)
     }
 
-    async fn send_stream_fin(self: Arc<Self>, stream_id: u32) -> io::Result<()> {
-        self.data_tx
-            .send(OutboundDataItem {
-                frame: Frame::fin(stream_id),
-                queued_len: 0,
-                cancelled: None,
-            })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane data writer closed"))
+    async fn send_stream_fin(self: Arc<Self>, stream_id: u32, used_bulk: bool) -> io::Result<()> {
+        let tx = if used_bulk {
+            &self.bulk_data_tx
+        } else {
+            &self.prio_data_tx
+        };
+        tx.send(OutboundDataItem {
+            frame: Frame::fin(stream_id),
+            queued_len: 0,
+            cancelled: None,
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane data writer closed"))
     }
 }
 
@@ -697,6 +814,9 @@ pub struct LaneStream {
     send_window: Arc<StreamSendWindow>,
     cancelled: Arc<AtomicBool>,
     transferred_bytes: Arc<AtomicU64>,
+    outbound_bytes: Arc<AtomicU64>,
+    outbound_frames: Arc<AtomicU32>,
+    used_bulk_tx: Arc<AtomicBool>,
     promoted_bulk: Arc<AtomicBool>,
     local_fin_sent: bool,
     remote_fin_seen: bool,
@@ -816,6 +936,9 @@ impl AsyncWrite for LaneStream {
                 Arc::clone(&this.send_window),
                 data,
                 Arc::clone(&this.transferred_bytes),
+                Arc::clone(&this.outbound_bytes),
+                Arc::clone(&this.outbound_frames),
+                Arc::clone(&this.used_bulk_tx),
                 Arc::clone(&this.promoted_bulk),
                 Arc::clone(&this.cancelled),
             )));
@@ -860,8 +983,9 @@ impl AsyncWrite for LaneStream {
             return Poll::Ready(Ok(()));
         }
         if this.shutdown_fut.is_none() {
+            let used_bulk = this.used_bulk_tx.load(Ordering::Acquire);
             this.shutdown_fut = Some(Box::pin(
-                Arc::clone(&this.conn).send_stream_fin(this.stream_id),
+                Arc::clone(&this.conn).send_stream_fin(this.stream_id, used_bulk),
             ));
         }
         match this.shutdown_fut.as_mut().unwrap().as_mut().poll(cx) {
@@ -941,7 +1065,7 @@ impl LaneUdpSession {
             self.conn.queued_bytes.fetch_add(len, Ordering::Relaxed);
             if self
                 .conn
-                .data_tx
+                .bulk_data_tx
                 .send(OutboundDataItem {
                     queued_len: len,
                     frame,

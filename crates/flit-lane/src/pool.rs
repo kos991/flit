@@ -544,14 +544,16 @@ impl NodeLanePool {
         let mut best: Option<(f64, Arc<LaneConnection>)> = None;
         let mut cold_slots: Vec<usize> = Vec::new();
 
+        const CLEAN_IDLE_OUTQ_CAP: usize = 16 * 1024;
         let score_of = |conn: &LaneConnection, tie: usize| -> f64 {
             let tcp_active = conn.active_tcp_streams();
             let udp_extra = conn.active_streams().saturating_sub(tcp_active);
+            let pending_out = conn.pending_outbound_bytes();
             conn.ewma_rtt_ms()
                 + (conn.bulk_streams() as f64) * 250.0
                 + (tcp_active as f64) * 12.0
                 + (udp_extra as f64) * 0.5
-                + (conn.queued_bytes() as f64) / 4096.0
+                + (pending_out as f64) / 2048.0
                 + (tie as f64) * 0.01
         };
 
@@ -559,11 +561,16 @@ impl NodeLanePool {
             let idx = data_range.start + ((rr + offset) % data_len);
             match self.inner.slots[idx].current_healthy() {
                 Some(conn) => {
-                    if idle_warm.is_none() && conn.active_tcp_streams() == 0 {
+                    let pending_out = conn.pending_outbound_bytes();
+                    if idle_warm.is_none()
+                        && conn.active_tcp_streams() == 0
+                        && pending_out <= CLEAN_IDLE_OUTQ_CAP
+                    {
                         idle_warm = Some(Arc::clone(&conn));
                     }
                     let score = score_of(&conn, offset);
                     if conn.bulk_streams() == 0
+                        && pending_out <= CLEAN_IDLE_OUTQ_CAP * 4
                         && best_non_bulk.as_ref().is_none_or(|(b_sc, _)| score < *b_sc)
                     {
                         best_non_bulk = Some((score, Arc::clone(&conn)));
@@ -583,23 +590,25 @@ impl NodeLanePool {
             Self::spawn_replenish_slot(&self.inner, cold_idx);
         }
 
-        // Tier 1a: Standing warm data lane with zero active TCP streams -> 0-RTT, zero TCP HoL contention!
+        // Tier 1a: Standing warm data lane with zero active TCP streams and clean send queue -> 0-RTT!
         if let Some(conn) = idle_warm {
             return Ok((conn, true));
         }
 
-        // Tier 1b: Already-open elastic overflow lane with zero active TCP streams -> 0-RTT reuse!
+        // Tier 1b: Already-open elastic overflow lane with zero active TCP streams and clean send queue -> 0-RTT!
         {
             let ov = self.inner.overflow.read().unwrap();
             for (i, conn) in ov.iter().enumerate() {
                 if !conn.is_healthy() {
                     continue;
                 }
-                if conn.active_tcp_streams() == 0 {
+                let pending_out = conn.pending_outbound_bytes();
+                if conn.active_tcp_streams() == 0 && pending_out <= CLEAN_IDLE_OUTQ_CAP {
                     return Ok((Arc::clone(conn), true));
                 }
                 let score = score_of(conn, data_len + i);
                 if conn.bulk_streams() == 0
+                    && pending_out <= CLEAN_IDLE_OUTQ_CAP * 4
                     && best_non_bulk.as_ref().is_none_or(|(b_sc, _)| score < *b_sc)
                 {
                     best_non_bulk = Some((score, Arc::clone(conn)));
@@ -675,13 +684,17 @@ impl NodeLanePool {
             let idx = (rr + offset) % total;
             match self.inner.slots[idx].current_healthy() {
                 Some(conn) => {
-                    if conn.active_streams() == 0 && conn.bulk_streams() == 0 {
+                    let pending_out = conn.pending_outbound_bytes();
+                    if conn.active_streams() == 0
+                        && conn.bulk_streams() == 0
+                        && pending_out <= 16 * 1024
+                    {
                         return Ok(conn);
                     }
                     let score = conn.ewma_rtt_ms()
                         + (conn.bulk_streams() as f64) * 250.0
                         + (conn.active_streams() as f64) * 16.0
-                        + (conn.queued_bytes() as f64) / 4096.0
+                        + (pending_out as f64) / 2048.0
                         + (offset as f64) * 0.01;
                     if best.as_ref().is_none_or(|(b_sc, _)| score < *b_sc) {
                         best = Some((score, conn));

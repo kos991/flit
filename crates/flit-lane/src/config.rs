@@ -34,9 +34,8 @@ pub fn decode_hex_32(hex_str: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-#[allow(deprecated)]
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::pqc::pqc_ring_provider()
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +94,13 @@ impl FlitLaneNodeConfig {
     }
 
     pub fn build_tls_connector(&self) -> Result<TlsConnector> {
-        let provider = ring_provider();
+        self.build_tls_connector_with_provider(ring_provider())
+    }
+
+    pub(crate) fn build_tls_connector_with_provider(
+        &self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<TlsConnector> {
         let mut cfg = if let Some(pin) = self.pin_sha256 {
             ClientConfig::builder_with_provider(Arc::clone(&provider))
                 .with_protocol_versions(&[&rustls::version::TLS13])?

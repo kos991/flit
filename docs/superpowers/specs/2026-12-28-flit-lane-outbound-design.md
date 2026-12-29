@@ -50,16 +50,17 @@ flit://<64-hex-token>@<host>:<port>?sni=<server_name>&lanes=5&pin=<optional-64-h
 ```
 - `token`：32 字节预共享密钥（64 位十六进制）。
 - `sni`：TLS 1.3 SNI（默认等于 `<host>`）。
-- `lanes`：车道总数，默认 `5`（范围 `1..=8`；当 `lanes >= 2` 时，`Lane 0` 为 Express 专道，`Lane 1..N-1` 为数据流车道）。
-- `pin`：可选服务端证书 DER 的 `SHA-256` 指纹（64 位十六进制）。配置 `pin` 时走公钥证书强绑定校验（免公网 CA 也可零 `insecure` 防中间人）；未配置 `pin` 时走标准 `webpki-roots` CA 校验（适配 `*.wwa.im` 正式证书）。
+- `lanes`：车道总数，默认 `8`（范围 `1..=8`；当 `lanes >= 2` 时，`Lane 0` 为 Express 专道，`Lane 1..7` 为 7 条常驻数据流车道）。
+- `pin`：可选服务端证书 DER 的 `SHA-256` 指纹（64 位十六进制）。配置 `pin` 时走公钥证书强绑定校验；未配置 `pin` 时走标准 `webpki-roots` 公信 CA 校验（**铁律：严禁偷他人域名/SNI/伪 Reality，线上固定采用自持真域名如 `flit.wwa.im` + Let's Encrypt 真证书 + 真 Nginx 回落站**）。
 
-### 4.2 外层伪装、防重放鉴权与主动探测透明回落
-1. **外层握手**：标准 TLS 1.3（ALPN `["h2", "http/1.1"]`）。
-2. **首包定长分桶鉴权（Client → Server）**：
+### 4.2 后量子混合密钥交换、低熵抗 DPI 伪装与主动探测透明回落
+1. **外层纯 TLS 1.3 + 后量子 `X25519MLKEM768 (0x11ec)`**：
+   - 双端强制纯 TLS 1.3（拒绝 TLS 1.2 及以下），密钥交换组按优先级启用 `[X25519MLKEM768 (0x11ec, FIPS 203 ML-KEM-768 + X25519), X25519, SECP256R1]`（纯 Rust `libcrux-ml-kem` + `ring`，零 C/C++ 依赖）。既防止录包后量子破解，又与现代 Chrome 131+ `ClientHello` JA4 指纹对齐；普通仅支持 `X25519` 的探测器/客户端访问 `:443` 亦可正常握手回落至伪装站。
+2. **低熵 H2 模态步进鉴权（Client ↔ Server，禁高熵白噪声随机）**：
    ```text
    [c2s_hmac: 32B] [unix_ts_secs: 8B BE] [nonce: 16B] [lane_role: 1B] [pad_len: 2B BE] [random_pad: pad_len B]
    ```
-   - `pad_len` 从 `[32, 64, 128, 256]` 分桶加微抖动选取，消除固定首包长度特征。
+   - **严禁大范围均匀纯随机填充**（避免高包长信息熵触发 GFW 机器学习混淆流量分类器）：客户端首包总长对齐至 `160..320B`（`16B` 步进模态，模拟真实 H2 Preface+SETTINGS+HEADERS 首帧分布），服务端 ACK 总长对齐至 `96..224B`（`16B` 步进模态）。
    - `c2s_hmac = HMAC-SHA256(token, "flit-lane-v1-c2s" || unix_ts_secs || nonce || lane_role || pad_len)`。
 3. **服务端校验与零特征回落**：
    - 校验条件：① `|now - unix_ts_secs| <= 120s`；② 常量时间匹配任一授权 `token`；③ `nonce` 未出现在 240s 滑动防重放窗口（容量 16,384，仅在 HMAC 通过后登记以防恶意灌满）。
@@ -82,15 +83,17 @@ flit://<64-hex-token>@<host>:<port>?sni=<server_name>&lanes=5&pin=<optional-64-h
 | `0x06` | `PING` | `0` | `[mono_ns: u64 BE]`。带内真实 RTT 探测与保活 |
 | `0x07` | `PONG` | `0` | `[mono_ns: u64 BE]`。经高优控制队列插队立即回写 |
 | `0x08` | `WINDOW_UPDATE` | `> 0` 或 `0` | `stream_id > 0`：`[delta_bytes: u32 BE]` 补充单流接收窗口（初始 `16 MiB` 覆盖 `150ms × 500Mbps` 跨境 BDP，每消费 `4 MiB` 回补），慢消费者绝不拖垮同车道其它流；`stream_id == 0`：TFC 噪声填充帧，接收端直接丢弃 |
+| `0x09` | `DATA_PAD` | `> 0` | `[pad_len: u8] [real_data] [zero_pad: pad_len B]`。**仅限每条 TCP 流前 `4` 帧且累计 `< 8 KiB` 的非满包（`< 1360B`）内层握手期**启用 `32B` 步进低熵对齐微填充，打散 TLS-in-TLS `ClientHello/Finished` 精确长度特征；过 `8 KiB` 立即切回 0 填充 `DATA` |
 
 `TargetAddr` 编码：`0x01 + IPv4(4B) + Port(2B BE)`、`0x04 + IPv6(16B) + Port(2B BE)`、`0x03 + Len(1B) + Domain + Port(2B BE)`。
 
-### 4.4 单层 5+N 弹性车道调度、快慢隔离与无损换血（`NodeLanePool`）
-1. **双队列写循环（Control Priority）**：
-   - 每条 `LaneConnection` 内部设 `ctrl_tx`（承载 `PING / PONG / RST / WINDOW_UPDATE / OPEN_* / <=512B UDP`）与 `data_tx`（容量 `512` 帧，承载 `DATA / FIN / >512B UDP`）；写协程每次循环**优先排空 `ctrl_tx`**，保证心跳 `RTT` 与开流信令零排队，同时 `FIN` 严格跟随 `DATA` 顺序杜绝尾部截断。
-2. **内核 Socket 参数差异化调优（Linux）**：
-   - `Lane 0`（Express）：`TCP_NODELAY=1`、`TCP_NOTSENT_LOWAT = 16 KiB`、`TCP_USER_TIMEOUT = 45s`、`TCP_CONGESTION = bbr`。专跑单路交互 UDP / DNS 与健康探测。
-   - `Lane 1..N`（Data & Elastic Overflow）：`TCP_NODELAY=1`、**不限 `TCP_NOTSENT_LOWAT`**（交由内核 `tcp_wmem` + `BBR` 自动填充高延迟 BDP）、`TCP_USER_TIMEOUT = 45s`（避免 `30%` 重丢包 RTO 退避误杀整条车道）、`TCP_CONGESTION = bbr`。
+### 4.4 单层 8+N 弹性车道调度、双向首包优先整形与写入合并（`NodeLanePool`）
+1. **三层优先级队列 + 写入合并（Control > First-32KiB Priority > Bulk + Write Coalescing）**：
+   - 双端（客户端与服务端）每条车道设 `ctrl_tx`（信令与小 UDP）、`prio_data_tx`（**每条新流前 `32 KiB` 首屏/握手/视频关键帧高优插队**）与 `bulk_data_tx`（`> 32 KiB` 大流量数据），严格按 `ctrl > prio > bulk` 顺序排空，既保证单流 100% FIFO 字节序，又实现双向首包插队加速（**严禁 Brutal 硬顶码率或 FEC 多倍冗余双发**）。
+   - 双端 `writer` 将同一批次就绪帧（帧头 + 载荷 + 相邻帧，上限 `16 KiB` 或单满帧）**合并为单次 TLS Record 写入**，彻底消除 `7B` 独立帧头记录与“满包+几十字节小尾巴”套娃锯齿。
+2. **内核 Socket 参数双端调优（Linux）**：
+   - `Lane 0`（Express）：`TCP_NODELAY=1`、`TCP_NOTSENT_LOWAT = 16 KiB`、`TCP_USER_TIMEOUT = 45s`、`TCP_CONGESTION = bbr`。
+   - `Lane 1..N`（Data & Elastic Overflow）：双端 `TCP_NODELAY=1`、`TCP_NOTSENT_LOWAT = 128 KiB`（兼顾千兆 BBR 满窗吞吐、`< 20ms` 优先队列抢占响应与防止百兆级无效上行积压）、`TCP_USER_TIMEOUT = 45s`、`TCP_CONGESTION = bbr`；选路打分同时计入 `active_tcp_streams`（与 UDP 保活解耦）及内核 `ioctl(TIOCOUTQ)` 未发队列字节。
 3. **自动避开大流的 TCP 选道与弹性溢出车道（Elastic Overflow）**：
    - 单条 TCP 流累计收发超过 `256 KiB` 时，原子递增所属车道的 `bulk_streams`（流关闭时递减）。
    - 新 TCP 流优先 `0-RTT` 选用完全空闲（`active_streams == 0`）的常驻暖车道 `Lane 1..4` 或已建空闲溢出车道；当所有暖 Data 车道均被活跃流占用时，在非阻塞并发拨号信号量（上限 `4`，总溢出上限 `16` 条，`2.5s` 超时后台续建）保护下按需弹出独立轻量 TCP 车道（空闲 `15s` 自动回收），确保重丢包下大流绝不通过共享 TCP 接收窗口拖死新请求或控制流；超出上限的千级短连接突发则自动落回低分复用：

@@ -15,10 +15,11 @@ use crate::config::ServerConfig;
 use crate::conn::StreamSendWindow;
 use crate::sockopt::tune_lane_tcp;
 use crate::wire::{
-    AUTH_HEADER_LEN, Frame, INITIAL_STREAM_WINDOW, KIND_DATA, KIND_FIN, KIND_OPEN_TCP,
-    KIND_OPEN_UDP, KIND_PING, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM,
-    ReplayGuard, TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_server_ack_record, read_frame,
-    verify_client_auth_header, write_frame,
+    AUTH_HEADER_LEN, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES, Frame, INITIAL_STREAM_WINDOW,
+    KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP, KIND_OPEN_UDP, KIND_PING, KIND_RST,
+    KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM, ReplayGuard, TargetAddr,
+    WINDOW_REPLENISH_THRESHOLD, build_server_ack_record, build_shaped_data_frame,
+    encode_frame_into, extract_data_payload, read_frame, verify_client_auth_header,
 };
 
 struct SharedServerState {
@@ -184,74 +185,125 @@ async fn run_authenticated_lane(
     let mut rd = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(leftover), rd_raw);
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
-    let (data_tx, mut data_rx) = mpsc::channel::<ServerDataItem>(512);
+    let (prio_data_tx, mut prio_data_rx) = mpsc::channel::<ServerDataItem>(256);
+    let (bulk_data_tx, mut bulk_data_rx) = mpsc::channel::<ServerDataItem>(512);
     let (lane_closed_tx, mut lane_closed_rx) = watch::channel(false);
     let streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    // Priority writer loop
+    // Coalescing 3-tier priority writer loop (`ctrl > prio_first_32k > bulk`)
     let streams_w = Arc::clone(&streams);
     let writer_task = tokio::spawn(async move {
         let mut ctrl_open = true;
-        let mut data_open = true;
-        while (ctrl_open || data_open) && !*lane_closed_rx.borrow() {
-            while ctrl_open && !*lane_closed_rx.borrow() {
-                match ctrl_rx.try_recv() {
-                    Ok(f) => {
-                        if write_frame(&mut wr, &f).await.is_err() {
-                            close_all_server_streams(&streams_w);
-                            return;
-                        }
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        ctrl_open = false;
-                        break;
-                    }
-                }
-            }
-            if (!ctrl_open && !data_open) || *lane_closed_rx.borrow() {
-                break;
-            }
+        let mut prio_open = true;
+        let mut bulk_open = true;
+        let mut coalesce_buf = Vec::with_capacity(MAX_FRAME_PAYLOAD + 1024);
+
+        let is_cancelled = |item: &ServerDataItem| -> bool {
+            matches!(item.frame.kind, KIND_DATA | KIND_DATA_PAD)
+                && item
+                    .cancelled
+                    .as_ref()
+                    .is_some_and(|ab| ab.load(Ordering::Acquire))
+        };
+
+        while (ctrl_open || prio_open || bulk_open) && !*lane_closed_rx.borrow() {
+            coalesce_buf.clear();
+
             tokio::select! {
                 biased;
-                _ = lane_closed_rx.changed() => {
-                    break;
-                }
+                _ = lane_closed_rx.changed() => break,
                 mc = ctrl_rx.recv(), if ctrl_open => {
                     match mc {
                         Some(f) => {
-                            if write_frame(&mut wr, &f).await.is_err() {
-                                close_all_server_streams(&streams_w);
-                                return;
+                            if encode_frame_into(&mut coalesce_buf, &f).is_err() {
+                                break;
                             }
-                            let _ = wr.flush().await;
                         }
-                        None => ctrl_open = false,
+                        None => {
+                            ctrl_open = false;
+                            continue;
+                        }
                     }
                 }
-                md = data_rx.recv(), if data_open => {
-                    match md {
+                mp = prio_data_rx.recv(), if prio_open => {
+                    match mp {
                         Some(item) => {
-                            if item.frame.kind == KIND_DATA
-                                && item
-                                    .cancelled
-                                    .as_ref()
-                                    .is_some_and(|ab| ab.load(Ordering::Acquire))
-                            {
+                            if is_cancelled(&item) {
                                 continue;
                             }
-                            if write_frame(&mut wr, &item.frame).await.is_err() {
-                                close_all_server_streams(&streams_w);
-                                return;
-                            }
-                            if ctrl_rx.is_empty() && data_rx.is_empty() {
-                                let _ = wr.flush().await;
+                            if encode_frame_into(&mut coalesce_buf, &item.frame).is_err() {
+                                break;
                             }
                         }
-                        None => data_open = false,
+                        None => {
+                            prio_open = false;
+                            continue;
+                        }
                     }
                 }
+                mb = bulk_data_rx.recv(), if bulk_open => {
+                    match mb {
+                        Some(item) => {
+                            if is_cancelled(&item) {
+                                continue;
+                            }
+                            if encode_frame_into(&mut coalesce_buf, &item.frame).is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            bulk_open = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            while coalesce_buf.len() < COALESCE_RECORD_TARGET && !*lane_closed_rx.borrow() {
+                if ctrl_open {
+                    match ctrl_rx.try_recv() {
+                        Ok(f) => {
+                            let _ = encode_frame_into(&mut coalesce_buf, &f);
+                            continue;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Err(mpsc::error::TryRecvError::Disconnected) => ctrl_open = false,
+                    }
+                }
+                if prio_open {
+                    match prio_data_rx.try_recv() {
+                        Ok(item) => {
+                            if !is_cancelled(&item) {
+                                let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
+                            }
+                            continue;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Err(mpsc::error::TryRecvError::Disconnected) => prio_open = false,
+                    }
+                }
+                if bulk_open && coalesce_buf.len() < 4096 {
+                    match bulk_data_rx.try_recv() {
+                        Ok(item) => {
+                            if !is_cancelled(&item) {
+                                let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
+                            }
+                            continue;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Err(mpsc::error::TryRecvError::Disconnected) => bulk_open = false,
+                    }
+                }
+                break;
+            }
+
+            if coalesce_buf.is_empty() {
+                continue;
+            }
+            if wr.write_all(&coalesce_buf).await.is_err() || wr.flush().await.is_err() {
+                close_all_server_streams(&streams_w);
+                return;
             }
         }
         let _ = wr.shutdown().await;
@@ -304,7 +356,8 @@ async fn run_authenticated_lane(
                 );
                 let streams_c = Arc::clone(&streams);
                 let ctrl_c = ctrl_tx.clone();
-                let data_c = data_tx.clone();
+                let prio_c = prio_data_tx.clone();
+                let bulk_c = bulk_data_tx.clone();
                 let sid = frame.stream_id;
                 tokio::spawn(async move {
                     spawn_server_tcp_relay(
@@ -315,7 +368,8 @@ async fn run_authenticated_lane(
                         inbound_buffered,
                         cancelled,
                         ctrl_c,
-                        data_c,
+                        prio_c,
+                        bulk_c,
                         streams_c,
                     )
                     .await;
@@ -341,7 +395,7 @@ async fn run_authenticated_lane(
                 );
                 let streams_c = Arc::clone(&streams);
                 let ctrl_c = ctrl_tx.clone();
-                let data_c = data_tx.clone();
+                let bulk_c = bulk_data_tx.clone();
                 let sid = frame.stream_id;
                 tokio::spawn(async move {
                     spawn_server_udp_relay(
@@ -351,27 +405,33 @@ async fn run_authenticated_lane(
                         inbound_buffered,
                         cancelled,
                         ctrl_c,
-                        data_c,
+                        bulk_c,
                         streams_c,
                     )
                     .await;
                 });
             }
-            KIND_DATA => {
-                let len = frame.payload.len();
+            KIND_DATA | KIND_DATA_PAD => {
+                let stream_id = frame.stream_id;
+                let payload = match extract_data_payload(frame) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                let len = payload.len();
                 let target = {
                     let map = streams.lock().unwrap();
-                    map.get(&frame.stream_id)
+                    map.get(&stream_id)
                         .map(|s| (s.tx.clone(), Arc::clone(&s.inbound_buffered)))
                 };
                 if let Some((tx, buffered)) = target {
                     let prev = buffered.fetch_add(len, Ordering::Relaxed);
                     if prev + len > (INITIAL_STREAM_WINDOW as usize) * 2 {
-                        streams.lock().unwrap().remove(&frame.stream_id);
-                        let _ = ctrl_tx.send(Frame::rst(frame.stream_id, 2));
-                    } else if tx.send(ServerStreamEvent::Data(frame.payload)).is_err() {
+                        streams.lock().unwrap().remove(&stream_id);
+                        let _ = ctrl_tx.send(Frame::rst(stream_id, 2));
+                    } else if tx.send(ServerStreamEvent::Data(payload)).is_err() {
                         buffered.fetch_sub(len, Ordering::Relaxed);
-                        streams.lock().unwrap().remove(&frame.stream_id);
+                        streams.lock().unwrap().remove(&stream_id);
                     }
                 }
             }
@@ -399,7 +459,8 @@ async fn run_authenticated_lane(
     let _ = lane_closed_tx.send(true);
     close_all_server_streams(&streams);
     drop(ctrl_tx);
-    drop(data_tx);
+    drop(prio_data_tx);
+    drop(bulk_data_tx);
     let _ = writer_task.await;
     Ok(())
 }
@@ -422,7 +483,8 @@ async fn spawn_server_tcp_relay(
     inbound_buffered: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
-    data_tx: mpsc::Sender<ServerDataItem>,
+    prio_data_tx: mpsc::Sender<ServerDataItem>,
+    bulk_data_tx: mpsc::Sender<ServerDataItem>,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
     let sock_addr = match tokio::time::timeout(Duration::from_secs(6), resolve_target(&target)).await
@@ -488,17 +550,22 @@ async fn spawn_server_tcp_relay(
         Ok(())
     };
 
-    let data_down = data_tx.clone();
+    let prio_down = prio_data_tx;
+    let bulk_down = bulk_data_tx;
     let abort_down = abort_tx.clone();
     let cancel_down = Arc::clone(&cancelled);
     let download = async move {
         let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+        let mut sent_bytes: u64 = 0;
+        let mut frame_idx: u32 = 0;
+        let mut used_bulk = false;
         loop {
             let n = tokio::select! {
                 _ = abort_down_rx.changed() => return Err(()),
                 r = tr.read(&mut buf) => match r {
                     Ok(0) => {
-                        let _ = data_down
+                        let fin_tx = if used_bulk { &bulk_down } else { &prio_down };
+                        let _ = fin_tx
                             .send(ServerDataItem {
                                 frame: Frame::fin(stream_id),
                                 cancelled: None,
@@ -521,9 +588,17 @@ async fn spawn_server_tcp_relay(
                 };
                 let slice = Bytes::copy_from_slice(&buf[offset..offset + grant]);
                 offset += grant;
-                if data_tx
+                let frame = build_shaped_data_frame(stream_id, slice, sent_bytes, frame_idx);
+                frame_idx = frame_idx.saturating_add(1);
+                let use_prio = !used_bulk && sent_bytes < FIRST_BURST_PRIO_BYTES;
+                if !use_prio {
+                    used_bulk = true;
+                }
+                sent_bytes = sent_bytes.saturating_add(grant as u64);
+                let target_tx = if use_prio { &prio_down } else { &bulk_down };
+                if target_tx
                     .send(ServerDataItem {
-                        frame: Frame::new(KIND_DATA, stream_id, slice),
+                        frame,
                         cancelled: Some(Arc::clone(&cancel_down)),
                     })
                     .await

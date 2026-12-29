@@ -15,6 +15,7 @@ anyhow = "1"
 bytes = "1"
 honk-config = { path = "../../honk-core/crates/honk-config" }
 libc = "0.2"
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768", "alloc"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

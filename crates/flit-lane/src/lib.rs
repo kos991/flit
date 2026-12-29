@@ -3,6 +3,7 @@
 pub mod config;
 pub mod conn;
 pub mod pool;
+pub mod pqc;
 pub mod server;
 pub mod sockopt;
 pub mod wire;

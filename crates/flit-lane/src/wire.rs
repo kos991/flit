@@ -29,8 +29,12 @@ pub const KIND_RST: u8 = 0x05;
 pub const KIND_PING: u8 = 0x06;
 pub const KIND_PONG: u8 = 0x07;
 pub const KIND_WINDOW_UPDATE: u8 = 0x08;
+pub const KIND_DATA_PAD: u8 = 0x09;
 
-const PAD_BUCKETS: [usize; 4] = [32, 64, 128, 256];
+pub const FIRST_BURST_PRIO_BYTES: u64 = 32 * 1024;
+pub const EARLY_SHAPING_MAX_BYTES: u64 = 8 * 1024;
+pub const EARLY_SHAPING_MAX_FRAMES: u32 = 4;
+pub const COALESCE_RECORD_TARGET: usize = 16 * 1024;
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -152,7 +156,9 @@ pub fn build_client_auth_record(token: &[u8; 32], lane_role: u8) -> ClientAuthRe
     let _ = rng.fill(&mut nonce);
     let mut pick = [0u8; 1];
     let _ = rng.fill(&mut pick);
-    let pad_len = PAD_BUCKETS[(pick[0] as usize) % PAD_BUCKETS.len()] as u16;
+    // Low-entropy 16B-stepped H2-modal auth record size in [160..=320] (11 discrete steps, avoids uniform-noise entropy signature)
+    let target_total = 160 + ((pick[0] as usize) % 11) * 16;
+    let pad_len = (target_total - AUTH_HEADER_LEN) as u16;
     let ts_secs = unix_now_secs();
 
     let key = hmac::Key::new(hmac::HMAC_SHA256, token);
@@ -180,7 +186,9 @@ pub fn build_server_ack_record(token: &[u8; 32], nonce: &[u8; 16]) -> Vec<u8> {
     let rng = SystemRandom::new();
     let mut pick = [0u8; 1];
     let _ = rng.fill(&mut pick);
-    let pad_len = PAD_BUCKETS[(pick[0] as usize) % PAD_BUCKETS.len()] as u16;
+    // Low-entropy 16B-stepped H2-modal server ACK size in [96..=224] (9 discrete steps)
+    let target_total = 96 + ((pick[0] as usize) % 9) * 16;
+    let pad_len = (target_total - SERVER_ACK_HEADER_LEN) as u16;
 
     let key = hmac::Key::new(hmac::HMAC_SHA256, token);
     let ack_input = compute_s2c_ack_input(nonce);
@@ -339,10 +347,71 @@ impl Frame {
     }
 }
 
-pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> io::Result<usize>
-where
-    W: AsyncWrite + Unpin,
-{
+pub fn build_shaped_data_frame(
+    stream_id: u32,
+    slice: Bytes,
+    prior_stream_bytes: u64,
+    frame_idx: u32,
+) -> Frame {
+    if frame_idx < EARLY_SHAPING_MAX_FRAMES
+        && prior_stream_bytes < EARLY_SHAPING_MAX_BYTES
+        && !slice.is_empty()
+        && slice.len() < 1360
+    {
+        let base = 1 + slice.len();
+        let aligned = (base + 31) & !31;
+        let extra = if ((stream_id ^ frame_idx) & 1) == 1 {
+            32
+        } else {
+            0
+        };
+        let total = (aligned + extra).min(MAX_FRAME_PAYLOAD).min(base + 96);
+        let pad_len = (total - base).min(255) as u8;
+        let mut out = Vec::with_capacity(base + usize::from(pad_len));
+        out.push(pad_len);
+        out.extend_from_slice(&slice);
+        out.resize(base + usize::from(pad_len), 0);
+        Frame::new(KIND_DATA_PAD, stream_id, Bytes::from(out))
+    } else {
+        Frame::new(KIND_DATA, stream_id, slice)
+    }
+}
+
+pub fn extract_data_payload(frame: Frame) -> io::Result<Option<Bytes>> {
+    match frame.kind {
+        KIND_DATA => {
+            if frame.payload.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(frame.payload))
+            }
+        }
+        KIND_DATA_PAD => {
+            if frame.payload.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty KIND_DATA_PAD payload",
+                ));
+            }
+            let pad_len = usize::from(frame.payload[0]);
+            if 1 + pad_len > frame.payload.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "KIND_DATA_PAD pad_len exceeds payload length",
+                ));
+            }
+            let end = frame.payload.len() - pad_len;
+            if end <= 1 {
+                Ok(None)
+            } else {
+                Ok(Some(frame.payload.slice(1..end)))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn encode_frame_into(buf: &mut Vec<u8>, frame: &Frame) -> io::Result<usize> {
     if frame.payload.len() > MAX_FRAME_PAYLOAD {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -354,11 +423,20 @@ where
     hdr[0] = frame.kind;
     hdr[1..5].copy_from_slice(&frame.stream_id.to_be_bytes());
     hdr[5..7].copy_from_slice(&len_u16.to_be_bytes());
-    writer.write_all(&hdr).await?;
-    if !frame.payload.is_empty() {
-        writer.write_all(&frame.payload).await?;
-    }
+    buf.reserve(FRAME_HEADER_LEN + frame.payload.len());
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(&frame.payload);
     Ok(FRAME_HEADER_LEN + frame.payload.len())
+}
+
+pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> io::Result<usize>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + frame.payload.len());
+    let n = encode_frame_into(&mut buf, frame)?;
+    writer.write_all(&buf).await?;
+    Ok(n)
 }
 
 pub async fn read_frame<R>(reader: &mut R) -> io::Result<Frame>
