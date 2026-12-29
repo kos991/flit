@@ -193,6 +193,33 @@ struct {
     __type(value, struct flit_lan_metadata);
 } flit_src_l2_v6 SEC(".maps");
 
+static __always_inline int lan_mac_eq(const unsigned char *a, const unsigned char *b)
+{
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
+           a[3] == b[3] && a[4] == b[4] && a[5] == b[5];
+}
+
+static __always_inline void remember_src_l2_v4(__u32 src_ip, const unsigned char *mac, __u8 dscp)
+{
+    struct flit_lan_metadata *cur = bpf_map_lookup_elem(&flit_src_l2, &src_ip);
+    if (cur && cur->dscp == dscp && lan_mac_eq(cur->mac, mac))
+        return;
+    struct flit_lan_metadata metadata = { .dscp = dscp };
+    __builtin_memcpy(metadata.mac, mac, sizeof(metadata.mac));
+    bpf_map_update_elem(&flit_src_l2, &src_ip, &metadata, BPF_ANY);
+}
+
+static __always_inline void remember_src_l2_v6(const struct in6_addr *src6,
+                                               const unsigned char *mac, __u8 dscp)
+{
+    struct flit_lan_metadata *cur = bpf_map_lookup_elem(&flit_src_l2_v6, src6);
+    if (cur && cur->dscp == dscp && lan_mac_eq(cur->mac, mac))
+        return;
+    struct flit_lan_metadata metadata = { .dscp = dscp };
+    __builtin_memcpy(metadata.mac, mac, sizeof(metadata.mac));
+    bpf_map_update_elem(&flit_src_l2_v6, src6, &metadata, BPF_ANY);
+}
+
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
     __uint(max_entries, 512);
@@ -914,11 +941,10 @@ static __noinline int proxy_lan_ipv6(struct __sk_buff *skb, struct bpf_dynptr *d
     if (incomplete)
         return TCX_DROP;
 
-    struct flit_lan_metadata metadata = {
-        .dscp = ((__u8)(ip6.priority << 4) | (ip6.flow_lbl[0] >> 4)) >> 2,
-    };
-    if (bpf_dynptr_read(metadata.mac, sizeof(metadata.mac), dptr, 6, 0) == 0)
-        bpf_map_update_elem(&flit_src_l2_v6, &ip6.saddr, &metadata, BPF_ANY);
+    __u8 src_mac6[6];
+    __u8 dscp6 = ((__u8)(ip6.priority << 4) | (ip6.flow_lbl[0] >> 4)) >> 2;
+    if (bpf_dynptr_read(src_mac6, sizeof(src_mac6), dptr, 6, 0) == 0)
+        remember_src_l2_v6(&ip6.saddr, src_mac6, dscp6);
 
     struct bpf_sock_tuple tuple = {};
     __builtin_memcpy(tuple.ipv6.saddr, &ip6.saddr, sizeof(tuple.ipv6.saddr));
@@ -1190,8 +1216,8 @@ int core7_egress_qos(struct __sk_buff *skb)
         /* Q1-A: read qos_tier for direct-forwarded LAN src IP/MAC only (no proxied-socket SO_MARK). */
         __u32 src_ip = iph->saddr;
         __u32 src_first = bpf_ntohl(src_ip) >> 24;
-        if (src_ip != a->hdr.gw_ip4_be && src_first != 0U && src_first != 127U &&
-            src_first < 224U && is_private_or_special_ip4(src_ip)) {
+        if (a->device_count && src_ip != a->hdr.gw_ip4_be && src_first != 0U &&
+            src_first != 127U && src_first < 224U && is_private_or_special_ip4(src_ip)) {
             struct flit_lan_metadata *meta = bpf_map_lookup_elem(&flit_src_l2, &src_ip);
             if (meta)
                 __builtin_memcpy(src_mac, meta->mac, sizeof(src_mac));
@@ -1207,11 +1233,13 @@ int core7_egress_qos(struct __sk_buff *skb)
         proto = ip6->nexthdr;
         l3_len = 40U + bpf_ntohs(ip6->payload_len);
         l4_off = off + sizeof(struct ipv6hdr);
-        struct in6_addr src6 = ip6->saddr;
-        struct flit_lan_metadata *meta = bpf_map_lookup_elem(&flit_src_l2_v6, &src6);
-        if (meta) {
-            __builtin_memcpy(src_mac, meta->mac, sizeof(src_mac));
-            dev_tier = core7_device_qos_tier_v6(a, src_mac);
+        if (a->device_count) {
+            struct in6_addr src6 = ip6->saddr;
+            struct flit_lan_metadata *meta = bpf_map_lookup_elem(&flit_src_l2_v6, &src6);
+            if (meta) {
+                __builtin_memcpy(src_mac, meta->mac, sizeof(src_mac));
+                dev_tier = core7_device_qos_tier_v6(a, src_mac);
+            }
         }
     } else {
         return TCX_NEXT;
@@ -1277,11 +1305,20 @@ int core7_nf_quic_guard(struct bpf_nf_ctx *ctx)
     if (!ctx->state || !ctx->skb)
         return NF_ACCEPT_VAL;
 
+    __u8 pf = ctx->state->pf;
+    if (pf != 2 && pf != 10)
+        return NF_ACCEPT_VAL;
+
     struct bpf_dynptr dptr;
     if (bpf_dynptr_from_skb((struct __sk_buff *)ctx->skb, 0, &dptr) < 0)
         return NF_ACCEPT_VAL;
 
-    __u8 pf = ctx->state->pf;
+    /* Fast 1-byte protocol check: skip all TCP/ICMP direct-forwarded packets immediately. */
+    __u8 l4_proto = 0;
+    if (bpf_dynptr_read(&l4_proto, 1, &dptr, pf == 2 ? 9U : 6U, 0) < 0 ||
+        l4_proto != IPPROTO_UDP_VAL)
+        return NF_ACCEPT_VAL;
+
     if (pf == 2 /* NFPROTO_IPV4 */) {
         struct iphdr ip_buf;
         struct iphdr *iph = bpf_dynptr_slice(&dptr, 0, &ip_buf, sizeof(ip_buf));
@@ -1373,7 +1410,8 @@ int core7_netkit_peer(struct __sk_buff *skb)
     struct core7_arena_layout __arena *a = get_arena();
     if (!a)
         return TCX_NEXT;
-    if (core7_is_unhealthy(&a->hdr, bpf_ktime_get_ns())) {
+    __u64 now_ns = a->hdr.heartbeat_timeout_ns ? bpf_ktime_get_ns() : 0ULL;
+    if (core7_is_unhealthy(&a->hdr, now_ns)) {
         if (should_drop_icmp_gate(skb, a))
             return TC_ACT_SHOT;
         return a->hdr.fail_closed_count ? degraded_lan(skb, a) : TCX_NEXT;
@@ -1411,9 +1449,7 @@ int core7_netkit_peer(struct __sk_buff *skb)
         __u32 src_first = bpf_ntohl(src_ip) >> 24;
         if (src_ip != a->hdr.gw_ip4_be && src_first != 0 && src_first != 127 &&
             src_first < 224 && is_private_or_special_ip4(src_ip)) {
-            struct flit_lan_metadata metadata = { .dscp = iph->tos >> 2 };
-            __builtin_memcpy(metadata.mac, eth->h_source, sizeof(metadata.mac));
-            bpf_map_update_elem(&flit_src_l2, &src_ip, &metadata, BPF_ANY);
+            remember_src_l2_v4(src_ip, eth->h_source, iph->tos >> 2);
             if (!is_private_or_special_ip4(iph->daddr)) {
                 account_lan_traffic_v4(src_ip, skb_acct_l3_bytes(skb, l3_off, iph->tot_len), 0);
             }
@@ -1442,7 +1478,7 @@ int core7_netkit_peer(struct __sk_buff *skb)
         (proto != IPPROTO_TCP_VAL && proto != IPPROTO_UDP_VAL))
         return TCX_NEXT;
 
-    int device = device_action(a, iph->saddr, eth->h_source);
+    int device = a->device_count ? device_action(a, iph->saddr, eth->h_source) : 0;
     if (device == DEVICE_DIRECT ||
         (a->hdr.routing_mode != CORE7_ROUTE_MODE_GLOBAL && !device && is_cn_ip4(dst_ip, a)))
         return TCX_NEXT;
