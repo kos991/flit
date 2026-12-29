@@ -949,3 +949,62 @@ async fn concurrent_udp_sessions_spread_across_multiple_lanes_after_express_lane
 
 
 
+
+#[tokio::test]
+async fn aborted_midstream_download_retires_dirty_lane_immediately_so_followup_request_gets_clean_generation() {
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.lanes = 2; // Slot 0 Express + Slot 1 single Data lane
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut cmd = [0u8; 5];
+                if sock.read_exact(&mut cmd).await.is_err() {
+                    return;
+                }
+                if &cmd == b"FLOOD" {
+                    let block = vec![0x7Eu8; 256 * 1024];
+                    for _ in 0..64 {
+                        if sock.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
+                } else if &cmd == b"PING!" {
+                    let _ = sock.write_all(b"CLEAN_PONG!").await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    pool.warm_all(Duration::from_secs(5)).await.unwrap();
+
+    // 1. Start a bulk download (>= 64 KiB received) and abort mid-stream before server EOF!
+    let mut s1 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let dirty_gen = s1.conn_generation();
+    assert_eq!(s1.lane_id(), 1);
+    s1.write_all(b"FLOOD").await.unwrap();
+    let mut head = vec![0u8; 128 * 1024];
+    s1.read_exact(&mut head).await.unwrap();
+    drop(s1);
+
+    // 2. Immediate follow-up request MUST NOT reuse the dirty clogged TCP connection!
+    let mut s2 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    assert_ne!(
+        s2.conn_generation(),
+        dirty_gen,
+        "mid-stream aborted download must retire dirty lane immediately instead of exposing residual server tcp_wmem tail"
+    );
+    s2.write_all(b"PING!").await.unwrap();
+    let mut pong = [0u8; 11];
+    s2.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"CLEAN_PONG!");
+
+    drop(s2);
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,12 @@ struct ServerStreamHandle {
     tx: mpsc::UnboundedSender<ServerStreamEvent>,
     send_window: Arc<StreamSendWindow>,
     inbound_buffered: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct ServerDataItem {
+    frame: Frame,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 pub async fn serve_with_shutdown(
@@ -178,7 +184,7 @@ async fn run_authenticated_lane(
     let mut rd = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(leftover), rd_raw);
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
-    let (data_tx, mut data_rx) = mpsc::channel::<Frame>(512);
+    let (data_tx, mut data_rx) = mpsc::channel::<ServerDataItem>(512);
     let (lane_closed_tx, mut lane_closed_rx) = watch::channel(false);
     let streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -226,8 +232,16 @@ async fn run_authenticated_lane(
                 }
                 md = data_rx.recv(), if data_open => {
                     match md {
-                        Some(f) => {
-                            if write_frame(&mut wr, &f).await.is_err() {
+                        Some(item) => {
+                            if item.frame.kind == KIND_DATA
+                                && item
+                                    .cancelled
+                                    .as_ref()
+                                    .is_some_and(|ab| ab.load(Ordering::Acquire))
+                            {
+                                continue;
+                            }
+                            if write_frame(&mut wr, &item.frame).await.is_err() {
                                 close_all_server_streams(&streams_w);
                                 return;
                             }
@@ -275,6 +289,7 @@ async fn run_authenticated_lane(
                 let (tx, rx) = mpsc::unbounded_channel();
                 let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
                 let inbound_buffered = Arc::new(AtomicUsize::new(initial_data.len()));
+                let cancelled = Arc::new(AtomicBool::new(false));
                 if !initial_data.is_empty() {
                     let _ = tx.send(ServerStreamEvent::Data(initial_data));
                 }
@@ -284,6 +299,7 @@ async fn run_authenticated_lane(
                         tx,
                         send_window: Arc::clone(&send_window),
                         inbound_buffered: Arc::clone(&inbound_buffered),
+                        cancelled: Arc::clone(&cancelled),
                     },
                 );
                 let streams_c = Arc::clone(&streams);
@@ -297,6 +313,7 @@ async fn run_authenticated_lane(
                         rx,
                         send_window,
                         inbound_buffered,
+                        cancelled,
                         ctrl_c,
                         data_c,
                         streams_c,
@@ -312,12 +329,14 @@ async fn run_authenticated_lane(
                 let (tx, rx) = mpsc::unbounded_channel();
                 let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
                 let inbound_buffered = Arc::new(AtomicUsize::new(0));
+                let cancelled = Arc::new(AtomicBool::new(false));
                 streams.lock().unwrap().insert(
                     frame.stream_id,
                     ServerStreamHandle {
                         tx,
                         send_window,
                         inbound_buffered: Arc::clone(&inbound_buffered),
+                        cancelled: Arc::clone(&cancelled),
                     },
                 );
                 let streams_c = Arc::clone(&streams);
@@ -330,6 +349,7 @@ async fn run_authenticated_lane(
                         target,
                         rx,
                         inbound_buffered,
+                        cancelled,
                         ctrl_c,
                         data_c,
                         streams_c,
@@ -367,6 +387,7 @@ async fn run_authenticated_lane(
             }
             KIND_RST => {
                 if let Some(ent) = streams.lock().unwrap().remove(&frame.stream_id) {
+                    ent.cancelled.store(true, Ordering::Release);
                     ent.send_window.close();
                     let _ = ent.tx.send(ServerStreamEvent::Rst);
                 }
@@ -386,6 +407,7 @@ async fn run_authenticated_lane(
 fn close_all_server_streams(streams: &Mutex<HashMap<u32, ServerStreamHandle>>) {
     let mut map = streams.lock().unwrap();
     for (_, ent) in map.drain() {
+        ent.cancelled.store(true, Ordering::Release);
         ent.send_window.close();
         let _ = ent.tx.send(ServerStreamEvent::Rst);
     }
@@ -398,8 +420,9 @@ async fn spawn_server_tcp_relay(
     mut rx: mpsc::UnboundedReceiver<ServerStreamEvent>,
     send_window: Arc<StreamSendWindow>,
     inbound_buffered: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
-    data_tx: mpsc::Sender<Frame>,
+    data_tx: mpsc::Sender<ServerDataItem>,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
     let sock_addr = match tokio::time::timeout(Duration::from_secs(6), resolve_target(&target)).await
@@ -467,6 +490,7 @@ async fn spawn_server_tcp_relay(
 
     let data_down = data_tx.clone();
     let abort_down = abort_tx.clone();
+    let cancel_down = Arc::clone(&cancelled);
     let download = async move {
         let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
         loop {
@@ -474,7 +498,12 @@ async fn spawn_server_tcp_relay(
                 _ = abort_down_rx.changed() => return Err(()),
                 r = tr.read(&mut buf) => match r {
                     Ok(0) => {
-                        let _ = data_down.send(Frame::fin(stream_id)).await;
+                        let _ = data_down
+                            .send(ServerDataItem {
+                                frame: Frame::fin(stream_id),
+                                cancelled: None,
+                            })
+                            .await;
                         return Ok(());
                     }
                     Ok(n) => n,
@@ -493,7 +522,10 @@ async fn spawn_server_tcp_relay(
                 let slice = Bytes::copy_from_slice(&buf[offset..offset + grant]);
                 offset += grant;
                 if data_tx
-                    .send(Frame::new(KIND_DATA, stream_id, slice))
+                    .send(ServerDataItem {
+                        frame: Frame::new(KIND_DATA, stream_id, slice),
+                        cancelled: Some(Arc::clone(&cancel_down)),
+                    })
                     .await
                     .is_err()
                 {
@@ -507,17 +539,20 @@ async fn spawn_server_tcp_relay(
     let (up_res, down_res) = tokio::join!(upload, download);
     streams.lock().unwrap().remove(&stream_id);
     if up_res.is_err() || down_res.is_err() {
+        cancelled.store(true, Ordering::Release);
         let _ = ctrl_tx.send(Frame::rst(stream_id, 6));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_server_udp_relay(
     stream_id: u32,
     initial_target: TargetAddr,
     mut rx: mpsc::UnboundedReceiver<ServerStreamEvent>,
     inbound_buffered: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
-    data_tx: mpsc::Sender<Frame>,
+    data_tx: mpsc::Sender<ServerDataItem>,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
     let bind_addr = match initial_target {
@@ -567,7 +602,14 @@ async fn spawn_server_udp_relay(
                         let frame = Frame::new(KIND_DATA, stream_id, Bytes::from(out));
                         if n <= 512 {
                             if ctrl_tx.send(frame).is_err() { break; }
-                        } else if data_tx.send(frame).await.is_err() {
+                        } else if data_tx
+                            .send(ServerDataItem {
+                                frame,
+                                cancelled: Some(Arc::clone(&cancelled)),
+                            })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         sleep.as_mut().reset(tokio::time::Instant::now() + idle);

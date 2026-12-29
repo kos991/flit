@@ -96,9 +96,10 @@ flit://<64-hex-token>@<host>:<port>?sni=<server_name>&lanes=5&pin=<optional-64-h
    - 新 TCP 流优先 `0-RTT` 选用完全空闲（`active_streams == 0`）的常驻暖车道 `Lane 1..4` 或已建空闲溢出车道；当所有暖 Data 车道均被活跃流占用时，在非阻塞并发拨号信号量（上限 `4`，总溢出上限 `16` 条，`2.5s` 超时后台续建）保护下按需弹出独立轻量 TCP 车道（空闲 `15s` 自动回收），确保重丢包下大流绝不通过共享 TCP 接收窗口拖死新请求或控制流；超出上限的千级短连接突发则自动落回低分复用：
      $$\text{score} = \text{ewma\_rtt\_ms} + 250 \times \text{bulk\_streams} + 12 \times \text{active\_streams} + \frac{\text{queued\_bytes}}{4096}$$
    - UDP 多会话突发：首条会话走空闲 `Lane 0`（Express），后续并发 UDP 会话自动在多条暖车道间轮询分摊以突破单连接吞吐上限。
-4. **定量 Make-Before-Break（MBB）无损换血**：
+4. **定量 Make-Before-Break（MBB）无损换血与中断大流脏车道瞬时淘汰**：
    - 每条车道分配带随机抖动的寿命阈值：`10~15 分钟` 或 `200~320 MiB`。
    - 达标后后台异步拨通新连接原子替换槽位，旧连接置 `draining = true`（不再接新流，已有流全部自然 `FIN` 后自动关闭），`rotations` 计数 `+1`。
+   - **未排空大流中断瞬时换道**：当已收 `>= 64 KiB` 的下载流在尚未收到服务端 `FIN`（如拖动视频进度条或客户端提前断流）时关闭，双端写循环通过无锁 `cancelled` 标志瞬时丢弃队列内全部残留 `DATA` 帧；同时客户端将该车道置为 `draining`（无其它活跃流时立即关闭底层 TCP FD 使服务端内核丢弃 `tcp_wmem` 残余尾包）并异步补建干净暖车道，彻底杜绝高丢包下旧流尾包堵死后续新流。
 5. **健康度与 `AutoSelector` 直通合一**：
    - 活跃节点直接通过生产 `NodeLanePool` 发送带内 `PING`（及 `Lane 0` L7 `generate_204` 校验），`AutoSelector` 读取真实生产池的 `ewma_rtt_ms` 与存活车道数；非活跃备选节点平时保持 `0` 空闲连接，仅在探测或接管时按需建连（并发拨号上限 2~3），杜绝连接风暴。
 

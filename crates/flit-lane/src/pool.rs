@@ -180,10 +180,21 @@ impl NodeLanePool {
                     });
                 }
             });
+            let weak_dirty: Weak<PoolInner> = Arc::downgrade(&inner);
+            let on_dirty_retire: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(strong) = weak_dirty.upgrade()
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    handle.spawn(async move {
+                        let _ = Self::ensure_slot_connected(&strong, slot_id, Duration::from_secs(10)).await;
+                    });
+                }
+            });
             let policy = RollPolicy {
                 max_bytes,
                 max_age,
                 on_threshold: Some(on_threshold),
+                on_dirty_retire: Some(on_dirty_retire),
             };
             LaneConnection::connect(&inner.cfg, slot_id, generation, policy, timeout).await
         })
@@ -321,6 +332,7 @@ impl NodeLanePool {
             max_bytes: u64::MAX,
             max_age: Duration::from_secs(60),
             on_threshold: None,
+            on_dirty_retire: None,
         };
         let conn = LaneConnection::connect(&self.inner.cfg, 0, 0, roll_policy, timeout).await?;
         let target = TargetAddr::from_addr_and_domain(target_addr, target_domain);
@@ -394,6 +406,12 @@ impl NodeLanePool {
         let generation = inner.next_gen.fetch_add(1, Ordering::Relaxed);
         let (max_bytes, max_age) = inner.opts.jittered_limits();
         let epoch = inner.release_epoch.load(Ordering::Acquire);
+        let weak_ov = Arc::downgrade(inner);
+        let on_dirty_ov: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(strong) = weak_ov.upgrade() {
+                Self::prune_overflow(&strong);
+            }
+        });
         let conn = LaneConnection::connect(
             &inner.cfg,
             lane_id,
@@ -402,6 +420,7 @@ impl NodeLanePool {
                 max_bytes,
                 max_age,
                 on_threshold: None,
+                on_dirty_retire: Some(on_dirty_ov),
             },
             timeout,
         )

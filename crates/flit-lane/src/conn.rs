@@ -91,17 +91,20 @@ struct StreamEntry {
     tx: mpsc::UnboundedSender<InboundEvent>,
     send_window: Arc<StreamSendWindow>,
     inbound_buffered: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct OutboundDataItem {
     frame: Frame,
     queued_len: usize,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 pub struct RollPolicy {
     pub max_bytes: u64,
     pub max_age: Duration,
     pub on_threshold: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_dirty_retire: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct LaneConnection {
@@ -259,6 +262,14 @@ impl LaneConnection {
                                 if let Some(c) = weak_w.upgrade() {
                                     c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
                                 }
+                                if item.frame.kind == KIND_DATA
+                                    && item
+                                        .cancelled
+                                        .as_ref()
+                                        .is_some_and(|ab| ab.load(Ordering::Acquire))
+                                {
+                                    continue;
+                                }
                                 if write_frame(&mut wr, &item.frame).await.is_err() {
                                     if let Some(c) = weak_w.upgrade() {
                                         c.mark_closed();
@@ -365,6 +376,7 @@ impl LaneConnection {
                         let code = frame.payload.first().copied().unwrap_or(0);
                         let removed = conn_r.streams.lock().unwrap().remove(&frame.stream_id);
                         if let Some(ent) = removed {
+                            ent.cancelled.store(true, Ordering::Release);
                             ent.send_window.close();
                             let _ = ent.tx.send(InboundEvent::Rst(code));
                         }
@@ -419,6 +431,16 @@ impl LaneConnection {
             }
             let mut pings = self.pings.lock().unwrap();
             pings.clear();
+        }
+    }
+
+    fn retire_dirty_download(&self, remaining_active: usize) {
+        self.set_draining(true);
+        if remaining_active == 0 {
+            self.mark_closed();
+        }
+        if let Some(ref cb) = self.roll_policy.on_dirty_retire {
+            cb();
         }
     }
 
@@ -516,12 +538,14 @@ impl LaneConnection {
         let (tx, rx) = mpsc::unbounded_channel();
         let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
         let inbound_buffered = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.streams.lock().unwrap().insert(
             stream_id,
             StreamEntry {
                 tx,
                 send_window: Arc::clone(&send_window),
                 inbound_buffered: Arc::clone(&inbound_buffered),
+                cancelled: Arc::clone(&cancelled),
             },
         );
         self.active_streams.fetch_add(1, Ordering::AcqRel);
@@ -545,7 +569,9 @@ impl LaneConnection {
             read_cur: Bytes::new(),
             inbound_buffered,
             consumed_unacked: 0,
+            inbound_rx_bytes: 0,
             send_window,
+            cancelled,
             transferred_bytes: Arc::new(AtomicU64::new(0)),
             promoted_bulk: Arc::new(AtomicBool::new(false)),
             local_fin_sent: false,
@@ -566,12 +592,14 @@ impl LaneConnection {
         let (tx, rx) = mpsc::unbounded_channel();
         let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
         let inbound_buffered = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.streams.lock().unwrap().insert(
             stream_id,
             StreamEntry {
                 tx,
                 send_window,
                 inbound_buffered: Arc::clone(&inbound_buffered),
+                cancelled,
             },
         );
         self.active_streams.fetch_add(1, Ordering::AcqRel);
@@ -605,6 +633,7 @@ impl LaneConnection {
         data: Bytes,
         transferred: Arc<AtomicU64>,
         promoted_bulk: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
     ) -> io::Result<usize> {
         let allowed = send_window.acquire(data.len()).await?;
         let slice = data.slice(0..allowed);
@@ -614,6 +643,7 @@ impl LaneConnection {
             .send(OutboundDataItem {
                 frame: Frame::new(KIND_DATA, stream_id, slice),
                 queued_len: allowed,
+                cancelled: Some(cancelled),
             })
             .await
             .is_err()
@@ -638,6 +668,7 @@ impl LaneConnection {
             .send(OutboundDataItem {
                 frame: Frame::fin(stream_id),
                 queued_len: 0,
+                cancelled: None,
             })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane data writer closed"))
@@ -654,7 +685,9 @@ pub struct LaneStream {
     read_cur: Bytes,
     inbound_buffered: Arc<AtomicUsize>,
     consumed_unacked: usize,
+    inbound_rx_bytes: u64,
     send_window: Arc<StreamSendWindow>,
+    cancelled: Arc<AtomicBool>,
     transferred_bytes: Arc<AtomicU64>,
     promoted_bulk: Arc<AtomicBool>,
     local_fin_sent: bool,
@@ -678,6 +711,7 @@ impl LaneStream {
 
     fn note_inbound_consumed(&mut self, bytes: usize) {
         self.inbound_buffered.fetch_sub(bytes, Ordering::Relaxed);
+        self.inbound_rx_bytes = self.inbound_rx_bytes.saturating_add(bytes as u64);
         let tot = self
             .transferred_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed)
@@ -775,6 +809,7 @@ impl AsyncWrite for LaneStream {
                 data,
                 Arc::clone(&this.transferred_bytes),
                 Arc::clone(&this.promoted_bulk),
+                Arc::clone(&this.cancelled),
             )));
         }
         let res = this.write_fut.as_mut().unwrap().as_mut().poll(cx);
@@ -838,9 +873,24 @@ impl Drop for LaneStream {
         if self.promoted_bulk.load(Ordering::Acquire) {
             self.conn.bulk_streams.fetch_sub(1, Ordering::AcqRel);
         }
-        self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
+        let prev_active = self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
+        let remaining_active = prev_active.saturating_sub(1);
         self.conn.touch_activity();
-        if !(self.local_fin_sent && self.remote_fin_seen) && !self.conn.is_closed() {
+
+        if !self.local_fin_sent {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        let total_downstream = self
+            .inbound_rx_bytes
+            .saturating_add((self.read_cur.len() + self.inbound_buffered.load(Ordering::Relaxed)) as u64);
+        let dirty_download_abort = !self.remote_fin_seen && total_downstream >= 64 * 1024;
+
+        if dirty_download_abort && !self.conn.is_closed() {
+            if remaining_active > 0 {
+                let _ = self.conn.ctrl_tx.send(Frame::rst(self.stream_id, 0));
+            }
+            self.conn.retire_dirty_download(remaining_active);
+        } else if !(self.local_fin_sent && self.remote_fin_seen) && !self.conn.is_closed() {
             let _ = self.conn.ctrl_tx.send(Frame::rst(self.stream_id, 0));
         }
     }
@@ -886,6 +936,7 @@ impl LaneUdpSession {
                 .send(OutboundDataItem {
                     queued_len: len,
                     frame,
+                    cancelled: None,
                 })
                 .await
                 .is_err()
