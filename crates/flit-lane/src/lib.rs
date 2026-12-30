@@ -6,6 +6,7 @@ pub mod conn;
 pub mod legacy;
 pub mod pool;
 pub mod pqc;
+pub mod quic_udp;
 pub mod server;
 pub mod sockopt;
 pub mod wire;

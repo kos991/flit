@@ -40,14 +40,50 @@ pub fn bind_dual_stack_tcp_listener(addr: std::net::SocketAddr) -> std::io::Resu
 }
 
 pub fn tune_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
-    tune_lane_tcp_with_lowat(stream, lane_notsent_lowat_bytes(is_express_lane));
+    tune_lane_tcp_with_lowat(
+        stream,
+        lane_notsent_lowat_bytes(is_express_lane),
+        is_express_lane,
+    );
 }
 
 pub fn tune_server_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
-    tune_lane_tcp_with_lowat(stream, server_lane_notsent_lowat_bytes(is_express_lane));
+    tune_lane_tcp_with_lowat(
+        stream,
+        server_lane_notsent_lowat_bytes(is_express_lane),
+        is_express_lane,
+    );
 }
 
-fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize) {
+/// Applies DSCP EF (`0xb8` / `184`) to a UDP socket for low-latency express traffic.
+pub fn apply_dscp_ef_udp(sock: &socket2::Socket, is_v6: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = sock.as_raw_fd();
+        let tos: libc::c_int = 184;
+        let (level, opt) = if is_v6 {
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_TOS)
+        };
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                level,
+                opt,
+                (&tos as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (sock, is_v6);
+    }
+}
+
+fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize, is_express_lane: bool) {
     let _ = stream.set_nodelay(true);
     let sock = SockRef::from(stream);
     let ka = socket2::TcpKeepalive::new()
@@ -84,10 +120,29 @@ fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize) {
                 bbr.as_ptr().cast(),
                 bbr.len() as libc::socklen_t,
             );
+            if is_express_lane {
+                let is_v6 = stream
+                    .peer_addr()
+                    .or_else(|_| stream.local_addr())
+                    .is_ok_and(|a| a.is_ipv6());
+                let tos: libc::c_int = 184; // DSCP EF (46 << 2)
+                let (level, opt) = if is_v6 {
+                    (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+                } else {
+                    (libc::IPPROTO_IP, libc::IP_TOS)
+                };
+                let _ = libc::setsockopt(
+                    fd,
+                    level,
+                    opt,
+                    (&tos as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = lowat_bytes;
+    let _ = (lowat_bytes, is_express_lane);
 }
 
 pub fn raw_socket_fd(stream: &TcpStream) -> Option<i32> {

@@ -1119,6 +1119,7 @@ impl Drop for NativeLaneStream {
 
 pub enum LaneUdpSession {
     Native(NativeLaneUdpSession),
+    Quic(crate::quic_udp::QuicLaneUdpSession),
     Legacy(Box<dyn crate::legacy::LegacyUdpBackend>),
 }
 
@@ -1127,9 +1128,25 @@ impl LaneUdpSession {
         Self::Legacy(backend)
     }
 
+    pub fn transport_kind(&self) -> &'static str {
+        match self {
+            Self::Native(_) => "tcp_lane",
+            Self::Quic(_) => "quic_udp",
+            Self::Legacy(_) => "legacy",
+        }
+    }
+
+    pub fn current_hop_port(&self) -> Option<u16> {
+        match self {
+            Self::Quic(q) => q.current_hop_port(),
+            _ => None,
+        }
+    }
+
     pub fn lane_id(&self) -> usize {
         match self {
             Self::Native(u) => u.lane_id(),
+            Self::Quic(_) => 0,
             Self::Legacy(_) => 0,
         }
     }
@@ -1137,6 +1154,7 @@ impl LaneUdpSession {
     pub async fn send_packet(&self, payload: &[u8]) -> io::Result<()> {
         match self {
             Self::Native(u) => u.send_packet(payload).await,
+            Self::Quic(u) => u.send_packet(payload).await,
             Self::Legacy(u) => u.send_packet(payload).await,
         }
     }
@@ -1144,6 +1162,7 @@ impl LaneUdpSession {
     pub async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Native(u) => u.recv_packet(buf).await,
+            Self::Quic(u) => u.recv_packet(buf).await,
             Self::Legacy(u) => u.recv_packet(buf).await,
         }
     }

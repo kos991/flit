@@ -226,6 +226,25 @@ where
     Ok(())
 }
 
+pub fn verify_server_ack_record(bytes: &[u8], token: &[u8; 32], nonce: &[u8; 16]) -> Result<()> {
+    ensure!(
+        bytes.len() >= SERVER_ACK_HEADER_LEN,
+        "server ack record truncated ({} < {SERVER_ACK_HEADER_LEN})",
+        bytes.len()
+    );
+    let pad_len = u16::from_be_bytes([bytes[32], bytes[33]]) as usize;
+    ensure!(
+        pad_len <= AUTH_MAX_PAD_LEN && bytes.len() == SERVER_ACK_HEADER_LEN + pad_len,
+        "server ack pad_len {pad_len} invalid for len {}",
+        bytes.len()
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, token);
+    let ack_input = compute_s2c_ack_input(nonce);
+    hmac::verify(&key, &ack_input, &bytes[0..32])
+        .map_err(|_| anyhow::anyhow!("server ack HMAC verification failed"))?;
+    Ok(())
+}
+
 const MAX_REPLAY_ENTRIES: usize = 16_384;
 
 #[derive(Default)]

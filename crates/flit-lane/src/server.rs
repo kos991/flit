@@ -27,7 +27,7 @@ struct SharedServerState {
     tokens: Vec<[u8; 32]>,
     max_skew_secs: u64,
     fallback_addr: Option<SocketAddr>,
-    replay: ReplayGuard,
+    replay: Arc<ReplayGuard>,
 }
 
 enum ServerStreamEvent {
@@ -200,12 +200,24 @@ pub async fn serve_with_shutdown(
 ) -> Result<()> {
     let acceptor = cfg.build_tls_acceptor()?;
     let tokens = cfg.decoded_tokens()?;
+    let replay = Arc::new(ReplayGuard::default());
+    if cfg.enable_quic_udp {
+        let cfg_q = cfg.clone();
+        let toks_q = tokens.clone();
+        let rep_q = Arc::clone(&replay);
+        let shut_q = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::quic_udp::serve_quic_udp(cfg_q, toks_q, rep_q, shut_q).await {
+                eprintln!("flit-lane-server QUIC/H3 UDP disabled due to error: {err}");
+            }
+        });
+    }
     let state = Arc::new(SharedServerState {
         acceptor,
         tokens,
         max_skew_secs: cfg.max_skew_secs.max(30),
         fallback_addr: cfg.fallback_addr,
-        replay: ReplayGuard::default(),
+        replay,
     });
 
     loop {
@@ -481,7 +493,7 @@ async fn resolve_target_candidates(target: &TargetAddr) -> Result<Vec<SocketAddr
     }
 }
 
-async fn resolve_target(target: &TargetAddr) -> Result<SocketAddr> {
+pub(crate) async fn resolve_target(target: &TargetAddr) -> Result<SocketAddr> {
     resolve_target_candidates(target)
         .await?
         .into_iter()

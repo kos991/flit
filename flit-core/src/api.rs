@@ -1357,6 +1357,19 @@ impl ControlPlane {
             },
             "udp_datapath": crate::datapath::udp_snapshot(),
             "qos_datapath": crate::datapath::qos_snapshot(),
+            "flit_lane": self.outbound.current_generation().node_stats(&active_id).map(|s| json!({
+                "floor": s.floor,
+                "live": s.live,
+                "idle": s.idle,
+                "busy": s.busy,
+                "rotations": s.rotations,
+                "ewma_rtt_ms": s.ewma_rtt_ms,
+                "quic_udp_alive": s.quic_udp_alive,
+                "quic_udp_rtt_ms": s.quic_udp_rtt_ms,
+                "quic_udp_hop_port": s.quic_udp_hop_port,
+                "quic_udp_sessions": s.quic_udp_sessions,
+                "quic_udp_fallbacks": s.quic_udp_fallbacks
+            })),
             "quadrant_health": self.quadrant_health.snapshot(&active_id.to_string()),
             "protection": self.protection_status_snapshot()
         })

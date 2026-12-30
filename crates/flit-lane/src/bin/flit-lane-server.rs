@@ -5,12 +5,19 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::watch;
 
 use flit_lane::sockopt::bind_dual_stack_tcp_listener;
-use flit_lane::{KeygenOptions, ServerConfig, generate_server_bundle, serve_with_shutdown};
+use flit_lane::{
+    FlitLaneNodeConfig, KeygenOptions, LanePoolOptions, NodeLanePool, ServerConfig,
+    generate_server_bundle, serve_with_shutdown,
+};
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 fn usage() -> &'static str {
     "Usage:
   flit-lane-server keygen --host <HOST_OR_IP> [--port 443] [--sni <SNI>] [--name <NODE_NAME>] [--lanes 8] [--fallback 127.0.0.1:8080] [--out-dir /etc/flit-lane]
-  flit-lane-server run --config /etc/flit-lane/server.json"
+  flit-lane-server run --config /etc/flit-lane/server.json
+  flit-lane-server probe-udp --link <flit://...> --target <ip:port> [--mode quic|tcp] [--count 100] [--size 64] [--interval-ms 20] [--hop LO-HI] [--hop-secs 3] [--timeout-ms 1500]
+  flit-lane-server probe-stun --link <flit://...> --target <ip:port> [--mode quic|tcp]"
 }
 
 #[tokio::main]
@@ -24,6 +31,8 @@ async fn main() -> Result<()> {
     match sub.as_str() {
         "keygen" => cmd_keygen(&args),
         "run" => cmd_run(&args).await,
+        "probe-udp" => cmd_probe_udp(&args).await,
+        "probe-stun" => cmd_probe_stun(&args).await,
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             Ok(())
@@ -96,6 +105,8 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
             tokens_hex: bundle.server_config.tokens_hex,
             fallback_addr: bundle.server_config.fallback_addr,
             max_skew_secs: bundle.server_config.max_skew_secs,
+            enable_quic_udp: bundle.server_config.enable_quic_udp,
+            quic_udp_addr: bundle.server_config.quic_udp_addr,
         };
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg)? + "\n")?;
         #[cfg(unix)]
@@ -156,4 +167,226 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         let _ = shutdown_tx.send(true);
     });
     serve_with_shutdown(listener, cfg, shutdown_rx).await
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+async fn cmd_probe_udp(args: &[String]) -> Result<()> {
+    let mut link: Option<String> = None;
+    let mut target: Option<SocketAddr> = None;
+    let mut mode = "quic".to_string();
+    let mut count: usize = 100;
+    let mut size: usize = 64;
+    let mut interval_ms: u64 = 20;
+    let mut hop: Option<(u16, u16)> = None;
+    let mut hop_secs: u64 = 5;
+    let mut timeout_ms: u64 = 1500;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].clone();
+        let mut val = || -> Result<&str> {
+            i += 1;
+            args.get(i)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))
+        };
+        match flag.as_str() {
+            "--link" => link = Some(val()?.to_string()),
+            "--target" => target = Some(val()?.parse().context("invalid --target")?),
+            "--mode" => mode = val()?.to_ascii_lowercase(),
+            "--count" => count = val()?.parse().context("invalid --count")?,
+            "--size" => size = val()?.parse().context("invalid --size")?,
+            "--interval-ms" => interval_ms = val()?.parse().context("invalid --interval-ms")?,
+            "--hop" => {
+                let s = val()?;
+                let (a, b) = s
+                    .split_once('-')
+                    .ok_or_else(|| anyhow::anyhow!("--hop expects LO-HI"))?;
+                hop = Some((a.parse()?, b.parse()?));
+            }
+            "--hop-secs" => hop_secs = val()?.parse().context("invalid --hop-secs")?,
+            "--timeout-ms" => timeout_ms = val()?.parse().context("invalid --timeout-ms")?,
+            other => bail!("unknown flag '{other}'\n{}", usage()),
+        }
+        i += 1;
+    }
+
+    let mut cfg = FlitLaneNodeConfig::parse_share_link(
+        link.as_deref().ok_or_else(|| anyhow::anyhow!("--link required"))?,
+    )?;
+    let target = target.ok_or_else(|| anyhow::anyhow!("--target required"))?;
+    cfg.udp_quic_enabled = mode != "tcp";
+    cfg.udp_hop_ports = hop;
+    cfg.udp_hop_interval_secs = hop_secs;
+
+    let pool = NodeLanePool::new(cfg, LanePoolOptions::default());
+    let t_dial = Instant::now();
+    let sess = pool
+        .dial_udp(target, None, Duration::from_secs(6))
+        .await?;
+    let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
+    let transport = sess.transport_kind().to_string();
+    let mut hop_ports_seen = BTreeSet::new();
+    if let Some(p) = sess.current_hop_port() {
+        hop_ports_seen.insert(p);
+    }
+
+    let size = size.clamp(8, 16000);
+    let mut rtts = Vec::with_capacity(count);
+    let mut lost = 0usize;
+    let mut rbuf = vec![0u8; 16384];
+    for seq in 0..count {
+        if let Some(p) = sess.current_hop_port() {
+            hop_ports_seen.insert(p);
+        }
+        let mut pkt = vec![0xA5u8; size];
+        pkt[0..8].copy_from_slice(&(seq as u64).to_be_bytes());
+        let t0 = Instant::now();
+        if sess.send_packet(&pkt).await.is_err() {
+            lost += 1;
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut got = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, sess.recv_packet(&mut rbuf)).await {
+                Ok(Ok((n, _))) if n == size && rbuf[0..8] == pkt[0..8] => {
+                    rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    got = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        if !got {
+            lost += 1;
+        }
+        if interval_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        }
+    }
+    if let Some(p) = sess.current_hop_port() {
+        hop_ports_seen.insert(p);
+    }
+
+    let mut jitter_sum = 0.0f64;
+    for w in rtts.windows(2) {
+        jitter_sum += (w[1] - w[0]).abs();
+    }
+    let jitter_ms = if rtts.len() > 1 {
+        jitter_sum / ((rtts.len() - 1) as f64)
+    } else {
+        0.0
+    };
+    let mut sorted = rtts.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let stats = pool.stats();
+    let out = serde_json::json!({
+        "mode_requested": mode,
+        "transport_used": transport,
+        "dial_ms": (dial_ms * 100.0).round() / 100.0,
+        "sent": count,
+        "recv": rtts.len(),
+        "lost": lost,
+        "loss_pct": if count > 0 { ((lost as f64 / count as f64) * 10000.0).round() / 100.0 } else { 0.0 },
+        "size": size,
+        "min_ms": sorted.first().copied().map(|v| (v * 100.0).round() / 100.0),
+        "p50_ms": (!sorted.is_empty()).then(|| (percentile(&sorted, 0.50) * 100.0).round() / 100.0),
+        "p95_ms": (!sorted.is_empty()).then(|| (percentile(&sorted, 0.95) * 100.0).round() / 100.0),
+        "p99_ms": (!sorted.is_empty()).then(|| (percentile(&sorted, 0.99) * 100.0).round() / 100.0),
+        "jitter_ms": (jitter_ms * 100.0).round() / 100.0,
+        "hop_ports_seen": hop_ports_seen,
+        "quic_udp_fallbacks": stats.quic_udp_fallbacks,
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    pool.release_warm().await;
+    Ok(())
+}
+
+async fn cmd_probe_stun(args: &[String]) -> Result<()> {
+    let mut link: Option<String> = None;
+    let mut target: Option<SocketAddr> = None;
+    let mut mode = "quic".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].clone();
+        let mut val = || -> Result<&str> {
+            i += 1;
+            args.get(i)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))
+        };
+        match flag.as_str() {
+            "--link" => link = Some(val()?.to_string()),
+            "--target" => target = Some(val()?.parse().context("invalid --target")?),
+            "--mode" => mode = val()?.to_ascii_lowercase(),
+            other => bail!("unknown flag '{other}'\n{}", usage()),
+        }
+        i += 1;
+    }
+    let mut cfg = FlitLaneNodeConfig::parse_share_link(
+        link.as_deref().ok_or_else(|| anyhow::anyhow!("--link required"))?,
+    )?;
+    let target = target.ok_or_else(|| anyhow::anyhow!("--target required"))?;
+    cfg.udp_quic_enabled = mode != "tcp";
+
+    let pool = NodeLanePool::new(cfg, LanePoolOptions::default());
+    let sess = pool.dial_udp(target, None, Duration::from_secs(6)).await?;
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
+    req[4..8].copy_from_slice(&0x2112a442u32.to_be_bytes()); // Magic cookie
+    req[8..20].copy_from_slice(b"flitstun0001");
+    sess.send_packet(&req).await?;
+    let mut rbuf = vec![0u8; 1024];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), sess.recv_packet(&mut rbuf)).await??;
+    let mut mapped: Option<String> = None;
+    let mut off = 20usize;
+    while off + 4 <= n {
+        let atype = u16::from_be_bytes([rbuf[off], rbuf[off + 1]]);
+        let alen = u16::from_be_bytes([rbuf[off + 2], rbuf[off + 3]]) as usize;
+        off += 4;
+        if off + alen > n {
+            break;
+        }
+        if atype == 0x0020 && alen >= 8 && rbuf[off + 1] == 0x01 {
+            let port = u16::from_be_bytes([rbuf[off + 2], rbuf[off + 3]]) ^ 0x2112;
+            let ip = std::net::Ipv4Addr::new(
+                rbuf[off + 4] ^ 0x21,
+                rbuf[off + 5] ^ 0x12,
+                rbuf[off + 6] ^ 0xa4,
+                rbuf[off + 7] ^ 0x42,
+            );
+            mapped = Some(format!("{ip}:{port}"));
+            break;
+        } else if atype == 0x0001 && alen >= 8 && rbuf[off + 1] == 0x01 {
+            let port = u16::from_be_bytes([rbuf[off + 2], rbuf[off + 3]]);
+            let ip = std::net::Ipv4Addr::new(
+                rbuf[off + 4],
+                rbuf[off + 5],
+                rbuf[off + 6],
+                rbuf[off + 7],
+            );
+            mapped = Some(format!("{ip}:{port}"));
+            break;
+        }
+        off += (alen + 3) & !3;
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "transport_used": sess.transport_kind(),
+            "target": target.to_string(),
+            "mapped_addr": mapped,
+        }))?
+    );
+    pool.release_warm().await;
+    Ok(())
 }

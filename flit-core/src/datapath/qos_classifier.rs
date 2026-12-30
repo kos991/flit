@@ -190,6 +190,7 @@ impl Drop for Lease {
 pub(crate) struct Binding {
     class: QosClass,
     socket: Option<Lease>,
+    multiplexed: bool,
 }
 
 impl Binding {
@@ -199,7 +200,20 @@ impl Binding {
         if let Some(socket) = &socket {
             socket.apply(class);
         }
-        Self { class, socket }
+        Self {
+            class,
+            socket,
+            multiplexed: false,
+        }
+    }
+
+    pub fn multiplexed(flow: &ConnectionInfo, first_len: Option<usize>) -> Self {
+        let class = classify(flow.protocol, flow.dst_port, flow.dscp, first_len);
+        Self {
+            class,
+            socket: None,
+            multiplexed: true,
+        }
     }
 
     pub fn start(&self) -> FlowQos {
@@ -215,7 +229,7 @@ impl Binding {
             }
             QosClass::Bulk => {}
         }
-        if self.socket.is_none() {
+        if self.socket.is_none() && !self.multiplexed {
             UNAVAILABLE.fetch_add(1, Relaxed);
         }
         FlowQos {
@@ -371,6 +385,7 @@ mod tests {
         let binding = Binding {
             class: Video,
             socket: None,
+            multiplexed: false,
         };
         let mut state = binding.start();
         state.limit = 100;
@@ -381,5 +396,27 @@ mod tests {
         assert_eq!(state.summary().qos_class, Bulk);
         assert!(state.summary().demoted_bulk);
         assert_eq!(state.summary().socket_cookie, None);
+    }
+
+    #[test]
+    fn multiplexed_binding_skips_outer_fd_unavailable() {
+        let before = qos_snapshot();
+        let flow = ConnectionInfo {
+            domain: None,
+            dst_ip: "1.1.1.1".parse().unwrap(),
+            dst_port: 443,
+            src_ip: "192.168.0.10".parse().unwrap(),
+            src_port: 12345,
+            protocol: "tcp",
+            process_name: None,
+            mac: None,
+            dscp: None,
+        };
+        let binding = Binding::multiplexed(&flow, None);
+        let state = binding.start();
+        assert_eq!(state.summary().qos_class, BestEffort);
+        let after = qos_snapshot();
+        assert_eq!(after.best_effort_flows, before.best_effort_flows + 1);
+        assert_eq!(after.outer_fd_unavailable, before.outer_fd_unavailable);
     }
 }

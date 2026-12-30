@@ -38,6 +38,33 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     crate::pqc::pqc_ring_provider()
 }
 
+fn parse_hop_range_env() -> Option<(u16, u16)> {
+    let raw = std::env::var("FLIT_LANE_UDP_HOP_PORTS").ok()?;
+    let (a, b) = raw.trim().split_once('-')?;
+    let lo: u16 = a.trim().parse().ok()?;
+    let hi: u16 = b.trim().parse().ok()?;
+    (lo > 0 && lo <= hi).then_some((lo, hi))
+}
+
+fn default_udp_quic_enabled() -> bool {
+    !matches!(
+        std::env::var("FLIT_LANE_QUIC_UDP").ok().as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+fn default_udp_hop_interval_secs() -> u64 {
+    std::env::var("FLIT_LANE_UDP_HOP_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(60)
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone)]
 pub struct FlitLaneNodeConfig {
     pub id: Uuid,
@@ -49,6 +76,9 @@ pub struct FlitLaneNodeConfig {
     pub lanes: usize,
     pub pin_sha256: Option<[u8; 32]>,
     pub skip_cert_verify: bool,
+    pub udp_quic_enabled: bool,
+    pub udp_hop_ports: Option<(u16, u16)>,
+    pub udp_hop_interval_secs: u64,
 }
 
 impl FlitLaneNodeConfig {
@@ -84,6 +114,9 @@ impl FlitLaneNodeConfig {
             lanes: usize::from(flit.lanes.clamp(1, 8)),
             pin_sha256,
             skip_cert_verify: flit.tls.skip_cert_verify,
+            udp_quic_enabled: default_udp_quic_enabled(),
+            udp_hop_ports: parse_hop_range_env(),
+            udp_hop_interval_secs: default_udp_hop_interval_secs(),
         })
     }
 
@@ -95,6 +128,39 @@ impl FlitLaneNodeConfig {
 
     pub fn build_tls_connector(&self) -> Result<TlsConnector> {
         self.build_tls_connector_with_provider(ring_provider())
+    }
+
+    #[allow(deprecated)]
+    pub fn build_quic_client_config(&self) -> Result<ClientConfig> {
+        // Use compact X25519 (single-packet 1200B QUIC Initial) with pure-Rust ring provider
+        // to avoid 2-packet Initial fragmentation loss on lossy lines.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = if let Some(pin) = self.pin_sha256 {
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier {
+                    expected_sha256: pin,
+                    provider,
+                }))
+                .with_no_client_auth()
+        } else if self.skip_cert_verify {
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier { provider }))
+                .with_no_client_auth()
+        } else {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        cfg.alpn_protocols = vec![b"h3".to_vec()];
+        cfg.enable_sni = self.sni.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err();
+        Ok(cfg)
     }
 
     pub(crate) fn build_tls_connector_with_provider(
@@ -261,6 +327,10 @@ pub struct ServerConfig {
     pub fallback_addr: Option<SocketAddr>,
     #[serde(default = "default_max_skew_secs")]
     pub max_skew_secs: u64,
+    #[serde(default = "default_true")]
+    pub enable_quic_udp: bool,
+    #[serde(default)]
+    pub quic_udp_addr: Option<SocketAddr>,
 }
 
 impl ServerConfig {
@@ -277,7 +347,7 @@ impl ServerConfig {
         self.tokens_hex.iter().map(|s| decode_hex_32(s)).collect()
     }
 
-    pub fn build_tls_acceptor(&self) -> Result<TlsAcceptor> {
+    fn load_cert_and_key(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
         let cert_text = if !self.cert_pem.trim().is_empty() {
             self.cert_pem.clone()
         } else if let Some(ref p) = self.cert_file {
@@ -303,7 +373,11 @@ impl ServerConfig {
         let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
             .context("parse server private key PEM")?
             .ok_or_else(|| anyhow::anyhow!("no private key found in server PEM"))?;
+        Ok((certs, key))
+    }
 
+    pub fn build_tls_acceptor(&self) -> Result<TlsAcceptor> {
+        let (certs, key) = self.load_cert_and_key()?;
         let mut tls_cfg =
             RustlsServerConfig::builder_with_provider(crate::pqc::server_pqc_ring_provider())
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
@@ -312,6 +386,31 @@ impl ServerConfig {
                 .context("configure server TLS identity")?;
         tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
+    }
+
+    #[allow(deprecated)]
+    pub fn build_quic_server_config(&self) -> Result<quinn::ServerConfig> {
+        let (certs, key) = self.load_cert_and_key()?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = RustlsServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .context("configure server QUIC TLS identity")?;
+        tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+        tls_cfg.max_early_data_size = 0;
+
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
+            .map_err(|e| anyhow::anyhow!("quinn server rustls config: {e}"))?;
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        transport.datagram_send_buffer_size(4 * 1024 * 1024);
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
+        transport.max_idle_timeout(Some(std::time::Duration::from_secs(90).try_into().unwrap()));
+        server_cfg.transport_config(Arc::new(transport));
+        Ok(server_cfg)
     }
 }
 
@@ -373,6 +472,8 @@ pub fn generate_server_bundle(opts: &KeygenOptions) -> Result<GeneratedServerBun
         tokens_hex: vec![token_hex.clone()],
         fallback_addr: None,
         max_skew_secs: default_max_skew_secs(),
+        enable_quic_udp: true,
+        quic_udp_addr: None,
     };
     Ok(GeneratedServerBundle {
         server_config,

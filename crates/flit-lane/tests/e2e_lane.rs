@@ -913,8 +913,10 @@ async fn elastic_overflow_lanes_isolate_new_tcp_when_all_warm_data_lanes_are_occ
 
 #[tokio::test]
 async fn concurrent_udp_sessions_spread_across_multiple_lanes_after_express_lane_occupied() {
-    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
     assert_eq!(node_cfg.lanes, 5);
+    // Explicitly test the UDP-over-TCP fallback multi-lane sharding path.
+    node_cfg.udp_quic_enabled = false;
 
     let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_target = udp_echo.local_addr().unwrap();

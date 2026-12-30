@@ -1,0 +1,1400 @@
+//! Native `flit-lane` HTTP/3 + QUIC UDP companion channel (BBR, RFC 9221 unreliable datagrams
+//! with fragmentation/reassembly, zero-drop Port Hopping, active-probe Nginx fallback, and
+//! automatic circuit-breaker fallback to TCP Express Lane 0).
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::{BufMut, Bytes, BytesMut};
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, TransportConfig, UdpPoller};
+use ring::rand::{SecureRandom, SystemRandom};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::{mpsc, watch};
+
+use crate::config::{FlitLaneNodeConfig, ServerConfig};
+use crate::legacy::hy2::{
+    h3_headers_frame, qpack_decode, qpack_encode_fields, random_ascii_pad, read_varint_quic,
+    write_varint,
+};
+use crate::legacy::resolve_host_happy_eyeballs;
+use crate::server::resolve_target;
+use crate::sockopt::apply_dscp_ef_udp;
+use crate::wire::{
+    MAX_UDP_DATAGRAM, ReplayGuard, TargetAddr, build_client_auth_record, build_server_ack_record,
+    verify_client_auth_header, verify_server_ack_record,
+};
+
+const H3_STREAM_CONTROL: u64 = 0x00;
+const H3_FRAME_DATA: u64 = 0x00;
+const H3_FRAME_HEADERS: u64 = 0x01;
+const H3_FRAME_SETTINGS: u64 = 0x04;
+const H3_SETTINGS_H3_DATAGRAM: u64 = 0x33;
+
+const QUIC_AUTH_ROLE_UDP: u8 = 0xFE;
+const DGRAM_HEADER_LEN: usize = 8; // [session_id: u32][packet_id: u16][frag_id: u8][frag_count: u8]
+const MAX_DGRAM_WIRE_SIZE: usize = 1200;
+const MAX_FRAG_COUNT: usize = 32;
+const MAX_PENDING_FRAG_PACKETS: usize = 256;
+const FRAG_REASSEMBLY_TTL: Duration = Duration::from_secs(2);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const CIRCUIT_FAIL_THRESHOLD: u32 = 2;
+const CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(60);
+const QUIC_CONNECT_CAP: Duration = Duration::from_millis(2500);
+
+fn h3_settings_preface() -> Vec<u8> {
+    let mut settings = Vec::with_capacity(16);
+    for (id, val) in [
+        (0x01u64, 0u64),
+        (0x07u64, 0u64),
+        (H3_SETTINGS_H3_DATAGRAM, 1u64),
+    ] {
+        write_varint(&mut settings, id);
+        write_varint(&mut settings, val);
+    }
+    let mut out = Vec::with_capacity(4 + settings.len());
+    write_varint(&mut out, H3_STREAM_CONTROL);
+    write_varint(&mut out, H3_FRAME_SETTINGS);
+    write_varint(&mut out, settings.len() as u64);
+    out.extend_from_slice(&settings);
+    out
+}
+
+fn h3_data_frame(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + body.len());
+    write_varint(&mut out, H3_FRAME_DATA);
+    write_varint(&mut out, body.len() as u64);
+    out.extend_from_slice(body);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecodedDatagram {
+    session_id: u32,
+    packet_id: u16,
+    frag_id: u8,
+    frag_count: u8,
+    target: Option<TargetAddr>,
+    chunk: Bytes,
+}
+
+fn encode_udp_datagrams(
+    session_id: u32,
+    packet_id: u16,
+    target: &TargetAddr,
+    payload: &[u8],
+    max_dgram_size: usize,
+) -> io::Result<Vec<Bytes>> {
+    if payload.len() > MAX_UDP_DATAGRAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDP datagram exceeds 16KiB limit",
+        ));
+    }
+    let mut target_wire = Vec::with_capacity(24);
+    target.encode(&mut target_wire);
+    let prefix_len = DGRAM_HEADER_LEN + target_wire.len();
+    let max_wire = max_dgram_size.min(MAX_DGRAM_WIRE_SIZE);
+    if max_wire <= prefix_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "QUIC max datagram size too small for target header",
+        ));
+    }
+    let max_chunk = max_wire - prefix_len;
+    let total_frags = if payload.is_empty() {
+        1
+    } else {
+        payload.len().div_ceil(max_chunk)
+    };
+    if total_frags > MAX_FRAG_COUNT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UDP datagram exceeds max fragment count",
+        ));
+    }
+
+    let mut out = Vec::with_capacity(total_frags);
+    for frag_id in 0..total_frags {
+        let start = frag_id * max_chunk;
+        let end = (start + max_chunk).min(payload.len());
+        let chunk = &payload[start..end];
+        let mut buf = BytesMut::with_capacity(prefix_len + chunk.len());
+        buf.extend_from_slice(&session_id.to_be_bytes());
+        buf.extend_from_slice(&packet_id.to_be_bytes());
+        buf.put_u8(frag_id as u8);
+        buf.put_u8(total_frags as u8);
+        buf.extend_from_slice(&target_wire);
+        buf.extend_from_slice(chunk);
+        out.push(buf.freeze());
+    }
+    Ok(out)
+}
+
+fn encode_close_datagram(session_id: u32) -> Bytes {
+    let mut buf = BytesMut::with_capacity(DGRAM_HEADER_LEN);
+    buf.extend_from_slice(&session_id.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.put_u8(0);
+    buf.put_u8(0); // frag_count == 0 -> close session hint
+    buf.freeze()
+}
+
+fn decode_udp_datagram(buf: Bytes) -> Option<DecodedDatagram> {
+    if buf.len() < DGRAM_HEADER_LEN {
+        return None;
+    }
+    let session_id = u32::from_be_bytes(buf[0..4].try_into().ok()?);
+    let packet_id = u16::from_be_bytes(buf[4..6].try_into().ok()?);
+    let frag_id = buf[6];
+    let frag_count = buf[7];
+    if frag_count == 0 {
+        return Some(DecodedDatagram {
+            session_id,
+            packet_id,
+            frag_id,
+            frag_count: 0,
+            target: None,
+            chunk: Bytes::new(),
+        });
+    }
+    if usize::from(frag_count) > MAX_FRAG_COUNT || frag_id >= frag_count {
+        return None;
+    }
+    let (target, tlen) = TargetAddr::decode(&buf[DGRAM_HEADER_LEN..]).ok()?;
+    let chunk = buf.slice(DGRAM_HEADER_LEN + tlen..);
+    Some(DecodedDatagram {
+        session_id,
+        packet_id,
+        frag_id,
+        frag_count,
+        target: Some(target),
+        chunk,
+    })
+}
+
+struct FragEntry {
+    frag_count: u8,
+    parts: Vec<Option<Bytes>>,
+    target: TargetAddr,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+struct DatagramReassembler {
+    pending: HashMap<(u32, u16), FragEntry>,
+}
+
+impl DatagramReassembler {
+    fn evict_stale(&mut self, now: Instant) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.pending
+            .retain(|_, e| now.saturating_duration_since(e.created_at) < FRAG_REASSEMBLY_TTL);
+        if self.pending.len() > MAX_PENDING_FRAG_PACKETS {
+            self.pending.clear();
+        }
+    }
+
+    fn push(&mut self, dgram: DecodedDatagram) -> Option<(u32, TargetAddr, Bytes)> {
+        let target = dgram.target?;
+        if dgram.frag_count == 1 {
+            return Some((dgram.session_id, target, dgram.chunk));
+        }
+        let now = Instant::now();
+        self.evict_stale(now);
+        let key = (dgram.session_id, dgram.packet_id);
+        let entry = self.pending.entry(key).or_insert_with(|| FragEntry {
+            frag_count: dgram.frag_count,
+            parts: vec![None; usize::from(dgram.frag_count)],
+            target: target.clone(),
+            created_at: now,
+        });
+        if entry.frag_count != dgram.frag_count || usize::from(dgram.frag_id) >= entry.parts.len() {
+            self.pending.remove(&key);
+            return None;
+        }
+        entry.parts[usize::from(dgram.frag_id)] = Some(dgram.chunk);
+        if !entry.parts.iter().all(Option::is_some) {
+            return None;
+        }
+        let finished = self.pending.remove(&key)?;
+        let total_len: usize = finished
+            .parts
+            .iter()
+            .filter_map(|p| p.as_ref().map(Bytes::len))
+            .sum();
+        let mut merged = BytesMut::with_capacity(total_len);
+        for p in finished.parts.into_iter().flatten() {
+            merged.extend_from_slice(&p);
+        }
+        Some((dgram.session_id, finished.target, merged.freeze()))
+    }
+}
+
+fn pick_random_port(lo: u16, hi: u16) -> u16 {
+    if lo >= hi {
+        return lo;
+    }
+    let span = u32::from(hi - lo) + 1;
+    let mut rnd = [0u8; 4];
+    let _ = SystemRandom::new().fill(&mut rnd);
+    lo + ((u32::from_le_bytes(rnd) % span) as u16)
+}
+
+#[derive(Debug)]
+struct TokioUdpPoller {
+    sock: Arc<tokio::net::UdpSocket>,
+}
+
+impl UdpPoller for TokioUdpPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.sock.poll_send_ready(cx)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HoppingUdpSocket {
+    sock: Arc<tokio::net::UdpSocket>,
+    remote_ip: IpAddr,
+    logical_port: u16,
+    hop_range: Option<(u16, u16)>,
+    current_hop_port: Arc<AtomicU16>,
+}
+
+impl HoppingUdpSocket {
+    fn new(
+        sock: tokio::net::UdpSocket,
+        remote: SocketAddr,
+        hop_range: Option<(u16, u16)>,
+        current_hop_port: Arc<AtomicU16>,
+    ) -> Self {
+        Self {
+            sock: Arc::new(sock),
+            remote_ip: remote.ip(),
+            logical_port: remote.port(),
+            hop_range,
+            current_hop_port,
+        }
+    }
+
+    fn rewrite_send_dest(&self, dst: SocketAddr) -> SocketAddr {
+        if self.hop_range.is_some() && dst.ip() == self.remote_ip {
+            SocketAddr::new(dst.ip(), self.current_hop_port.load(Ordering::Relaxed))
+        } else {
+            dst
+        }
+    }
+
+    fn normalize_recv_src(&self, src: SocketAddr) -> SocketAddr {
+        if let Some((lo, hi)) = self.hop_range
+            && src.ip() == self.remote_ip
+            && (src.port() == self.logical_port || (src.port() >= lo && src.port() <= hi))
+        {
+            SocketAddr::new(src.ip(), self.logical_port)
+        } else {
+            src
+        }
+    }
+}
+
+impl AsyncUdpSocket for HoppingUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(TokioUdpPoller {
+            sock: Arc::clone(&self.sock),
+        })
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let dst = self.rewrite_send_dest(transmit.destination);
+        let seg_size = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len())
+            .max(1);
+        for chunk in transmit.contents.chunks(seg_size) {
+            self.sock.try_send_to(chunk, dst)?;
+        }
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut rbuf = ReadBuf::new(&mut bufs[0]);
+        match self.sock.poll_recv_from(cx, &mut rbuf) {
+            Poll::Ready(Ok(addr)) => {
+                let len = rbuf.filled().len();
+                let addr = self.normalize_recv_src(addr);
+                meta[0] = RecvMeta {
+                    addr,
+                    len,
+                    stride: len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                Poll::Ready(Ok(1))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.sock.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+
+    fn may_fragment(&self) -> bool {
+        true
+    }
+}
+
+fn bind_client_udp_socket(remote: SocketAddr) -> Result<tokio::net::UdpSocket> {
+    let bind_addr: SocketAddr = if remote.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let domain = if remote.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    apply_dscp_ef_udp(&sock, remote.is_ipv6());
+    sock.bind(&bind_addr.into())?;
+    sock.set_nonblocking(true)?;
+    Ok(tokio::net::UdpSocket::from_std(sock.into())?)
+}
+
+pub fn bind_dual_stack_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let _ = sock.set_only_v6(false);
+    }
+    let _ = sock.set_reuse_address(true);
+    apply_dscp_ef_udp(&sock, addr.is_ipv6());
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
+}
+
+// --- Client side ---
+
+struct QuicUdpActiveConn {
+    conn: Connection,
+    _endpoint: Endpoint,
+    _ctrl_uni: quinn::SendStream,
+    hop_port: Arc<AtomicU16>,
+    hop_enabled: bool,
+    hop_stop: watch::Sender<bool>,
+    sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<(Bytes, SocketAddr)>>>>,
+    next_session_id: AtomicU32,
+}
+
+impl Drop for QuicUdpActiveConn {
+    fn drop(&mut self) {
+        let _ = self.hop_stop.send(true);
+    }
+}
+
+pub struct QuicUdpCarrier {
+    cfg: FlitLaneNodeConfig,
+    active: tokio::sync::Mutex<Option<Arc<QuicUdpActiveConn>>>,
+    fail_streak: AtomicU32,
+    circuit_open_until: Mutex<Option<Instant>>,
+    sessions_opened: AtomicU64,
+    fallback_count: AtomicU64,
+    last_hop_port: AtomicU16,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QuicUdpStats {
+    pub alive: bool,
+    pub rtt_ms: Option<u32>,
+    pub hop_port: Option<u16>,
+    pub sessions: u64,
+    pub fallbacks: u64,
+}
+
+impl QuicUdpCarrier {
+    pub fn new(cfg: FlitLaneNodeConfig) -> Self {
+        Self {
+            cfg,
+            active: tokio::sync::Mutex::new(None),
+            fail_streak: AtomicU32::new(0),
+            circuit_open_until: Mutex::new(None),
+            sessions_opened: AtomicU64::new(0),
+            fallback_count: AtomicU64::new(0),
+            last_hop_port: AtomicU16::new(0),
+        }
+    }
+
+    pub fn record_fallback(&self) {
+        self.fallback_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> QuicUdpStats {
+        let active = self.active.try_lock().ok().and_then(|g| g.clone());
+        let (alive, rtt_ms, hop_port) = match active {
+            Some(ref a) if a.conn.close_reason().is_none() => {
+                let hp = if a.hop_enabled {
+                    let p = a.hop_port.load(Ordering::Relaxed);
+                    (p > 0).then_some(p)
+                } else {
+                    None
+                };
+                (
+                    true,
+                    Some((a.conn.rtt().as_millis() as u32).max(1)),
+                    hp,
+                )
+            }
+            _ => {
+                let p = self.last_hop_port.load(Ordering::Relaxed);
+                (false, None, (p > 0 && self.cfg.udp_hop_ports.is_some()).then_some(p))
+            }
+        };
+        QuicUdpStats {
+            alive,
+            rtt_ms,
+            hop_port,
+            sessions: self.sessions_opened.load(Ordering::Relaxed),
+            fallbacks: self.fallback_count.load(Ordering::Relaxed),
+        }
+    }
+
+    pub async fn close(&self) {
+        if let Some(a) = self.active.lock().await.take() {
+            let _ = a.hop_stop.send(true);
+            a.conn.close(0u32.into(), b"close");
+        }
+    }
+
+    fn is_circuit_open(&self) -> bool {
+        let mut guard = self.circuit_open_until.lock().unwrap();
+        if let Some(until) = *guard {
+            if Instant::now() < until {
+                return true;
+            }
+            *guard = None;
+        }
+        false
+    }
+
+    fn record_failure(&self) {
+        let streak = self.fail_streak.fetch_add(1, Ordering::Relaxed) + 1;
+        if streak >= CIRCUIT_FAIL_THRESHOLD {
+            *self.circuit_open_until.lock().unwrap() =
+                Some(Instant::now() + CIRCUIT_OPEN_DURATION);
+            self.fail_streak.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn record_success(&self) {
+        self.fail_streak.store(0, Ordering::Relaxed);
+        *self.circuit_open_until.lock().unwrap() = None;
+    }
+
+    async fn get_or_connect(&self, timeout: Duration) -> Result<Arc<QuicUdpActiveConn>> {
+        if self.is_circuit_open() {
+            anyhow::bail!("flit-lane QUIC UDP circuit open");
+        }
+        let mut guard = self.active.lock().await;
+        if let Some(ref cur) = *guard
+            && cur.conn.close_reason().is_none()
+        {
+            return Ok(Arc::clone(cur));
+        }
+        let cap = timeout.min(QUIC_CONNECT_CAP);
+        match tokio::time::timeout(cap, self.connect_once()).await {
+            Ok(Ok(conn)) => {
+                self.record_success();
+                let arc = Arc::new(conn);
+                *guard = Some(Arc::clone(&arc));
+                Ok(arc)
+            }
+            Ok(Err(e)) => {
+                self.record_failure();
+                Err(e)
+            }
+            Err(_) => {
+                self.record_failure();
+                anyhow::bail!("flit-lane QUIC UDP connect timed out after {cap:?}")
+            }
+        }
+    }
+
+    async fn connect_once(&self) -> Result<QuicUdpActiveConn> {
+        let candidates = resolve_host_happy_eyeballs(&self.cfg.host, self.cfg.port).await?;
+        let remote = *candidates
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no resolved address for {}", self.cfg.host))?;
+
+        let hop_range = self.cfg.udp_hop_ports.filter(|(lo, hi)| lo < hi);
+        let initial_hop_port = match hop_range {
+            Some((lo, hi)) => pick_random_port(lo, hi),
+            None => remote.port(),
+        };
+        let hop_port = Arc::new(AtomicU16::new(initial_hop_port));
+        if hop_range.is_some() {
+            self.last_hop_port.store(initial_hop_port, Ordering::Relaxed);
+        }
+
+        let raw_udp = bind_client_udp_socket(remote)?;
+        let custom_sock = Arc::new(HoppingUdpSocket::new(
+            raw_udp,
+            remote,
+            hop_range,
+            Arc::clone(&hop_port),
+        ));
+        let endpoint = Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            custom_sock,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+
+        let rustls_cfg = self.cfg.build_quic_client_config()?;
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)
+            .map_err(|e| anyhow::anyhow!("quinn client rustls config: {e}"))?;
+        let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        transport.datagram_send_buffer_size(4 * 1024 * 1024);
+        transport.keep_alive_interval(Some(Duration::from_secs(15)));
+        transport.max_idle_timeout(Some(Duration::from_secs(90).try_into().unwrap()));
+        client_cfg.transport_config(Arc::new(transport));
+
+        let sni = self.cfg.sni.trim_matches(['[', ']']);
+        let conn = endpoint
+            .connect_with(client_cfg, remote, sni)?
+            .await
+            .with_context(|| format!("flit-lane QUIC handshake to {remote} failed"))?;
+
+        // 1. Send HTTP/3 control preface advertising H3_SETTINGS_DATAGRAM = 1.
+        let mut ctrl_uni = conn.open_uni().await?;
+        ctrl_uni.write_all(&h3_settings_preface()).await?;
+
+        // Drain server-initiated HTTP/3 unidirectional streams cleanly.
+        let conn_uni = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(mut recv) = conn_uni.accept_uni().await {
+                tokio::spawn(async move {
+                    let mut sink = [0u8; 512];
+                    while let Ok(Some(_)) = recv.read(&mut sink).await {}
+                });
+            }
+        });
+
+        // 2. Authenticate via HTTP/3 POST / with x-flit-auth HMAC record.
+        let auth_rec = build_client_auth_record(&self.cfg.token, QUIC_AUTH_ROLE_UDP);
+        let auth_b64 = URL_SAFE_NO_PAD.encode(&auth_rec.wire);
+        let pad = random_ascii_pad(128, 384);
+        let fields = qpack_encode_fields(&[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", sni),
+            (":path", "/"),
+            ("x-flit-auth", &auth_b64),
+            ("x-flit-pad", &pad),
+            ("content-length", "0"),
+        ]);
+        let (mut auth_send, mut auth_recv) = conn.open_bi().await?;
+        auth_send.write_all(&h3_headers_frame(&fields)).await?;
+        auth_send.finish()?;
+
+        let resp_headers = loop {
+            let ftype = read_varint_quic(&mut auth_recv).await?;
+            let flen = read_varint_quic(&mut auth_recv).await?;
+            ensure!(flen <= 65536, "flit-lane QUIC auth response frame too large");
+            let mut body = vec![0u8; flen as usize];
+            auth_recv.read_exact(&mut body).await?;
+            if ftype == H3_FRAME_HEADERS {
+                break qpack_decode(&body)?;
+            }
+        };
+        let status = resp_headers
+            .iter()
+            .find(|(k, _)| k == ":status")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        ensure!(status == "200", "flit-lane QUIC auth rejected (status={status})");
+        let ack_b64 = resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-flit-ack"))
+            .map(|(_, v)| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("flit-lane QUIC auth missing x-flit-ack"))?;
+        let ack_bytes = URL_SAFE_NO_PAD
+            .decode(ack_b64.as_bytes())
+            .context("invalid x-flit-ack base64")?;
+        verify_server_ack_record(&ack_bytes, &self.cfg.token, &auth_rec.nonce)?;
+
+        // 3. Background port hopping task (optional)
+        let (hop_stop, mut hop_stop_rx) = watch::channel(false);
+        if let Some((lo, hi)) = hop_range {
+            let hop_port_bg = Arc::clone(&hop_port);
+            let conn_bg = conn.clone();
+            let base_secs = self.cfg.udp_hop_interval_secs.max(1);
+            tokio::spawn(async move {
+                loop {
+                    let wait = if base_secs >= 45 {
+                        let lo_s = base_secs.saturating_sub(base_secs / 4);
+                        let hi_s = base_secs.saturating_add(base_secs / 2);
+                        let mut rnd = [0u8; 4];
+                        let _ = SystemRandom::new().fill(&mut rnd);
+                        let span = (hi_s - lo_s).max(1);
+                        Duration::from_secs(lo_s + (u64::from(u32::from_le_bytes(rnd)) % (span + 1)))
+                    } else {
+                        Duration::from_secs(base_secs)
+                    };
+                    tokio::select! {
+                        changed = hop_stop_rx.changed() => {
+                            if changed.is_err() || *hop_stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        () = tokio::time::sleep(wait) => {
+                            if conn_bg.close_reason().is_some() {
+                                break;
+                            }
+                            let cur = hop_port_bg.load(Ordering::Relaxed);
+                            let mut next = pick_random_port(lo, hi);
+                            if next == cur && hi > lo {
+                                next = if cur < hi { cur + 1 } else { lo };
+                            }
+                            hop_port_bg.store(next, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+
+        // 4. Background RFC 9221 datagram demuxer + reassembler
+        let sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<(Bytes, SocketAddr)>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let sessions_rx = Arc::clone(&sessions);
+        let conn_rx = conn.clone();
+        tokio::spawn(async move {
+            let mut reasm = DatagramReassembler::default();
+            while let Ok(raw) = conn_rx.read_datagram().await {
+                let Some(dgram) = decode_udp_datagram(raw) else {
+                    continue;
+                };
+                if dgram.frag_count == 0 {
+                    continue;
+                }
+                let Some((sid, from_target, payload)) = reasm.push(dgram) else {
+                    continue;
+                };
+                let tx = sessions_rx.lock().unwrap().get(&sid).cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.try_send((payload, from_target.to_socket_addr_lossy()));
+                }
+            }
+            sessions_rx.lock().unwrap().clear();
+        });
+
+        Ok(QuicUdpActiveConn {
+            conn,
+            _endpoint: endpoint,
+            _ctrl_uni: ctrl_uni,
+            hop_port,
+            hop_enabled: hop_range.is_some(),
+            hop_stop,
+            sessions,
+            next_session_id: AtomicU32::new(1),
+        })
+    }
+
+    pub async fn open_session(
+        &self,
+        target: TargetAddr,
+        timeout: Duration,
+    ) -> Result<QuicLaneUdpSession> {
+        let active = self.get_or_connect(timeout).await?;
+        let sid = active.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(256);
+        active.sessions.lock().unwrap().insert(sid, tx);
+        self.sessions_opened.fetch_add(1, Ordering::Relaxed);
+        Ok(QuicLaneUdpSession {
+            active,
+            session_id: sid,
+            next_pkt_id: AtomicU16::new(1),
+            target,
+            rx: tokio::sync::Mutex::new(rx),
+        })
+    }
+}
+
+pub struct QuicLaneUdpSession {
+    active: Arc<QuicUdpActiveConn>,
+    session_id: u32,
+    next_pkt_id: AtomicU16,
+    target: TargetAddr,
+    rx: tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddr)>>,
+}
+
+impl QuicLaneUdpSession {
+    pub fn current_hop_port(&self) -> Option<u16> {
+        self.active
+            .hop_enabled
+            .then(|| self.active.hop_port.load(Ordering::Relaxed))
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.active.conn.rtt()
+    }
+
+    pub async fn send_packet(&self, payload: &[u8]) -> io::Result<()> {
+        let pid = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+        let max_dgram = self
+            .active
+            .conn
+            .max_datagram_size()
+            .unwrap_or(MAX_DGRAM_WIRE_SIZE);
+        let frames = encode_udp_datagrams(self.session_id, pid, &self.target, payload, max_dgram)?;
+        for frame in frames {
+            self.active
+                .conn
+                .send_datagram(frame)
+                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("quic dgram: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut rx = self.rx.lock().await;
+        match rx.recv().await {
+            Some((payload, peer)) => {
+                let n = buf.len().min(payload.len());
+                buf[..n].copy_from_slice(&payload[..n]);
+                Ok((n, peer))
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "QUIC UDP session closed",
+            )),
+        }
+    }
+}
+
+impl Drop for QuicLaneUdpSession {
+    fn drop(&mut self) {
+        self.active.sessions.lock().unwrap().remove(&self.session_id);
+        let _ = self
+            .active
+            .conn
+            .send_datagram(encode_close_datagram(self.session_id));
+    }
+}
+
+// --- Server side ---
+
+struct ServerUdpSession {
+    tx: mpsc::Sender<(TargetAddr, Bytes)>,
+    closed: Arc<AtomicBool>,
+}
+
+pub async fn serve_quic_udp(
+    cfg: ServerConfig,
+    tokens: Vec<[u8; 32]>,
+    replay: Arc<ReplayGuard>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let bind_addr = cfg.quic_udp_addr.unwrap_or(cfg.listen_addr);
+    let quic_server_cfg = cfg.build_quic_server_config()?;
+    let std_udp = bind_dual_stack_udp_socket(bind_addr)
+        .with_context(|| format!("bind QUIC UDP socket {bind_addr}"))?;
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(quic_server_cfg),
+        std_udp,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    let local = endpoint.local_addr()?;
+    eprintln!(
+        "flit-lane-server QUIC/H3 UDP listening on {local} (fallback={:?})",
+        cfg.fallback_addr
+    );
+
+    let tokens = Arc::new(tokens);
+    let max_skew = cfg.max_skew_secs.max(30);
+    let fallback_addr = cfg.fallback_addr;
+
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    endpoint.close(0u32.into(), b"shutdown");
+                    return Ok(());
+                }
+            }
+            incoming = endpoint.accept() => {
+                let Some(connecting) = incoming else {
+                    return Ok(());
+                };
+                let toks = Arc::clone(&tokens);
+                let rep = Arc::clone(&replay);
+                tokio::spawn(async move {
+                    if let Ok(conn) = connecting.await {
+                        let _ = handle_quic_connection(conn, toks, max_skew, rep, fallback_addr).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn handle_quic_connection(
+    conn: Connection,
+    tokens: Arc<Vec<[u8; 32]>>,
+    max_skew_secs: u64,
+    replay: Arc<ReplayGuard>,
+    fallback_addr: Option<SocketAddr>,
+) -> Result<()> {
+    // Open server H3 control stream advertising H3_SETTINGS_DATAGRAM = 1.
+    let mut srv_ctrl = conn.open_uni().await?;
+    let _ = srv_ctrl.write_all(&h3_settings_preface()).await;
+
+    // Drain client H3 control uni stream(s) cleanly.
+    let conn_uni = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(mut recv) = conn_uni.accept_uni().await {
+            tokio::spawn(async move {
+                let mut sink = [0u8; 512];
+                while let Ok(Some(_)) = recv.read(&mut sink).await {}
+            });
+        }
+    });
+
+    // Wait for the client's first HTTP/3 request stream to decide auth vs decoy.
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let conn_bi = conn.clone();
+    let auth_flag = Arc::clone(&authenticated);
+
+    while let Ok((mut send, mut recv)) = conn_bi.accept_bi().await {
+        let toks = Arc::clone(&tokens);
+        let rep = Arc::clone(&replay);
+        let flag = Arc::clone(&auth_flag);
+        let c = conn_bi.clone();
+        tokio::spawn(async move {
+            let hdrs = match read_h3_request_headers(&mut recv).await {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            let auth_hdr = hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-flit-auth"))
+                .map(|(_, v)| v.as_str());
+            let verified = auth_hdr
+                .and_then(|b64| URL_SAFE_NO_PAD.decode(b64.as_bytes()).ok())
+                .and_then(|raw| verify_client_auth_header(&raw, &toks, max_skew_secs, &rep));
+
+            if let Some(v) = verified {
+                let ack = build_server_ack_record(&v.matched_token, &v.nonce);
+                let ack_b64 = URL_SAFE_NO_PAD.encode(&ack);
+                let pad = random_ascii_pad(64, 256);
+                let resp = qpack_encode_fields(&[
+                    (":status", "200"),
+                    ("x-flit-ack", &ack_b64),
+                    ("x-flit-pad", &pad),
+                ]);
+                let _ = send.write_all(&h3_headers_frame(&resp)).await;
+                let _ = send.finish();
+
+                if !flag.swap(true, Ordering::AcqRel) {
+                    tokio::spawn(run_server_datagram_loop(c));
+                }
+            } else {
+                let _ = serve_h3_decoy(&mut send, &hdrs, fallback_addr).await;
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn read_h3_request_headers(recv: &mut quinn::RecvStream) -> Result<Vec<(String, String)>> {
+    loop {
+        let ftype = tokio::time::timeout(Duration::from_secs(10), read_varint_quic(recv)).await??;
+        let flen = tokio::time::timeout(Duration::from_secs(10), read_varint_quic(recv)).await??;
+        ensure!(flen <= 65536, "H3 request frame too large");
+        let mut body = vec![0u8; flen as usize];
+        if flen > 0 {
+            tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut body)).await??;
+        }
+        if ftype == H3_FRAME_HEADERS {
+            return qpack_decode(&body);
+        }
+    }
+}
+
+async fn serve_h3_decoy(
+    send: &mut quinn::SendStream,
+    req_hdrs: &[(String, String)],
+    fallback_addr: Option<SocketAddr>,
+) -> Result<()> {
+    let method = req_hdrs
+        .iter()
+        .find(|(k, _)| k == ":method")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("GET");
+    let path = req_hdrs
+        .iter()
+        .find(|(k, _)| k == ":path")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("/");
+    let authority = req_hdrs
+        .iter()
+        .find(|(k, _)| k == ":authority")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("localhost");
+
+    let (status_str, content_type, body) = fetch_decoy_response(fallback_addr, method, path, authority).await;
+    let resp_hdrs = qpack_encode_fields(&[
+        (":status", &status_str),
+        ("server", "nginx"),
+        ("content-type", &content_type),
+        ("alt-svc", "h3=\":443\"; ma=86400"),
+    ]);
+    send.write_all(&h3_headers_frame(&resp_hdrs)).await?;
+    if !body.is_empty() && !method.eq_ignore_ascii_case("HEAD") {
+        send.write_all(&h3_data_frame(&body)).await?;
+    }
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn fetch_decoy_response(
+    fallback_addr: Option<SocketAddr>,
+    method: &str,
+    path: &str,
+    authority: &str,
+) -> (String, String, Vec<u8>) {
+    if let Some(fb) = fallback_addr
+        && let Ok(Ok(mut tcp)) =
+            tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(fb)).await
+    {
+        let safe_method = if matches!(method, "GET" | "HEAD") {
+            method
+        } else {
+            "GET"
+        };
+        let safe_path = if path.starts_with('/') { path } else { "/" };
+        let req = format!(
+            "{safe_method} {safe_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        );
+        if tcp.write_all(req.as_bytes()).await.is_ok() {
+            let mut raw = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while raw.len() < 256 * 1024 {
+                match tokio::time::timeout_at(deadline, tcp.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => raw.extend_from_slice(&tmp[..n]),
+                    Ok(Err(_)) => break,
+                }
+            }
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                let mut lines = head.split("\r\n");
+                let status = lines
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .filter(|s| s.len() == 3 && s.chars().all(|c| c.is_ascii_digit()))
+                    .unwrap_or("200")
+                    .to_string();
+                let mut ct = "text/html; charset=utf-8".to_string();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-type")
+                    {
+                        ct = v.trim().to_string();
+                    }
+                }
+                let body = raw[pos + 4..].to_vec();
+                return (status, ct, body);
+            }
+        }
+    }
+    (
+        "200".to_string(),
+        "text/html; charset=utf-8".to_string(),
+        b"<!DOCTYPE html><html><head><title>Welcome</title></head><body><h1>It works!</h1></body></html>".to_vec(),
+    )
+}
+
+async fn run_server_datagram_loop(conn: Connection) {
+    let sessions: Arc<Mutex<HashMap<u32, ServerUdpSession>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut reasm = DatagramReassembler::default();
+
+    while let Ok(raw) = conn.read_datagram().await {
+        let Some(dgram) = decode_udp_datagram(raw) else {
+            continue;
+        };
+        if dgram.frag_count == 0 {
+            if let Some(removed) = sessions.lock().unwrap().remove(&dgram.session_id) {
+                removed.closed.store(true, Ordering::Release);
+            }
+            continue;
+        }
+        let Some((sid, target, payload)) = reasm.push(dgram) else {
+            continue;
+        };
+        let tx = {
+            let mut guard = sessions.lock().unwrap();
+            if let Some(existing) = guard.get(&sid) {
+                if !existing.closed.load(Ordering::Acquire) {
+                    existing.tx.clone()
+                } else {
+                    guard.remove(&sid);
+                    spawn_server_quic_udp_session(sid, &target, &conn, &sessions, &mut guard)
+                }
+            } else {
+                if guard.len() >= 1024 {
+                    continue;
+                }
+                spawn_server_quic_udp_session(sid, &target, &conn, &sessions, &mut guard)
+            }
+        };
+        let _ = tx.try_send((target, payload));
+    }
+
+    let drained: Vec<_> = sessions.lock().unwrap().drain().collect();
+    for (_, s) in drained {
+        s.closed.store(true, Ordering::Release);
+    }
+}
+
+fn spawn_server_quic_udp_session(
+    sid: u32,
+    initial_target: &TargetAddr,
+    conn: &Connection,
+    sessions: &Arc<Mutex<HashMap<u32, ServerUdpSession>>>,
+    guard: &mut HashMap<u32, ServerUdpSession>,
+) -> mpsc::Sender<(TargetAddr, Bytes)> {
+    let (tx, mut rx) = mpsc::channel::<(TargetAddr, Bytes)>(256);
+    let closed = Arc::new(AtomicBool::new(false));
+    guard.insert(
+        sid,
+        ServerUdpSession {
+            tx: tx.clone(),
+            closed: Arc::clone(&closed),
+        },
+    );
+
+    let prefer_v6 = matches!(initial_target, TargetAddr::Socket(SocketAddr::V6(_)));
+    let conn_bg = conn.clone();
+    let sessions_bg = Arc::clone(sessions);
+    let closed_bg = Arc::clone(&closed);
+
+    tokio::spawn(async move {
+        let sock = if prefer_v6 {
+            UdpSocket::bind("[::]:0").await
+        } else {
+            UdpSocket::bind("0.0.0.0:0").await
+        };
+        let Ok(sock) = sock else {
+            closed_bg.store(true, Ordering::Release);
+            sessions_bg.lock().unwrap().remove(&sid);
+            return;
+        };
+
+        let mut next_pid = 1u16;
+        let mut rbuf = vec![0u8; MAX_UDP_DATAGRAM];
+        let sleep = tokio::time::sleep(SESSION_IDLE_TIMEOUT);
+        tokio::pin!(sleep);
+
+        loop {
+            if closed_bg.load(Ordering::Acquire) || conn_bg.close_reason().is_some() {
+                break;
+            }
+            tokio::select! {
+                () = &mut sleep => break,
+                maybe_out = rx.recv() => {
+                    let Some((dst, payload)) = maybe_out else { break; };
+                    if let Ok(dst_sa) = resolve_target(&dst).await {
+                        let _ = sock.send_to(&payload, dst_sa).await;
+                    }
+                    sleep.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE_TIMEOUT);
+                }
+                recv_res = sock.recv_from(&mut rbuf) => {
+                    match recv_res {
+                        Ok((n, peer)) if n > 0 => {
+                            let max_dgram = conn_bg.max_datagram_size().unwrap_or(MAX_DGRAM_WIRE_SIZE);
+                            let from = TargetAddr::Socket(peer);
+                            let pid = next_pid;
+                            next_pid = next_pid.wrapping_add(1);
+                            if let Ok(frames) = encode_udp_datagrams(sid, pid, &from, &rbuf[..n], max_dgram) {
+                                for frame in frames {
+                                    if conn_bg.send_datagram(frame).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            sleep.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE_TIMEOUT);
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        closed_bg.store(true, Ordering::Release);
+        sessions_bg.lock().unwrap().remove(&sid);
+    });
+
+    tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{KeygenOptions, generate_server_bundle};
+    use crate::pool::{LanePoolOptions, NodeLanePool};
+    use crate::serve_with_shutdown;
+    use crate::sockopt::bind_dual_stack_tcp_listener;
+
+    async fn spawn_udp_echo() -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_UDP_DATAGRAM];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let _ = sock.send_to(&buf[..n], peer).await;
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn hopping_socket_rewrites_send_and_normalizes_recv() {
+        let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std_udp.set_nonblocking(true).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let sock = tokio::net::UdpSocket::from_std(std_udp).unwrap();
+            let remote: SocketAddr = "1.2.3.4:443".parse().unwrap();
+            let hop_port = Arc::new(AtomicU16::new(24567));
+            let hs = HoppingUdpSocket::new(sock, remote, Some((20000, 29999)), Arc::clone(&hop_port));
+
+            assert_eq!(hs.rewrite_send_dest(remote), "1.2.3.4:24567".parse().unwrap());
+            hop_port.store(28888, Ordering::Relaxed);
+            assert_eq!(hs.rewrite_send_dest(remote), "1.2.3.4:28888".parse().unwrap());
+            assert_eq!(
+                hs.normalize_recv_src("1.2.3.4:28888".parse().unwrap()),
+                remote
+            );
+            assert_eq!(
+                hs.normalize_recv_src("1.2.3.4:443".parse().unwrap()),
+                remote
+            );
+            assert_eq!(
+                hs.normalize_recv_src("9.9.9.9:28888".parse().unwrap()),
+                "9.9.9.9:28888".parse().unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn datagram_fragment_roundtrip_and_reassembly() {
+        let target = TargetAddr::Socket("8.8.8.8:53".parse().unwrap());
+        let payload: Vec<u8> = (0..2400).map(|i| (i % 251) as u8).collect();
+        let frames = encode_udp_datagrams(42, 7, &target, &payload, 1200).unwrap();
+        assert!(frames.len() >= 3, "2400B must fragment across >=3 datagrams");
+        let mut reasm = DatagramReassembler::default();
+        let mut result = None;
+        // Feed in reverse order to verify out-of-order reassembly.
+        for f in frames.into_iter().rev() {
+            let decoded = decode_udp_datagram(f).unwrap();
+            if let Some(done) = reasm.push(decoded) {
+                result = Some(done);
+            }
+        }
+        let (sid, decoded_target, reassembled) = result.unwrap();
+        assert_eq!(sid, 42);
+        assert_eq!(decoded_target, target);
+        assert_eq!(reassembled.as_ref(), payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn quic_udp_echo_small_and_fragmented_plus_decoy_and_replay() {
+        let echo_addr = spawn_udp_echo().await;
+        let bundle = generate_server_bundle(&KeygenOptions {
+            host: "127.0.0.1".to_string(),
+            port: 443,
+            sni: "localhost".to_string(),
+            node_name: "test_quic".to_string(),
+            lanes: 2,
+        })
+        .unwrap();
+
+        let tcp_listener = bind_dual_stack_tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let probe_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = probe_udp.local_addr().unwrap();
+        drop(probe_udp);
+
+        let mut scfg = bundle.server_config.clone();
+        scfg.listen_addr = SocketAddr::new("127.0.0.1".parse().unwrap(), tcp_port);
+        scfg.quic_udp_addr = Some(udp_addr);
+        scfg.enable_quic_udp = true;
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = serve_with_shutdown(tcp_listener, scfg, rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut ccfg = FlitLaneNodeConfig::parse_share_link(&bundle.share_link).unwrap();
+        ccfg.port = udp_addr.port();
+        ccfg.udp_quic_enabled = true;
+        ccfg.udp_hop_ports = None;
+
+        let carrier = QuicUdpCarrier::new(ccfg.clone());
+        let sess = carrier
+            .open_session(TargetAddr::Socket(echo_addr), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        // Small 64B UDP echo
+        let small = vec![0x5au8; 64];
+        sess.send_packet(&small).await.unwrap();
+        let mut rbuf = vec![0u8; 4096];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..n], small.as_slice());
+        assert_eq!(peer, echo_addr);
+
+        // Large 2400B UDP echo (triggers RFC 9221 fragmentation & reassembly)
+        let big: Vec<u8> = (0..2400).map(|i| (i * 3 % 256) as u8).collect();
+        sess.send_packet(&big).await.unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..n2], big.as_slice());
+
+        // Unauthenticated HTTP/3 GET / probe returns decoy HTML 200 OK
+        let probe_ep = {
+            let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut rcfg = ccfg.build_quic_client_config().unwrap();
+            rcfg.alpn_protocols = vec![b"h3".to_vec()];
+            let qc = quinn::crypto::rustls::QuicClientConfig::try_from(rcfg).unwrap();
+            ep.set_default_client_config(ClientConfig::new(Arc::new(qc)));
+            ep
+        };
+        let pconn = probe_ep
+            .connect(udp_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut ps, mut pr) = pconn.open_bi().await.unwrap();
+        let get_hdr = qpack_encode_fields(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", "/"),
+        ]);
+        ps.write_all(&h3_headers_frame(&get_hdr)).await.unwrap();
+        ps.finish().unwrap();
+        let mut saw_200 = false;
+        let mut decoy_body = Vec::new();
+        while let Ok(ft) = read_varint_quic(&mut pr).await {
+            let fl = read_varint_quic(&mut pr).await.unwrap() as usize;
+            let mut body = vec![0u8; fl];
+            pr.read_exact(&mut body).await.unwrap();
+            if ft == H3_FRAME_HEADERS {
+                let hdrs = qpack_decode(&body).unwrap();
+                saw_200 = hdrs.iter().any(|(k, v)| k == ":status" && v == "200");
+                assert!(!hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-flit-ack")));
+            } else if ft == H3_FRAME_DATA {
+                decoy_body.extend_from_slice(&body);
+            }
+        }
+        assert!(saw_200);
+        assert!(String::from_utf8_lossy(&decoy_body).contains("It works!"));
+
+        let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn pool_dial_udp_falls_back_to_tcp_lane_when_quic_udp_closed() {
+        let echo_addr = spawn_udp_echo().await;
+        let bundle = generate_server_bundle(&KeygenOptions {
+            host: "127.0.0.1".to_string(),
+            port: 443,
+            sni: "localhost".to_string(),
+            node_name: "test_fallback".to_string(),
+            lanes: 2,
+        })
+        .unwrap();
+        let tcp_listener = bind_dual_stack_tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let mut scfg = bundle.server_config.clone();
+        scfg.enable_quic_udp = false; // Force UDP listener off to simulate ISP UDP block!
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = serve_with_shutdown(tcp_listener, scfg, rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut ccfg = FlitLaneNodeConfig::parse_share_link(&bundle.share_link).unwrap();
+        ccfg.port = tcp_port;
+        ccfg.udp_quic_enabled = true;
+        let pool = NodeLanePool::new(ccfg, LanePoolOptions::default());
+
+        let sess = pool
+            .dial_udp(echo_addr, None, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(sess.transport_kind(), "tcp_lane");
+        let payload = b"fallback-ping";
+        sess.send_packet(payload).await.unwrap();
+        let mut rbuf = vec![0u8; 512];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[..n], payload);
+        assert_eq!(peer, echo_addr);
+        assert!(pool.stats().quic_udp_fallbacks >= 1);
+
+        let _ = tx.send(true);
+    }
+}

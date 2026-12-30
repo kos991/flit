@@ -425,16 +425,23 @@ impl LegacyNodeDialer {
             busy,
             rotations: 0,
             ewma_rtt_ms: (rtt > 0).then_some(rtt),
+            quic_udp_alive: false,
+            quic_udp_rtt_ms: None,
+            quic_udp_hop_port: None,
+            quic_udp_sessions: 0,
+            quic_udp_fallbacks: 0,
         }
     }
 
     pub async fn probe_ping(&self, timeout: Duration) -> Result<Duration> {
         let t0 = Instant::now();
         if let Some(ref hy2) = self.hy2_pool {
-            // For QUIC Hysteria2, perform real QUIC + HTTP/3 233 auth check!
-            let _ = hy2
-                .dial_tcp(TargetAddr::Domain("www.gstatic.com".to_string(), 80), timeout)
+            // For QUIC Hysteria2, perform real QUIC + HTTP/3 233 auth check and record Quinn's real RTT.
+            let (_, rtt) = hy2
+                .dial_tcp_with_rtt(TargetAddr::Domain("www.gstatic.com".to_string(), 80), timeout)
                 .await?;
+            self.record_rtt(rtt);
+            return Ok(rtt);
         } else {
             let candidates = resolve_host_happy_eyeballs(&self.node.host, self.node.port).await?;
             let _tcp = connect_happy_eyeballs(&candidates, timeout).await?;
@@ -451,18 +458,15 @@ impl LegacyNodeDialer {
         timeout: Duration,
     ) -> Result<Box<dyn AsyncStream>> {
         let target = TargetAddr::from_addr_and_domain(target_addr, target_domain);
-        let t0 = Instant::now();
         let (raw_stream, rtt_sample) = match self.node.protocol() {
             NodeProtocol::VLess => vless::dial_vless_tcp(&self.node, target, timeout).await?,
             NodeProtocol::VMess => vmess::dial_vmess_tcp(&self.node, target, timeout).await?,
             NodeProtocol::Hysteria2 => {
-                let s = self
-                    .hy2_pool
+                self.hy2_pool
                     .as_ref()
                     .unwrap()
-                    .dial_tcp(target, timeout)
-                    .await?;
-                (s, t0.elapsed())
+                    .dial_tcp_with_rtt(target, timeout)
+                    .await?
             }
             NodeProtocol::Trojan => trojan_ss::dial_trojan_tcp(&self.node, target, timeout).await?,
             NodeProtocol::SS => {

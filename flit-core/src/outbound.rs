@@ -1449,7 +1449,7 @@ async fn relay_proxy_listener(
         mac: None,
         dscp: None,
     };
-    let binding = Binding::new(&flow, None, None);
+    let binding = Binding::multiplexed(&flow, None);
     let fp = fingerprint::inspect_tcp(None, flow.domain.as_deref(), dst.ip(), dst.port());
     let (guard, cancel) = outbound.connections.track_with_fingerprint(
         &flow, "Proxy", vec!["Proxy".into()], "listener", None, binding, fp,
@@ -1782,7 +1782,7 @@ async fn handle_gateway_tcp(
         carrier_source: Some(if from_pool { "pool" } else { "new_dial" }),
     };
     // Multiplexed flit-lane streams share a carrier connection and do not mark an exclusive outer socket.
-    let binding = Binding::new(&connection, None, None);
+    let binding = Binding::multiplexed(&connection, None);
     let (conn_guard, cancel) = outbound.connections.track_with_fingerprint(
         &connection, &target, chain, &matched_rule, Some(dial), binding, fp,
     );
@@ -2629,7 +2629,7 @@ pub async fn serve_lan_udp_transparent(
                     }
                 }
 
-                let (conn_info, target, matched_rule, mark) = classify_lan_udp_miss_with_arena(
+                let (conn_info, mut target, mut matched_rule, mark) = classify_lan_udp_miss_with_arena(
                     &outbound,
                     &bpf.arena,
                     &projection,
@@ -2637,7 +2637,7 @@ pub async fn serve_lan_udp_transparent(
                     orig_dst,
                     |ip| outbound.resolve_lan_mac(ip, &bpf),
                 );
-                let target_low = target.to_ascii_lowercase();
+                let mut target_low = target.to_ascii_lowercase();
                 if matches!(
                     target_low.as_str(),
                     "block"
@@ -2663,6 +2663,11 @@ pub async fn serve_lan_udp_transparent(
                     orig_dst.ip(),
                     orig_dst.port(),
                 );
+                if udp_fp.l7_proto == Some("stun") && target_low == "direct" {
+                    target = "Proxy".to_string();
+                    target_low = "proxy".to_string();
+                    matched_rule = "stun-anti-leak".to_string();
+                }
                 let _ = tx.try_send(payload);
 
                 if target_low == "direct" {
@@ -3004,7 +3009,7 @@ async fn run_lan_udp_proxy_session(
         chain,
         &matched_rule,
         None,
-        Binding::new(&conn_info, Some(first_len), None),
+        Binding::multiplexed(&conn_info, Some(first_len)),
         fp,
     );
 

@@ -81,6 +81,11 @@ pub struct LanePoolStats {
     pub busy: usize,
     pub rotations: u64,
     pub ewma_rtt_ms: Option<u32>,
+    pub quic_udp_alive: bool,
+    pub quic_udp_rtt_ms: Option<u32>,
+    pub quic_udp_hop_port: Option<u16>,
+    pub quic_udp_sessions: u64,
+    pub quic_udp_fallbacks: u64,
 }
 
 struct LaneSlot {
@@ -125,6 +130,7 @@ struct PoolInner {
     rr_cursor: AtomicUsize,
     burst_cursor: AtomicUsize,
     udp_rr_cursor: AtomicUsize,
+    quic_udp: Arc<crate::quic_udp::QuicUdpCarrier>,
 }
 
 impl PoolInner {
@@ -142,6 +148,7 @@ impl NodeLanePool {
     pub fn new(cfg: FlitLaneNodeConfig, opts: LanePoolOptions) -> Self {
         let lane_count = usize::from(cfg.lanes.clamp(1, 8));
         let slots = (0..lane_count).map(LaneSlot::new).collect();
+        let quic_udp = Arc::new(crate::quic_udp::QuicUdpCarrier::new(cfg.clone()));
         Self {
             inner: Arc::new(PoolInner {
                 cfg,
@@ -157,6 +164,7 @@ impl NodeLanePool {
                 rr_cursor: AtomicUsize::new(0),
                 burst_cursor: AtomicUsize::new(0),
                 udp_rr_cursor: AtomicUsize::new(0),
+                quic_udp,
             }),
         }
     }
@@ -338,6 +346,7 @@ impl NodeLanePool {
         for (c, _) in ov {
             Self::spawn_drain_cleanup(c);
         }
+        self.inner.quic_udp.close().await;
     }
 
     /// Non-blocking hint to replenish any cold floor lane slots (`0..warm_target`) in the background.
@@ -557,6 +566,7 @@ impl NodeLanePool {
             }
         }
         let ewma_rtt_ms = (rtt_cnt > 0).then(|| (rtt_sum / (rtt_cnt as f64)).round().max(1.0) as u32);
+        let qstats = self.inner.quic_udp.stats();
         LanePoolStats {
             floor,
             live,
@@ -564,6 +574,11 @@ impl NodeLanePool {
             busy,
             rotations: self.inner.rotations.load(Ordering::Acquire),
             ewma_rtt_ms,
+            quic_udp_alive: qstats.alive,
+            quic_udp_rtt_ms: qstats.rtt_ms,
+            quic_udp_hop_port: qstats.hop_port,
+            quic_udp_sessions: qstats.sessions,
+            quic_udp_fallbacks: qstats.fallbacks,
         }
     }
 
@@ -869,6 +884,14 @@ impl NodeLanePool {
         timeout: Duration,
     ) -> Result<LaneUdpSession> {
         let target = TargetAddr::from_addr_and_domain(target_addr, target_domain);
+        if self.inner.cfg.udp_quic_enabled {
+            match self.inner.quic_udp.open_session(target.clone(), timeout).await {
+                Ok(q) => return Ok(LaneUdpSession::Quic(q)),
+                Err(_) => {
+                    self.inner.quic_udp.record_fallback();
+                }
+            }
+        }
         let conn = self.pick_udp_connection(timeout).await?;
         match conn.open_udp_session(target.clone()).await {
             Ok(s) => Ok(s),

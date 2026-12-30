@@ -693,7 +693,9 @@ impl ProjectionBridge {
         // rather than 7200s / never-expiring single-IP pinning.
         let l1_ttl = ttl_secs.min(60);
         let l1_expires_ns = monotonic_now_ns().saturating_add(u64::from(l1_ttl) * 1_000_000_000);
-        if let [IpAddr::V4(ip)] = ips.as_slice() && scope == "global" {
+        if scope == "global"
+            && let Some(IpAddr::V4(ip)) = ips.iter().find(|ip| ip.is_ipv4())
+        {
             self.arena.upsert_dns_l1(&domain, *ip, l1_ttl, l1_expires_ns);
         }
 
@@ -1525,6 +1527,43 @@ mod tests {
         assert_eq!(
             bridge2.lookup_domain_by_ip(IpAddr::V4(Ipv4Addr::new(180, 101, 49, 44))).as_deref(),
             Some("www.baidu.com")
+        );
+        drop(layout);
+    }
+
+    #[test]
+    fn ingest_populates_dns_l1_for_multi_ip_cdn_rrset() {
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (layout, view) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = 4;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let bridge = ProjectionBridge::new(
+            Arc::clone(&view),
+            PathBuf::from("/nonexistent/flit-dns-l1-multi-ip.snapshot"),
+        );
+        assert_eq!(
+            bridge.ingest(&ProjectionPayload {
+                qname: Some("www.google.com".to_string()),
+                resp_ip: None,
+                ips: vec![
+                    "142.250.190.4".to_string(),
+                    "142.250.190.36".to_string(),
+                    "2404:6800:4005:80b::2004".to_string(),
+                ],
+                rcode: Some("NOERROR".to_string()),
+                ttl: Some(300),
+                scope: Some("global".to_string()),
+            }),
+            3
+        );
+        assert_eq!(
+            view.lookup_dns_l1("www.google.com", monotonic_now_ns()),
+            Some(Ipv4Addr::new(142, 250, 190, 4))
         );
         drop(layout);
     }

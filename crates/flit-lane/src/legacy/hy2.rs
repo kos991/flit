@@ -332,7 +332,7 @@ impl AsyncUdpSocket for Hy2UdpSocket {
 
 // --- QUIC Varint + Minimal HTTP/3 QPACK & HPACK Huffman Codec for Hysteria2 Auth ---
 
-fn write_varint(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn write_varint(out: &mut Vec<u8>, v: u64) {
     if v <= 63 {
         out.push(v as u8);
     } else if v <= 16383 {
@@ -356,7 +356,7 @@ fn varint_len(v: u64) -> usize {
     }
 }
 
-async fn read_varint_quic(recv: &mut quinn::RecvStream) -> Result<u64> {
+pub(crate) async fn read_varint_quic(recv: &mut quinn::RecvStream) -> Result<u64> {
     let mut b0 = [0u8; 1];
     recv.read_exact(&mut b0).await?;
     let n = 1usize << (b0[0] >> 6);
@@ -556,7 +556,7 @@ fn read_qpack_str(cur: &mut &[u8]) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
+pub(crate) fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
     let mut cur = buf;
     ensure!(cur.len() >= 2, "short QPACK header prefix");
     let f0 = cur[0];
@@ -607,7 +607,7 @@ fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-fn qpack_encode_fields(fields: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn qpack_encode_fields(fields: &[(&str, &str)]) -> Vec<u8> {
     let mut out = vec![0x00, 0x00];
     for &(k, v) in fields {
         match (k, v) {
@@ -651,7 +651,7 @@ fn h3_client_preface() -> Vec<u8> {
     out
 }
 
-fn h3_headers_frame(section: &[u8]) -> Vec<u8> {
+pub(crate) fn h3_headers_frame(section: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + section.len());
     write_varint(&mut out, 0x01); // H3_FRAME_HEADERS
     write_varint(&mut out, section.len() as u64);
@@ -659,7 +659,7 @@ fn h3_headers_frame(section: &[u8]) -> Vec<u8> {
     out
 }
 
-fn random_ascii_pad(min: usize, max: usize) -> String {
+pub(crate) fn random_ascii_pad(min: usize, max: usize) -> String {
     const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut seed = [0u8; 2];
     let _ = SystemRandom::new().fill(&mut seed);
@@ -911,13 +911,21 @@ impl Hy2ClientPool {
     }
 
     pub async fn dial_tcp(&self, target: TargetAddr, timeout: Duration) -> Result<Box<dyn AsyncStream>> {
-        let active = self.get_or_connect(timeout).await?;
+        self.dial_tcp_with_rtt(target, timeout).await.map(|(s, _)| s)
+    }
+
+    pub async fn dial_tcp_with_rtt(
+        &self,
+        target: TargetAddr,
+        timeout: Duration,
+    ) -> Result<(Box<dyn AsyncStream>, Duration)> {
+        let mut active = self.get_or_connect(timeout).await?;
         let (mut send, recv) = match active.conn.open_bi().await {
             Ok(bi) => bi,
             Err(_) => {
                 *self.active.lock().await = None;
-                let retry = self.get_or_connect(timeout).await?;
-                retry.conn.open_bi().await?
+                active = self.get_or_connect(timeout).await?;
+                active.conn.open_bi().await?
             }
         };
         let addr_str = format_hy2_target(&target);
@@ -930,13 +938,17 @@ impl Hy2ClientPool {
         req.extend_from_slice(pad.as_bytes());
         send.write_all(&req).await?;
 
-        Ok(Box::new(Hy2TcpStream {
-            send,
-            recv,
-            hdr_parsed: false,
-            hdr_buf: BytesMut::with_capacity(512),
-            _owner: active,
-        }))
+        let rtt = active.conn.rtt();
+        Ok((
+            Box::new(Hy2TcpStream {
+                send,
+                recv,
+                hdr_parsed: false,
+                hdr_buf: BytesMut::with_capacity(512),
+                _owner: active,
+            }),
+            rtt,
+        ))
     }
 
     pub async fn dial_udp(

@@ -1479,8 +1479,22 @@ int core7_netkit_peer(struct __sk_buff *skb)
         return TCX_NEXT;
 
     int device = a->device_count ? device_action(a, iph->saddr, eth->h_source) : 0;
-    if (device == DEVICE_DIRECT ||
-        (a->hdr.routing_mode != CORE7_ROUTE_MODE_GLOBAL && !device && is_cn_ip4(dst_ip, a)))
+    if (device == DEVICE_DIRECT)
+        return TCX_NEXT;
+    if (bpf_ntohs(iph->frag_off) & 0x3fff)
+        return TCX_DROP;
+
+    __u32 l4_off = l3_off + ihl;
+    __be16 ports[2];
+    if (bpf_dynptr_read(ports, sizeof(ports), &dptr, l4_off, 0) < 0)
+        return TCX_DROP;
+    __u16 port = bpf_ntohs(ports[1]);
+    if (proto == IPPROTO_UDP_VAL && port == 123)
+        return TCX_NEXT;
+    int is_stun_udp = (proto == IPPROTO_UDP_VAL && (port == 3478 || port == 19302));
+
+    if (a->hdr.routing_mode != CORE7_ROUTE_MODE_GLOBAL && !device && !is_stun_udp &&
+        is_cn_ip4(dst_ip, a))
         return TCX_NEXT;
 
     struct bpf_fib_lookup fib = {};
@@ -1492,16 +1506,6 @@ int core7_netkit_peer(struct __sk_buff *skb)
     fib.tos = iph->tos;
     if (bpf_fib_lookup(skb, &fib, sizeof(fib), BPF_FIB_LOOKUP_SKIP_NEIGH) != BPF_FIB_LKUP_RET_SUCCESS)
         return TCX_NEXT;
-    if (bpf_ntohs(iph->frag_off) & 0x3fff)
-        return TCX_DROP;
-
-    __u32 l4_off = l3_off + ihl;
-    __be16 ports[2];
-    if (bpf_dynptr_read(ports, sizeof(ports), &dptr, l4_off, 0) < 0)
-        return TCX_DROP;
-    __u16 port = bpf_ntohs(ports[1]);
-    if (port == 53 || (proto == IPPROTO_UDP_VAL && port == 123))
-        return TCX_NEXT;
 
     int action = core7_lan_action(device, device ? -1 : projection_action(a, dst_ip));
     if (action == DEVICE_BLOCK)
@@ -1509,7 +1513,7 @@ int core7_netkit_peer(struct __sk_buff *skb)
 
     /* Preserve established transparent sockets. Only unclaimed flows may
      * bypass the listener, and SYN admission happens after that decision. */
-    int direct = action == DEVICE_DIRECT;
+    int direct = (action == DEVICE_DIRECT) && !is_stun_udp;
     if (proto == IPPROTO_TCP_VAL) {
         struct bpf_sock_tuple tuple = {};
         tuple.ipv4.saddr = iph->saddr;
@@ -1617,8 +1621,11 @@ static __always_inline int should_block_host_udp4(struct bpf_sock_addr *ctx,
         return 0;
 
     __u16 dport = bpf_ntohs((__u16)ctx->user_port);
-    if (dport == 53 || dport == 123 || dport == 9526 || dport == 9527 || dport == 9528)
+    if (dport == 123 || dport == 9526 || dport == 9527 || dport == 9528)
         return 0;
+    /* Block host-originated domestic and overseas WebRTC STUN leaks. */
+    if (dport == 3478 || dport == 19302)
+        return 1;
 
     __u32 dst_ip = ctx->user_ip4;
     /* Always check strict CN/private/bypass for host UDP guard (never block CN UDP) */
@@ -1660,7 +1667,7 @@ int core7_cgroup_connect4(struct bpf_sock_addr *ctx)
         return 1;
 
     __u16 dport = bpf_ntohs((__u16)ctx->user_port);
-    if (dport == 53 || dport == 22 || dport == 9526 || dport == 9527 || dport == 9528)
+    if (dport == 22 || dport == 9526 || dport == 9527 || dport == 9528)
         return 1;
 
     __u32 dst_ip = ctx->user_ip4;
