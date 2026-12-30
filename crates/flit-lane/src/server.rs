@@ -84,6 +84,19 @@ pub async fn serve_with_shutdown(
     }
 }
 
+fn looks_like_http_probe(buf: &[u8]) -> bool {
+    const VERBS: &[&[u8]] = &[
+        b"GET ",
+        b"HEAD ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+    ];
+    VERBS.iter().any(|v| buf.starts_with(v)) || buf.windows(4).any(|w| w == b"\r\n\r\n")
+}
+
 async fn handle_client_socket(tcp: TcpStream, state: Arc<SharedServerState>) -> Result<()> {
     tune_server_lane_tcp(&tcp, false);
     let mut tls = match tokio::time::timeout(Duration::from_secs(10), state.acceptor.accept(tcp)).await {
@@ -92,15 +105,17 @@ async fn handle_client_socket(tcp: TcpStream, state: Arc<SharedServerState>) -> 
     };
 
     // Read initial bytes to distinguish valid flit-lane client from browser / GFW active prober.
+    // Match Nginx's default `client_header_timeout = 60s` so silent TLS probes see standard timing.
     let mut init_buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 1024];
-    match tokio::time::timeout(Duration::from_secs(4), tls.read(&mut tmp)).await {
+    match tokio::time::timeout(Duration::from_secs(60), tls.read(&mut tmp)).await {
         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Ok(()),
         Ok(Ok(n)) => init_buf.extend_from_slice(&tmp[..n]),
     }
 
-    // If first TLS read was < 59 bytes (e.g. split record vs short HTTP GET), wait briefly (80ms)
-    while init_buf.len() < AUTH_HEADER_LEN {
+    // Short HTTP requests (<59B) are forwarded to decoy immediately with zero artificial stall;
+    // split flit-lane auth headers still get an 80ms coalesce read.
+    while init_buf.len() < AUTH_HEADER_LEN && !looks_like_http_probe(&init_buf) {
         match tokio::time::timeout(Duration::from_millis(80), tls.read(&mut tmp)).await {
             Ok(Ok(n)) if n > 0 => init_buf.extend_from_slice(&tmp[..n]),
             _ => break,

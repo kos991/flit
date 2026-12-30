@@ -852,6 +852,10 @@ impl Core7Outbound {
             .saturating_add(1)
     }
 
+    pub fn active_dial_fail_streak(&self) -> u32 {
+        self.active_dial_fail_streak.load(Ordering::Relaxed)
+    }
+
     pub fn active_node_server_ips(&self) -> (Uuid, Vec<Ipv4Addr>) {
         let (active_id, _, _) = self.active_node();
         let mut ips: Vec<Ipv4Addr> = self
@@ -4437,7 +4441,7 @@ routing {
 
         ob.warm_carriers().await.unwrap();
         let (floor, live, idle, busy, _rotations, mode, rtt_warm) = ob.warm_pool_snapshot();
-        assert_eq!((floor, live, idle, busy), (5, 5, 5, 0));
+        assert_eq!((floor, live, idle, busy), (5, 2, 2, 0));
         assert_eq!(mode, "flit-lane");
         assert!(rtt_warm.is_some());
 

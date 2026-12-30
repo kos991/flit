@@ -277,7 +277,13 @@ async fn five_lane_scheduler_isolates_express_udp_and_steers_new_tcp_away_from_a
         }
     });
 
-    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let pool = NodeLanePool::new(
+        node_cfg,
+        LanePoolOptions {
+            warm_floor_lanes: 5,
+            ..Default::default()
+        },
+    );
     pool.warm_all(Duration::from_secs(5)).await.expect("warm 5 lanes");
     let st = pool.stats();
     assert_eq!(st.floor, 5);
@@ -342,6 +348,7 @@ async fn make_before_break_rotation_drains_inflight_stream_without_loss() {
         roll_bytes_max: 128 * 1024,
         roll_age_min: Duration::from_secs(600),
         roll_age_max: Duration::from_secs(900),
+        ..Default::default()
     };
     let pool = NodeLanePool::new(node_cfg, opts);
 
@@ -553,11 +560,12 @@ async fn ephemeral_tcp_probe_keeps_pool_cold_and_hint_replenish_warms_lanes_with
 
     pool.hint_replenish();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while pool.stats().live < 5 && tokio::time::Instant::now() < deadline {
+    while pool.stats().live < 2 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let st = pool.stats();
-    assert_eq!(st.live, 5);
+    assert_eq!(st.floor, 5);
+    assert_eq!(st.live, 2, "default idle floor must stay at 2 low-footprint lanes");
     assert!(st.ewma_rtt_ms.is_some());
 
     let _ = shutdown_tx.send(true);
@@ -692,6 +700,7 @@ async fn mbb_transient_dial_failure_resets_roll_trigger_and_release_warm_fences_
         roll_bytes_max: 4096,
         roll_age_min: Duration::from_secs(600),
         roll_age_max: Duration::from_secs(600),
+        ..Default::default()
     };
     let pool = NodeLanePool::new(node_cfg, opts);
     let mut s1 = pool.dial_tcp(echo_addr, None, Duration::from_secs(3)).await.unwrap();
@@ -831,7 +840,13 @@ async fn elastic_overflow_lanes_isolate_new_tcp_when_all_warm_data_lanes_are_occ
         }
     });
 
-    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let pool = NodeLanePool::new(
+        node_cfg,
+        LanePoolOptions {
+            warm_floor_lanes: 5,
+            ..Default::default()
+        },
+    );
     pool.warm_all(Duration::from_secs(5)).await.unwrap();
     assert_eq!(pool.stats().live, 5);
 
@@ -1067,10 +1082,14 @@ async fn idle_udp_and_cold_slot_never_block_foreground_tcp_when_warm_lane_exists
         }
     });
 
-    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let pool = NodeLanePool::new(
+        node_cfg,
+        LanePoolOptions {
+            warm_floor_lanes: 3,
+            ..Default::default()
+        },
+    );
     pool.warm_all(Duration::from_secs(5)).await.unwrap();
-
-    // 1. Open 3 UDP sessions (simulating 60s UDP NAT keepalive across all standing lanes 0, 1, 2)
     let udp_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_target.port());
     let mut _held_udp = Vec::new();
     for _ in 0..3 {
@@ -1245,7 +1264,13 @@ async fn closed_upload_with_residual_outbound_backlog_is_skipped_for_clean_idle_
 
     // Warm all standing lanes first so proxy connection indices 0, 1, 2 map deterministically to
     // slots 0, 1, 2 (`warm_all` dials 0..3; freeze whichever proxy connection backs `clogged_lane`).
-    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let pool = NodeLanePool::new(
+        node_cfg,
+        LanePoolOptions {
+            warm_floor_lanes: 3,
+            ..Default::default()
+        },
+    );
     for _ in 0..2 {
         let mut s = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
         s.write_all(b"PING").await.unwrap();
@@ -1679,4 +1704,253 @@ async fn happy_eyeballs_interleaves_families_and_falls_back_when_primary_stalls(
     let mut b2 = [0u8; 4];
     s2.read_exact(&mut b2).await.unwrap();
     assert_eq!(&b2, b"FAST");
+}
+
+#[tokio::test]
+async fn chrome_tls_client_hello_matches_chrome131_ja4_with_grease_and_pqc() {
+    let (real_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) =
+        spawn_test_server(None).await;
+
+    let tap_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tap_addr = tap_lis.local_addr().unwrap();
+    node_cfg.port = tap_addr.port();
+
+    let (ch_tx, ch_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let ch_tx = Arc::new(std::sync::Mutex::new(Some(ch_tx)));
+    let ch_tx_c = Arc::clone(&ch_tx);
+    tokio::spawn(async move {
+        if let Ok((mut c, _)) = tap_lis.accept().await {
+            let Ok(mut s) = TcpStream::connect(real_srv_addr).await else { return };
+            let mut rec_hdr = [0u8; 5];
+            if c.read_exact(&mut rec_hdr).await.is_err() {
+                return;
+            }
+            let rlen = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+            let mut ch = vec![0u8; rlen];
+            if c.read_exact(&mut ch).await.is_err() {
+                return;
+            }
+            if let Some(tx) = ch_tx_c.lock().unwrap().take() {
+                let _ = tx.send(ch.clone());
+            }
+            let _ = s.write_all(&rec_hdr).await;
+            let _ = s.write_all(&ch).await;
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let rtt = pool.probe_ping(Duration::from_secs(4)).await.expect("chrome_tls handshake + ping");
+    assert!(rtt < Duration::from_secs(3));
+
+    let ch = ch_rx.await.expect("captured raw ClientHello");
+    assert_eq!(ch[0], 0x01, "ClientHello handshake type");
+    let sid_len = ch[38] as usize;
+    assert_eq!(sid_len, 32, "Chrome TLS 1.3 legacy session_id must be 32B");
+    let mut pos = 39 + sid_len;
+    let cs_len = u16::from_be_bytes([ch[pos], ch[pos + 1]]) as usize;
+    pos += 2;
+    let ciphers: Vec<u16> = ch[pos..pos + cs_len]
+        .chunks_exact(2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .collect();
+    pos += cs_len;
+    let comp_len = ch[pos] as usize;
+    pos += 1 + comp_len;
+    let ext_total = u16::from_be_bytes([ch[pos], ch[pos + 1]]) as usize;
+    pos += 2;
+    let mut cur = &ch[pos..pos + ext_total];
+    let mut exts = Vec::new();
+    let mut groups = Vec::new();
+    while cur.len() >= 4 {
+        let et = u16::from_be_bytes([cur[0], cur[1]]);
+        let el = u16::from_be_bytes([cur[2], cur[3]]) as usize;
+        let eb = &cur[4..4 + el];
+        cur = &cur[4 + el..];
+        exts.push(et);
+        if et == 0x000a && eb.len() >= 2 {
+            let gl = u16::from_be_bytes([eb[0], eb[1]]) as usize;
+            groups = eb[2..2 + gl]
+                .chunks_exact(2)
+                .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                .collect();
+        }
+    }
+
+    let is_grease = |v: u16| (v & 0x0f0f) == 0x0a0a && (v >> 8) == (v & 0xff);
+    let non_grease_cs = ciphers.iter().filter(|&&c| !is_grease(c)).count();
+    let non_grease_ext = exts.iter().filter(|&&e| !is_grease(e)).count();
+    let grease_cnt = ciphers.iter().filter(|&&c| is_grease(c)).count()
+        + exts.iter().filter(|&&e| is_grease(e)).count()
+        + groups.iter().filter(|&&g| is_grease(g)).count();
+
+    assert_eq!(non_grease_cs, 15, "Chrome 131+ JA4 requires 15 non-GREASE ciphers, got {non_grease_cs}");
+    assert_eq!(non_grease_ext, 16, "Chrome 131+ JA4 requires 16 non-GREASE extensions, got {non_grease_ext}");
+    assert!(grease_cnt >= 4, "expected >=4 GREASE markers, got {grease_cnt}");
+    assert!(is_grease(exts[0]) && is_grease(*exts.last().unwrap()), "leading/trailing exts must be GREASE");
+    assert!(groups.contains(&0x11ec), "supported_groups must advertise X25519MLKEM768 (0x11ec)");
+    assert!(exts.contains(&0x44cd) && exts.contains(&0x001b) && exts.contains(&0xfe0d));
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn server_accepts_tls12_fallback_and_fast_tracks_short_http_probe() {
+    let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = decoy_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    .await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let (srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) =
+        spawn_test_server(Some(decoy_addr)).await;
+
+    // Build an explicit TLS 1.2-only client trusting the pinned cert
+    #[derive(Debug)]
+    struct AcceptAny;
+    impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &rustls_pki_types::CertificateDer<'_>,
+            _: &[rustls_pki_types::CertificateDer<'_>],
+            _: &rustls_pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls_pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            msg: &[u8],
+            cert: &rustls_pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                msg,
+                cert,
+                dss,
+                &flit_lane::pqc::server_pqc_ring_provider().signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            msg: &[u8],
+            cert: &rustls_pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                msg,
+                cert,
+                dss,
+                &flit_lane::pqc::server_pqc_ring_provider().signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            flit_lane::pqc::server_pqc_ring_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    let tls12_cfg = rustls::ClientConfig::builder_with_provider(
+        flit_lane::pqc::server_pqc_ring_provider(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAny))
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls12_cfg));
+    let tcp = TcpStream::connect(srv_addr).await.unwrap();
+    let sni = rustls_pki_types::ServerName::try_from(node_cfg.sni.clone()).unwrap();
+    let mut tls = connector
+        .connect(sni, tcp)
+        .await
+        .expect("server must accept TLS 1.2 probe and fallback to decoy instead of Alert 70");
+    assert_eq!(tls.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_2));
+
+    let t0 = std::time::Instant::now();
+    // 37-byte HTTP GET (<59B AUTH_HEADER_LEN) must NOT wait 80ms!
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: lane.wwa.im\r\n\r\n").await.unwrap();
+    let mut resp = [0u8; 128];
+    let n = tls.read(&mut resp).await.unwrap();
+    let elapsed = t0.elapsed();
+    let text = String::from_utf8_lossy(&resp[..n]);
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected fallback resp: {text}");
+    assert!(
+        elapsed < Duration::from_millis(60),
+        "short HTTP GET stalled waiting for auth bytes ({elapsed:?})"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn burst_lanes_expand_on_demand_and_never_leak_zero_byte_overflow_lanes() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    assert_eq!(node_cfg.lanes, 5);
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = target_listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 16];
+                while let Ok(n) = s.read(&mut b).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(
+        node_cfg,
+        LanePoolOptions {
+            burst_lane_idle_ttl: Duration::from_millis(120),
+            ..Default::default()
+        },
+    );
+    let warmed = pool.warm_all(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(warmed, 2, "idle warm floor must default to 2");
+    assert_eq!(pool.stats().live, 2);
+
+    // Concurrent TCP streams expand cleanly into cold standing burst slots (2..5)
+    let mut s1 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let mut s2 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let mut s3 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(s1.lane_id(), 1);
+    assert!(s2.lane_id() >= 2 && s3.lane_id() >= 2 && s2.lane_id() != s3.lane_id());
+    assert_eq!(pool.stats().live, 4);
+
+    // Once burst streams finish and sit past burst_lane_idle_ttl, reap_closed drops back to 2!
+    s1.write_all(b"A").await.unwrap();
+    s2.write_all(b"B").await.unwrap();
+    s3.write_all(b"C").await.unwrap();
+    let mut tmp = [0u8; 1];
+    s1.read_exact(&mut tmp).await.unwrap();
+    s2.read_exact(&mut tmp).await.unwrap();
+    s3.read_exact(&mut tmp).await.unwrap();
+    drop(s1);
+    drop(s2);
+    drop(s3);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pool.reap_closed();
+    assert_eq!(pool.stats().live, 2, "idle burst lanes must retire back to floor=2");
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
 }

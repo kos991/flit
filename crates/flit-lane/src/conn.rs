@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
-use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -164,16 +163,14 @@ impl LaneConnection {
         tune_lane_tcp(&tcp, is_express);
         let raw_fd = raw_socket_fd(&tcp);
 
-        let connector = cfg.build_tls_connector()?;
-        let sni_str = cfg.sni.trim_matches(['[', ']']).to_string();
-        let server_name = ServerName::try_from(sni_str.clone())
-            .map_err(|_| anyhow::anyhow!("invalid TLS ServerName '{sni_str}'"))?;
-
         let t0 = Instant::now();
-        let mut tls = tokio::time::timeout(dial_timeout, connector.connect(server_name, tcp))
-            .await
-            .context("TLS 1.3 handshake timeout")?
-            .context("TLS 1.3 handshake failed")?;
+        let mut tls = tokio::time::timeout(
+            dial_timeout,
+            crate::chrome_tls::connect_chrome_tls(tcp, cfg),
+        )
+        .await
+        .context("TLS 1.3 handshake timeout")?
+        .context("TLS 1.3 handshake failed")?;
 
         let auth = build_client_auth_record(&cfg.token, lane_role);
         tokio::time::timeout(dial_timeout, async {

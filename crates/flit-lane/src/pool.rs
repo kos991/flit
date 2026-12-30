@@ -18,6 +18,8 @@ pub struct LanePoolOptions {
     pub roll_bytes_max: u64,
     pub roll_age_min: Duration,
     pub roll_age_max: Duration,
+    pub warm_floor_lanes: usize,
+    pub burst_lane_idle_ttl: Duration,
 }
 
 impl Default for LanePoolOptions {
@@ -27,6 +29,8 @@ impl Default for LanePoolOptions {
             roll_bytes_max: 320 * 1024 * 1024,
             roll_age_min: Duration::from_secs(600),
             roll_age_max: Duration::from_secs(900),
+            warm_floor_lanes: 2,
+            burst_lane_idle_ttl: Duration::from_secs(90),
         }
     }
 }
@@ -53,6 +57,19 @@ impl LanePoolOptions {
             a_min_ms + ((r >> 16) % (a_span + 1))
         };
         (max_bytes, Duration::from_millis(age_ms))
+    }
+
+    fn jittered_idle_ttl(&self) -> Duration {
+        let base_ms = self.burst_lane_idle_ttl.as_millis() as u64;
+        if base_ms <= 2_000 {
+            return self.burst_lane_idle_ttl;
+        }
+        let mut rnd = [0u8; 4];
+        let _ = SystemRandom::new().fill(&mut rnd);
+        let span = base_ms / 3; // +/- 33% jitter (e.g. 60..120s around 90s)
+        let lo = base_ms.saturating_sub(span);
+        let r = u64::from(u32::from_le_bytes(rnd));
+        Duration::from_millis(lo + (r % (span * 2 + 1)))
     }
 }
 
@@ -86,13 +103,13 @@ impl LaneSlot {
 }
 
 const MAX_OVERFLOW_LANES: usize = 16;
-const OVERFLOW_IDLE_TTL: Duration = Duration::from_secs(15);
 
 struct PoolInner {
     cfg: FlitLaneNodeConfig,
     opts: LanePoolOptions,
     slots: Vec<LaneSlot>,
-    overflow: RwLock<Vec<Arc<LaneConnection>>>,
+    overflow: RwLock<Vec<(Arc<LaneConnection>, Duration)>>,
+    expand_sem: Arc<tokio::sync::Semaphore>,
     overflow_dial_sem: Arc<tokio::sync::Semaphore>,
     next_overflow_id: AtomicUsize,
     next_gen: AtomicU64,
@@ -100,6 +117,12 @@ struct PoolInner {
     rotations: AtomicU64,
     rr_cursor: AtomicUsize,
     udp_rr_cursor: AtomicUsize,
+}
+
+impl PoolInner {
+    fn warm_target(&self) -> usize {
+        self.opts.warm_floor_lanes.clamp(1, self.slots.len())
+    }
 }
 
 #[derive(Clone)]
@@ -117,7 +140,8 @@ impl NodeLanePool {
                 opts,
                 slots,
                 overflow: RwLock::new(Vec::new()),
-                overflow_dial_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+                expand_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+                overflow_dial_sem: Arc::new(tokio::sync::Semaphore::new(1)),
                 next_overflow_id: AtomicUsize::new(lane_count),
                 next_gen: AtomicU64::new(1),
                 release_epoch: AtomicU64::new(1),
@@ -263,18 +287,19 @@ impl NodeLanePool {
         }
     }
 
-    /// Warms all configured lanes with bounded concurrency (max 3 simultaneous handshakes)
-    /// so switching nodes never triggers a 12-connection burst storm.
+    /// Warms only the low-footprint idle floor (`opts.warm_floor_lanes`, default 2:
+    /// Slot 0 Express + Slot 1 Data) so idle WAN connections match normal browser behavior.
+    /// Remaining slots (`warm_target..slots.len()`) expand strictly on demand under concurrency.
     pub async fn warm_all(&self, timeout: Duration) -> Result<usize> {
-        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let target = self.inner.warm_target();
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
         let mut set = tokio::task::JoinSet::new();
-        for idx in 0..self.inner.slots.len() {
+        for idx in 0..target {
             let inner = Arc::clone(&self.inner);
             let sem_c = Arc::clone(&sem);
             set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok()?;
                 let conn = Self::ensure_slot_connected(&inner, idx, timeout).await.ok()?;
-                let _ = conn.ping(Duration::from_secs(2)).await;
                 Some(conn)
             });
         }
@@ -300,17 +325,19 @@ impl NodeLanePool {
             }
         }
         let ov: Vec<_> = self.inner.overflow.write().unwrap().drain(..).collect();
-        for c in ov {
+        for (c, _) in ov {
             Self::spawn_drain_cleanup(c);
         }
     }
 
-    /// Non-blocking hint to replenish any cold lane slots in the background.
+    /// Non-blocking hint to replenish any cold floor lane slots (`0..warm_target`) in the background.
     pub fn hint_replenish(&self) {
+        let target = self.inner.warm_target();
         let missing = self
             .inner
             .slots
             .iter()
+            .take(target)
             .any(|slot| slot.current_healthy().is_none());
         if missing && let Ok(handle) = tokio::runtime::Handle::try_current() {
             let pool = self.clone();
@@ -345,19 +372,39 @@ impl NodeLanePool {
         }
     }
 
-    /// Evicts any already-closed lane slots and idle/expired elastic overflow lanes.
+    /// Evicts closed slots, retires idle burst slots (`warm_target..slots.len()`), and reaps
+    /// idle elastic overflow lanes using jittered TTLs.
     pub fn reap_closed(&self) {
-        for slot in &self.inner.slots {
-            let is_dead = slot
+        let warm_target = self.inner.warm_target();
+        let burst_ttl = self.inner.opts.burst_lane_idle_ttl;
+        for (idx, slot) in self.inner.slots.iter().enumerate() {
+            let should_evict = slot
                 .active
                 .read()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|c| c.is_closed());
-            if is_dead {
-                let mut w = slot.active.write().unwrap();
-                if w.as_ref().is_some_and(|c| c.is_closed()) {
-                    w.take();
+                .is_some_and(|c| {
+                    c.is_closed()
+                        || (idx >= warm_target
+                            && c.active_streams() == 0
+                            && c.idle_duration().is_some_and(|d| d >= burst_ttl))
+                });
+            if should_evict {
+                let old = {
+                    let mut w = slot.active.write().unwrap();
+                    if w.as_ref().is_some_and(|c| {
+                        c.is_closed()
+                            || (idx >= warm_target
+                                && c.active_streams() == 0
+                                && c.idle_duration().is_some_and(|d| d >= burst_ttl))
+                    }) {
+                        w.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(c) = old {
+                    c.mark_closed();
                 }
             }
         }
@@ -367,21 +414,16 @@ impl NodeLanePool {
     fn prune_overflow(inner: &PoolInner) {
         let needs_prune = {
             let r = inner.overflow.read().unwrap();
-            r.iter().any(|c| {
-                !c.is_healthy()
-                    || c.idle_duration()
-                        .is_some_and(|d| d >= OVERFLOW_IDLE_TTL)
+            r.iter().any(|(c, ttl)| {
+                !c.is_healthy() || c.idle_duration().is_some_and(|d| d >= *ttl)
             })
         };
         if needs_prune {
             let mut expired = Vec::new();
             {
                 let mut w = inner.overflow.write().unwrap();
-                w.retain(|c| {
-                    let keep = c.is_healthy()
-                        && !c
-                            .idle_duration()
-                            .is_some_and(|d| d >= OVERFLOW_IDLE_TTL);
+                w.retain(|(c, ttl)| {
+                    let keep = c.is_healthy() && !c.idle_duration().is_some_and(|d| d >= *ttl);
                     if !keep {
                         expired.push(Arc::clone(c));
                     }
@@ -405,6 +447,7 @@ impl NodeLanePool {
         let lane_id = inner.next_overflow_id.fetch_add(1, Ordering::Relaxed);
         let generation = inner.next_gen.fetch_add(1, Ordering::Relaxed);
         let (max_bytes, max_age) = inner.opts.jittered_limits();
+        let idle_ttl = inner.opts.jittered_idle_ttl();
         let epoch = inner.release_epoch.load(Ordering::Acquire);
         let weak_ov = Arc::downgrade(inner);
         let on_dirty_ov: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -431,10 +474,10 @@ impl NodeLanePool {
             conn.mark_closed();
             bail!("overflow lane superseded during connect");
         }
-        w.push(Arc::clone(&conn));
+        w.push((Arc::clone(&conn), idle_ttl));
         drop(w);
 
-        // Background self-reap when this overflow lane returns to idle for OVERFLOW_IDLE_TTL
+        // Background self-reap when this overflow lane returns to idle for its jittered idle_ttl
         let weak_inner = Arc::downgrade(inner);
         let weak_conn = Arc::downgrade(&conn);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -458,7 +501,7 @@ impl NodeLanePool {
                     }
                     if strong_conn
                         .idle_duration()
-                        .is_some_and(|d| d >= OVERFLOW_IDLE_TTL)
+                        .is_some_and(|d| d >= idle_ttl)
                     {
                         Self::prune_overflow(&strong_inner);
                         break;
@@ -497,7 +540,7 @@ impl NodeLanePool {
                 observe(&conn);
             }
         }
-        for conn in self.inner.overflow.read().unwrap().iter() {
+        for (conn, _) in self.inner.overflow.read().unwrap().iter() {
             if conn.is_healthy() {
                 observe(conn);
             }
@@ -543,7 +586,9 @@ impl NodeLanePool {
         let mut idle_warm: Option<Arc<LaneConnection>> = None;
         let mut best_non_bulk: Option<(f64, Arc<LaneConnection>)> = None;
         let mut best: Option<(f64, Arc<LaneConnection>)> = None;
-        let mut cold_slots: Vec<usize> = Vec::new();
+        let mut cold_floor_slots: Vec<usize> = Vec::new();
+        let mut cold_burst_slots: Vec<usize> = Vec::new();
+        let warm_target = self.inner.warm_target();
 
         const CLEAN_IDLE_OUTQ_CAP: usize = 16 * 1024;
         const BBR_PRIMED_MIN_BYTES: u64 = 64 * 1024;
@@ -584,13 +629,17 @@ impl NodeLanePool {
                     }
                 }
                 None => {
-                    cold_slots.push(idx);
+                    if idx < warm_target {
+                        cold_floor_slots.push(idx);
+                    } else {
+                        cold_burst_slots.push(idx);
+                    }
                 }
             }
         }
 
-        // Asynchronously heal any cold/retired standing data slots without stalling foreground traffic!
-        for &cold_idx in &cold_slots {
+        // Only auto-heal cold standing FLOOR slots (`0..warm_target`), never burst slots on idle traffic.
+        for &cold_idx in &cold_floor_slots {
             Self::spawn_replenish_slot(&self.inner, cold_idx);
         }
 
@@ -607,7 +656,7 @@ impl NodeLanePool {
         // Tier 1b: Already-open elastic overflow lane with zero active TCP streams and clean send queue -> 0-RTT!
         {
             let ov = self.inner.overflow.read().unwrap();
-            for (i, conn) in ov.iter().enumerate() {
+            for (i, (conn, _)) in ov.iter().enumerate() {
                 if !conn.is_healthy() {
                     continue;
                 }
@@ -628,12 +677,36 @@ impl NodeLanePool {
             }
         }
 
-        // Tier 2a: Every currently-live data & overflow lane holds >= 1 active TCP stream.
-        // Hedge an elastic overflow dial with a tight RTT-adaptive cap (80..650ms) so healthy links
-        // isolate concurrent TCP streams onto dedicated sockets, while any lossy SYN stall immediately
-        // falls through to an already-warm lane while the overflow handshake completes in the background!
+        // Tier 2a-Expand: Every live data lane is busy. Expand ONE cold standing burst slot
+        // (`warm_target..total`) strictly on demand, aborting the dial task if wait_cap expires
+        // so zero orphaned 0-byte connections are ever created!
+        if let Some(&burst_idx) = cold_burst_slots.first()
+            && best.is_some()
+            && let Ok(permit) = Arc::clone(&self.inner.expand_sem).try_acquire_owned()
+        {
+            let sample_rtt_ms = best.as_ref().map(|(_, c)| c.ewma_rtt_ms()).unwrap_or(80.0);
+            let hedge_ms = ((sample_rtt_ms * 2.5) + 75.0).clamp(80.0, 650.0) as u64;
+            let wait_cap = timeout.min(Duration::from_millis(hedge_ms));
+            let inner_bg = Arc::clone(&self.inner);
+            let dial_handle = tokio::spawn(async move {
+                let _permit = permit;
+                Self::ensure_slot_connected(&inner_bg, burst_idx, wait_cap).await
+            });
+            let abort_handle = dial_handle.abort_handle();
+            match tokio::time::timeout(wait_cap, dial_handle).await {
+                Ok(Ok(Ok(fresh))) => return Ok((fresh, false)),
+                _ => {
+                    abort_handle.abort();
+                }
+            }
+        }
+
+        // Tier 2a-Overflow: ALL standing data slots (`1..total`) are live and busy.
+        // Serialize overflow expansion (1 permit) and abort immediately on wait_cap timeout
+        // so timed-out dials never finish in the background to idle with 0B payload!
         let can_overflow = self.inner.overflow.read().unwrap().len() < MAX_OVERFLOW_LANES;
         if best.is_some()
+            && cold_burst_slots.is_empty()
             && can_overflow
             && let Ok(permit) = Arc::clone(&self.inner.overflow_dial_sem).try_acquire_owned()
         {
@@ -641,15 +714,16 @@ impl NodeLanePool {
             let hedge_ms = ((sample_rtt_ms * 2.5) + 75.0).clamp(80.0, 650.0) as u64;
             let wait_cap = timeout.min(Duration::from_millis(hedge_ms));
             let inner_bg = Arc::clone(&self.inner);
-            let bg_budget = timeout.max(Duration::from_secs(10));
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
+            let dial_handle = tokio::spawn(async move {
                 let _permit = permit;
-                let res = Self::dial_overflow_lane(&inner_bg, bg_budget).await;
-                let _ = tx.send(res);
+                Self::dial_overflow_lane(&inner_bg, wait_cap).await
             });
-            if let Ok(Ok(Ok(fresh))) = tokio::time::timeout(wait_cap, rx).await {
-                return Ok((fresh, false));
+            let abort_handle = dial_handle.abort_handle();
+            match tokio::time::timeout(wait_cap, dial_handle).await {
+                Ok(Ok(Ok(fresh))) => return Ok((fresh, false)),
+                _ => {
+                    abort_handle.abort();
+                }
             }
         }
 

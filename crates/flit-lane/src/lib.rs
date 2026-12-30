@@ -1,5 +1,6 @@
 //! Pure-Rust dual-end 5-lane TLS 1.3 outbound protocol & server (`flit-lane`).
 
+pub mod chrome_tls;
 pub mod config;
 pub mod conn;
 pub mod legacy;

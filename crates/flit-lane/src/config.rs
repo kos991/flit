@@ -304,11 +304,12 @@ impl ServerConfig {
             .context("parse server private key PEM")?
             .ok_or_else(|| anyhow::anyhow!("no private key found in server PEM"))?;
 
-        let mut tls_cfg = RustlsServerConfig::builder_with_provider(ring_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .context("configure server TLS identity")?;
+        let mut tls_cfg =
+            RustlsServerConfig::builder_with_provider(crate::pqc::server_pqc_ring_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .context("configure server TLS identity")?;
         tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
     }

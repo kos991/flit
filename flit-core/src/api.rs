@@ -463,6 +463,9 @@ pub struct ControlPlane {
     pub active_fail_streak: RwLock<u32>,
     pub preferred_node_id: RwLock<Option<Uuid>>,
     pub preferred_recover_streak: RwLock<u32>,
+    last_active_traffic_bytes: std::sync::atomic::AtomicU64,
+    last_active_probe_at: std::sync::Mutex<Option<Instant>>,
+    last_backup_probe_at: std::sync::Mutex<Option<Instant>>,
     auto_selector: std::sync::Mutex<AutoSelector>,
     config_files: Arc<ConfigFiles>,
     config_updates: tokio::sync::Mutex<()>,
@@ -560,6 +563,9 @@ impl ControlPlane {
             active_fail_streak: RwLock::new(0),
             preferred_node_id: RwLock::new(Some(active_id)),
             preferred_recover_streak: RwLock::new(0),
+            last_active_traffic_bytes: std::sync::atomic::AtomicU64::new(0),
+            last_active_probe_at: std::sync::Mutex::new(None),
+            last_backup_probe_at: std::sync::Mutex::new(None),
             auto_selector: std::sync::Mutex::new(AutoSelector::default()),
             config_files,
             config_updates: tokio::sync::Mutex::new(()),
@@ -592,12 +598,9 @@ impl ControlPlane {
     }
 
     pub fn start_health_prober(self: &Arc<Self>) {
-        use crate::outbound::{ProxyTcpProfile, proxy_tcp_profile};
-
-        let delay = match proxy_tcp_profile() {
-            ProxyTcpProfile::Configured => Duration::from_secs(12),
-            ProxyTcpProfile::LossTolerant => Duration::from_secs(8),
-        };
+        // Low-frequency 15s tick: active node uses zero-packet passive traffic RTT while healthy,
+        // never firing periodic 0-byte bare TCP connect/close beacons or fixed 10s generate_204 polls.
+        let delay = Duration::from_secs(15);
         let cp = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -643,14 +646,68 @@ impl ControlPlane {
             self.outbound.set_healthy_order(Vec::new());
             return;
         }
+        let now = Instant::now();
+        let (tx, rx, _, _) = self.outbound.proxy_traffic_snapshot();
+        let cur_bytes = tx.saturating_add(rx);
+        let prev_bytes = self
+            .last_active_traffic_bytes
+            .swap(cur_bytes, std::sync::atomic::Ordering::AcqRel);
+        let has_recent_traffic = cur_bytes > prev_bytes;
+        let dial_fail_streak = self.outbound.active_dial_fail_streak();
+        let active_stats = self.outbound.current_generation().node_stats(&active_id);
+        let active_live = active_stats.is_some_and(|s| s.live > 0);
+        let active_ewma_ms = active_stats.and_then(|s| s.ewma_rtt_ms);
+
+        // Deterministic jitter per tick in [150s..=240s] so idle checks never fire at fixed 10s intervals.
+        let idle_probe_interval = Duration::from_secs(150 + (now_unix() % 91));
+        let need_active_probe = {
+            let last = *self.last_active_probe_at.lock().unwrap();
+            dial_fail_streak > 0
+                || !active_live
+                || match last {
+                    None => true,
+                    Some(t) => !has_recent_traffic && now.saturating_duration_since(t) >= idle_probe_interval,
+                }
+        };
+        let need_backup_probe = {
+            let last = *self.last_backup_probe_at.lock().unwrap();
+            dial_fail_streak > 0
+                || match last {
+                    None => true,
+                    Some(t) => now.saturating_duration_since(t) >= Duration::from_secs(180),
+                }
+        };
+
+        let cached_health = self.node_health.read().unwrap().clone();
         let mut futs = Vec::new();
         for (id, _name, proto, host, port) in candidates.clone() {
             let gen_reg = self.outbound.current_generation();
             let is_active = id == active_id;
+            let cached = cached_health.get(&id).cloned();
             futs.push(async move {
                 let quadrant = probe_quadrant_for(&host, proto);
+                if is_active {
+                    if !need_active_probe {
+                        let rtt = Duration::from_millis(u64::from(active_ewma_ms.unwrap_or(50)));
+                        let h = NodeHealth::measured(ProbeKind::Http, Ok(rtt));
+                        let lat = h.latency_ms;
+                        return (id, h, lat, quadrant, true, false);
+                    }
+                    // Never send a 0-byte bare TCP connect/close handshake to the active node.
+                    let h = probe_http_target_with_mode(gen_reg, id, true).await;
+                    let lat = h.latency_ms;
+                    let alive = h.alive;
+                    return (id, h, lat, quadrant, alive, true);
+                }
+                if !need_backup_probe {
+                    if let Some(h) = cached {
+                        let lat = h.latency_ms;
+                        let alive = h.alive;
+                        return (id, h, lat, quadrant, alive, false);
+                    }
+                }
                 let (health, sample_latency, sample_alive) = if is_udp_only_protocol(proto) {
-                    let h = probe_http_target_with_mode(gen_reg, id, is_active).await;
+                    let h = probe_http_target_with_mode(gen_reg, id, false).await;
                     let lat = h.latency_ms;
                     let alive = h.alive;
                     (h, lat, alive)
@@ -658,15 +715,16 @@ impl ControlPlane {
                     let tcp = probe_tcp_endpoint(&host, port, proto).await;
                     let tcp_latency = tcp.latency_ms;
                     let tcp_alive = tcp.alive;
-                    let health = if is_active {
-                        probe_http_target_with_mode(gen_reg, id, true).await
-                    } else {
-                        tcp
-                    };
-                    (health, tcp_latency, tcp_alive)
+                    (tcp, tcp_latency, tcp_alive)
                 };
-                (id, health, sample_latency, quadrant, sample_alive)
+                (id, health, sample_latency, quadrant, sample_alive, true)
             });
+        }
+        if need_active_probe {
+            *self.last_active_probe_at.lock().unwrap() = Some(now);
+        }
+        if need_backup_probe {
+            *self.last_backup_probe_at.lock().unwrap() = Some(now);
         }
         let mut handles = Vec::with_capacity(futs.len());
         for f in futs {
@@ -676,14 +734,16 @@ impl ControlPlane {
         let mut tcp_latencies = HashMap::new();
         let observed_at = now_unix();
         for h in handles {
-            if let Ok((id, health, tcp_latency, tcp_quadrant, tcp_alive)) = h.await {
-                let outcome = if tcp_alive {
-                    crate::health::ProbeOutcome::Success
-                } else {
-                    crate::health::ProbeOutcome::Failure
-                };
-                self.quadrant_health
-                    .observe(&id.to_string(), tcp_quadrant, outcome, observed_at);
+            if let Ok((id, health, tcp_latency, tcp_quadrant, tcp_alive, freshly_probed)) = h.await {
+                if freshly_probed {
+                    let outcome = if tcp_alive {
+                        crate::health::ProbeOutcome::Success
+                    } else {
+                        crate::health::ProbeOutcome::Failure
+                    };
+                    self.quadrant_health
+                        .observe(&id.to_string(), tcp_quadrant, outcome, observed_at);
+                }
                 tcp_latencies.insert(id, tcp_latency);
                 results.push((id, health));
             }
@@ -2876,9 +2936,6 @@ pub(crate) async fn probe_http_target_with_mode(
         };
 
         let (stream, _eph_guard) = if use_production_pool {
-            if generation.get(&id).is_some() {
-                let _ = generation.probe_ping(id, Duration::from_secs(2)).await;
-            }
             let s = generation
                 .dial_tcp(id, target_addr, target_domain, Duration::from_secs(4))
                 .await
