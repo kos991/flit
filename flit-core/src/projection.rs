@@ -1562,7 +1562,7 @@ mod tests {
             3
         );
         assert_eq!(
-            view.lookup_dns_l1("www.google.com", monotonic_now_ns()),
+            l1_ip(&view, "www.google.com"),
             Some(Ipv4Addr::new(142, 250, 190, 4))
         );
         drop(layout);
