@@ -5,6 +5,8 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use honk_config::node::Node;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{AsyncStream, LegacyUdpBackend, connect_node_transport, connect_node_transport_with_rtt};
+use super::{AsyncStream, LegacyUdpBackend, connect_node_transport, connect_node_transport_with_bypass};
 use crate::wire::TargetAddr;
 
 const VLESS_CMD_TCP: u8 = 0x01;
@@ -93,7 +95,8 @@ pub async fn dial_vless_tcp(
     let uuid_bytes = *uuid.as_bytes();
     let is_vision = vcfg.is_vision();
 
-    let (carrier, tcp_rtt) = connect_node_transport_with_rtt(node, timeout).await?;
+    let (carrier, tcp_rtt, rx_direct_bypass) =
+        connect_node_transport_with_bypass(node, timeout).await?;
     let req_hdr = build_vless_request_header(&uuid_bytes, is_vision, VLESS_CMD_TCP, &target);
 
     Ok((
@@ -102,6 +105,7 @@ pub async fn dial_vless_tcp(
             req_hdr,
             uuid_bytes,
             is_vision,
+            rx_direct_bypass,
         )),
         tcp_rtt,
     ))
@@ -144,9 +148,11 @@ pub struct VlessClientStream {
     vision_enabled: bool,
     user_uuid: [u8; 16],
     vision_first_tx: bool,
+    vision_first_rx: bool,
     vision_tx_padding: bool,
     vision_rx_padding: bool,
     vision_tx_packets: u8,
+    rx_direct_bypass: Option<Arc<AtomicBool>>,
 }
 
 impl VlessClientStream {
@@ -155,6 +161,7 @@ impl VlessClientStream {
         req_hdr: Vec<u8>,
         user_uuid: [u8; 16],
         vision_enabled: bool,
+        rx_direct_bypass: Option<Arc<AtomicBool>>,
     ) -> Self {
         let mut tx_buf = BytesMut::with_capacity(req_hdr.len() + 16384);
         tx_buf.extend_from_slice(&req_hdr);
@@ -167,9 +174,11 @@ impl VlessClientStream {
             vision_enabled,
             user_uuid,
             vision_first_tx: true,
+            vision_first_rx: vision_enabled,
             vision_tx_padding: vision_enabled,
             vision_rx_padding: vision_enabled,
             vision_tx_packets: 0,
+            rx_direct_bypass,
         }
     }
 
@@ -263,11 +272,16 @@ impl VlessClientStream {
             return Ok(true);
         }
 
-        // Vision inbound frame: optional 16B UUID on very first frame, then [cmd: u8][clen: u16][plen: u16][content][pad]
-        let uuid_prefix = if self.rx_raw.len() >= 21 && self.rx_raw[..16] == self.user_uuid {
-            16usize
-        } else if self.rx_raw.len() < 16 {
-            return Ok(false);
+        // Vision inbound frame: 16B UUID prefix ONLY on the very first frame, then [cmd: u8][clen: u16][plen: u16][content][pad]
+        let uuid_prefix = if self.vision_first_rx {
+            if self.rx_raw.len() < 16 {
+                return Ok(false);
+            }
+            if self.rx_raw[..16] == self.user_uuid {
+                16usize
+            } else {
+                0usize
+            }
         } else {
             0usize
         };
@@ -284,12 +298,18 @@ impl VlessClientStream {
         if self.rx_raw.len() < total {
             return Ok(false);
         }
+        self.vision_first_rx = false;
         self.rx_raw.advance(uuid_prefix + 5);
         let content = self.rx_raw.split_to(clen);
         self.rx_raw.advance(plen);
         self.rx_plain.extend_from_slice(&content);
         if cmd == 0x01 || cmd == 0x02 {
             self.vision_rx_padding = false;
+            if cmd == 0x02
+                && let Some(ref flag) = self.rx_direct_bypass
+            {
+                flag.store(true, Ordering::Release);
+            }
             if !self.rx_raw.is_empty() {
                 self.rx_plain.extend_from_slice(&self.rx_raw.split());
             }
@@ -361,7 +381,11 @@ impl AsyncWrite for VlessClientStream {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        let n = buf.len().min(16384);
+        let n = if this.vision_enabled && this.vision_tx_padding {
+            buf.len().min(8192)
+        } else {
+            buf.len().min(16384)
+        };
         if this.vision_enabled && this.vision_tx_padding {
             this.encode_vision_chunk(&buf[..n]);
         } else {

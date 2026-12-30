@@ -231,6 +231,16 @@ pub(crate) async fn connect_node_transport_with_rtt(
     node: &Node,
     timeout: Duration,
 ) -> Result<(Box<dyn AsyncStream>, Duration)> {
+    let (stream, rtt, _) = connect_node_transport_with_bypass(node, timeout).await?;
+    Ok((stream, rtt))
+}
+
+/// Same as `connect_node_transport_with_rtt`, also returning an optional `rx_direct`
+/// bypass flag when backed by a raw `RealityTlsStream` (for VLESS `xtls-rprx-vision`).
+pub(crate) async fn connect_node_transport_with_bypass(
+    node: &Node,
+    timeout: Duration,
+) -> Result<(Box<dyn AsyncStream>, Duration, Option<Arc<std::sync::atomic::AtomicBool>>)> {
     let candidates = resolve_host_happy_eyeballs(&node.host, node.port).await?;
     let tcp_t0 = Instant::now();
     let tcp = connect_happy_eyeballs(&candidates, timeout).await?;
@@ -244,12 +254,16 @@ pub(crate) async fn connect_node_transport_with_rtt(
         _ => None,
     };
     let is_ws = stream_opts.is_some_and(|t| t.transport.eq_ignore_ascii_case("ws"));
+    let mut rx_direct_bypass: Option<Arc<std::sync::atomic::AtomicBool>> = None;
 
     let base_stream: Box<dyn AsyncStream> =
         if let Some(reality_cfg) = reality::parse_node_reality_config(node)? {
             let rtls = tokio::time::timeout(timeout, reality::reality_connect(tcp, &reality_cfg))
                 .await
                 .map_err(|_| anyhow!("REALITY handshake timed out"))??;
+            if !is_ws {
+                rx_direct_bypass = Some(rtls.rx_direct_flag());
+            }
             Box::new(rtls)
         } else if let Some(tls_opts) = node.tls().filter(|t| t.enabled) {
             let mut eff_tls = tls_opts.clone();
@@ -295,7 +309,7 @@ pub(crate) async fn connect_node_transport_with_rtt(
         )
         .await
         .map_err(|_| anyhow!("WebSocket 101 handshake timed out"))??;
-        Ok((Box::new(ws_stream), tcp_rtt))
+        Ok((Box::new(ws_stream), tcp_rtt, None))
     } else if stream_opts.is_some_and(|t| {
         !t.transport.is_empty() && !t.transport.eq_ignore_ascii_case("tcp")
     }) {
@@ -305,7 +319,7 @@ pub(crate) async fn connect_node_transport_with_rtt(
             stream_opts.unwrap().transport
         );
     } else {
-        Ok((base_stream, tcp_rtt))
+        Ok((base_stream, tcp_rtt, rx_direct_bypass))
     }
 }
 

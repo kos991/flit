@@ -308,3 +308,40 @@ async fn lenient_tls_stream_turns_unexpected_eof_into_clean_eof() {
     let n = wrapped.read(&mut buf).await.expect("UnexpectedEof must become clean EOF");
     assert_eq!(n, 0);
 }
+
+#[tokio::test]
+async fn vless_vision_sets_rx_direct_bypass_on_cmd_0x02_and_handles_short_second_frame() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use flit_lane::legacy::vless::VlessClientStream;
+
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let bypass = Arc::new(AtomicBool::new(false));
+    let uuid = [0x11u8; 16];
+    let mut stream = VlessClientStream::new(Box::new(client_io), vec![], uuid, true, Some(Arc::clone(&bypass)));
+
+    // 1. VLESS resp header [0, 0] + first Vision frame with UUID + cmd=0x00 (CONTINUE) + 4B payload
+    let mut frame1 = vec![0x00u8, 0x00u8];
+    frame1.extend_from_slice(&uuid);
+    frame1.extend_from_slice(&[0x00, 0x00, 0x04, 0x00, 0x02]);
+    frame1.extend_from_slice(b"AB12");
+    frame1.extend_from_slice(&[0x00, 0x00]);
+    server_io.write_all(&frame1).await.unwrap();
+
+    let mut out1 = [0u8; 4];
+    stream.read_exact(&mut out1).await.unwrap();
+    assert_eq!(&out1, b"AB12");
+    assert!(!bypass.load(Ordering::Acquire), "CONTINUE must not enable rx_direct");
+
+    // 2. Second Vision frame is ONLY 8 bytes total (<16B!) with cmd=0x02 (DIRECT) + 3B payload
+    let frame2 = [0x02u8, 0x00, 0x03, 0x00, 0x00, b'X', b'Y', b'Z'];
+    server_io.write_all(&frame2).await.unwrap();
+    // Raw direct bytes immediately following cmd=0x02
+    server_io.write_all(b"RAW_DIRECT").await.unwrap();
+    server_io.shutdown().await.unwrap();
+
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).await.unwrap();
+    assert!(bypass.load(Ordering::Acquire), "cmd=0x02 must enable rx_direct bypass flag");
+    assert_eq!(rest, b"XYZRAW_DIRECT");
+}

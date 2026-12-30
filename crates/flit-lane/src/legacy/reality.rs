@@ -9,6 +9,8 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -808,6 +810,7 @@ where
         tx_buf: BytesMut::with_capacity(32768),
         eof: false,
         sent_close_notify: false,
+        rx_direct: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -821,6 +824,15 @@ pub struct RealityTlsStream<S> {
     tx_buf: BytesMut,
     eof: bool,
     sent_close_notify: bool,
+    rx_direct: Arc<AtomicBool>,
+}
+
+impl<S> RealityTlsStream<S> {
+    /// Returns the shared flag used by VLESS `xtls-rprx-vision` when the server sends
+    /// `COMMAND_PADDING_DIRECT (0x02)` and switches Server->Client to raw TCP passthrough.
+    pub fn rx_direct_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.rx_direct)
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> RealityTlsStream<S> {
@@ -936,6 +948,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
                 let n = buf.remaining().min(this.plain_rx.len());
                 buf.put_slice(&this.plain_rx.split_to(n));
                 return Poll::Ready(Ok(()));
+            }
+            if this.rx_direct.load(Ordering::Acquire) {
+                if !this.raw_rx.is_empty() {
+                    let n = buf.remaining().min(this.raw_rx.len());
+                    buf.put_slice(&this.raw_rx.split_to(n));
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
             if this.eof {
                 return Poll::Ready(Ok(()));
@@ -1268,6 +1288,7 @@ pub async fn spawn_mock_reality_vless_server(
                     tx_buf: BytesMut::new(),
                     eof: false,
                     sent_close_notify: false,
+                    rx_direct: Arc::new(AtomicBool::new(false)),
                 };
 
                 // Minimal VLESS v0 server handler forwarding to target TCP
@@ -1319,4 +1340,36 @@ pub async fn spawn_mock_reality_vless_server(
     });
 
     (addr, pbk_b64, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reality_tls_stream_rx_direct_flushes_raw_rx_and_passes_through_unencrypted() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let secret = vec![0x42u8; 32];
+        let mut rtls = RealityTlsStream {
+            inner: client_io,
+            tx_cipher: RecordCipher::from_traffic_secret(Suite::Aes128GcmSha256, secret.clone()).unwrap(),
+            rx_cipher: RecordCipher::from_traffic_secret(Suite::Aes128GcmSha256, secret).unwrap(),
+            raw_rx: BytesMut::from(&b"BUFFERED_RAW:"[..]),
+            plain_rx: BytesMut::from(&b"LAST_PLAIN:"[..]),
+            hs_rx: BytesMut::new(),
+            tx_buf: BytesMut::new(),
+            eof: false,
+            sent_close_notify: false,
+            rx_direct: Arc::new(AtomicBool::new(false)),
+        };
+        let flag = rtls.rx_direct_flag();
+        flag.store(true, Ordering::Release);
+
+        server_io.write_all(b"LIVE_RAW").await.unwrap();
+        server_io.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        rtls.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"LAST_PLAIN:BUFFERED_RAW:LIVE_RAW");
+    }
 }

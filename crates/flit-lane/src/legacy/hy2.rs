@@ -688,6 +688,7 @@ fn format_hy2_target(target: &TargetAddr) -> String {
 struct Hy2ActiveConn {
     conn: Connection,
     _endpoint: Endpoint,
+    _ctrl_uni: quinn::SendStream,
     udp_supported: bool,
     sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<(Bytes, SocketAddr)>>>>,
     next_session_id: AtomicU32,
@@ -796,9 +797,21 @@ impl Hy2ClientPool {
             .await
             .with_context(|| format!("Hysteria2 QUIC handshake to {remote} failed"))?;
 
-        // 1. Send HTTP/3 control stream preface
+        // 1. Send HTTP/3 control stream preface (keep `_ctrl_uni` alive on Hy2ActiveConn;
+        //    dropping it sends FIN and triggers H3_CLOSED_CRITICAL_STREAM on official hysteria!).
         let mut ctrl_uni = conn.open_uni().await?;
         ctrl_uni.write_all(&h3_client_preface()).await?;
+
+        // Drain server-initiated HTTP/3 unidirectional streams cleanly without resetting them.
+        let conn_uni = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(mut recv) = conn_uni.accept_uni().await {
+                tokio::spawn(async move {
+                    let mut sink = [0u8; 1024];
+                    while let Ok(Some(_)) = recv.read(&mut sink).await {}
+                });
+            }
+        });
 
         // 2. Authenticate via HTTP/3 POST https://hysteria/auth
         let (mut auth_send, mut auth_recv) = conn.open_bi().await?;
@@ -890,6 +903,7 @@ impl Hy2ClientPool {
         Ok(Hy2ActiveConn {
             conn,
             _endpoint: endpoint,
+            _ctrl_uni: ctrl_uni,
             udp_supported,
             sessions,
             next_session_id: AtomicU32::new(1),
@@ -1233,6 +1247,22 @@ pub async fn spawn_mock_hy2_server(
             tokio::spawn(async move {
                 let Ok(conn) = inc.await else { return };
                 let authed = Arc::new(AtomicBool::new(false));
+
+                // Assert client's HTTP/3 control stream stays open (RFC 9114 §6.2.1).
+                let conn_c = conn.clone();
+                tokio::spawn(async move {
+                    let Ok(mut uni) = conn_c.accept_uni().await else { return };
+                    let mut tmp = [0u8; 128];
+                    let Ok(Some(n)) = uni.read(&mut tmp).await else { return };
+                    assert!(n > 0 && tmp[0] == 0x00, "expected H3 control stream type 0x00");
+                    if let Ok(Some(0)) = uni.read(&mut tmp).await {
+                        // Only acceptable once the QUIC connection itself is closing.
+                        assert!(
+                            conn_c.close_reason().is_some(),
+                            "Hysteria2 client closed critical HTTP/3 control stream prematurely!"
+                        );
+                    }
+                });
 
                 // Spawn UDP datagram relay loop
                 let conn_u = conn.clone();
