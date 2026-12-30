@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 
 use super::vless::encode_vless_address;
-use super::{AsyncStream, LegacyUdpBackend, connect_node_transport};
+use super::{AsyncStream, LegacyUdpBackend, connect_node_transport, connect_node_transport_with_rtt};
 use crate::wire::TargetAddr;
 
 const VMESS_VERSION: u8 = 0x01;
@@ -336,7 +336,7 @@ pub async fn dial_vmess_tcp(
     node: &Node,
     target: TargetAddr,
     timeout: Duration,
-) -> Result<Box<dyn AsyncStream>> {
+) -> Result<(Box<dyn AsyncStream>, Duration)> {
     let vcfg = node
         .vmess()
         .ok_or_else(|| anyhow!("node '{}' missing VMess config", node.name))?;
@@ -346,8 +346,11 @@ pub async fn dial_vmess_tcp(
     let session = VmessSession::generate(security)?;
     let req_wire = build_sealed_vmess_request(uuid.as_bytes(), &session, CMD_TCP, &target)?;
 
-    let carrier = connect_node_transport(node, timeout).await?;
-    Ok(Box::new(VmessClientStream::new(carrier, req_wire, session)))
+    let (carrier, tcp_rtt) = connect_node_transport_with_rtt(node, timeout).await?;
+    Ok((
+        Box::new(VmessClientStream::new(carrier, req_wire, session)),
+        tcp_rtt,
+    ))
 }
 
 pub async fn dial_vmess_udp(

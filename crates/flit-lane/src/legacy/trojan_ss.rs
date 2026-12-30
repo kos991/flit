@@ -20,7 +20,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use super::{
-    AsyncStream, LegacyUdpBackend, build_rustls_client_config, connect_node_transport,
+    AsyncStream, LegacyUdpBackend, LenientTlsStream, build_rustls_client_config,
+    connect_node_transport, connect_node_transport_with_rtt,
     resolve_host_happy_eyeballs,
 };
 use crate::config::encode_hex;
@@ -110,7 +111,7 @@ pub async fn dial_trojan_tcp(
     node: &Node,
     target: TargetAddr,
     timeout: Duration,
-) -> Result<Box<dyn AsyncStream>> {
+) -> Result<(Box<dyn AsyncStream>, Duration)> {
     let tcfg = match &node.outbound {
         honk_config::node::OutboundConfig::Trojan(c) => c,
         _ => bail!("node '{}' is not Trojan", node.name),
@@ -123,8 +124,8 @@ pub async fn dial_trojan_tcp(
     encode_socks5_addr(&target, &mut hdr);
     hdr.extend_from_slice(b"\r\n");
 
-    let carrier = connect_node_transport(node, timeout).await?;
-    Ok(Box::new(PrefixedStream::new(carrier, hdr)))
+    let (carrier, tcp_rtt) = connect_node_transport_with_rtt(node, timeout).await?;
+    Ok((Box::new(PrefixedStream::new(carrier, hdr)), tcp_rtt))
 }
 
 pub async fn dial_trojan_udp(
@@ -372,7 +373,7 @@ pub async fn dial_shadowsocks_tcp(
     node: &Node,
     target: TargetAddr,
     timeout: Duration,
-) -> Result<Box<dyn AsyncStream>> {
+) -> Result<(Box<dyn AsyncStream>, Duration)> {
     let scfg = match &node.outbound {
         honk_config::node::OutboundConfig::Shadowsocks(c) => c,
         _ => bail!("node '{}' is not Shadowsocks", node.name),
@@ -382,13 +383,18 @@ pub async fn dial_shadowsocks_tcp(
     let master_key = evp_bytes_to_key(pw.as_bytes(), cipher.key_len());
 
     let addrs = resolve_host_happy_eyeballs(&node.host, node.port).await?;
+    let tcp_t0 = std::time::Instant::now();
     let tcp = crate::server::connect_happy_eyeballs(&addrs, timeout).await?;
+    let tcp_rtt = tcp_t0.elapsed();
     let _ = tcp.set_nodelay(true);
 
     let mut addr_plain = Vec::with_capacity(32);
     encode_socks5_addr(&target, &mut addr_plain);
 
-    Ok(Box::new(SsAeadStream::new(tcp, cipher, master_key, &addr_plain)?))
+    Ok((
+        Box::new(SsAeadStream::new(tcp, cipher, master_key, &addr_plain)?),
+        tcp_rtt,
+    ))
 }
 
 pub async fn dial_shadowsocks_udp(
@@ -731,9 +737,11 @@ pub async fn dial_socks5_tcp(
     node: &Node,
     target: TargetAddr,
     timeout: Duration,
-) -> Result<Box<dyn AsyncStream>> {
+) -> Result<(Box<dyn AsyncStream>, Duration)> {
     let addrs = resolve_host_happy_eyeballs(&node.host, node.port).await?;
+    let tcp_t0 = std::time::Instant::now();
     let tcp = crate::server::connect_happy_eyeballs(&addrs, timeout).await?;
+    let tcp_rtt = tcp_t0.elapsed();
     let _ = tcp.set_nodelay(true);
     let mut tcp = socks5_handshake(tcp, node).await?;
 
@@ -746,21 +754,23 @@ pub async fn dial_socks5_tcp(
     tcp.read_exact(&mut rep).await?;
     ensure!(rep[0] == 0x05 && rep[1] == 0x00, "SOCKS5 CONNECT failed (rep={:#x})", rep[1]);
     let _ = read_socks5_addr(&mut tcp).await?;
-    Ok(Box::new(tcp))
+    Ok((Box::new(tcp), tcp_rtt))
 }
 
 pub async fn dial_anytls_tcp(
     node: &Node,
     target: TargetAddr,
     timeout: Duration,
-) -> Result<Box<dyn AsyncStream>> {
+) -> Result<(Box<dyn AsyncStream>, Duration)> {
     let acfg = match &node.outbound {
         honk_config::node::OutboundConfig::AnyTls(c) => c,
         _ => bail!("node '{}' is not AnyTLS", node.name),
     };
     let pw_hash = Sha256::digest(acfg.password.as_deref().unwrap_or("").as_bytes());
     let addrs = resolve_host_happy_eyeballs(&node.host, node.port).await?;
+    let tcp_t0 = std::time::Instant::now();
     let tcp = crate::server::connect_happy_eyeballs(&addrs, timeout).await?;
+    let tcp_rtt = tcp_t0.elapsed();
     let _ = tcp.set_nodelay(true);
     let rustls_cfg = build_rustls_client_config(&acfg.tls, false)?;
     let connector = tokio_rustls::TlsConnector::from(rustls_cfg);
@@ -771,7 +781,7 @@ pub async fn dial_anytls_tcp(
         .filter(|s| !s.is_empty())
         .unwrap_or(&node.host);
     let sni = rustls_pki_types::ServerName::try_from(sni_str.to_string())?;
-    let mut tls = connector.connect(sni, tcp).await?;
+    let mut tls = LenientTlsStream(connector.connect(sni, tcp).await?);
 
     // AnyTLS preamble: [sha256(pw): 32B][pad_len=0: u16 BE] + SYN(cmd=1, sid=1, len=0) + PSH(cmd=2, sid=1, socks5_addr)
     let mut addr_b = Vec::with_capacity(32);
@@ -790,7 +800,7 @@ pub async fn dial_anytls_tcp(
     init.extend_from_slice(&addr_b);
     tls.write_all(&init).await?;
     tls.flush().await?;
-    Ok(Box::new(AnyTlsSimpleStream::new(tls)))
+    Ok((Box::new(AnyTlsSimpleStream::new(tls)), tcp_rtt))
 }
 
 struct AnyTlsSimpleStream<S> {

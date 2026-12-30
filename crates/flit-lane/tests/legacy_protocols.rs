@@ -280,3 +280,31 @@ async fn pure_rust_trojan_shadowsocks_and_socks5_work_via_registry() {
         assert_eq!(out, msg.as_bytes());
     }
 }
+
+#[tokio::test]
+async fn lenient_tls_stream_turns_unexpected_eof_into_clean_eof() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct UnexpectedEofReader;
+
+    impl AsyncRead for UnexpectedEofReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer closed connection without sending TLS close_notify",
+            )))
+        }
+    }
+
+    let mut wrapped = flit_lane::legacy::LenientTlsStream(UnexpectedEofReader);
+    let mut buf = [0u8; 64];
+    let n = wrapped.read(&mut buf).await.expect("UnexpectedEof must become clean EOF");
+    assert_eq!(n, 0);
+}

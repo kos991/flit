@@ -152,7 +152,7 @@ struct AutoSelector {
 
 impl AutoSelector {
     const EWMA_ALPHA: f64 = 0.3;
-    const QUALITY_SWITCH_COOLDOWN: Duration = Duration::from_secs(60);
+    const QUALITY_SWITCH_COOLDOWN: Duration = Duration::from_secs(300);
     const L7_REJECT_BACKOFF: Duration = Duration::from_secs(300);
     const AUTO_FLAP_WINDOW: Duration = Duration::from_secs(1800);
     const AUTO_QUARANTINE_STEP_1: Duration = Duration::from_secs(300);
@@ -168,7 +168,7 @@ impl AutoSelector {
     const MAX_RELATIVE_RATIO: f64 = 0.75;
     const NORMAL_STREAK_REQUIRED: u32 = 3;
     const DEGRADED_STREAK_REQUIRED: u32 = 2;
-    const L7_IMPROVEMENT_MS: u64 = 40;
+    const L7_IMPROVEMENT_MS: u64 = 60;
 
     fn observe_samples(&mut self, tcp_samples: &[(Uuid, Option<u64>)]) {
         let present: HashSet<Uuid> = tcp_samples.iter().map(|(id, _)| *id).collect();
@@ -283,7 +283,7 @@ impl AutoSelector {
         if act >= Self::DEGRADED_L7_MS {
             cand < act
         } else {
-            cand.saturating_add(Self::L7_IMPROVEMENT_MS) <= act
+            cand.saturating_add(Self::L7_IMPROVEMENT_MS) <= act && cand.saturating_mul(100) <= act.saturating_mul(75)
         }
     }
 
@@ -975,21 +975,35 @@ impl ControlPlane {
         let Some(cand_id) = cand_id else {
             return false;
         };
-        let l7 = probe_http_target(
-            self.outbound.current_generation(),
-            cand_id,
-        )
-        .await;
+        let gen_reg = self.outbound.current_generation();
+        let (active_l7_fresh, l7) = if active_l7_failed_once {
+            let l7 = probe_http_target(gen_reg, cand_id).await;
+            (None, l7)
+        } else {
+            let (act, cand) = tokio::join!(
+                probe_http_target_with_mode(Arc::clone(&gen_reg), active_id, true),
+                probe_http_target(gen_reg, cand_id),
+            );
+            (Some(act), cand)
+        };
+        let eff_active_l7_ms = match active_l7_fresh {
+            Some(act_nh) => {
+                let ms = if act_nh.alive { act_nh.latency_ms } else { None };
+                self.node_health.write().unwrap().insert(active_id, act_nh);
+                ms
+            }
+            None => active_l7_ms,
+        };
         let cand_l7_ms = if l7.alive { l7.latency_ms } else { None };
         self.node_health.write().unwrap().insert(cand_id, l7);
-        if AutoSelector::should_accept_l7(active_l7_ms, cand_l7_ms) {
+        if AutoSelector::should_accept_l7(eff_active_l7_ms, cand_l7_ms) {
             let cand_ms = cand_l7_ms.unwrap_or(0);
-            let reason = match active_l7_ms {
+            let reason = match eff_active_l7_ms {
                 Some(act) => format!("min_moving_avg l7={cand_ms}ms vs {act}ms"),
                 None => format!("min_moving_avg l7={cand_ms}ms after active failure"),
             };
             let active_degraded = active_l7_failed_once
-                || active_l7_ms.is_some_and(|ms| ms >= AutoSelector::DEGRADED_L7_MS);
+                || eff_active_l7_ms.is_some_and(|ms| ms >= AutoSelector::DEGRADED_L7_MS);
             let switched = self.apply_auto_switch(
                 active_id,
                 active_name,
@@ -3869,8 +3883,8 @@ mod auto_selector_tests {
 
         let switch_at = t0 + Duration::from_secs(16);
         sel.record_switch(switch_at);
-        // Immediately after switching, even a much faster alternative is held back by 60s cooldown.
-        for offset in [24, 32, 40, 48] {
+        // Immediately after switching, even a much faster alternative is held back by 300s cooldown.
+        for offset in [24, 32, 40, 48, 76, 180, 300] {
             assert_eq!(
                 sel.update_and_decide(
                     t0 + Duration::from_secs(offset),
@@ -3882,8 +3896,8 @@ mod auto_selector_tests {
                 None
             );
         }
-        // After cooldown expires (at t0 + 76s), 3 consecutive samples trigger switch.
-        for (idx, offset) in [76, 84].into_iter().enumerate() {
+        // After cooldown expires (at t0 + 316s), 3 consecutive samples trigger switch.
+        for (idx, offset) in [316, 324].into_iter().enumerate() {
             assert_eq!(
                 sel.update_and_decide(
                     t0 + Duration::from_secs(offset),
@@ -3898,7 +3912,7 @@ mod auto_selector_tests {
         }
         assert_eq!(
             sel.update_and_decide(
-                t0 + Duration::from_secs(92),
+                t0 + Duration::from_secs(332),
                 fast,
                 Some(100),
                 false,
@@ -3942,7 +3956,10 @@ mod auto_selector_tests {
         assert!(!AutoSelector::should_accept_l7(Some(150), None));
         assert!(!AutoSelector::should_accept_l7(Some(150), Some(180)));
         assert!(!AutoSelector::should_accept_l7(Some(150), Some(120)));
-        assert!(AutoSelector::should_accept_l7(Some(150), Some(110)));
+        assert!(!AutoSelector::should_accept_l7(Some(150), Some(110)));
+        assert!(AutoSelector::should_accept_l7(Some(150), Some(90)));
+        assert!(!AutoSelector::should_accept_l7(Some(400), Some(320)));
+        assert!(AutoSelector::should_accept_l7(Some(400), Some(300)));
         assert!(AutoSelector::should_accept_l7(Some(850), Some(700)));
         assert!(AutoSelector::should_accept_l7(None, Some(250)));
 

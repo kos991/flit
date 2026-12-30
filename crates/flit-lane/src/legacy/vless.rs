@@ -14,7 +14,7 @@ use honk_config::node::Node;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{AsyncStream, LegacyUdpBackend, connect_node_transport};
+use super::{AsyncStream, LegacyUdpBackend, connect_node_transport, connect_node_transport_with_rtt};
 use crate::wire::TargetAddr;
 
 const VLESS_CMD_TCP: u8 = 0x01;
@@ -81,7 +81,7 @@ pub async fn dial_vless_tcp(
     node: &Node,
     target: TargetAddr,
     timeout: Duration,
-) -> Result<Box<dyn AsyncStream>> {
+) -> Result<(Box<dyn AsyncStream>, Duration)> {
     let vcfg = node
         .vless()
         .ok_or_else(|| anyhow!("node '{}' missing VLESS config", node.name))?;
@@ -93,15 +93,18 @@ pub async fn dial_vless_tcp(
     let uuid_bytes = *uuid.as_bytes();
     let is_vision = vcfg.is_vision();
 
-    let carrier = connect_node_transport(node, timeout).await?;
+    let (carrier, tcp_rtt) = connect_node_transport_with_rtt(node, timeout).await?;
     let req_hdr = build_vless_request_header(&uuid_bytes, is_vision, VLESS_CMD_TCP, &target);
 
-    Ok(Box::new(VlessClientStream::new(
-        carrier,
-        req_hdr,
-        uuid_bytes,
-        is_vision,
-    )))
+    Ok((
+        Box::new(VlessClientStream::new(
+            carrier,
+            req_hdr,
+            uuid_bytes,
+            is_vision,
+        )),
+        tcp_rtt,
+    ))
 }
 
 pub async fn dial_vless_udp(

@@ -172,13 +172,69 @@ pub async fn resolve_host_happy_eyeballs(host: &str, port: u16) -> Result<Vec<So
     Ok(interleave_happy_eyeballs(addrs))
 }
 
+/// Wraps a TLS stream so post-handshake EOF without TLS `close_notify`
+/// (`io::ErrorKind::UnexpectedEof`) is treated as a clean TCP EOF (`Ok(0)`)
+/// instead of a fatal relay error.
+pub struct LenientTlsStream<S>(pub S);
+
+impl<S: AsyncRead + Unpin> AsyncRead for LenientTlsStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match Pin::new(&mut self.get_mut().0).poll_read(cx, buf) {
+            std::task::Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for LenientTlsStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
 /// Connects the underlying stream transport for a legacy node (`TCP` -> optional `REALITY` / `TLS` -> optional `WebSocket`).
 pub async fn connect_node_transport(
     node: &Node,
     timeout: Duration,
 ) -> Result<Box<dyn AsyncStream>> {
+    connect_node_transport_with_rtt(node, timeout)
+        .await
+        .map(|(s, _)| s)
+}
+
+/// Same as `connect_node_transport`, also returning the 1-RTT TCP connect latency.
+pub(crate) async fn connect_node_transport_with_rtt(
+    node: &Node,
+    timeout: Duration,
+) -> Result<(Box<dyn AsyncStream>, Duration)> {
     let candidates = resolve_host_happy_eyeballs(&node.host, node.port).await?;
+    let tcp_t0 = Instant::now();
     let tcp = connect_happy_eyeballs(&candidates, timeout).await?;
+    let tcp_rtt = tcp_t0.elapsed();
     let _ = tcp.set_nodelay(true);
 
     let stream_opts = match &node.outbound {
@@ -219,7 +275,7 @@ pub async fn connect_node_transport(
             let tls_stream = tokio::time::timeout(timeout, connector.connect(sni, tcp))
                 .await
                 .map_err(|_| anyhow!("TLS handshake timed out"))??;
-            Box::new(tls_stream)
+            Box::new(LenientTlsStream(tls_stream))
         } else {
             Box::new(tcp)
         };
@@ -239,7 +295,7 @@ pub async fn connect_node_transport(
         )
         .await
         .map_err(|_| anyhow!("WebSocket 101 handshake timed out"))??;
-        Ok(Box::new(ws_stream))
+        Ok((Box::new(ws_stream), tcp_rtt))
     } else if stream_opts.is_some_and(|t| {
         !t.transport.is_empty() && !t.transport.eq_ignore_ascii_case("tcp")
     }) {
@@ -249,7 +305,7 @@ pub async fn connect_node_transport(
             stream_opts.unwrap().transport
         );
     } else {
-        Ok(base_stream)
+        Ok((base_stream, tcp_rtt))
     }
 }
 
@@ -382,15 +438,17 @@ impl LegacyNodeDialer {
     ) -> Result<Box<dyn AsyncStream>> {
         let target = TargetAddr::from_addr_and_domain(target_addr, target_domain);
         let t0 = Instant::now();
-        let raw_stream = match self.node.protocol() {
+        let (raw_stream, rtt_sample) = match self.node.protocol() {
             NodeProtocol::VLess => vless::dial_vless_tcp(&self.node, target, timeout).await?,
             NodeProtocol::VMess => vmess::dial_vmess_tcp(&self.node, target, timeout).await?,
             NodeProtocol::Hysteria2 => {
-                self.hy2_pool
+                let s = self
+                    .hy2_pool
                     .as_ref()
                     .unwrap()
                     .dial_tcp(target, timeout)
-                    .await?
+                    .await?;
+                (s, t0.elapsed())
             }
             NodeProtocol::Trojan => trojan_ss::dial_trojan_tcp(&self.node, target, timeout).await?,
             NodeProtocol::SS => {
@@ -400,7 +458,7 @@ impl LegacyNodeDialer {
             NodeProtocol::AnyTLS => trojan_ss::dial_anytls_tcp(&self.node, target, timeout).await?,
             other => bail!("unsupported legacy TCP protocol {:?}", other),
         };
-        self.record_rtt(t0.elapsed());
+        self.record_rtt(rtt_sample);
         self.active_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(ActiveStreamTracker {
             inner: raw_stream,
