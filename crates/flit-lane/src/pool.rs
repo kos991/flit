@@ -85,6 +85,7 @@ pub struct LanePoolStats {
 
 struct LaneSlot {
     active: RwLock<Option<Arc<LaneConnection>>>,
+    idle_ttl: RwLock<Duration>,
     dial_mu: tokio::sync::Mutex<()>,
 }
 
@@ -92,6 +93,7 @@ impl LaneSlot {
     fn new(_id: usize) -> Self {
         Self {
             active: RwLock::new(None),
+            idle_ttl: RwLock::new(Duration::ZERO),
             dial_mu: tokio::sync::Mutex::new(()),
         }
     }
@@ -99,6 +101,11 @@ impl LaneSlot {
     fn current_healthy(&self) -> Option<Arc<LaneConnection>> {
         let guard = self.active.read().unwrap();
         guard.as_ref().filter(|c| c.is_healthy()).cloned()
+    }
+
+    fn effective_idle_ttl(&self, fallback: Duration) -> Duration {
+        let d = *self.idle_ttl.read().unwrap();
+        if d.is_zero() { fallback } else { d }
     }
 }
 
@@ -116,6 +123,7 @@ struct PoolInner {
     release_epoch: AtomicU64,
     rotations: AtomicU64,
     rr_cursor: AtomicUsize,
+    burst_cursor: AtomicUsize,
     udp_rr_cursor: AtomicUsize,
 }
 
@@ -140,13 +148,14 @@ impl NodeLanePool {
                 opts,
                 slots,
                 overflow: RwLock::new(Vec::new()),
-                expand_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+                expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
                 overflow_dial_sem: Arc::new(tokio::sync::Semaphore::new(1)),
                 next_overflow_id: AtomicUsize::new(lane_count),
                 next_gen: AtomicU64::new(1),
                 release_epoch: AtomicU64::new(1),
                 rotations: AtomicU64::new(0),
                 rr_cursor: AtomicUsize::new(0),
+                burst_cursor: AtomicUsize::new(0),
                 udp_rr_cursor: AtomicUsize::new(0),
             }),
         }
@@ -179,6 +188,7 @@ impl NodeLanePool {
         }
         let prev = active_w.replace(Arc::clone(&conn));
         drop(active_w);
+        *slot.idle_ttl.write().unwrap() = inner.opts.jittered_idle_ttl();
         if let Some(old) = prev {
             Self::spawn_drain_cleanup(old);
         }
@@ -376,8 +386,9 @@ impl NodeLanePool {
     /// idle elastic overflow lanes using jittered TTLs.
     pub fn reap_closed(&self) {
         let warm_target = self.inner.warm_target();
-        let burst_ttl = self.inner.opts.burst_lane_idle_ttl;
+        let fallback_ttl = self.inner.opts.burst_lane_idle_ttl;
         for (idx, slot) in self.inner.slots.iter().enumerate() {
+            let burst_ttl = slot.effective_idle_ttl(fallback_ttl);
             let should_evict = slot
                 .active
                 .read()
@@ -570,6 +581,15 @@ impl NodeLanePool {
         }
     }
 
+    fn burst_dial_wait_cap(sample_rtt_ms: f64, timeout: Duration) -> Duration {
+        // Full TCP + TLS 1.3 + flit-lane Auth takes 3 RTTs.
+        // Budget 6.0 * RTT + 120ms (clamped to 120..4000ms):
+        // - Localhost (~1ms RTT): ~126ms (satisfies <250ms blackhole 0-RTT fallback test)
+        // - Trans-Pacific (~188ms RTT): ~1248ms (>2x 3-RTT handshake, zero premature TLS aborts)
+        let ms = ((sample_rtt_ms * 6.0) + 120.0).clamp(120.0, 4000.0) as u64;
+        timeout.min(Duration::from_millis(ms))
+    }
+
     async fn pick_tcp_connection(&self, timeout: Duration) -> Result<(Arc<LaneConnection>, bool)> {
         let total = self.inner.slots.len();
         if total <= 1 {
@@ -677,16 +697,19 @@ impl NodeLanePool {
             }
         }
 
-        // Tier 2a-Expand: Every live data lane is busy. Expand ONE cold standing burst slot
-        // (`warm_target..total`) strictly on demand, aborting the dial task if wait_cap expires
-        // so zero orphaned 0-byte connections are ever created!
-        if let Some(&burst_idx) = cold_burst_slots.first()
+        // Tier 2a-Expand: Every live data lane is busy. Expand cold standing burst slots
+        // (`warm_target..total`) strictly on demand, spreading concurrent dials across distinct
+        // cold slots via `burst_cursor` (avoiding collision when `rr` lands on a busy floor slot)
+        // and aborting on `wait_cap` expiry so zero orphaned 0B sockets are left behind!
+        if !cold_burst_slots.is_empty()
             && best.is_some()
             && let Ok(permit) = Arc::clone(&self.inner.expand_sem).try_acquire_owned()
         {
+            cold_burst_slots.sort_unstable();
+            let pick = self.inner.burst_cursor.fetch_add(1, Ordering::Relaxed) % cold_burst_slots.len();
+            let burst_idx = cold_burst_slots[pick];
             let sample_rtt_ms = best.as_ref().map(|(_, c)| c.ewma_rtt_ms()).unwrap_or(80.0);
-            let hedge_ms = ((sample_rtt_ms * 2.5) + 75.0).clamp(80.0, 650.0) as u64;
-            let wait_cap = timeout.min(Duration::from_millis(hedge_ms));
+            let wait_cap = Self::burst_dial_wait_cap(sample_rtt_ms, timeout);
             let inner_bg = Arc::clone(&self.inner);
             let dial_handle = tokio::spawn(async move {
                 let _permit = permit;
@@ -711,8 +734,7 @@ impl NodeLanePool {
             && let Ok(permit) = Arc::clone(&self.inner.overflow_dial_sem).try_acquire_owned()
         {
             let sample_rtt_ms = best.as_ref().map(|(_, c)| c.ewma_rtt_ms()).unwrap_or(80.0);
-            let hedge_ms = ((sample_rtt_ms * 2.5) + 75.0).clamp(80.0, 650.0) as u64;
-            let wait_cap = timeout.min(Duration::from_millis(hedge_ms));
+            let wait_cap = Self::burst_dial_wait_cap(sample_rtt_ms, timeout);
             let inner_bg = Arc::clone(&self.inner);
             let dial_handle = tokio::spawn(async move {
                 let _permit = permit;

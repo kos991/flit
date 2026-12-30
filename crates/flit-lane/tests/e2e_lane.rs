@@ -1951,6 +1951,31 @@ async fn burst_lanes_expand_on_demand_and_never_leak_zero_byte_overflow_lanes() 
     pool.reap_closed();
     assert_eq!(pool.stats().live, 2, "idle burst lanes must retire back to floor=2");
 
+    // 4 concurrent streams from idle floor=2 on 5-lane pool (data slots 1..4) must expand
+    // concurrently and assign all 4 distinct data lanes (`live == 5`).
+    let s1 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let (r2, r3, r4) = tokio::join!(
+        pool.dial_tcp(target_addr, None, Duration::from_secs(3)),
+        pool.dial_tcp(target_addr, None, Duration::from_secs(3)),
+        pool.dial_tcp(target_addr, None, Duration::from_secs(3)),
+    );
+    let mut streams = [s1, r2.unwrap(), r3.unwrap(), r4.unwrap()];
+    let mut lane_ids: Vec<usize> = streams.iter().map(|s| s.lane_id()).collect();
+    lane_ids.sort_unstable();
+    lane_ids.dedup();
+    assert_eq!(
+        lane_ids,
+        vec![1, 2, 3, 4],
+        "4 concurrent dials must acquire distinct data slots 1..4 without aborting"
+    );
+    assert_eq!(pool.stats().live, 5);
+    for s in &mut streams {
+        s.write_all(b"Z").await.unwrap();
+        let mut t = [0u8; 1];
+        s.read_exact(&mut t).await.unwrap();
+    }
+    drop(streams);
+
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
