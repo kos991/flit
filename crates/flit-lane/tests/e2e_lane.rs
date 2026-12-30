@@ -1979,3 +1979,125 @@ async fn burst_lanes_expand_on_demand_and_never_leak_zero_byte_overflow_lanes() 
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn fair_bulk_queue_prevents_32kib_starvation_on_shared_lane() {
+    let (real_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) =
+        spawn_test_server(None).await;
+    // Outer ~2 MiB/s WAN rate-limiter proxy so Stream A (4 MiB) takes ~2000ms on the wire,
+    // exercising the server's bulk queue under backpressure on a single shared lane.
+    let wan_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wan_addr = wan_lis.local_addr().unwrap();
+    node_cfg.host = "127.0.0.1".to_string();
+    node_cfg.port = wan_addr.port();
+    node_cfg.lanes = 1;
+
+    tokio::spawn(async move {
+        while let Ok((c, _)) = wan_lis.accept().await {
+            let _ = socket2::SockRef::from(&c).set_send_buffer_size(32 * 1024);
+            tokio::spawn(async move {
+                let Ok(s) = TcpStream::connect(real_srv_addr).await else { return };
+                let _ = socket2::SockRef::from(&s).set_recv_buffer_size(32 * 1024);
+                let (mut cr, mut cw) = c.into_split();
+                let (mut sr, mut sw) = s.into_split();
+                let up = async move {
+                    let _ = tokio::io::copy(&mut cr, &mut sw).await;
+                };
+                let down = async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let mut since_sleep = 0usize;
+                    while let Ok(n) = sr.read(&mut buf).await {
+                        if n == 0 || cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        since_sleep += n;
+                        if since_sleep >= 64 * 1024 {
+                            since_sleep = 0;
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                    }
+                };
+                tokio::join!(up, down);
+            });
+        }
+    });
+
+    let target_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = target_lis.accept().await {
+            tokio::spawn(async move {
+                let mut cmd = [0u8; 4];
+                if sock.read_exact(&mut cmd).await.is_err() {
+                    return;
+                }
+                if &cmd == b"STRM" {
+                    // 16 MiB so Stream A stays actively queued inside FairBulkQueue well past
+                    // the OS loopback TCP send buffer during the 100ms warm-up!
+                    let block = vec![0xA1u8; 64 * 1024];
+                    for _ in 0..256 {
+                        if sock.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                } else if &cmd == b"VID!" {
+                    let block = vec![0xB2u8; 64 * 1024];
+                    for _ in 0..4 {
+                        if sock.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let mut s_big = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    s_big.write_all(b"STRM").await.unwrap();
+    let mut big_buf = vec![0u8; 64 * 1024];
+    s_big.read_exact(&mut big_buf).await.unwrap();
+
+    let big_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let big_done_c = Arc::clone(&big_done);
+    let big_rx = Arc::new(std::sync::atomic::AtomicUsize::new(64 * 1024));
+    let big_rx_c = Arc::clone(&big_rx);
+    let big_task = tokio::spawn(async move {
+        let mut total = 64 * 1024usize;
+        let mut sink = vec![0u8; 32 * 1024];
+        while let Ok(n) = s_big.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+            assert!(sink[..n].iter().all(|&b| b == 0xA1));
+            total += n;
+            big_rx_c.store(total, std::sync::atomic::Ordering::Release);
+        }
+        big_done_c.store(true, std::sync::atomic::Ordering::Release);
+        total
+    });
+
+    // Wait 100ms so Stream A fills its per-stream bulk quota while still actively draining.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t_b = std::time::Instant::now();
+    let mut s_vid = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    s_vid.write_all(b"VID!").await.unwrap();
+    let mut vid_data = Vec::new();
+    s_vid.read_to_end(&mut vid_data).await.unwrap();
+    let vid_elapsed = t_b.elapsed();
+    let big_finished_first = big_done.load(std::sync::atomic::Ordering::Acquire);
+    let big_at_vid_done = big_rx.load(std::sync::atomic::Ordering::Acquire);
+
+    assert_eq!(vid_data.len(), 256 * 1024);
+    assert!(vid_data.iter().all(|&b| b == 0xB2));
+    assert!(
+        !big_finished_first && big_at_vid_done < 12 * 1024 * 1024,
+        "Stream B (256 KiB) starved past 32 KiB behind Stream A (16 MiB): elapsed={vid_elapsed:?} big_finished_first={big_finished_first} big_at_vid_done={big_at_vid_done}"
+    );
+    assert_eq!(big_task.await.unwrap(), 16 * 1024 * 1024);
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}

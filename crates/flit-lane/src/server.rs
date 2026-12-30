@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::ServerConfig;
@@ -46,6 +46,151 @@ struct ServerStreamHandle {
 struct ServerDataItem {
     frame: Frame,
     cancelled: Option<Arc<AtomicBool>>,
+}
+
+const FAIR_BULK_MAX_PER_STREAM: usize = 4;
+
+struct PerStreamBulkSlot {
+    frames: VecDeque<ServerDataItem>,
+    space_notify: Arc<Notify>,
+}
+
+impl Default for PerStreamBulkSlot {
+    fn default() -> Self {
+        Self {
+            frames: VecDeque::with_capacity(FAIR_BULK_MAX_PER_STREAM),
+            space_notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+struct FairBulkInner {
+    slots: HashMap<u32, PerStreamBulkSlot>,
+    active_ring: VecDeque<u32>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct FairBulkQueue {
+    inner: Arc<Mutex<FairBulkInner>>,
+    has_data: Arc<Notify>,
+}
+
+impl FairBulkQueue {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FairBulkInner {
+                slots: HashMap::new(),
+                active_ring: VecDeque::new(),
+                closed: false,
+            })),
+            has_data: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn push(&self, stream_id: u32, item: ServerDataItem) -> Result<(), ()> {
+        let mut item = Some(item);
+        loop {
+            let space_wait = {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.closed {
+                    return Err(());
+                }
+                let slot = inner.slots.entry(stream_id).or_default();
+                if slot.frames.len() < FAIR_BULK_MAX_PER_STREAM {
+                    let was_empty = slot.frames.is_empty();
+                    slot.frames.push_back(item.take().unwrap());
+                    if was_empty {
+                        inner.active_ring.push_back(stream_id);
+                        drop(inner);
+                        self.has_data.notify_one();
+                    }
+                    return Ok(());
+                }
+                Arc::clone(&slot.space_notify)
+            };
+            let notified = space_wait.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let inner = self.inner.lock().unwrap();
+                if inner.closed {
+                    return Err(());
+                }
+                if inner
+                    .slots
+                    .get(&stream_id)
+                    .is_none_or(|s| s.frames.len() < FAIR_BULK_MAX_PER_STREAM)
+                {
+                    continue;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn try_pop(&self) -> Option<ServerDataItem> {
+        let (item, space) = {
+            let mut inner = self.inner.lock().unwrap();
+            loop {
+                let sid = inner.active_ring.pop_front()?;
+                let Some(slot) = inner.slots.get_mut(&sid) else {
+                    continue;
+                };
+                let Some(item) = slot.frames.pop_front() else {
+                    inner.slots.remove(&sid);
+                    continue;
+                };
+                let space = Arc::clone(&slot.space_notify);
+                if slot.frames.is_empty() {
+                    inner.slots.remove(&sid);
+                } else {
+                    inner.active_ring.push_back(sid);
+                }
+                break (item, space);
+            }
+        };
+        space.notify_one();
+        Some(item)
+    }
+
+    async fn recv(&self) -> Option<ServerDataItem> {
+        loop {
+            let notified = self.has_data.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.try_pop() {
+                return Some(item);
+            }
+            if self.inner.lock().unwrap().closed {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    fn remove_stream(&self, stream_id: u32) {
+        let removed = self.inner.lock().unwrap().slots.remove(&stream_id);
+        if let Some(slot) = removed {
+            slot.space_notify.notify_waiters();
+        }
+    }
+
+    fn close(&self) {
+        let waiters: Vec<Arc<Notify>> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closed = true;
+            inner
+                .slots
+                .values()
+                .map(|s| Arc::clone(&s.space_notify))
+                .collect()
+        };
+        self.has_data.notify_waiters();
+        for w in waiters {
+            w.notify_waiters();
+        }
+    }
 }
 
 pub async fn serve_with_shutdown(
@@ -353,7 +498,8 @@ async fn run_authenticated_lane(
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Frame>();
     let (prio_data_tx, mut prio_data_rx) = mpsc::channel::<ServerDataItem>(256);
-    let (bulk_data_tx, mut bulk_data_rx) = mpsc::channel::<ServerDataItem>(512);
+    let bulk_queue = FairBulkQueue::new();
+    let bulk_queue_w = bulk_queue.clone();
     let (lane_closed_tx, mut lane_closed_rx) = watch::channel(false);
     let streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -409,7 +555,7 @@ async fn run_authenticated_lane(
                         }
                     }
                 }
-                mb = bulk_data_rx.recv(), if bulk_open => {
+                mb = bulk_queue_w.recv(), if bulk_open => {
                     match mb {
                         Some(item) => {
                             if is_cancelled(&item) {
@@ -451,15 +597,11 @@ async fn run_authenticated_lane(
                     }
                 }
                 if bulk_open && coalesce_buf.len() < 32 * 1024 {
-                    match bulk_data_rx.try_recv() {
-                        Ok(item) => {
-                            if !is_cancelled(&item) {
-                                let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
-                            }
-                            continue;
+                    if let Some(item) = bulk_queue_w.try_pop() {
+                        if !is_cancelled(&item) {
+                            let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
                         }
-                        Err(mpsc::error::TryRecvError::Empty) => {}
-                        Err(mpsc::error::TryRecvError::Disconnected) => bulk_open = false,
+                        continue;
                     }
                 }
                 break;
@@ -524,7 +666,7 @@ async fn run_authenticated_lane(
                 let streams_c = Arc::clone(&streams);
                 let ctrl_c = ctrl_tx.clone();
                 let prio_c = prio_data_tx.clone();
-                let bulk_c = bulk_data_tx.clone();
+                let bulk_c = bulk_queue.clone();
                 let sid = frame.stream_id;
                 tokio::spawn(async move {
                     spawn_server_tcp_relay(
@@ -562,7 +704,7 @@ async fn run_authenticated_lane(
                 );
                 let streams_c = Arc::clone(&streams);
                 let ctrl_c = ctrl_tx.clone();
-                let bulk_c = bulk_data_tx.clone();
+                let bulk_c = bulk_queue.clone();
                 let sid = frame.stream_id;
                 tokio::spawn(async move {
                     spawn_server_udp_relay(
@@ -613,6 +755,7 @@ async fn run_authenticated_lane(
                 }
             }
             KIND_RST => {
+                bulk_queue.remove_stream(frame.stream_id);
                 if let Some(ent) = streams.lock().unwrap().remove(&frame.stream_id) {
                     ent.cancelled.store(true, Ordering::Release);
                     ent.send_window.close();
@@ -627,7 +770,7 @@ async fn run_authenticated_lane(
     close_all_server_streams(&streams);
     drop(ctrl_tx);
     drop(prio_data_tx);
-    drop(bulk_data_tx);
+    bulk_queue.close();
     let _ = writer_task.await;
     Ok(())
 }
@@ -651,7 +794,7 @@ async fn spawn_server_tcp_relay(
     cancelled: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
     prio_data_tx: mpsc::Sender<ServerDataItem>,
-    bulk_data_tx: mpsc::Sender<ServerDataItem>,
+    bulk_queue: FairBulkQueue,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
     let candidates = match tokio::time::timeout(Duration::from_secs(6), resolve_target_candidates(&target)).await
@@ -717,7 +860,8 @@ async fn spawn_server_tcp_relay(
     };
 
     let prio_down = prio_data_tx;
-    let bulk_down = bulk_data_tx;
+    let bulk_down_cleanup = bulk_queue.clone();
+    let bulk_down = bulk_queue;
     let abort_down = abort_tx.clone();
     let cancel_down = Arc::clone(&cancelled);
     let download = async move {
@@ -730,13 +874,15 @@ async fn spawn_server_tcp_relay(
                 _ = abort_down_rx.changed() => return Err(()),
                 r = tr.read(&mut buf) => match r {
                     Ok(0) => {
-                        let fin_tx = if used_bulk { &bulk_down } else { &prio_down };
-                        let _ = fin_tx
-                            .send(ServerDataItem {
-                                frame: Frame::fin(stream_id),
-                                cancelled: None,
-                            })
-                            .await;
+                        let fin_item = ServerDataItem {
+                            frame: Frame::fin(stream_id),
+                            cancelled: None,
+                        };
+                        if used_bulk {
+                            let _ = bulk_down.push(stream_id, fin_item).await;
+                        } else {
+                            let _ = prio_down.send(fin_item).await;
+                        }
                         return Ok(());
                     }
                     Ok(n) => n,
@@ -761,15 +907,19 @@ async fn spawn_server_tcp_relay(
                     used_bulk = true;
                 }
                 sent_bytes = sent_bytes.saturating_add(grant as u64);
-                let target_tx = if use_prio { &prio_down } else { &bulk_down };
-                if target_tx
-                    .send(ServerDataItem {
-                        frame,
-                        cancelled: Some(Arc::clone(&cancel_down)),
-                    })
-                    .await
-                    .is_err()
-                {
+                let item = ServerDataItem {
+                    frame,
+                    cancelled: Some(Arc::clone(&cancel_down)),
+                };
+                let send_ok = if use_prio {
+                    prio_down.send(item).await.is_ok()
+                } else {
+                    tokio::select! {
+                        _ = abort_down_rx.changed() => false,
+                        r = bulk_down.push(stream_id, item) => r.is_ok(),
+                    }
+                };
+                if !send_ok {
                     let _ = abort_down.send(true);
                     return Err(());
                 }
@@ -781,6 +931,7 @@ async fn spawn_server_tcp_relay(
     streams.lock().unwrap().remove(&stream_id);
     if up_res.is_err() || down_res.is_err() {
         cancelled.store(true, Ordering::Release);
+        bulk_down_cleanup.remove_stream(stream_id);
         let _ = ctrl_tx.send(Frame::rst(stream_id, 6));
     }
 }
@@ -793,7 +944,7 @@ async fn spawn_server_udp_relay(
     inbound_buffered: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
-    data_tx: mpsc::Sender<ServerDataItem>,
+    bulk_queue: FairBulkQueue,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
     let bind_addr = match initial_target {
@@ -843,11 +994,14 @@ async fn spawn_server_udp_relay(
                         let frame = Frame::new(KIND_DATA, stream_id, Bytes::from(out));
                         if n <= 512 {
                             if ctrl_tx.send(frame).is_err() { break; }
-                        } else if data_tx
-                            .send(ServerDataItem {
-                                frame,
-                                cancelled: Some(Arc::clone(&cancelled)),
-                            })
+                        } else if bulk_queue
+                            .push(
+                                stream_id,
+                                ServerDataItem {
+                                    frame,
+                                    cancelled: Some(Arc::clone(&cancelled)),
+                                },
+                            )
                             .await
                             .is_err()
                         {
@@ -861,5 +1015,6 @@ async fn spawn_server_udp_relay(
             }
         }
     }
+    bulk_queue.remove_stream(stream_id);
     streams.lock().unwrap().remove(&stream_id);
 }
