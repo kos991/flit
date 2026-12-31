@@ -1,0 +1,107 @@
+name: flit-android-apk
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - "android/**"
+      - "crates/flit-android-core/**"
+      - "crates/flit-lane/**"
+      - ".github/workflows/flit-android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build Flit Android APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust toolchain & aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/flit-android-core -> crates/flit-android-core/target"
+
+      - name: Run Rust unit tests for flit-android-core
+        run: cargo test --manifest-path crates/flit-android-core/Cargo.toml
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Locate Android NDK and build libflit_android_core.so (arm64-v8a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_HOME" ]; then
+            NDK_HOME="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* | sort -V | tail -n 1)"
+          fi
+          echo "Using ANDROID_NDK_HOME=$NDK_HOME"
+          export ANDROID_NDK_HOME="$NDK_HOME"
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cargo ndk -t arm64-v8a -p 26 -o android/app/src/main/jniLibs \
+            build --release --manifest-path crates/flit-android-core/Cargo.toml
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libflit_android_core.so
+
+      - name: Generate release signing keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/flit-release.jks" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias flit \
+            -storepass flitandroid \
+            -keypass flitandroid \
+            -dname "CN=Flit, OU=Mobile, O=Flit, L=Local, ST=Local, C=CN"
+          echo "FLIT_KEYSTORE_PATH=$RUNNER_TEMP/flit-release.jks" >> "$GITHUB_ENV"
+          echo "FLIT_KEYSTORE_PASS=flitandroid" >> "$GITHUB_ENV"
+          echo "FLIT_KEY_ALIAS=flit" >> "$GITHUB_ENV"
+          echo "FLIT_KEY_PASS=flitandroid" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build signed Release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon
+
+      - name: Stage APK and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-apk
+          cp android/app/build/outputs/apk/release/app-release.apk dist-apk/flit-android-arm64.apk
+          (cd dist-apk && sha256sum flit-android-arm64.apk > SHA256SUMS)
+          ls -lh dist-apk/
+          cat dist-apk/SHA256SUMS
+
+      - name: Upload Flit Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flit-android-arm64-apk
+          path: dist-apk/
+          if-no-files-found: error
+          retention-days: 30

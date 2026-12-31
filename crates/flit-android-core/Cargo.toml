@@ -1,0 +1,34 @@
+[package]
+name = "flit-android-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+description = "Pure-Rust Android VpnService JNI core powered by flit-lane and ipstack"
+
+[lib]
+name = "flit_android_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+flit-lane = { path = "../flit-lane" }
+honk-config = { path = "../../honk-core/crates/honk-config" }
+ipstack = "1.1"
+jni = "0.21"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
