@@ -45,9 +45,6 @@ jobs:
       - name: Run Rust unit tests for flit-android-core
         run: cargo test --manifest-path crates/flit-android-core/Cargo.toml
 
-      - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
-
       - name: Locate Android NDK and build libflit_android_core.so (arm64-v8a)
         shell: bash
         run: |
@@ -56,11 +53,19 @@ jobs:
           if [ -z "$NDK_HOME" ]; then
             NDK_HOME="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* | sort -V | tail -n 1)"
           fi
-          echo "Using ANDROID_NDK_HOME=$NDK_HOME"
-          export ANDROID_NDK_HOME="$NDK_HOME"
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK toolchain=$TOOLCHAIN"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export RANLIB_aarch64_linux_android="$TOOLCHAIN/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$TOOLCHAIN/llvm-ar"
+          cargo build --release --target aarch64-linux-android \
+            --manifest-path crates/flit-android-core/Cargo.toml
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cargo ndk -t arm64-v8a -p 26 -o android/app/src/main/jniLibs \
-            build --release --manifest-path crates/flit-android-core/Cargo.toml
+          cp crates/flit-android-core/target/aarch64-linux-android/release/libflit_android_core.so \
+             android/app/src/main/jniLibs/arm64-v8a/libflit_android_core.so
           ls -lh android/app/src/main/jniLibs/arm64-v8a/libflit_android_core.so
 
       - name: Generate release signing keystore
