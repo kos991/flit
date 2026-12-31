@@ -1613,11 +1613,24 @@ int core7_lan_egress(struct __sk_buff *skb)
  *   - Non-CN overseas TCP is redirected to 127.0.0.1:tproxy_port_host with
  *     original destination recorded cleanly via socket cookie -> sockops!
  * ------------------------------------------------------------------------- */
+static __always_inline int is_netbird_comm(void)
+{
+    char comm[16] = {};
+    if (bpf_get_current_comm(comm, sizeof(comm)) != 0)
+        return 0;
+    return comm[0] == 'n' && comm[1] == 'e' && comm[2] == 't' && comm[3] == 'b' &&
+           comm[4] == 'i' && comm[5] == 'r' && comm[6] == 'd' && comm[7] == '\0';
+}
+
 static __always_inline int should_block_host_udp4(struct bpf_sock_addr *ctx,
                                                   struct core7_arena_layout __arena *a)
 {
     __u32 pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
     if (a->hdr.armed_pid != 0 && pid == a->hdr.armed_pid)
+        return 0;
+    /* Allow host NetBird daemon direct UDP for STUN/TURN/WireGuard P2P traversal
+     * while keeping STUN/DNS leak blocks strict for all other host processes. */
+    if (is_netbird_comm())
         return 0;
 
     __u16 dport = bpf_ntohs((__u16)ctx->user_port);

@@ -27,6 +27,17 @@ pub(in crate::panel) struct NetbirdConfig {
     pub setup_key_configured: bool,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(super) struct NetbirdPeer {
+    pub name: String,
+    pub fqdn: String,
+    pub ip: String,
+    pub connected: bool,
+    pub connection_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct NetbirdStatus {
     pub installed: bool,
@@ -38,6 +49,7 @@ pub(super) struct NetbirdStatus {
     pub management_url: String,
     pub peers_connected: usize,
     pub peers_total: usize,
+    pub peers: Vec<NetbirdPeer>,
     pub config: NetbirdConfig,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub message: String,
@@ -72,9 +84,38 @@ fn save_config(cfg: &NetbirdConfig) -> std::io::Result<()> {
     super::stage_dns_rule(Path::new(NETBIRD_CFG_PATH), raw.as_bytes()).map(|_| ())
 }
 
-pub(super) fn parse_status_json(raw: &[u8]) -> (bool, String, usize, usize, String) {
+fn parse_latency_ms(val: &Value) -> Option<u64> {
+    if let Some(ns) = val.as_u64() {
+        return (ns > 0).then(|| (ns / 1_000_000).max(1));
+    }
+    let s = val.as_str()?.trim();
+    if s.is_empty() || s == "-" || s == "0s" || s == "0ms" {
+        return None;
+    }
+    if let Some(num) = s.strip_suffix("ms") {
+        let f: f64 = num.trim().parse().ok()?;
+        return (f > 0.0).then(|| f.round().max(1.0) as u64);
+    }
+    if let Some(num) = s.strip_suffix("µs").or_else(|| s.strip_suffix("us")) {
+        let f: f64 = num.trim().parse().ok()?;
+        return (f > 0.0).then_some(1);
+    }
+    if let Some(num) = s.strip_suffix("ns") {
+        let f: f64 = num.trim().parse().ok()?;
+        return (f > 0.0).then_some(1);
+    }
+    if let Some(num) = s.strip_suffix('s') {
+        let f: f64 = num.trim().parse().ok()?;
+        return (f > 0.0).then(|| (f * 1000.0).round().max(1.0) as u64);
+    }
+    None
+}
+
+pub(super) fn parse_status_json(
+    raw: &[u8],
+) -> (bool, String, usize, usize, String, Vec<NetbirdPeer>) {
     let Ok(val) = serde_json::from_slice::<Value>(raw) else {
-        return (false, String::new(), 0, 0, String::new());
+        return (false, String::new(), 0, 0, String::new(), Vec::new());
     };
     let wt0_ip = val["netbirdIp"]
         .as_str()
@@ -88,18 +129,71 @@ pub(super) fn parse_status_json(raw: &[u8]) -> (bool, String, usize, usize, Stri
     let signal_state = val["signal"]["connected"].as_bool().unwrap_or(false);
     let connected = mgmt_state || signal_state || !wt0_ip.is_empty();
     let mgmt_url = val["management"]["url"].as_str().unwrap_or("").to_string();
-    let peers = val["peers"]["details"]
+    let raw_peers = val["peers"]["details"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let total = val["peers"]["total"].as_u64().unwrap_or(peers.len() as u64) as usize;
-    let online = val["peers"]["connected"].as_u64().unwrap_or_else(|| {
-        peers
-            .iter()
-            .filter(|p| p["status"].as_str() == Some("Connected"))
-            .count() as u64
-    }) as usize;
-    (connected, wt0_ip, online, total, mgmt_url)
+    let mut parsed_peers: Vec<NetbirdPeer> = raw_peers
+        .iter()
+        .map(|p| {
+            let fqdn = p["fqdn"].as_str().unwrap_or("").trim().to_string();
+            let ip = p["netbirdIp"]
+                .as_str()
+                .unwrap_or("")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = fqdn
+                .split('.')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ip)
+                .to_string();
+            let peer_conn = p["status"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("connected"));
+            let conn_type = p["connectionType"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if !peer_conn {
+                        "离线".to_string()
+                    } else if p["direct"].as_bool() == Some(true) {
+                        "P2P".to_string()
+                    } else if p["direct"].as_bool() == Some(false) {
+                        "Relayed".to_string()
+                    } else {
+                        "P2P".to_string()
+                    }
+                });
+            let latency_ms = if peer_conn {
+                parse_latency_ms(&p["latency"])
+            } else {
+                None
+            };
+            NetbirdPeer {
+                name,
+                fqdn,
+                ip,
+                connected: peer_conn,
+                connection_type: conn_type,
+                latency_ms,
+            }
+        })
+        .collect();
+    parsed_peers.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+    let total = val["peers"]["total"]
+        .as_u64()
+        .unwrap_or(raw_peers.len() as u64) as usize;
+    let online = val["peers"]["connected"]
+        .as_u64()
+        .unwrap_or_else(|| parsed_peers.iter().filter(|p| p.connected).count() as u64)
+        as usize;
+    (connected, wt0_ip, online, total, mgmt_url, parsed_peers)
 }
 
 pub(super) fn collect_status() -> NetbirdStatus {
@@ -116,6 +210,7 @@ pub(super) fn collect_status() -> NetbirdStatus {
     let mut wt0_ip = String::new();
     let mut peers_connected = 0;
     let mut peers_total = 0;
+    let mut peers = Vec::new();
     let mut mgmt_url = saved.management_url.clone();
 
     if let Some(ref exe) = bin {
@@ -135,6 +230,7 @@ pub(super) fn collect_status() -> NetbirdStatus {
             if !parsed.4.is_empty() {
                 mgmt_url = parsed.4;
             }
+            peers = parsed.5;
         }
     }
 
@@ -148,6 +244,7 @@ pub(super) fn collect_status() -> NetbirdStatus {
         management_url: mgmt_url,
         peers_connected,
         peers_total,
+        peers,
         config: saved,
         message: String::new(),
     }
@@ -396,14 +493,34 @@ mod tests {
           "netbirdIp": "100.64.0.12/16",
           "management": {"connected": true, "url": "https://nb.example.com"},
           "signal": {"connected": true},
-          "peers": {"total": 3, "connected": 2, "details": []}
+          "peers": {
+            "total": 3,
+            "connected": 2,
+            "details": [
+              {"fqdn": "macbook.netbird.selfhosted", "netbirdIp": "100.64.0.15/16", "status": "Connected", "connectionType": "P2P", "latency": "16.4ms"},
+              {"fqdn": "vps.netbird.selfhosted", "netbirdIp": "100.64.0.20", "status": "Connected", "direct": false, "latency": 42000000},
+              {"fqdn": "nas.netbird.selfhosted", "netbirdIp": "100.64.0.30", "status": "Disconnected", "latency": "0s"}
+            ]
+          }
         }"#;
-        let (conn, ip, online, total, url) = parse_status_json(sample);
+        let (conn, ip, online, total, url, peers) = parse_status_json(sample);
         assert!(conn);
         assert_eq!(ip, "100.64.0.12");
         assert_eq!(online, 2);
         assert_eq!(total, 3);
         assert_eq!(url, "https://nb.example.com");
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[0].name, "macbook");
+        assert_eq!(peers[0].ip, "100.64.0.15");
+        assert!(peers[0].connected);
+        assert_eq!(peers[0].connection_type, "P2P");
+        assert_eq!(peers[0].latency_ms, Some(16));
+        assert_eq!(peers[1].name, "vps");
+        assert_eq!(peers[1].connection_type, "Relayed");
+        assert_eq!(peers[1].latency_ms, Some(42));
+        assert_eq!(peers[2].name, "nas");
+        assert!(!peers[2].connected);
+        assert_eq!(peers[2].latency_ms, None);
     }
 
     #[test]
