@@ -248,11 +248,12 @@ impl VlessClientStream {
                 }
                 let addons_len = self.rx_raw[1] as usize;
                 self.rx_raw.advance(2);
-                self.rx_hdr = if addons_len == 0 {
-                    RxHdrState::Done
+                if addons_len == 0 {
+                    self.rx_hdr = RxHdrState::Done;
                 } else {
-                    RxHdrState::NeedAddons(addons_len)
-                };
+                    self.rx_hdr = RxHdrState::NeedAddons(addons_len);
+                    return Ok(true);
+                }
             }
             RxHdrState::NeedAddons(rem) => {
                 if self.rx_raw.len() < rem {

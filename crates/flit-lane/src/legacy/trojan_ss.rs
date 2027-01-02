@@ -290,7 +290,7 @@ impl SsCipher {
     fn parse(method: &str) -> Result<Self> {
         match method.trim().to_ascii_lowercase().as_str() {
             "aes-128-gcm" => Ok(Self::Aes128Gcm),
-            "aes-256-gcm" | "2022-blake3-aes-256-gcm" => Ok(Self::Aes256Gcm),
+            "aes-256-gcm" => Ok(Self::Aes256Gcm),
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(Self::Chacha20Poly1305),
             other => bail!("unsupported Shadowsocks cipher '{other}'"),
         }
@@ -738,22 +738,36 @@ pub async fn dial_socks5_tcp(
     target: TargetAddr,
     timeout: Duration,
 ) -> Result<(Box<dyn AsyncStream>, Duration)> {
-    let addrs = resolve_host_happy_eyeballs(&node.host, node.port).await?;
+    let start = std::time::Instant::now();
+    let addrs = tokio::time::timeout(timeout, resolve_host_happy_eyeballs(&node.host, node.port))
+        .await
+        .map_err(|_| anyhow!("SOCKS5 DNS lookup timed out"))??;
+    let rem = timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
     let tcp_t0 = std::time::Instant::now();
-    let tcp = crate::server::connect_happy_eyeballs(&addrs, timeout).await?;
+    let tcp = crate::server::connect_happy_eyeballs(&addrs, rem).await?;
     let tcp_rtt = tcp_t0.elapsed();
     let _ = tcp.set_nodelay(true);
-    let mut tcp = socks5_handshake(tcp, node).await?;
+    let hs_rem = timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
+    let tcp = tokio::time::timeout(hs_rem, async {
+        let mut tcp = socks5_handshake(tcp, node).await?;
 
-    let mut req = Vec::with_capacity(32);
-    req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    encode_socks5_addr(&target, &mut req);
-    tcp.write_all(&req).await?;
+        let mut req = Vec::with_capacity(32);
+        req.extend_from_slice(&[0x05, 0x01, 0x00]);
+        encode_socks5_addr(&target, &mut req);
+        tcp.write_all(&req).await?;
 
-    let mut rep = [0u8; 3];
-    tcp.read_exact(&mut rep).await?;
-    ensure!(rep[0] == 0x05 && rep[1] == 0x00, "SOCKS5 CONNECT failed (rep={:#x})", rep[1]);
-    let _ = read_socks5_addr(&mut tcp).await?;
+        let mut rep = [0u8; 3];
+        tcp.read_exact(&mut rep).await?;
+        ensure!(rep[0] == 0x05 && rep[1] == 0x00, "SOCKS5 CONNECT failed (rep={:#x})", rep[1]);
+        let _ = read_socks5_addr(&mut tcp).await?;
+        Ok::<TcpStream, anyhow::Error>(tcp)
+    })
+    .await
+    .map_err(|_| anyhow!("SOCKS5 handshake timed out"))??;
     Ok((Box::new(tcp), tcp_rtt))
 }
 
@@ -766,10 +780,16 @@ pub async fn dial_anytls_tcp(
         honk_config::node::OutboundConfig::AnyTls(c) => c,
         _ => bail!("node '{}' is not AnyTLS", node.name),
     };
+    let start = std::time::Instant::now();
     let pw_hash = Sha256::digest(acfg.password.as_deref().unwrap_or("").as_bytes());
-    let addrs = resolve_host_happy_eyeballs(&node.host, node.port).await?;
+    let addrs = tokio::time::timeout(timeout, resolve_host_happy_eyeballs(&node.host, node.port))
+        .await
+        .map_err(|_| anyhow!("AnyTLS DNS lookup timed out"))??;
+    let rem = timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
     let tcp_t0 = std::time::Instant::now();
-    let tcp = crate::server::connect_happy_eyeballs(&addrs, timeout).await?;
+    let tcp = crate::server::connect_happy_eyeballs(&addrs, rem).await?;
     let tcp_rtt = tcp_t0.elapsed();
     let _ = tcp.set_nodelay(true);
     let rustls_cfg = build_rustls_client_config(&acfg.tls, false)?;
@@ -781,25 +801,33 @@ pub async fn dial_anytls_tcp(
         .filter(|s| !s.is_empty())
         .unwrap_or(&node.host);
     let sni = rustls_pki_types::ServerName::try_from(sni_str.to_string())?;
-    let mut tls = LenientTlsStream(connector.connect(sni, tcp).await?);
+    let hs_rem = timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(50));
+    let tls = tokio::time::timeout(hs_rem, async {
+        let mut tls = LenientTlsStream(connector.connect(sni, tcp).await?);
 
-    // AnyTLS preamble: [sha256(pw): 32B][pad_len=0: u16 BE] + SYN(cmd=1, sid=1, len=0) + PSH(cmd=2, sid=1, socks5_addr)
-    let mut addr_b = Vec::with_capacity(32);
-    encode_socks5_addr(&target, &mut addr_b);
-    let mut init = Vec::with_capacity(34 + 7 + 7 + addr_b.len());
-    init.extend_from_slice(pw_hash.as_slice());
-    init.extend_from_slice(&0u16.to_be_bytes());
-    // cmd=1 (SYN), sid=1u32, len=0u16
-    init.push(0x01);
-    init.extend_from_slice(&1u32.to_be_bytes());
-    init.extend_from_slice(&0u16.to_be_bytes());
-    // cmd=2 (PSH), sid=1u32, len=addr_b.len
-    init.push(0x02);
-    init.extend_from_slice(&1u32.to_be_bytes());
-    init.extend_from_slice(&(addr_b.len() as u16).to_be_bytes());
-    init.extend_from_slice(&addr_b);
-    tls.write_all(&init).await?;
-    tls.flush().await?;
+        // AnyTLS preamble: [sha256(pw): 32B][pad_len=0: u16 BE] + SYN(cmd=1, sid=1, len=0) + PSH(cmd=2, sid=1, socks5_addr)
+        let mut addr_b = Vec::with_capacity(32);
+        encode_socks5_addr(&target, &mut addr_b);
+        let mut init = Vec::with_capacity(34 + 7 + 7 + addr_b.len());
+        init.extend_from_slice(pw_hash.as_slice());
+        init.extend_from_slice(&0u16.to_be_bytes());
+        // cmd=1 (SYN), sid=1u32, len=0u16
+        init.push(0x01);
+        init.extend_from_slice(&1u32.to_be_bytes());
+        init.extend_from_slice(&0u16.to_be_bytes());
+        // cmd=2 (PSH), sid=1u32, len=addr_b.len
+        init.push(0x02);
+        init.extend_from_slice(&1u32.to_be_bytes());
+        init.extend_from_slice(&(addr_b.len() as u16).to_be_bytes());
+        init.extend_from_slice(&addr_b);
+        tls.write_all(&init).await?;
+        tls.flush().await?;
+        Ok::<_, anyhow::Error>(tls)
+    })
+    .await
+    .map_err(|_| anyhow!("AnyTLS TLS handshake timed out"))??;
     Ok((Box::new(AnyTlsSimpleStream::new(tls)), tcp_rtt))
 }
 

@@ -345,3 +345,117 @@ async fn vless_vision_sets_rx_direct_bypass_on_cmd_0x02_and_handles_short_second
     assert!(bypass.load(Ordering::Acquire), "cmd=0x02 must enable rx_direct bypass flag");
     assert_eq!(rest, b"XYZRAW_DIRECT");
 }
+
+#[tokio::test]
+async fn vless_response_header_with_addons_strips_addons_cleanly_without_leaking() {
+    use flit_lane::legacy::vless::VlessClientStream;
+
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let mut stream = VlessClientStream::new(Box::new(client_io), vec![], [0x22u8; 16], false, None);
+
+    // Send VLESS response header with 5-byte addons split across two TCP reads
+    server_io.write_all(&[0x00, 0x05, 0xAA, 0xBB]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    server_io
+        .write_all(&[0xCC, 0xDD, 0xEE, b'O', b'K', b'!'])
+        .await
+        .unwrap();
+    server_io.shutdown().await.unwrap();
+
+    let mut plain = Vec::new();
+    stream.read_to_end(&mut plain).await.unwrap();
+    assert_eq!(
+        plain, b"OK!",
+        "VLESS response header addons must be stripped completely, not leaked into payload"
+    );
+}
+
+#[tokio::test]
+async fn shadowsocks_rejects_ss2022_cipher_explicitly() {
+    use base64::Engine as _;
+    let echo_addr = spawn_echo_target().await;
+    let userinfo = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode("2022-blake3-aes-256-gcm:YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY=");
+    let dae = format!(
+        "node {{ ss22: 'ss://{userinfo}@127.0.0.1:443#ss22' }}\nrouting {{ fallback: Proxy }}\n"
+    );
+    let loaded = parse_config(&dae).expect("parse ss2022 dae");
+    let (reg, _) = LanePoolRegistry::from_honk_nodes(&loaded.nodes, LanePoolOptions::default());
+    let err = reg
+        .dial_tcp(loaded.nodes[0].id, echo_addr, None, Duration::from_secs(2))
+        .await
+        .err()
+        .expect("2022-blake3-aes-256-gcm must fail explicitly instead of silently using legacy AEAD");
+    assert!(
+        err.to_string().to_lowercase().contains("unsupported"),
+        "expected unsupported cipher error, got: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn socks5_and_anytls_respect_handshake_timeout() {
+    // Silent tarpit server that accepts TCP and never replies
+    let tarpit = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tarpit_addr = tarpit.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = tarpit.accept().await {
+            held.push(s);
+        }
+    });
+
+    let dae = format!(
+        r#"
+        node {{
+            s5_hang: 'socks5://u:p@127.0.0.1:{p}#s5_hang'
+            anytls_hang: 'anytls://pw@127.0.0.1:{p}?sni=tarpit.local&insecure=1#anytls_hang'
+        }}
+        routing {{ fallback: Proxy }}
+        "#,
+        p = tarpit_addr.port()
+    );
+    let loaded = parse_config(&dae).expect("parse tarpit dae");
+    let (reg, _) = LanePoolRegistry::from_honk_nodes(&loaded.nodes, LanePoolOptions::default());
+    let dst: SocketAddr = "1.1.1.1:80".parse().unwrap();
+
+    for node in &loaded.nodes {
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            reg.dial_tcp(node.id, dst, None, Duration::from_millis(200)),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(Err(_))),
+            "node '{}' must respect dial timeout instead of hanging in handshake",
+            node.name
+        );
+    }
+}
+
+#[test]
+fn hy2_udp_reassembler_evicts_stale_fragments_without_dropping_fresh_packets() {
+    use bytes::Bytes;
+    use flit_lane::legacy::hy2::Hy2FragmentReassembler;
+    use std::time::Instant;
+
+    let mut reasm = Hy2FragmentReassembler::default();
+    let peer: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let old_ts = Instant::now() - Duration::from_secs(5);
+    let now = Instant::now();
+
+    // Insert 260 stale incomplete fragments (older than 2s TTL)
+    for pid in 0u16..260 {
+        assert!(reasm
+            .push_at(1, pid, 0, 2, peer, Bytes::from_static(b"stale"), old_ts)
+            .is_none());
+    }
+    // Insert part 0 of a fresh packet at `now` -> stale entries must be evicted, NOT the fresh entry!
+    assert!(reasm
+        .push_at(2, 99, 0, 2, peer, Bytes::from_static(b"HELLO-"), now)
+        .is_none());
+    // Part 1 of fresh packet arrives -> must reassemble cleanly!
+    let done = reasm
+        .push_at(2, 99, 1, 2, peer, Bytes::from_static(b"WORLD"), now)
+        .expect("fresh fragment must survive stale TTL eviction and reassemble");
+    assert_eq!(done.as_ref(), b"HELLO-WORLD");
+}

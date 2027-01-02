@@ -27,6 +27,99 @@ const FRAME_TCP_REQ: u64 = 0x401;
 const STATUS_AUTH_OK: &str = "233";
 const SALAMANDER_SALT_LEN: usize = 8;
 const MAX_HY2_UDP_PAYLOAD: usize = 16384;
+const HY2_FRAG_REASSEMBLY_TTL: Duration = Duration::from_secs(2);
+const HY2_MAX_PENDING_FRAGS: usize = 256;
+
+struct Hy2FragEntry {
+    ftot: u8,
+    parts: Vec<Option<Bytes>>,
+    _peer: SocketAddr,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+pub struct Hy2FragmentReassembler {
+    pending: HashMap<(u32, u16), Hy2FragEntry>,
+}
+
+impl Hy2FragmentReassembler {
+    fn evict_stale(&mut self, now: Instant) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.pending
+            .retain(|_, e| now.saturating_duration_since(e.created_at) < HY2_FRAG_REASSEMBLY_TTL);
+        if self.pending.len() >= HY2_MAX_PENDING_FRAGS {
+            // Drop oldest entry only rather than wiping all healthy in-flight packets
+            if let Some(oldest_key) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, e)| e.created_at)
+                .map(|(&k, _)| k)
+            {
+                self.pending.remove(&oldest_key);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_at(
+        &mut self,
+        sid: u32,
+        pid: u16,
+        fid: u8,
+        ftot: u8,
+        peer: SocketAddr,
+        payload: Bytes,
+        now: Instant,
+    ) -> Option<Bytes> {
+        if ftot == 1 {
+            return Some(payload);
+        }
+        if ftot == 0 || fid >= ftot {
+            return None;
+        }
+        self.evict_stale(now);
+        let key = (sid, pid);
+        let entry = self.pending.entry(key).or_insert_with(|| Hy2FragEntry {
+            ftot,
+            parts: vec![None; usize::from(ftot)],
+            _peer: peer,
+            created_at: now,
+        });
+        if entry.ftot != ftot || usize::from(fid) >= entry.parts.len() {
+            self.pending.remove(&key);
+            return None;
+        }
+        entry.parts[usize::from(fid)] = Some(payload);
+        if !entry.parts.iter().all(Option::is_some) {
+            return None;
+        }
+        let finished = self.pending.remove(&key)?;
+        let total_len: usize = finished
+            .parts
+            .iter()
+            .filter_map(|p| p.as_ref().map(Bytes::len))
+            .sum();
+        let mut merged = BytesMut::with_capacity(total_len);
+        for p in finished.parts.into_iter().flatten() {
+            merged.extend_from_slice(&p);
+        }
+        Some(merged.freeze())
+    }
+
+    pub fn push(
+        &mut self,
+        sid: u32,
+        pid: u16,
+        fid: u8,
+        ftot: u8,
+        peer: SocketAddr,
+        payload: Bytes,
+    ) -> Option<Bytes> {
+        self.push_at(sid, pid, fid, ftot, peer, payload, Instant::now())
+    }
+}
 
 // --- Pure-Rust RFC 7693 BLAKE2b-256 for Hysteria2 Salamander UDP obfuscation ---
 
@@ -856,42 +949,19 @@ impl Hy2ClientPool {
             .find(|(k, _)| k.eq_ignore_ascii_case("hysteria-udp"))
             .is_none_or(|(_, v)| v.eq_ignore_ascii_case("true") || v == "1");
 
-        // Spawn background QUIC datagram demuxer + fragment reassembler
+        // Spawn background QUIC datagram demuxer + TTL-evicting fragment reassembler
         let sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<(Bytes, SocketAddr)>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let sessions_rx = Arc::clone(&sessions);
         let conn_rx = conn.clone();
         tokio::spawn(async move {
-            let mut frags: HashMap<(u32, u16), (u8, Vec<Option<Bytes>>, SocketAddr)> = HashMap::new();
+            let mut reasm = Hy2FragmentReassembler::default();
             while let Ok(dgram) = conn_rx.read_datagram().await {
                 let Some((sid, pid, fid, ftot, peer, payload)) = decode_hy2_udp_datagram(dgram) else {
                     continue;
                 };
-                let full_payload = if ftot == 1 {
-                    payload
-                } else {
-                    if frags.len() > 256 {
-                        frags.clear();
-                    }
-                    let entry = frags
-                        .entry((sid, pid))
-                        .or_insert_with(|| (ftot, vec![None; ftot as usize], peer));
-                    if entry.0 != ftot || (fid as usize) >= entry.1.len() {
-                        frags.remove(&(sid, pid));
-                        continue;
-                    }
-                    entry.1[fid as usize] = Some(payload);
-                    if entry.1.iter().all(Option::is_some) {
-                        let (_, parts, _) = frags.remove(&(sid, pid)).unwrap();
-                        let total_len: usize = parts.iter().map(|p| p.as_ref().unwrap().len()).sum();
-                        let mut merged = BytesMut::with_capacity(total_len);
-                        for p in parts.into_iter().flatten() {
-                            merged.extend_from_slice(&p);
-                        }
-                        merged.freeze()
-                    } else {
-                        continue;
-                    }
+                let Some(full_payload) = reasm.push(sid, pid, fid, ftot, peer, payload) else {
+                    continue;
                 };
                 let tx = sessions_rx.lock().unwrap().get(&sid).cloned();
                 if let Some(tx) = tx {

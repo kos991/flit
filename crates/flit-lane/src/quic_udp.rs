@@ -19,7 +19,7 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, TransportConfig, UdpPoller};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{FlitLaneNodeConfig, ServerConfig};
@@ -1252,6 +1252,7 @@ fn spawn_server_quic_udp_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
     use crate::config::{KeygenOptions, generate_server_bundle};
     use crate::pool::{LanePoolOptions, NodeLanePool};
     use crate::serve_with_shutdown;
