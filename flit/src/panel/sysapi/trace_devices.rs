@@ -211,7 +211,7 @@ pub(in crate::panel) async fn trace_devices(
         .collect();
 
     const PROBE_TTL: Duration = Duration::from_secs(120);
-    const DNS_CACHE_TTL: Duration = Duration::from_secs(3);
+    const DNS_CACHE_TTL: Duration = Duration::from_millis(1500);
 
     let (cached_probe_snap, probe_is_fresh) = panel
         .sys
@@ -491,7 +491,10 @@ pub(in crate::panel) async fn trace_devices(
         }));
     }
 
-    json_resp(StatusCode::OK, json!({ "devices": devices }))
+    json_resp(
+        StatusCode::OK,
+        json!({ "timestamp_ms": now_ms, "devices": devices }),
+    )
 }
 
 #[derive(Deserialize)]

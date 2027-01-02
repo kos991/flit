@@ -150,10 +150,26 @@ function computeRecentWaveScore(wave) {
   return Math.round(best)
 }
 
+function computeRecentDnsScore(wave) {
+  if (!wave) return 0
+  const histDns = Array.isArray(wave.histDns) ? wave.histDns : []
+  const len = histDns.length
+  if (!len) return Number(wave.dnsDelta) > 0 ? Number(wave.dnsDelta) * 100 : 0
+  let score = 0
+  for (let i = 0; i < len; i += 1) {
+    const hits = Math.max(0, Number(histDns[i]) || 0)
+    if (hits <= 0) continue
+    const decay = 0.35 + (0.65 * ((i + 1) / len))
+    score += hits * decay * 100
+  }
+  return Math.round(score)
+}
+
 export function computeAppOccupancy(apps = [], options = {}) {
   const maxLegend = Math.max(1, Number(options.maxLegend) || 5)
   const appWaves = options?.appWaves && typeof options.appWaves === 'object' ? options.appWaves : null
   const nowMs = Number.isFinite(Number(options?.nowMs)) ? Number(options.nowMs) : Date.now()
+  const serverNowMs = Number(options?.serverNowMs)
   const list = Array.isArray(apps) ? apps.filter(Boolean) : []
   if (!list.length) {
     return {
@@ -170,14 +186,33 @@ export function computeAppOccupancy(apps = [], options = {}) {
   let totalBytes = 0
   let totalDns = 0
   let totalActiveConns = 0
+  let maxAppLastSeenMs = 0
+  let minAppLastSeenMs = Infinity
   for (const app of list) {
     totalBytes += Math.max(0, Number(app.bytes) || 0)
     totalDns += Math.max(0, Number(app.dns_hits) || 0)
     totalActiveConns += Math.max(0, Number(app.active_conns) || 0)
+    const ls = Math.max(0, Number(app.last_seen_ms) || 0)
+    if (ls > maxAppLastSeenMs) maxAppLastSeenMs = ls
+    if (ls > 0 && ls < minAppLastSeenMs) minAppLastSeenMs = ls
   }
 
   const mode = totalBytes > 0 ? 'bytes' : 'activity'
   const RECENT_WINDOW_MS = 60_000
+  // Anchor freshness against router timestamp when available, or fall back to relative max last_seen_ms
+  // when router-vs-browser wall-clock skew exceeds 120s and apps span beyond the 60s window.
+  let freshnessRefMs = Math.max(nowMs, maxAppLastSeenMs)
+  if (Number.isFinite(serverNowMs) && serverNowMs > 0) {
+    freshnessRefMs = Math.max(serverNowMs, maxAppLastSeenMs)
+  } else if (
+    maxAppLastSeenMs > 0 &&
+    Math.abs(nowMs - maxAppLastSeenMs) > 120_000 &&
+    Number.isFinite(minAppLastSeenMs) &&
+    maxAppLastSeenMs - minAppLastSeenMs > RECENT_WINDOW_MS
+  ) {
+    freshnessRefMs = maxAppLastSeenMs
+  }
+
   const weighted = list.map((app) => {
     let weight = 0
     if (mode === 'bytes') {
@@ -191,15 +226,47 @@ export function computeAppOccupancy(apps = [], options = {}) {
     const wave = resolveWaveForApp(app, appWaves)
     const liveRate = wave ? Math.max(0, (Number(wave.upBps) || 0) + (Number(wave.downBps) || 0)) : 0
     const recentWaveScore = computeRecentWaveScore(wave)
+    const recentDnsScore = computeRecentDnsScore(wave)
+    const dnsDelta = wave ? Math.max(0, Number(wave.dnsDelta) || 0) : 0
+    const dnsRecentTotal = Array.isArray(wave?.histDns)
+      ? wave.histDns.reduce((acc, v) => acc + Math.max(0, Number(v) || 0), 0)
+      : dnsDelta
     const lastSeenMs = Math.max(0, Number(app.last_seen_ms) || 0)
-    const isFreshlySeen = appWaves && lastSeenMs > 0 && (nowMs - lastSeenMs) <= RECENT_WINDOW_MS ? 1 : 0
-    return { app, weight, liveRate, recentWaveScore, lastSeenMs, isFreshlySeen }
+    const isFreshlySeen = appWaves && lastSeenMs > 0 && (freshnessRefMs - lastSeenMs) <= RECENT_WINDOW_MS ? 1 : 0
+    const isLive = Boolean(
+      liveRate > 0 ||
+        recentWaveScore > 0 ||
+        recentDnsScore > 0 ||
+        Number(app.active_conns) > 0 ||
+        wave?.live,
+    )
+    const liveKind = liveRate > 0 || recentWaveScore > 0
+      ? 'traffic'
+      : (recentDnsScore > 0 || wave?.dnsActive)
+        ? 'dns'
+        : Number(app.active_conns) > 0
+          ? 'conn'
+          : 'idle'
+    return {
+      app,
+      weight,
+      liveRate,
+      recentWaveScore,
+      recentDnsScore,
+      dnsDelta,
+      dnsRecentTotal,
+      lastSeenMs,
+      isFreshlySeen,
+      isLive,
+      liveKind,
+    }
   })
 
   weighted.sort(
     (a, b) =>
       b.liveRate - a.liveRate ||
       b.recentWaveScore - a.recentWaveScore ||
+      b.recentDnsScore - a.recentDnsScore ||
       b.isFreshlySeen - a.isFreshlySeen ||
       (a.isFreshlySeen ? b.lastSeenMs - a.lastSeenMs : 0) ||
       Number((b.app.active_conns || 0) > 0) - Number((a.app.active_conns || 0) > 0) ||
@@ -210,7 +277,17 @@ export function computeAppOccupancy(apps = [], options = {}) {
 
   const totalWeight = weighted.reduce((acc, entry) => acc + entry.weight, 0) || 1
 
-  const items = weighted.map(({ app, weight, liveRate, recentWaveScore }) => {
+  const items = weighted.map(({
+    app,
+    weight,
+    liveRate,
+    recentWaveScore,
+    recentDnsScore,
+    dnsDelta,
+    dnsRecentTotal,
+    isLive,
+    liveKind,
+  }) => {
     const pct = totalWeight > 0
       ? Math.round(((weight / totalWeight) * 100) * 10) / 10
       : 0
@@ -226,6 +303,11 @@ export function computeAppOccupancy(apps = [], options = {}) {
       weight,
       liveRate,
       recentWaveScore,
+      recentDnsScore,
+      dnsDelta,
+      dnsRecentTotal,
+      isLive,
+      liveKind,
       pct,
       mode,
     }
@@ -293,9 +375,11 @@ export function buildAppSpotlight(occupancy, maxIcons = 5) {
     bytes: Math.max(0, Number(item.bytes) || 0),
     dns_hits: Math.max(0, Number(item.dns_hits) || 0),
     pct: Number(item.pct) || 0,
+    isLive: Boolean(item.isLive || Number(item.active_conns) > 0),
+    liveKind: item.liveKind || (Number(item.active_conns) > 0 ? 'conn' : 'idle'),
   }))
   const leadApp = items[0] || null
-  const isLive = Boolean(leadApp && Number(leadApp.active_conns) > 0)
+  const isLive = Boolean(leadApp && (leadApp.isLive || Number(leadApp.active_conns) > 0))
   const topNames = items
     .slice(0, 2)
     .map((a) => a.app_name || a.name)
@@ -398,12 +482,16 @@ export function buildBidirectionalImpulseBars(
   { count = 28, width = 92, height = 28, minPeak = 512 * 1024, activeThreshold = 1024 } = {},
 ) {
   const n = Math.max(4, Math.floor(Number(count) || 28))
-  const w = Math.max(24, Number(width) || 92)
-  const h = Math.max(16, Number(height) || 28)
+  const w = Math.max(20, Number(width) || 92)
+  const h = Math.max(8, Number(height) || 28)
   const midY = h / 2
-  const maxHalf = Math.max(3, midY - 1.5)
+  const gapHalf = h <= 14 ? 0.35 : 0.5
+  const padEdge = h <= 14 ? 0.4 : 0.8
+  const maxHalf = Math.max(2, midY - gapHalf - padEdge)
+  const idleH = h <= 14 ? 0.9 : 1.2
+  const minActiveH = h <= 14 ? 1.8 : 2.0
   const stepX = w / n
-  const barW = +Math.max(1.2, Math.min(stepX * 0.65, stepX - 0.8)).toFixed(2)
+  const barW = +Math.max(1.2, Math.min(stepX * 0.66, stepX - 0.8)).toFixed(2)
   const gapOffset = +((stepX - barW) / 2).toFixed(2)
 
   const norm = (arr) => {
@@ -431,17 +519,17 @@ export function buildBidirectionalImpulseBars(
     const downActive = down >= activeThreshold
     if (upActive || downActive) active = true
     const hUp = upActive
-      ? +Math.max(2.0, Math.pow(Math.min(1, up / scalePeak), 0.42) * maxHalf).toFixed(2)
-      : 1.2
+      ? +Math.min(maxHalf, Math.max(minActiveH, Math.pow(Math.min(1, up / scalePeak), 0.4) * maxHalf)).toFixed(2)
+      : idleH
     const hDown = downActive
-      ? +Math.max(2.0, Math.pow(Math.min(1, down / scalePeak), 0.42) * maxHalf).toFixed(2)
-      : 1.2
+      ? +Math.min(maxHalf, Math.max(minActiveH, Math.pow(Math.min(1, down / scalePeak), 0.4) * maxHalf)).toFixed(2)
+      : idleH
     bars.push({
       x: +(i * stepX + gapOffset).toFixed(2),
       w: barW,
-      yUp: +(midY - 0.5 - hUp).toFixed(2),
+      yUp: +Math.max(0, midY - gapHalf - hUp).toFixed(2),
       hUp,
-      yDown: +(midY + 0.5).toFixed(2),
+      yDown: +(midY + gapHalf).toFixed(2),
       hDown,
       upActive,
       downActive,
@@ -462,20 +550,67 @@ export function buildBidirectionalImpulseBars(
   }
 }
 
+export function buildDnsPulseBars(
+  dnsSamples = [],
+  { count = 10, width = 44, height = 18, minPeak = 4 } = {},
+) {
+  const n = Math.max(4, Math.floor(Number(count) || 10))
+  const w = Math.max(20, Number(width) || 44)
+  const h = Math.max(8, Number(height) || 18)
+  const stepX = w / n
+  const barW = +Math.max(1.4, Math.min(stepX * 0.64, stepX - 0.9)).toFixed(2)
+  const gapOffset = +((stepX - barW) / 2).toFixed(2)
+  const maxH = Math.max(3, h - 2.5)
+
+  const src = Array.isArray(dnsSamples) ? dnsSamples.map((v) => Math.max(0, Number(v) || 0)) : []
+  const arr = src.slice(-n)
+  while (arr.length < n) arr.unshift(0)
+
+  let peak = 0
+  for (const v of arr) {
+    if (v > peak) peak = v
+  }
+  const scalePeak = Math.max(minPeak, peak)
+  let active = false
+
+  const bars = arr.map((v, i) => {
+    const isAct = v > 0
+    if (isAct) active = true
+    const bh = isAct
+      ? +Math.min(maxH, Math.max(3.2, Math.pow(Math.min(1, v / scalePeak), 0.45) * maxH)).toFixed(2)
+      : 1.5
+    return {
+      x: +(i * stepX + gapOffset).toFixed(2),
+      w: barW,
+      y: +Math.max(0.5, h - 1 - bh).toFixed(2),
+      h: bh,
+      active: isAct,
+      hits: v,
+    }
+  })
+
+  return { bars, width: w, height: h, peak, active }
+}
+
 export const APP_WAVE_WINDOW = 12
+const SEEN_CLOSED_TTL_MS = 120_000
+const SEEN_CLOSED_MAX = 1500
 
 /**
- * Compute per-app rolling uplink/downlink rate samples from cumulative byte snapshots.
- * Safely clamps counter resets / connection close (cur < prev) to 0 without NaN or negatives.
- * Keys both app_id and service_key (when distinct) so live dock and service wall both resolve cleanly.
+ * Compute per-app rolling uplink/downlink rate samples from active + recently closed connections
+ * and rolling DNS hit deltas for eBPF kernel-direct apps (zero user-space bytes).
+ * Uses router monotonic `duration_ms` for new active flows to avoid browser-vs-router clock skew.
  */
 export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), options = {}) {
   const windowSize = Math.max(4, Math.floor(Number(options.windowSize) || APP_WAVE_WINDOW))
   const prevSnapshots = prevState?.snapshots && typeof prevState.snapshots === 'object' ? prevState.snapshots : {}
   const prevConnSnapshots = prevState?.connSnapshots && typeof prevState.connSnapshots === 'object' ? prevState.connSnapshots : null
+  const prevSeenClosedIds = prevState?.seenClosedIds && typeof prevState.seenClosedIds === 'object' ? prevState.seenClosedIds : {}
   const prevTsMs = Number.isFinite(Number(prevState?.tsMs)) ? Number(prevState.tsMs) : null
   const prevWaves = prevState?.waves && typeof prevState.waves === 'object' ? prevState.waves : {}
   const hasConnsOption = Array.isArray(options?.connections)
+  const recentConnections = Array.isArray(options?.recentConnections) ? options.recentConnections : []
+  const dtMs = prevTsMs !== null ? Math.max(500, nowMs - prevTsMs) : 1500
 
   const svcKeyByAppId = new Map()
   const byKey = new Map()
@@ -495,6 +630,7 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
       ? Math.max(0, Number(app.download_bytes) || 0)
       : Math.max(0, Number(app.bytes) || 0)
     const activeConns = Math.max(0, Number(app.active_conns) || 0)
+    const dnsHits = Math.max(0, Number(app.dns_hits) || 0)
 
     for (const k of keys) {
       const prev = byKey.get(k)
@@ -502,16 +638,34 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
         prev.upBytes += upBytes
         prev.downBytes += downBytes
         prev.activeConns += activeConns
+        prev.dnsHits += dnsHits
       } else {
-        byKey.set(k, { upBytes, downBytes, activeConns })
+        byKey.set(k, { upBytes, downBytes, activeConns, dnsHits })
       }
     }
   }
 
   // Track exact per-connection byte deltas so closed historical totals never mask live connection growth
   const nextConnSnapshots = {}
+  const nextSeenClosedIds = {}
+  for (const [cid, ts] of Object.entries(prevSeenClosedIds)) {
+    if (nowMs - Number(ts) <= SEEN_CLOSED_TTL_MS) nextSeenClosedIds[cid] = Number(ts)
+  }
   const connDeltasByKey = new Map()
   const connObservedKeys = new Set()
+  const addConnDelta = (keys, dUp, dDown) => {
+    if (dUp <= 0 && dDown <= 0) return
+    for (const k of keys) {
+      const curD = connDeltasByKey.get(k)
+      if (curD) {
+        curD.dUp += dUp
+        curD.dDown += dDown
+      } else {
+        connDeltasByKey.set(k, { dUp, dDown })
+      }
+    }
+  }
+
   if (hasConnsOption) {
     for (const c of options.connections) {
       if (!c || (c.state && String(c.state).toLowerCase() !== 'active')) continue
@@ -535,23 +689,55 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
           if (up > prevC.up) dUp = up - prevC.up
           if (down > prevC.down) dDown = down - prevC.down
         } else {
-          const openedMs = (Number(c.opened_at_unix) || 0) * 1000
-          if (openedMs >= prevTsMs - 1000) {
-            dUp = up
-            dDown = down
-          }
-        }
-        if (dUp > 0 || dDown > 0) {
-          for (const k of keys) {
-            const curD = connDeltasByKey.get(k)
-            if (curD) {
-              curD.dUp += dUp
-              curD.dDown += dDown
-            } else {
-              connDeltasByKey.set(k, { dUp, dDown })
+          const hasDuration = c.duration_ms !== undefined && c.duration_ms !== null && c.duration_ms !== ''
+          const durMs = hasDuration ? Number(c.duration_ms) : NaN
+          if (Number.isFinite(durMs) && durMs >= 0) {
+            if (durMs <= Math.max(4000, dtMs + 1500)) {
+              dUp = up
+              dDown = down
+            }
+          } else {
+            const openedMs = (Number(c.opened_at_unix) || 0) * 1000
+            if (openedMs >= prevTsMs - 1000) {
+              dUp = up
+              dDown = down
             }
           }
         }
+        addConnDelta(keys, dUp, dDown)
+      }
+    }
+
+    for (const c of recentConnections) {
+      if (!c) continue
+      const connId = String(c.id || c.connection_id || '').trim()
+      const appId = String(c.app_id || '').trim().toLowerCase()
+      if (!connId || !appId) continue
+      if (nextConnSnapshots[connId]) continue
+      if (nextSeenClosedIds[connId] !== undefined) continue
+      nextSeenClosedIds[connId] = nowMs
+
+      // Baseline poll only seeds already-closed flows so historical connections never spike on open
+      if (!prevConnSnapshots || prevTsMs === null) continue
+
+      const up = Math.max(0, Number(c.upload_bytes) || 0)
+      const down = Math.max(0, Number(c.download_bytes) || 0)
+      const svcKey = String(c.service_key || svcKeyByAppId.get(appId) || '').trim().toLowerCase()
+      const keys = [appId]
+      if (svcKey && svcKey !== appId) keys.push(svcKey)
+      for (const k of keys) connObservedKeys.add(k)
+
+      const prevC = prevConnSnapshots[connId]
+      const dUp = prevC ? Math.max(0, up - prevC.up) : up
+      const dDown = prevC ? Math.max(0, down - prevC.down) : down
+      addConnDelta(keys, dUp, dDown)
+    }
+
+    const closedKeys = Object.keys(nextSeenClosedIds)
+    if (closedKeys.length > SEEN_CLOSED_MAX) {
+      closedKeys.sort((a, b) => nextSeenClosedIds[a] - nextSeenClosedIds[b])
+      for (let i = 0; i < closedKeys.length - SEEN_CLOSED_MAX; i += 1) {
+        delete nextSeenClosedIds[closedKeys[i]]
       }
     }
   }
@@ -568,6 +754,7 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
 
     const curUp = cur ? cur.upBytes : 0
     const curDown = cur ? cur.downBytes : 0
+    const curDns = cur ? cur.dnsHits : 0
     const activeConns = cur ? cur.activeConns : (connObservedKeys.has(key) ? 1 : 0)
 
     let upBps = 0
@@ -589,25 +776,47 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
       if (Number.isFinite(dDown) && dDown > 0) downBps = Math.round(dDown / dtSec)
     }
 
+    let dnsDelta = 0
+    if (cur && prevSnap && Number.isFinite(prevSnap.dnsHits) && curDns > prevSnap.dnsHits) {
+      dnsDelta = curDns - prevSnap.dnsHits
+    }
+
     if (cur) {
-      nextSnapshots[key] = { upBytes: curUp, downBytes: curDown, tsMs: nowMs }
+      nextSnapshots[key] = { upBytes: curUp, downBytes: curDown, dnsHits: curDns, tsMs: nowMs }
     }
 
     const histU = Array.isArray(prevWave?.histU) ? prevWave.histU.slice(-(windowSize - 1)) : []
     const histD = Array.isArray(prevWave?.histD) ? prevWave.histD.slice(-(windowSize - 1)) : []
+    const histDns = Array.isArray(prevWave?.histDns) ? prevWave.histDns.slice(-(windowSize - 1)) : []
     while (histU.length < windowSize - 1) histU.unshift(0)
     while (histD.length < windowSize - 1) histD.unshift(0)
+    while (histDns.length < windowSize - 1) histDns.unshift(0)
     histU.push(upBps)
     histD.push(downBps)
+    histDns.push(dnsDelta)
 
     const hasRecentRate = histU.some((v) => v > 0) || histD.some((v) => v > 0)
-    const live = activeConns > 0 || upBps > 0 || downBps > 0 || hasRecentRate
+    const dnsRecentTotal = histDns.reduce((acc, v) => acc + (Number(v) || 0), 0)
+    const dnsActive = dnsDelta > 0 || dnsRecentTotal > 0
+    const live = activeConns > 0 || upBps > 0 || downBps > 0 || hasRecentRate || dnsActive
+    const liveKind = (upBps > 0 || downBps > 0 || hasRecentRate)
+      ? 'traffic'
+      : dnsActive
+        ? 'dns'
+        : activeConns > 0
+          ? 'conn'
+          : 'idle'
     nextWaves[key] = {
       upBps,
       downBps,
+      dnsDelta,
+      dnsRecentTotal,
+      dnsActive,
       histU,
       histD,
+      histDns,
       live,
+      liveKind,
       activeConns,
     }
   }
@@ -616,6 +825,7 @@ export function sampleAppWaves(prevState = {}, apps = [], nowMs = Date.now(), op
     tsMs: nowMs,
     snapshots: nextSnapshots,
     connSnapshots: hasConnsOption ? nextConnSnapshots : prevConnSnapshots,
+    seenClosedIds: hasConnsOption ? nextSeenClosedIds : prevSeenClosedIds,
     waves: nextWaves,
   }
 }

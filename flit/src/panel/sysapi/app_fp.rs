@@ -201,10 +201,19 @@ pub(super) fn aggregate_device_apps(
         if c["state"].as_str().unwrap_or("active").eq_ignore_ascii_case("active") {
             acc.active_conns += 1;
         }
-        let conn_ts_ms = c["opened_at_unix"]
+        let conn_ts_ms = c["closed_at_unix"]
             .as_i64()
-            .unwrap_or(0)
-            .saturating_mul(1000);
+            .or_else(|| c["last_seen_unix"].as_i64())
+            .map(|s| s.saturating_mul(1000))
+            .or_else(|| {
+                c["opened_at_unix"].as_i64().map(|s| {
+                    s.saturating_mul(1000)
+                        .saturating_add(c["duration_ms"].as_i64().unwrap_or(0).max(0))
+                })
+            })
+            .or_else(|| c["closed_at_ms"].as_i64())
+            .or_else(|| c["last_seen_ms"].as_i64())
+            .unwrap_or(0);
         if conn_ts_ms > acc.last_seen_ms {
             acc.last_seen_ms = conn_ts_ms;
         }
@@ -560,5 +569,25 @@ mod tests {
 
         assert!(!map.contains_key("6c:92:bf:13:d5:b9"));
         assert!(!map.contains_key("192.168.0.222"));
+    }
+
+    #[test]
+    fn last_seen_ms_includes_duration_ms_for_long_lived_connections() {
+        let conns = vec![json!({
+            "id": "long-1",
+            "state": "active",
+            "src_ip": "192.168.0.28",
+            "app_id": "x",
+            "app_name": "X",
+            "outbound": "Proxy",
+            "upload_bytes": 1024,
+            "download_bytes": 4096,
+            "opened_at_unix": 1797231000,
+            "duration_ms": 600_000,
+        })];
+        let map = aggregate_device_apps(&conns, &[], &HashMap::new(), &HashSet::new());
+        let dev = &map["192.168.0.28"];
+        assert_eq!(dev.apps[0].app_id, "x");
+        assert_eq!(dev.apps[0].last_seen_ms, 1797231000_i64 * 1000 + 600_000);
     }
 }

@@ -55,14 +55,22 @@ export async function traceRequest(path, params = {}, signal) {
   }
 }
 
-export async function getLanDevices(signal, { refresh = false } = {}) {
+export async function getLanDevicesSnapshot(signal, { refresh = false } = {}) {
   try {
     const res = await traceRequest('/devices', refresh ? { refresh: '1' } : {}, signal)
-    return res?.devices || []
+    return {
+      devices: Array.isArray(res?.devices) ? res.devices : [],
+      timestampMs: Number(res?.timestamp_ms) || 0,
+    }
   } catch (e) {
     console.warn('Failed to load LAN devices:', e)
-    return []
+    return { devices: [], timestampMs: 0 }
   }
+}
+
+export async function getLanDevices(signal, { refresh = false } = {}) {
+  const snap = await getLanDevicesSnapshot(signal, { refresh })
+  return snap.devices
 }
 
 export async function saveLanDeviceAlias({ key = '', mac = '', ip = '', alias = '', deviceType = '' } = {}) {

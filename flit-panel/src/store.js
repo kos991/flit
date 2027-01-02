@@ -553,6 +553,7 @@ export const useDataStore = defineStore('data', {
     capabilities: null,
     runtimeSettings: null,
     connections: [],
+    recentConnections: [],
     datapath: null,
     traffic: [],
     memHistory: [],
@@ -623,7 +624,7 @@ export const useDataStore = defineStore('data', {
         api.runtimeMemory(),
         api.groups(),
         api.runtimeOutbounds(),
-        api.connections({ limit: '60' }),
+        api.connections({ limit: '300', include_recent: '1' }),
         needNodes ? api.nodes() : Promise.resolve(null),
       ])
       if (rt.status === 'fulfilled') this.runtime = rt.value
@@ -636,6 +637,7 @@ export const useDataStore = defineStore('data', {
       if (conns.status === 'fulfilled') {
         const d = conns.value
         this.connections = [...(d?.tcp || []), ...(d?.udp || [])]
+        if (Array.isArray(d?.recent)) this.recentConnections = d.recent
       }
       if (nds.status === 'fulfilled' && nds.value?.nodes) {
         this.nodes = nds.value.nodes
@@ -841,8 +843,9 @@ export const useDataStore = defineStore('data', {
       return this.runtimeSettings
     },
     async refreshConnections() {
-      const d = await api.connections({ limit: '300' })
+      const d = await api.connections({ limit: '300', include_recent: '1' })
       this.connections = [...(d?.tcp || []), ...(d?.udp || [])]
+      this.recentConnections = Array.isArray(d?.recent) ? d.recent : []
     },
     async refreshAll() {
       this.loading = true

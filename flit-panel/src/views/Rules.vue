@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useDataStore, groupTagForNode } from '../store'
 import * as api from '../api/honk'
 import * as sysApi from '../api/sys'
-import { getLanDevices, saveLanDeviceAlias } from '../api/trace'
+import { getLanDevices, getLanDevicesSnapshot, saveLanDeviceAlias } from '../api/trace'
 import { formatNodeDisplayName, nodePresentation } from '../nodePresentation'
 import { classifyConnectionEgress, extractClientIp, toNum } from '../topologyModel'
 import {
@@ -529,64 +529,80 @@ function resolveServiceKeyForAppId(appId) {
 
 const liveAppsByKey = computed(() => {
   const out = new Map()
-  for (const c of data.connections || []) {
-    const ip = String(c?.src_ip || '').trim().toLowerCase()
-    if (!ip || isLoopbackIp(ip)) continue
-    const mac = normalizeMacKey(c?.mac)
-    if (!mac && conflictingIpSet.value.has(ip)) continue
-    const key = mac || ip
+  const ensureDev = (key) => {
     let devEntry = out.get(key)
     if (!devEntry) {
-      devEntry = { apps: new Map(), l7Protos: new Set(), ja4Set: new Set(), connections: [] }
+      devEntry = { apps: new Map(), l7Protos: new Set(), ja4Set: new Set(), connections: [], recentConnections: [] }
       out.set(key, devEntry)
     }
-    const l7 = String(c?.l7_proto || '').trim().toUpperCase()
-    if (l7) devEntry.l7Protos.add(l7)
-    const ja4 = String(c?.ja4 || '').trim()
-    if (ja4) devEntry.ja4Set.add(ja4)
-    const appId = String(c?.app_id || '').trim()
-    if (!appId) continue
-    devEntry.connections.push(c)
-    let app = devEntry.apps.get(appId)
-    if (!app) {
-      app = {
-        app_id: appId,
-        app_name: String(c?.app_name || appId),
-        category: String(c?.app_category || 'app'),
-        service_key: resolveServiceKeyForAppId(appId),
-        active_conns: 0,
-        conns: 0,
-        upload_bytes: 0,
-        download_bytes: 0,
-        bytes: 0,
-        dns_hits: 0,
-        last_seen_ms: 0,
-        outbound: 'proxy',
-        has_proxy: false,
-        has_direct: false,
-        protocols: new Set(),
-        ja4_samples: [],
-        sample_domains: [],
-      }
-      devEntry.apps.set(appId, app)
-    }
-    app.conns += 1
-    if ((c?.state || 'active') === 'active') app.active_conns += 1
-    const up = Number(c?.upload_bytes) || 0
-    const down = Number(c?.download_bytes) || 0
-    app.upload_bytes += up
-    app.download_bytes += down
-    app.bytes += up + down
-    const openMs = (Number(c?.opened_at_unix) || 0) * 1000
-    if (openMs > app.last_seen_ms) app.last_seen_ms = openMs
-    const ob = String(c?.outbound || '').trim().toLowerCase()
-    if (ob === 'direct') app.has_direct = true
-    else if (ob && ob !== 'block' && !ob.startsWith('reject')) app.has_proxy = true
-    if (l7) app.protocols.add(l7)
-    if (ja4 && app.ja4_samples.length < 2 && !app.ja4_samples.includes(ja4)) app.ja4_samples.push(ja4)
-    const dom = String(c?.domain || '').trim()
-    if (dom && app.sample_domains.length < 3 && !app.sample_domains.includes(dom)) app.sample_domains.push(dom)
+    return devEntry
   }
+  const seenConnIds = new Set()
+  const ingest = (list, isRecent) => {
+    for (const c of list || []) {
+      const connId = String(c?.id || c?.connection_id || '').trim()
+      if (connId && !isRecent) seenConnIds.add(connId)
+      if (connId && isRecent && seenConnIds.has(connId)) continue
+      const ip = String(c?.src_ip || '').trim().toLowerCase()
+      if (!ip || isLoopbackIp(ip)) continue
+      const mac = normalizeMacKey(c?.mac)
+      if (!mac && conflictingIpSet.value.has(ip)) continue
+      const key = mac || ip
+      const devEntry = ensureDev(key)
+      const l7 = String(c?.l7_proto || '').trim().toUpperCase()
+      if (l7) devEntry.l7Protos.add(l7)
+      const ja4 = String(c?.ja4 || '').trim()
+      if (ja4) devEntry.ja4Set.add(ja4)
+      const appId = String(c?.app_id || '').trim()
+      if (!appId) continue
+      if (isRecent) devEntry.recentConnections.push(c)
+      else devEntry.connections.push(c)
+      let app = devEntry.apps.get(appId)
+      if (!app) {
+        app = {
+          app_id: appId,
+          app_name: String(c?.app_name || appId),
+          category: String(c?.app_category || 'app'),
+          service_key: resolveServiceKeyForAppId(appId),
+          active_conns: 0,
+          conns: 0,
+          upload_bytes: 0,
+          download_bytes: 0,
+          bytes: 0,
+          dns_hits: 0,
+          last_seen_ms: 0,
+          outbound: 'proxy',
+          has_proxy: false,
+          has_direct: false,
+          protocols: new Set(),
+          ja4_samples: [],
+          sample_domains: [],
+        }
+        devEntry.apps.set(appId, app)
+      }
+      app.conns += 1
+      if (!isRecent && (c?.state || 'active') === 'active') app.active_conns += 1
+      const up = Number(c?.upload_bytes) || 0
+      const down = Number(c?.download_bytes) || 0
+      app.upload_bytes += up
+      app.download_bytes += down
+      app.bytes += up + down
+      const openMs = (Number(c?.opened_at_unix) || 0) * 1000
+      const durMs = Math.max(0, Number(c?.duration_ms) || 0)
+      const closedMs = (Number(c?.closed_at_unix) || Number(c?.last_seen_unix) || 0) * 1000
+      const seenMs = closedMs > 0 ? closedMs : (openMs > 0 ? openMs + durMs : 0)
+      if (seenMs > app.last_seen_ms) app.last_seen_ms = seenMs
+      const ob = String(c?.outbound || '').trim().toLowerCase()
+      if (ob === 'direct') app.has_direct = true
+      else if (ob && ob !== 'block' && !ob.startsWith('reject')) app.has_proxy = true
+      if (l7) app.protocols.add(l7)
+      if (ja4 && app.ja4_samples.length < 2 && !app.ja4_samples.includes(ja4)) app.ja4_samples.push(ja4)
+      const dom = String(c?.domain || '').trim()
+      if (dom && app.sample_domains.length < 3 && !app.sample_domains.includes(dom)) app.sample_domains.push(dom)
+    }
+  }
+  ingest(data.connections, false)
+  ingest(data.recentConnections, true)
   return out
 })
 
@@ -668,8 +684,10 @@ const waveHistory = ref({})
 const appWavesByDevice = ref({})
 const appWaveStateByDevice = new Map()
 const liveTrafficByKey = ref({})
+const serverClockMs = ref(0)
 let lastTrafficSampleByKey = new Map()
 let lastWaveSampleAt = 0
+let lastLanPollAt = 0
 let activeTrafficLoad = null
 
 function sampleAllDeviceAppWaves(devs = lanDevices.value) {
@@ -678,12 +696,14 @@ function sampleAllDeviceAppWaves(devs = lanDevices.value) {
   let changed = false
   const handled = new Set()
 
-  const sampleFor = (key, apps, liveConns = null) => {
+  const sampleFor = (key, apps, liveConns = null, recentConns = null) => {
     if (!key || handled.has(key)) return
     handled.add(key)
     const prev = appWaveStateByDevice.get(key)
-    if (!prev && (!apps || !apps.length) && (!liveConns || !liveConns.length)) return
-    const opts = Array.isArray(liveConns) ? { connections: liveConns } : {}
+    if (!prev && (!apps || !apps.length) && (!liveConns || !liveConns.length) && (!recentConns || !recentConns.length)) return
+    const opts = Array.isArray(liveConns)
+      ? { connections: liveConns, recentConnections: Array.isArray(recentConns) ? recentConns : [] }
+      : {}
     const res = sampleAppWaves(prev || {}, apps || [], now, opts)
     appWaveStateByDevice.set(key, res)
     next[key] = res.waves
@@ -700,13 +720,13 @@ function sampleAllDeviceAppWaves(devs = lanDevices.value) {
       (mac && liveAppsByKey.value.get(mac)) ||
       (!isConflict && ip ? liveAppsByKey.value.get(ip) : null)
     const fp = mergeDeviceApps(d, ip, mac)
-    sampleFor(key, fp.apps, liveEntry?.connections || [])
+    sampleFor(key, fp.apps, liveEntry?.connections || [], liveEntry?.recentConnections || [])
   }
 
   for (const [key, liveEntry] of liveAppsByKey.value.entries()) {
     if (handled.has(key)) continue
     const fp = mergeDeviceApps(null, key.includes(':') ? '' : key, key.includes(':') ? key : '')
-    sampleFor(key, fp.apps, liveEntry?.connections || [])
+    sampleFor(key, fp.apps, liveEntry?.connections || [], liveEntry?.recentConnections || [])
   }
 
   if (changed) appWavesByDevice.value = next
@@ -767,11 +787,15 @@ function deviceWave(ip, mac = '', stats = null) {
     count: WAVE_WINDOW,
     width: 92,
     height: 28,
+    minPeak: 128 * 1024,
+    activeThreshold: 256,
   })
   const drawerImpulse = buildBidirectionalImpulseBars(upSamples, downSamples, {
     count: DRAWER_WAVE_WINDOW,
     width: 320,
     height: 44,
+    minPeak: 128 * 1024,
+    activeThreshold: 256,
   })
   const card = buildSparklinePaths(combinedSamples, 112, 28, 3)
   const drawer = buildSparklinePaths(combinedSamples, 320, 42, 4)
@@ -802,7 +826,11 @@ function deviceWave(ip, mac = '', stats = null) {
 }
 
 function deviceOccupancy(apps, appWaves = null) {
-  return computeAppOccupancy(apps, { maxLegend: 5, appWaves })
+  return computeAppOccupancy(apps, {
+    maxLegend: 5,
+    appWaves,
+    serverNowMs: serverClockMs.value || undefined,
+  })
 }
 
 const clientTrafficByIp = computed(() => {
@@ -1004,7 +1032,13 @@ async function loadDeviceTraffic() {
   if (activeTrafficLoad || typeof api.getDeviceTraffic !== 'function') return activeTrafficLoad
   activeTrafficLoad = (async () => {
     try {
-      const tasks = [api.getDeviceTraffic().then((res) => mergeMonotonicTrafficRows(res?.devices))]
+      const tasks = [
+        api.getDeviceTraffic().then((res) => {
+          const ts = Number(res?.timestamp_ms)
+          if (Number.isFinite(ts) && ts > 0) serverClockMs.value = ts
+          mergeMonotonicTrafficRows(res?.devices)
+        }),
+      ]
       if (typeof data.refreshConnections === 'function') {
         tasks.push(data.refreshConnections())
       }
@@ -1022,11 +1056,17 @@ async function loadDeviceTraffic() {
 async function loadLanDevices(forceRefresh = false) {
   if (activeLanLoad) return activeLanLoad
   lanLoading.value = true
+  lastLanPollAt = Date.now()
   activeLanLoad = (async () => {
     try {
-      const list = (await getLanDevices(undefined, { refresh: Boolean(forceRefresh) })) || []
+      const snap = typeof getLanDevicesSnapshot === 'function'
+        ? await getLanDevicesSnapshot(undefined, { refresh: Boolean(forceRefresh) })
+        : { devices: (await getLanDevices(undefined, { refresh: Boolean(forceRefresh) })) || [], timestampMs: 0 }
+      const list = Array.isArray(snap?.devices) ? snap.devices : []
+      if (Number(snap?.timestampMs) > 0) serverClockMs.value = Number(snap.timestampMs)
       lanDevices.value = list
       mergeMonotonicTrafficRows(list)
+      sampleAllDeviceAppWaves(list)
     } catch {
       // ignore scan error
     } finally {
@@ -1707,6 +1747,10 @@ onMounted(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (busy.value) return
     loadDeviceTraffic()
+    // 抽屉打开期间将 /sys/trace/devices (含 eBPF 直连 DNS 识别) 同步提速到 2s
+    if (drawerDeviceId.value && Date.now() - lastLanPollAt >= 2000) {
+      loadLanDevices(false)
+    }
   }, 1500)
   livePollTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
@@ -1838,7 +1882,7 @@ onBeforeUnmount(() => {
                       v-for="item in dev.spotlight.icons"
                       :key="item.key"
                       class="rl-stack-ico"
-                      :class="{ live: item.active_conns > 0 }"
+                      :class="{ live: item.isLive || item.active_conns > 0 }"
                       :title="`${item.name} ${formatOccMetric(item)}`"
                     >
                       <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="12" />
@@ -1923,8 +1967,8 @@ onBeforeUnmount(() => {
                 </template>
               </svg>
               <div class="rl-rate-stack mono">
-                <span class="r-up" :class="{ active: dev.wave.upRateBps >= 1024 }">↑ {{ dev.wave.upRateCompact }}</span>
-                <span class="r-down" :class="{ active: dev.wave.downRateBps >= 1024 }">↓ {{ dev.wave.downRateCompact }}</span>
+                <span class="r-up" :class="{ active: dev.wave.upRateBps >= 256 }">↑ {{ dev.wave.upRateCompact }}</span>
+                <span class="r-down" :class="{ active: dev.wave.downRateBps >= 256 }">↓ {{ dev.wave.downRateCompact }}</span>
               </div>
             </div>
 
@@ -1996,7 +2040,7 @@ onBeforeUnmount(() => {
                       v-for="item in d.spotlight.icons"
                       :key="item.key"
                       class="rl-stack-ico"
-                      :class="{ live: item.active_conns > 0 }"
+                      :class="{ live: item.isLive || item.active_conns > 0 }"
                       :title="`${item.name} ${formatOccMetric(item)}`"
                     >
                       <ServiceIcon v-if="item.icon_key" :name="item.icon_key" :size="12" />
@@ -2054,8 +2098,8 @@ onBeforeUnmount(() => {
                 </template>
               </svg>
               <div class="rl-rate-stack mono">
-                <span class="r-up" :class="{ active: d.wave.upRateBps >= 1024 }">↑ {{ d.wave.upRateCompact }}</span>
-                <span class="r-down" :class="{ active: d.wave.downRateBps >= 1024 }">↓ {{ d.wave.downRateCompact }}</span>
+                <span class="r-up" :class="{ active: d.wave.upRateBps >= 256 }">↑ {{ d.wave.upRateCompact }}</span>
+                <span class="r-down" :class="{ active: d.wave.downRateBps >= 256 }">↓ {{ d.wave.downRateCompact }}</span>
               </div>
             </div>
 
@@ -2079,6 +2123,7 @@ onBeforeUnmount(() => {
       :device="activeDrawerDevice"
       :wave="activeDrawerDevice ? deviceWave(activeDrawerDevice.ip, activeDrawerDevice.mac, activeDrawerDevice.stats) : null"
       :app-waves="activeDrawerDevice ? appWavesForDevice(activeDrawerDevice) : {}"
+      :server-now-ms="serverClockMs"
       :custom-rules="activeDrawerDevice?.customRules || []"
       :geodata-tags="geodataTags"
       :base-options="baseOutboundOptions"

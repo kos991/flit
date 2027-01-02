@@ -4,6 +4,7 @@ import ServiceIcon from './ServiceIcon.vue'
 import { granularServices, serviceGroups } from '../serviceRouting'
 import {
   buildBidirectionalImpulseBars,
+  buildDnsPulseBars,
   computeAppOccupancy,
   formatCompactBytes,
   formatCompactRate,
@@ -15,6 +16,7 @@ const props = defineProps({
   device: { type: Object, default: null },
   wave: { type: Object, default: null },
   appWaves: { type: Object, default: () => ({}) },
+  serverNowMs: { type: Number, default: 0 },
   customRules: { type: Array, default: () => [] },
   geodataTags: { type: Array, default: () => [] },
   baseOptions: { type: Array, default: () => [] },
@@ -216,6 +218,7 @@ const appOccupancy = computed(() =>
   computeAppOccupancy(props.device?.apps || [], {
     maxLegend: 6,
     appWaves: props.appWaves,
+    serverNowMs: props.serverNowMs || undefined,
   }),
 )
 
@@ -231,29 +234,102 @@ function appWaveEntry(app) {
   return waveForKey(app.app_id || app.id) || (app.service_key ? waveForKey(app.service_key) : null)
 }
 
-function isAppLive(app) {
-  if (!app) return false
-  if (Number(app.active_conns) > 0) return true
+function appLiveKind(app) {
+  if (!app) return 'idle'
   const w = appWaveEntry(app)
-  return Boolean(w?.live)
+  if (
+    (w?.upBps || 0) > 0 ||
+    (w?.downBps || 0) > 0 ||
+    w?.liveKind === 'traffic' ||
+    app.liveKind === 'traffic'
+  ) {
+    return 'traffic'
+  }
+  if (w?.dnsActive || w?.liveKind === 'dns' || app.liveKind === 'dns') {
+    return 'dns'
+  }
+  if (Number(app.active_conns) > 0 || Number(w?.activeConns) > 0) {
+    return 'conn'
+  }
+  return 'idle'
+}
+
+function isAppLive(app) {
+  return appLiveKind(app) !== 'idle'
 }
 
 function isSvcLive(svcKey) {
   const w = waveForKey(svcKey)
   if (w?.live) return true
-  return dockApps.value.some((a) => (a.service_key === svcKey || a.app_id === svcKey) && Number(a.active_conns) > 0)
+  return dockApps.value.some((a) => (a.service_key === svcKey || a.app_id === svcKey) && isAppLive(a))
 }
 
-function microSpectrumBars(key, bars = 12, width = 38, height = 13) {
+function svcLiveKind(svcKey) {
+  const w = waveForKey(svcKey)
+  if (w?.liveKind && w.liveKind !== 'idle') return w.liveKind
+  const hit = dockApps.value.find((a) => a.service_key === svcKey || a.app_id === svcKey)
+  return hit ? appLiveKind(hit) : 'idle'
+}
+
+function microSpectrumBars(key, bars = 10, width = 44, height = 18) {
   const w = waveForKey(key)
   const res = buildBidirectionalImpulseBars(w?.histU || [], w?.histD || [], {
     count: bars,
     width,
     height,
-    minPeak: 64 * 1024,
-    activeThreshold: 128,
+    minPeak: 16 * 1024,
+    activeThreshold: 64,
   })
   return res.bars
+}
+
+function microDnsBars(key, bars = 10, width = 44, height = 18) {
+  const w = waveForKey(key)
+  const res = buildDnsPulseBars(w?.histDns || [], {
+    count: bars,
+    width,
+    height,
+    minPeak: 4,
+  })
+  return res.bars
+}
+
+function appMetricText(app) {
+  if (!app) return ''
+  const w = appWaveEntry(app)
+  const kind = appLiveKind(app)
+  const up = Number(w?.upBps) || 0
+  const down = Number(w?.downBps) || 0
+  if (down >= 64 && down >= up) return `↓${formatCompactRate(down)}`
+  if (up >= 64) return `↑${formatCompactRate(up)}`
+  if (kind === 'dns') {
+    const recent = Number(w?.dnsDelta) || Number(w?.dnsRecentTotal) || Number(app.dnsRecentTotal) || 0
+    return recent > 0 ? `直连 +${recent}` : '直连活跃'
+  }
+  const bytes = Number(app.bytes) || 0
+  if (bytes > 0) return formatCompactBytes(bytes)
+  if (kind === 'conn') return `${Number(app.active_conns) || 1} 连接`
+  const dns = Number(app.dns_hits) || 0
+  if (dns > 0) return `DNS ${dns}`
+  return kind === 'traffic' ? '活跃' : '空闲'
+}
+
+function appMetricTone(app) {
+  const w = appWaveEntry(app)
+  const kind = appLiveKind(app)
+  const up = Number(w?.upBps) || 0
+  const down = Number(w?.downBps) || 0
+  if (down >= 64 && down >= up) return 'down'
+  if (up >= 64) return 'up'
+  if (kind === 'dns') return 'dns'
+  if (kind === 'traffic' || kind === 'conn') return 'conn'
+  return 'muted'
+}
+
+function appShareWidth(app) {
+  const pct = Number(app?.pct) || 0
+  if (pct <= 0) return '12%'
+  return `${Math.max(12, Math.min(100, Math.round(pct)))}%`
 }
 
 function appAssignedOutbound(app) {
@@ -273,8 +349,8 @@ const dockHeader = computed(() => {
     const name = app?.app_name || app?.name || svc?.shortName || svc?.name || key
     const assigned = svc ? props.device?.services?.[svc.key] : appAssignedOutbound(app)
     const obLabel = assigned && assigned !== 'none' ? fullOutboundLabel(assigned) : ''
-    const live = isAppLive(app) || Boolean(w?.live)
-    if (live && ((w?.upBps || 0) > 0 || (w?.downBps || 0) > 0)) {
+    const kind = app ? appLiveKind(app) : (w?.liveKind || 'idle')
+    if ((w?.upBps || 0) >= 64 || (w?.downBps || 0) >= 64) {
       return {
         title: name,
         obLabel,
@@ -286,13 +362,16 @@ const dockHeader = computed(() => {
     }
     const bytes = Number(app?.bytes) || 0
     const dns = Number(app?.dns_hits) || 0
-    const fallbackText = live
-      ? `${Number(app?.active_conns) || 1} 活跃连接`
-      : bytes > 0
-        ? `累计 ${formatCompactBytes(bytes)}`
-        : dns > 0
-          ? `DNS ${dns} 次`
-          : '空闲'
+    const recentDns = Number(w?.dnsDelta) || Number(w?.dnsRecentTotal) || 0
+    const fallbackText = kind === 'dns'
+      ? `直连活跃 · DNS +${recentDns || 1}${dns > 0 ? ` (共 ${dns})` : ''}`
+      : kind === 'conn' || kind === 'traffic'
+        ? (bytes > 0 ? `${Number(app?.active_conns) || 1} 连接 · 累计 ${formatCompactBytes(bytes)}` : `${Number(app?.active_conns) || 1} 活跃连接`)
+        : bytes > 0
+          ? `累计 ${formatCompactBytes(bytes)}`
+          : dns > 0
+            ? `DNS ${dns} 次`
+            : '空闲'
     return { title: name, obLabel, showRates: false, upText: '', downText: '', fallbackText }
   }
 
@@ -307,16 +386,19 @@ const dockHeader = computed(() => {
       }
     }
   }
-  const hasRates = upBps > 0 || downBps > 0
+  const hasRates = upBps >= 64 || downBps >= 64
+  const liveDirectCount = dockApps.value.filter((a) => appLiveKind(a) === 'dns').length
   return {
     title: '正在访问',
     obLabel: '',
     showRates: hasRates,
     upText: formatCompactRate(upBps),
     downText: formatCompactRate(downBps),
-    fallbackText: props.device?.ja4_count > 0
-      ? `${appOccupancy.value.items.length} 应用 · ${props.device.ja4_count} JA4`
-      : `${appOccupancy.value.items.length} 个识别应用`,
+    fallbackText: liveDirectCount > 0
+      ? `直连活跃 ${liveDirectCount} · ${appOccupancy.value.items.length} 应用`
+      : props.device?.ja4_count > 0
+        ? `${appOccupancy.value.items.length} 应用 · ${props.device.ja4_count} JA4`
+        : `${appOccupancy.value.items.length} 个识别应用`,
   }
 })
 
@@ -853,48 +935,68 @@ onBeforeUnmount(() => {
           >
             <span class="dsd-ico-wrap" :class="{ dimmed: !isAppLive(app) }">
               <ServiceIcon :name="app.icon_key || app.app_id || app.service_key || app.id" :size="22" />
+              <i v-if="isAppLive(app)" class="dsd-ico-dot" :class="appLiveKind(app)" aria-hidden="true"></i>
             </span>
 
-            <!-- 12 柱双向微频谱（上蓝 ↑ / 下绿 ↓） -->
+            <!-- 无裁切 10 柱双向实时频谱（上蓝 ↑ / 下绿 ↓）或直连 DNS 脉冲条 -->
             <svg
-              v-if="isAppLive(app)"
+              v-if="appLiveKind(app) === 'traffic' || appLiveKind(app) === 'conn'"
               class="dsd-spectrum-svg"
-              width="38"
-              height="13"
-              viewBox="0 0 38 13"
-              shape-rendering="crispEdges"
+              width="44"
+              height="18"
+              viewBox="0 0 44 18"
               aria-hidden="true"
             >
-              <template v-for="(bar, bi) in microSpectrumBars(app.app_id || app.id, 12, 38, 13)" :key="bi">
+              <line x1="1" y1="9" x2="43" y2="9" stroke="currentColor" stroke-opacity="0.14" stroke-width="0.75" />
+              <template v-for="(bar, bi) in microSpectrumBars(app.app_id || app.id, 10, 44, 18)" :key="bi">
                 <rect
                   :x="bar.x"
                   :y="bar.yUp"
                   :width="bar.w"
                   :height="bar.hUp"
+                  rx="0.9"
                   fill="#4f8ef7"
-                  :fill-opacity="bar.upActive ? +(0.48 + 0.52 * ((bi + 1) / 12)).toFixed(2) : 0.2"
+                  :fill-opacity="bar.upActive ? +(0.62 + 0.38 * ((bi + 1) / 10)).toFixed(2) : 0.2"
                 />
                 <rect
                   :x="bar.x"
                   :y="bar.yDown"
                   :width="bar.w"
                   :height="bar.hDown"
+                  rx="0.9"
                   fill="#34c759"
-                  :fill-opacity="bar.downActive ? +(0.48 + 0.52 * ((bi + 1) / 12)).toFixed(2) : 0.18"
+                  :fill-opacity="bar.downActive ? +(0.62 + 0.38 * ((bi + 1) / 10)).toFixed(2) : 0.2"
                 />
               </template>
             </svg>
             <svg
-              v-else
+              v-else-if="appLiveKind(app) === 'dns'"
               class="dsd-spectrum-svg"
-              width="38"
-              height="13"
-              viewBox="0 0 38 13"
-              shape-rendering="crispEdges"
+              width="44"
+              height="18"
+              viewBox="0 0 44 18"
               aria-hidden="true"
             >
-              <line x1="2" y1="6.5" x2="36" y2="6.5" stroke="currentColor" stroke-opacity="0.18" stroke-width="1" stroke-dasharray="2 2" />
+              <template v-for="(bar, bi) in microDnsBars(app.app_id || app.id, 10, 44, 18)" :key="bi">
+                <rect
+                  :x="bar.x"
+                  :y="bar.y"
+                  :width="bar.w"
+                  :height="bar.h"
+                  rx="0.9"
+                  fill="#f59e0b"
+                  :fill-opacity="bar.active ? +(0.58 + 0.42 * ((bi + 1) / 10)).toFixed(2) : 0.16"
+                />
+              </template>
             </svg>
+            <span v-else class="dsd-share-track" aria-hidden="true">
+              <i class="dsd-share-fill" :style="{ width: appShareWidth(app) }"></i>
+            </span>
+
+            <!-- 直观速率 / 直连活跃 / 累计流量直显 -->
+            <span class="dsd-dock-metric mono" :class="appMetricTone(app)">
+              {{ appMetricText(app) }}
+            </span>
 
             <span class="dsd-dock-lbl" :class="outboundTone(appAssignedOutbound(app))">
               {{ appAssignedOutbound(app) ? shortOutboundLabel(appAssignedOutbound(app)) : (app.app_name || app.name) }}
@@ -1057,30 +1159,51 @@ onBeforeUnmount(() => {
                   class="dsd-grid-sub"
                 >
                   <svg
-                    v-if="isSvcLive(svc.key)"
+                    v-if="isSvcLive(svc.key) && svcLiveKind(svc.key) === 'dns'"
                     class="dsd-spectrum-svg"
-                    width="24"
-                    height="10"
-                    viewBox="0 0 24 10"
-                    shape-rendering="crispEdges"
+                    width="28"
+                    height="12"
+                    viewBox="0 0 28 12"
                     aria-hidden="true"
                   >
-                    <template v-for="(bar, bi) in microSpectrumBars(svc.key, 8, 24, 10)" :key="bi">
+                    <template v-for="(bar, bi) in microDnsBars(svc.key, 8, 28, 12)" :key="bi">
+                      <rect
+                        :x="bar.x"
+                        :y="bar.y"
+                        :width="bar.w"
+                        :height="bar.h"
+                        rx="0.7"
+                        fill="#f59e0b"
+                        :fill-opacity="bar.active ? +(0.56 + 0.44 * ((bi + 1) / 8)).toFixed(2) : 0.18"
+                      />
+                    </template>
+                  </svg>
+                  <svg
+                    v-else-if="isSvcLive(svc.key)"
+                    class="dsd-spectrum-svg"
+                    width="28"
+                    height="12"
+                    viewBox="0 0 28 12"
+                    aria-hidden="true"
+                  >
+                    <template v-for="(bar, bi) in microSpectrumBars(svc.key, 8, 28, 12)" :key="bi">
                       <rect
                         :x="bar.x"
                         :y="bar.yUp"
                         :width="bar.w"
                         :height="bar.hUp"
+                        rx="0.7"
                         fill="#4f8ef7"
-                        :fill-opacity="bar.upActive ? +(0.48 + 0.52 * ((bi + 1) / 8)).toFixed(2) : 0.22"
+                        :fill-opacity="bar.upActive ? +(0.6 + 0.4 * ((bi + 1) / 8)).toFixed(2) : 0.22"
                       />
                       <rect
                         :x="bar.x"
                         :y="bar.yDown"
                         :width="bar.w"
                         :height="bar.hDown"
+                        rx="0.7"
                         fill="#34c759"
-                        :fill-opacity="bar.downActive ? +(0.48 + 0.52 * ((bi + 1) / 8)).toFixed(2) : 0.2"
+                        :fill-opacity="bar.downActive ? +(0.6 + 0.4 * ((bi + 1) / 8)).toFixed(2) : 0.2"
                       />
                     </template>
                   </svg>
@@ -1279,7 +1402,11 @@ onBeforeUnmount(() => {
 }
 .dsd-live-dot.on {
   background: #34c759;
-  animation: dsdLiveBreath 2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dsd-live-dot.on {
+    animation: dsdLiveBreath 2s ease-in-out infinite;
+  }
 }
 .dsd-live-dot.off {
   background: var(--ink-3);
@@ -1516,26 +1643,91 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
-  padding: 7px 4px;
+  gap: 4px;
+  padding: 7px 3px 6px;
 }
 
 .dsd-ico-wrap {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   transition: opacity 0.14s ease;
 }
 .dsd-ico-wrap.dimmed {
-  opacity: 0.72;
+  opacity: 0.78;
 }
 .dsd-cell:hover .dsd-ico-wrap.dimmed {
-  opacity: 0.96;
+  opacity: 1;
+}
+
+.dsd-ico-dot {
+  position: absolute;
+  top: -2px;
+  right: -4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px var(--panel-solid);
+  background: #34c759;
+}
+.dsd-ico-dot.dns {
+  background: #f59e0b;
+}
+.dsd-ico-dot.conn {
+  background: #4f8ef7;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dsd-ico-dot.traffic,
+  .dsd-ico-dot.dns {
+    animation: dsdLiveBreath 1.8s ease-in-out infinite;
+  }
 }
 
 .dsd-spectrum-svg {
   display: block;
   flex: 0 0 auto;
+}
+
+.dsd-share-track {
+  display: block;
+  width: 40px;
+  height: 3px;
+  margin: 7.5px 0;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink-3) 18%, transparent);
+  overflow: hidden;
+}
+.dsd-share-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink-3) 56%, transparent);
+}
+
+.dsd-dock-metric {
+  font-size: 10px;
+  line-height: 1.1;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+}
+.dsd-dock-metric.down {
+  color: #4ade80;
+  font-weight: 600;
+}
+.dsd-dock-metric.up {
+  color: #60a5fa;
+  font-weight: 600;
+}
+.dsd-dock-metric.dns {
+  color: #fbbf24;
+  font-weight: 600;
+}
+.dsd-dock-metric.conn {
+  color: var(--ink-2);
 }
 
 .dsd-dock-lbl {
@@ -1545,7 +1737,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--ink-3);
+  color: var(--ink-2);
 }
 .dsd-dock-lbl.accent {
   color: color-mix(in srgb, var(--ink) 80%, transparent);

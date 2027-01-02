@@ -360,3 +360,146 @@ test('sampleAppWaves tracks per-connection real-time deltas even when historical
   assert.equal(s3.waves.x.downBps, 0)
   assert.equal(s4.waves.x.downBps, 0)
 })
+
+test('buildBidirectionalImpulseBars honors small heights without clipping download bars below viewBox', () => {
+  const dock = buildBidirectionalImpulseBars([12_000], [80_000], {
+    count: 10,
+    width: 44,
+    height: 18,
+    minPeak: 16 * 1024,
+    activeThreshold: 64,
+  })
+  assert.equal(dock.height, 18)
+  const lastDock = dock.bars[dock.bars.length - 1]
+  assert.equal(lastDock.upActive, true)
+  assert.equal(lastDock.downActive, true)
+  assert.ok(lastDock.yUp >= 0, `upload bar clipped at top: yUp=${lastDock.yUp}`)
+  assert.ok(lastDock.yDown + lastDock.hDown <= 18, `download bar clipped below 18px viewBox: bottom=${lastDock.yDown + lastDock.hDown}`)
+
+  const tile = buildBidirectionalImpulseBars([4_000], [40_000], {
+    count: 8,
+    width: 28,
+    height: 12,
+    minPeak: 16 * 1024,
+    activeThreshold: 64,
+  })
+  assert.equal(tile.height, 12)
+  const lastTile = tile.bars[tile.bars.length - 1]
+  assert.ok(lastTile.yUp >= 0, `tile upload clipped: yUp=${lastTile.yUp}`)
+  assert.ok(lastTile.yDown + lastTile.hDown <= 12, `tile download clipped below 12px viewBox: bottom=${lastTile.yDown + lastTile.hDown}`)
+  assert.ok(lastTile.hDown >= 2, `tile download bar too tiny: hDown=${lastTile.hDown}`)
+})
+
+test('sampleAppWaves captures skewed-clock new connections via duration_ms and short-lived recentConnections once', () => {
+  const browserT0 = 1_700_000_030_000
+  const routerSkewedUnix = Math.floor((browserT0 - 30_000) / 1000) // router clock 30s behind browser
+
+  // Baseline poll seeds historical closed connection c_hist so it must not spike
+  const s1 = sampleAppWaves(
+    {},
+    [{ app_id: 'x', service_key: 'x', bytes: 100_000, active_conns: 0 }],
+    browserT0,
+    {
+      connections: [],
+      recentConnections: [
+        { id: 'c_hist', state: 'closed', app_id: 'x', upload_bytes: 50_000, download_bytes: 500_000, opened_at_unix: routerSkewedUnix - 60, duration_ms: 400 },
+      ],
+    },
+  )
+  assert.equal(s1.waves.x?.downBps || 0, 0)
+
+  // +1.5s: brand-new active connection c_skew (duration_ms=800 despite router clock 30s behind)
+  // AND short-lived c_short opened & closed within the poll interval!
+  const s2 = sampleAppWaves(
+    s1,
+    [{ app_id: 'x', service_key: 'x', bytes: 850_000, active_conns: 1 }],
+    browserT0 + 1500,
+    {
+      connections: [
+        { id: 'c_skew', state: 'active', app_id: 'x', upload_bytes: 15_000, download_bytes: 300_000, opened_at_unix: routerSkewedUnix, duration_ms: 800 },
+      ],
+      recentConnections: [
+        { id: 'c_hist', state: 'closed', app_id: 'x', upload_bytes: 50_000, download_bytes: 500_000, opened_at_unix: routerSkewedUnix - 60, duration_ms: 400 },
+        { id: 'c_short', state: 'closed', app_id: 'x', upload_bytes: 30_000, download_bytes: 450_000, opened_at_unix: routerSkewedUnix, duration_ms: 500 },
+      ],
+    },
+  )
+  assert.equal(s2.waves.x.upBps, 30_000, 'must sum skewed new active + short-lived closed upload bytes')
+  assert.equal(s2.waves.x.downBps, 500_000, 'must sum skewed new active + short-lived closed download bytes')
+  assert.equal(s2.waves.x.live, true)
+
+  // +3.0s: c_short remains in recent ring buffer -> must NOT double-count
+  const s3 = sampleAppWaves(
+    s2,
+    [{ app_id: 'x', service_key: 'x', bytes: 850_000, active_conns: 1 }],
+    browserT0 + 3000,
+    {
+      connections: [
+        { id: 'c_skew', state: 'active', app_id: 'x', upload_bytes: 15_000, download_bytes: 300_000, opened_at_unix: routerSkewedUnix, duration_ms: 2300 },
+      ],
+      recentConnections: [
+        { id: 'c_short', state: 'closed', app_id: 'x', upload_bytes: 30_000, download_bytes: 450_000, opened_at_unix: routerSkewedUnix, duration_ms: 500 },
+      ],
+    },
+  )
+  assert.equal(s3.waves.x.upBps, 0)
+  assert.equal(s3.waves.x.downBps, 0)
+})
+
+test('sampleAppWaves tracks eBPF direct DNS bursts and promotes them in occupancy & spotlight', () => {
+  const t0 = 1_700_000_000_000
+  const baseApps = [
+    { app_id: 'icloud', app_name: 'iCloud', bytes: 90_000_000, active_conns: 0, dns_hits: 40, last_seen_ms: t0 - 300_000, service_key: 'icloud' },
+    { app_id: 'apple', app_name: 'Apple', bytes: 80_000_000, active_conns: 0, dns_hits: 30, last_seen_ms: t0 - 300_000, service_key: 'apple' },
+    { app_id: 'google', app_name: 'Google', bytes: 70_000_000, active_conns: 0, dns_hits: 20, last_seen_ms: t0 - 300_000, service_key: 'google' },
+    { app_id: 'x', app_name: 'X', bytes: 60_000_000, active_conns: 0, dns_hits: 15, last_seen_ms: t0 - 300_000, service_key: 'x' },
+    { app_id: 'qq', app_name: 'QQ', bytes: 50_000_000, active_conns: 0, dns_hits: 10, last_seen_ms: t0 - 300_000, service_key: 'tencent' },
+    { app_id: 'douyin', app_name: '抖音', bytes: 40_000_000, active_conns: 0, dns_hits: 10, last_seen_ms: t0 - 300_000, service_key: 'douyin' },
+    { app_id: 'taobao', app_name: '淘宝', bytes: 0, active_conns: 0, dns_hits: 5, last_seen_ms: t0 - 250_000, outbound: 'dns_only', service_key: 'alibaba' },
+  ]
+  const s1 = sampleAppWaves({}, baseApps, t0, { connections: [] })
+  assert.equal(s1.waves.taobao?.dnsDelta || 0, 0)
+
+  const nextApps = baseApps.map((a) =>
+    a.app_id === 'taobao' ? { ...a, dns_hits: 8, last_seen_ms: t0 + 1400 } : a,
+  )
+  const s2 = sampleAppWaves(s1, nextApps, t0 + 1500, { connections: [] })
+  assert.equal(s2.waves.taobao.dnsDelta, 3)
+  assert.equal(s2.waves.taobao.dnsActive, true)
+  assert.equal(s2.waves.taobao.live, true)
+  assert.equal(s2.waves.taobao.histDns[s2.waves.taobao.histDns.length - 1], 3)
+
+  const occ = computeAppOccupancy(nextApps, { maxLegend: 6, appWaves: s2.waves, nowMs: t0 + 1500 })
+  assert.equal(occ.items[0].app_id, 'taobao', `expected fresh direct DNS app taobao at #1, got ${occ.items[0].app_id}`)
+  assert.equal(occ.items[0].isLive, true)
+  assert.equal(occ.items[0].liveKind, 'dns')
+
+  const spot = buildAppSpotlight(occ, 5)
+  assert.equal(spot.isLive, true, 'spotlight must mark device live on fresh direct DNS activity')
+  assert.equal(spot.leadApp.app_id, 'taobao')
+  assert.equal(spot.icons[0].isLive, true)
+})
+
+test('computeAppOccupancy freshness ranking tolerates large router-vs-browser clock skew', () => {
+  const routerNowMs = 1_700_000_000_000
+  const browserNowMs = routerNowMs + 600_000 // browser 10 minutes ahead of router!
+  const apps = [
+    { app_id: 'icloud', app_name: 'iCloud', bytes: 90_000_000, active_conns: 0, last_seen_ms: routerNowMs - 300_000, service_key: 'icloud' },
+    { app_id: 'hongguo', app_name: '红果短剧', bytes: 50_000, active_conns: 0, last_seen_ms: routerNowMs - 2_000, service_key: 'hongguo' },
+  ]
+  const occ = computeAppOccupancy(apps, { maxLegend: 6, appWaves: {}, nowMs: browserNowMs })
+  assert.equal(occ.items[0].app_id, 'hongguo', 'relative freshness anchor must promote hongguo even when browser clock is 10m ahead')
+})
+
+test('DeviceServiceDrawer replaces idle dashed line with inline metrics, unclipped spectrum, and reduced-motion guard', () => {
+  const drawer = fs.readFileSync(path.join(__dirname, '../src/components/DeviceServiceDrawer.vue'), 'utf8')
+  assert.ok(!drawer.includes('stroke-dasharray="2 2"'), 'idle dashed grey line must be removed')
+  assert.ok(drawer.includes('dsd-dock-metric'), 'dock cards must render direct metric readout')
+  assert.ok(drawer.includes('viewBox="0 0 44 18"'), 'live dock spectrum must use unclipped 44x18 viewBox')
+  assert.ok(drawer.includes('buildDnsPulseBars'), 'live dock must render eBPF direct DNS pulse bars')
+  assert.ok(drawer.includes('prefers-reduced-motion: no-preference'), 'live breath animation must respect reduced motion')
+
+  const store = fs.readFileSync(path.join(__dirname, '../src/store.js'), 'utf8')
+  assert.ok(!store.includes("api.connections({ limit: '60' })"), 'refreshLight must not truncate connections to 60')
+  assert.ok(store.includes("include_recent: '1'"), 'store connection polls must request recent closed flows')
+})
