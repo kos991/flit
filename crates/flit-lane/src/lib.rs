@@ -12,9 +12,9 @@ pub mod sockopt;
 pub mod wire;
 
 pub use config::{
-    FlitLaneNodeConfig, GeneratedServerBundle, KeygenOptions, ServerConfig, decode_hex_32,
-    encode_hex, generate_server_bundle,
+    FlitLaneNodeConfig, GeneratedServerBundle, KeygenOptions, ReloadableCertResolver, ServerConfig,
+    decode_hex_32, encode_hex, generate_server_bundle,
 };
 pub use conn::{LaneConnection, LaneStream, LaneUdpSession};
 pub use pool::{LanePoolOptions, LanePoolRegistry, LanePoolStats, NodeLanePool};
-pub use server::serve_with_shutdown;
+pub use server::{serve_with_shutdown, serve_with_shutdown_and_reload};

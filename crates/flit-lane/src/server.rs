@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -194,21 +195,40 @@ impl FairBulkQueue {
     }
 }
 
+pub const MAX_CONCURRENT_STREAMS_PER_LANE: usize = 512;
+pub const MAX_LANE_INBOUND_BUFFERED: usize = 48 * 1024 * 1024;
+const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub async fn serve_with_shutdown(
     listener: TcpListener,
     cfg: ServerConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let acceptor = cfg.build_tls_acceptor()?;
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    serve_with_shutdown_and_reload(listener, cfg, shutdown, reload_rx).await
+}
+
+pub async fn serve_with_shutdown_and_reload(
+    listener: TcpListener,
+    cfg: ServerConfig,
+    mut shutdown: watch::Receiver<bool>,
+    mut reload: watch::Receiver<u64>,
+) -> Result<()> {
+    let cert_resolver = cfg.build_cert_resolver()?;
+    let acceptor = cfg.build_tls_acceptor_with_resolver(Arc::clone(&cert_resolver))?;
     let tokens = cfg.decoded_tokens()?;
     let replay = Arc::new(ReplayGuard::default());
     if cfg.enable_quic_udp {
         let cfg_q = cfg.clone();
+        let res_q = Arc::clone(&cert_resolver);
         let toks_q = tokens.clone();
         let rep_q = Arc::clone(&replay);
         let shut_q = shutdown.clone();
         tokio::spawn(async move {
-            if let Err(err) = crate::quic_udp::serve_quic_udp(cfg_q, toks_q, rep_q, shut_q).await {
+            if let Err(err) =
+                crate::quic_udp::serve_quic_udp_with_resolver(cfg_q, res_q, toks_q, rep_q, shut_q)
+                    .await
+            {
                 eprintln!("flit-lane-server QUIC/H3 UDP disabled due to error: {err}");
             }
         });
@@ -226,6 +246,15 @@ pub async fn serve_with_shutdown(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     return Ok(());
+                }
+            }
+            reloaded = reload.changed() => {
+                if reloaded.is_ok() {
+                    match cert_resolver.reload_now() {
+                        Ok(true) => eprintln!("flit-lane-server reloaded TLS certificate (count={})", cert_resolver.reload_count()),
+                        Ok(false) => {}
+                        Err(err) => eprintln!("flit-lane-server cert reload failed (keeping previous cert): {err:#}"),
+                    }
                 }
             }
             accepted = listener.accept() => {
@@ -321,7 +350,49 @@ async fn handle_transparent_fallback(
             if !initial_bytes.is_empty() && backend.write_all(&initial_bytes).await.is_err() {
                 return Ok(());
             }
-            let _ = tokio::io::copy_bidirectional(&mut tls, &mut backend).await;
+            let (mut tr, mut tw) = tokio::io::split(tls);
+            let (mut br, mut bw) = backend.into_split();
+            let mut cbuf = [0u8; 16384];
+            let mut bbuf = [0u8; 16384];
+            let sleep = tokio::time::sleep(FALLBACK_IDLE_TIMEOUT);
+            tokio::pin!(sleep);
+            let mut c_eof = false;
+            let mut b_eof = false;
+            while !(c_eof && b_eof) {
+                tokio::select! {
+                    () = &mut sleep => break,
+                    res = tr.read(&mut cbuf), if !c_eof => {
+                        match res {
+                            Ok(0) => {
+                                c_eof = true;
+                                let _ = bw.shutdown().await;
+                            }
+                            Ok(n) => {
+                                if bw.write_all(&cbuf[..n]).await.is_err() {
+                                    break;
+                                }
+                                sleep.as_mut().reset(tokio::time::Instant::now() + FALLBACK_IDLE_TIMEOUT);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    res = br.read(&mut bbuf), if !b_eof => {
+                        match res {
+                            Ok(0) => {
+                                b_eof = true;
+                                let _ = tw.shutdown().await;
+                            }
+                            Ok(n) => {
+                                if tw.write_all(&bbuf[..n]).await.is_err() {
+                                    break;
+                                }
+                                sleep.as_mut().reset(tokio::time::Instant::now() + FALLBACK_IDLE_TIMEOUT);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
     }
@@ -502,6 +573,49 @@ pub(crate) async fn resolve_target(target: &TargetAddr) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow::anyhow!("empty target candidates"))
 }
 
+/// Binds a dual-stack UDP socket (`[::]:0` with `IPV6_V6ONLY = false`) so outbound UDP sessions
+/// can reach both IPv6 and IPv4 targets from a single socket (Full-Cone + domain resolution).
+/// Falls back to IPv4-only `0.0.0.0:0` on hosts without IPv6 support.
+pub(crate) fn bind_outbound_dual_stack_udp() -> io::Result<(UdpSocket, bool)> {
+    let try_v6 = (|| -> io::Result<UdpSocket> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        sock.set_only_v6(false)?;
+        let addr: SocketAddr = "[::]:0".parse().unwrap();
+        sock.bind(&addr.into())?;
+        sock.set_nonblocking(true)?;
+        UdpSocket::from_std(sock.into())
+    })();
+    if let Ok(sock) = try_v6 {
+        return Ok((sock, true));
+    }
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    Ok((UdpSocket::from_std(sock.into())?, false))
+}
+
+pub(crate) fn map_udp_target_for_socket(target: SocketAddr, socket_is_v6: bool) -> SocketAddr {
+    match (target, socket_is_v6) {
+        (SocketAddr::V4(v4), true) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        _ => target,
+    }
+}
+
+pub(crate) fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
 async fn run_authenticated_lane(
     tls: tokio_rustls::server::TlsStream<TcpStream>,
     leftover: Vec<u8>,
@@ -516,6 +630,7 @@ async fn run_authenticated_lane(
     let (lane_closed_tx, mut lane_closed_rx) = watch::channel(false);
     let streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let lane_inbound_buffered = Arc::new(AtomicUsize::new(0));
 
     // Coalescing 3-tier priority writer loop (`ctrl > prio_first_32k > bulk`)
     let streams_w = Arc::clone(&streams);
@@ -660,23 +775,38 @@ async fn run_authenticated_lane(
                     continue;
                 };
                 let initial_data = frame.payload.slice(hdr_len..);
+                let init_len = initial_data.len();
                 let (tx, rx) = mpsc::unbounded_channel();
                 let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
-                let inbound_buffered = Arc::new(AtomicUsize::new(initial_data.len()));
+                let inbound_buffered = Arc::new(AtomicUsize::new(init_len));
                 let cancelled = Arc::new(AtomicBool::new(false));
-                if !initial_data.is_empty() {
-                    let _ = tx.send(ServerStreamEvent::Data(initial_data));
+                {
+                    let mut map = streams.lock().unwrap();
+                    if map.len() >= MAX_CONCURRENT_STREAMS_PER_LANE {
+                        let _ = ctrl_tx.send(Frame::rst(frame.stream_id, 8));
+                        continue;
+                    }
+                    if init_len > 0 {
+                        let prev_lane = lane_inbound_buffered.fetch_add(init_len, Ordering::Relaxed);
+                        if prev_lane + init_len > MAX_LANE_INBOUND_BUFFERED {
+                            lane_inbound_buffered.fetch_sub(init_len, Ordering::Relaxed);
+                            let _ = ctrl_tx.send(Frame::rst(frame.stream_id, 2));
+                            continue;
+                        }
+                        let _ = tx.send(ServerStreamEvent::Data(initial_data));
+                    }
+                    map.insert(
+                        frame.stream_id,
+                        ServerStreamHandle {
+                            tx,
+                            send_window: Arc::clone(&send_window),
+                            inbound_buffered: Arc::clone(&inbound_buffered),
+                            cancelled: Arc::clone(&cancelled),
+                        },
+                    );
                 }
-                streams.lock().unwrap().insert(
-                    frame.stream_id,
-                    ServerStreamHandle {
-                        tx,
-                        send_window: Arc::clone(&send_window),
-                        inbound_buffered: Arc::clone(&inbound_buffered),
-                        cancelled: Arc::clone(&cancelled),
-                    },
-                );
                 let streams_c = Arc::clone(&streams);
+                let lane_buf_c = Arc::clone(&lane_inbound_buffered);
                 let ctrl_c = ctrl_tx.clone();
                 let prio_c = prio_data_tx.clone();
                 let bulk_c = bulk_queue.clone();
@@ -688,6 +818,7 @@ async fn run_authenticated_lane(
                         rx,
                         send_window,
                         inbound_buffered,
+                        lane_buf_c,
                         cancelled,
                         ctrl_c,
                         prio_c,
@@ -706,16 +837,24 @@ async fn run_authenticated_lane(
                 let send_window = Arc::new(StreamSendWindow::new(INITIAL_STREAM_WINDOW));
                 let inbound_buffered = Arc::new(AtomicUsize::new(0));
                 let cancelled = Arc::new(AtomicBool::new(false));
-                streams.lock().unwrap().insert(
-                    frame.stream_id,
-                    ServerStreamHandle {
-                        tx,
-                        send_window,
-                        inbound_buffered: Arc::clone(&inbound_buffered),
-                        cancelled: Arc::clone(&cancelled),
-                    },
-                );
+                {
+                    let mut map = streams.lock().unwrap();
+                    if map.len() >= MAX_CONCURRENT_STREAMS_PER_LANE {
+                        let _ = ctrl_tx.send(Frame::rst(frame.stream_id, 8));
+                        continue;
+                    }
+                    map.insert(
+                        frame.stream_id,
+                        ServerStreamHandle {
+                            tx,
+                            send_window,
+                            inbound_buffered: Arc::clone(&inbound_buffered),
+                            cancelled: Arc::clone(&cancelled),
+                        },
+                    );
+                }
                 let streams_c = Arc::clone(&streams);
+                let lane_buf_c = Arc::clone(&lane_inbound_buffered);
                 let ctrl_c = ctrl_tx.clone();
                 let bulk_c = bulk_queue.clone();
                 let sid = frame.stream_id;
@@ -725,6 +864,7 @@ async fn run_authenticated_lane(
                         target,
                         rx,
                         inbound_buffered,
+                        lane_buf_c,
                         cancelled,
                         ctrl_c,
                         bulk_c,
@@ -748,11 +888,21 @@ async fn run_authenticated_lane(
                 };
                 if let Some((tx, buffered)) = target {
                     let prev = buffered.fetch_add(len, Ordering::Relaxed);
-                    if prev + len > (INITIAL_STREAM_WINDOW as usize) * 2 {
-                        streams.lock().unwrap().remove(&stream_id);
+                    let prev_lane = lane_inbound_buffered.fetch_add(len, Ordering::Relaxed);
+                    if prev + len > (INITIAL_STREAM_WINDOW as usize) * 2
+                        || prev_lane + len > MAX_LANE_INBOUND_BUFFERED
+                    {
+                        buffered.fetch_sub(len, Ordering::Relaxed);
+                        lane_inbound_buffered.fetch_sub(len, Ordering::Relaxed);
+                        if let Some(ent) = streams.lock().unwrap().remove(&stream_id) {
+                            ent.cancelled.store(true, Ordering::Release);
+                            ent.send_window.close();
+                            let _ = ent.tx.send(ServerStreamEvent::Rst);
+                        }
                         let _ = ctrl_tx.send(Frame::rst(stream_id, 2));
                     } else if tx.send(ServerStreamEvent::Data(payload)).is_err() {
                         buffered.fetch_sub(len, Ordering::Relaxed);
+                        lane_inbound_buffered.fetch_sub(len, Ordering::Relaxed);
                         streams.lock().unwrap().remove(&stream_id);
                     }
                 }
@@ -797,6 +947,20 @@ fn close_all_server_streams(streams: &Mutex<HashMap<u32, ServerStreamHandle>>) {
     }
 }
 
+struct StreamInboundReleaseGuard {
+    stream_buf: Arc<AtomicUsize>,
+    lane_buf: Arc<AtomicUsize>,
+}
+
+impl Drop for StreamInboundReleaseGuard {
+    fn drop(&mut self) {
+        let rem = self.stream_buf.swap(0, Ordering::AcqRel);
+        if rem > 0 {
+            self.lane_buf.fetch_sub(rem, Ordering::Relaxed);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn spawn_server_tcp_relay(
     stream_id: u32,
@@ -804,12 +968,17 @@ async fn spawn_server_tcp_relay(
     mut rx: mpsc::UnboundedReceiver<ServerStreamEvent>,
     send_window: Arc<StreamSendWindow>,
     inbound_buffered: Arc<AtomicUsize>,
+    lane_inbound_buffered: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
     prio_data_tx: mpsc::Sender<ServerDataItem>,
     bulk_queue: FairBulkQueue,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
+    let _inbound_guard = StreamInboundReleaseGuard {
+        stream_buf: Arc::clone(&inbound_buffered),
+        lane_buf: Arc::clone(&lane_inbound_buffered),
+    };
     let candidates = match tokio::time::timeout(Duration::from_secs(6), resolve_target_candidates(&target)).await
     {
         Ok(Ok(c)) => c,
@@ -834,6 +1003,9 @@ async fn spawn_server_tcp_relay(
 
     let ctrl_up = ctrl_tx.clone();
     let abort_up = abort_tx.clone();
+    let send_window_up = Arc::clone(&send_window);
+    let inbound_up = Arc::clone(&inbound_buffered);
+    let lane_buf_up = Arc::clone(&lane_inbound_buffered);
     let upload = async move {
         let mut unacked = 0usize;
         loop {
@@ -845,8 +1017,10 @@ async fn spawn_server_tcp_relay(
             match ev {
                 ServerStreamEvent::Data(bytes) => {
                     let blen = bytes.len();
-                    inbound_buffered.fetch_sub(blen, Ordering::Relaxed);
+                    inbound_up.fetch_sub(blen, Ordering::Relaxed);
+                    lane_buf_up.fetch_sub(blen, Ordering::Relaxed);
                     if tw.write_all(&bytes).await.is_err() {
+                        send_window_up.close();
                         let _ = abort_up.send(true);
                         return Err(());
                     }
@@ -863,6 +1037,7 @@ async fn spawn_server_tcp_relay(
                     return Ok(());
                 }
                 ServerStreamEvent::Rst => {
+                    send_window_up.close();
                     let _ = abort_up.send(true);
                     return Err(());
                 }
@@ -892,9 +1067,15 @@ async fn spawn_server_tcp_relay(
                             cancelled: None,
                         };
                         if used_bulk {
-                            let _ = bulk_down.push(stream_id, fin_item).await;
+                            tokio::select! {
+                                _ = abort_down_rx.changed() => return Err(()),
+                                _ = bulk_down.push(stream_id, fin_item) => {}
+                            }
                         } else {
-                            let _ = prio_down.send(fin_item).await;
+                            tokio::select! {
+                                _ = abort_down_rx.changed() => return Err(()),
+                                _ = prio_down.send(fin_item) => {}
+                            }
                         }
                         return Ok(());
                     }
@@ -907,9 +1088,15 @@ async fn spawn_server_tcp_relay(
             };
             let mut offset = 0usize;
             while offset < n {
-                let Ok(grant) = send_window.acquire(n - offset).await else {
-                    let _ = abort_down.send(true);
-                    return Err(());
+                let grant = tokio::select! {
+                    _ = abort_down_rx.changed() => return Err(()),
+                    res = send_window.acquire(n - offset) => match res {
+                        Ok(g) => g,
+                        Err(_) => {
+                            let _ = abort_down.send(true);
+                            return Err(());
+                        }
+                    }
                 };
                 let slice = Bytes::copy_from_slice(&buf[offset..offset + grant]);
                 offset += grant;
@@ -925,7 +1112,10 @@ async fn spawn_server_tcp_relay(
                     cancelled: Some(Arc::clone(&cancel_down)),
                 };
                 let send_ok = if use_prio {
-                    prio_down.send(item).await.is_ok()
+                    tokio::select! {
+                        _ = abort_down_rx.changed() => false,
+                        r = prio_down.send(item) => r.is_ok(),
+                    }
                 } else {
                     tokio::select! {
                         _ = abort_down_rx.changed() => false,
@@ -952,19 +1142,20 @@ async fn spawn_server_tcp_relay(
 #[allow(clippy::too_many_arguments)]
 async fn spawn_server_udp_relay(
     stream_id: u32,
-    initial_target: TargetAddr,
+    _initial_target: TargetAddr,
     mut rx: mpsc::UnboundedReceiver<ServerStreamEvent>,
     inbound_buffered: Arc<AtomicUsize>,
+    lane_inbound_buffered: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<Frame>,
     bulk_queue: FairBulkQueue,
     streams: Arc<Mutex<HashMap<u32, ServerStreamHandle>>>,
 ) {
-    let bind_addr = match initial_target {
-        TargetAddr::Socket(SocketAddr::V6(_)) => "[::]:0",
-        _ => "0.0.0.0:0",
+    let _inbound_guard = StreamInboundReleaseGuard {
+        stream_buf: Arc::clone(&inbound_buffered),
+        lane_buf: Arc::clone(&lane_inbound_buffered),
     };
-    let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+    let Ok((sock, socket_is_v6)) = bind_outbound_dual_stack_udp() else {
         streams.lock().unwrap().remove(&stream_id);
         let _ = ctrl_tx.send(Frame::rst(stream_id, 7));
         return;
@@ -984,6 +1175,7 @@ async fn spawn_server_udp_relay(
                     Some(ServerStreamEvent::Data(bytes)) => {
                         let blen = bytes.len();
                         inbound_buffered.fetch_sub(blen, Ordering::Relaxed);
+                        lane_inbound_buffered.fetch_sub(blen, Ordering::Relaxed);
                         unacked += blen;
                         if unacked >= WINDOW_REPLENISH_THRESHOLD {
                             let delta = unacked as u32;
@@ -992,7 +1184,8 @@ async fn spawn_server_udp_relay(
                         }
                         let Ok((dst_target, hdr_len)) = TargetAddr::decode(&bytes) else { continue };
                         let Ok(dst_sa) = resolve_target(&dst_target).await else { continue };
-                        let _ = sock.send_to(&bytes[hdr_len..], dst_sa).await;
+                        let send_sa = map_udp_target_for_socket(dst_sa, socket_is_v6);
+                        let _ = sock.send_to(&bytes[hdr_len..], send_sa).await;
                         sleep.as_mut().reset(tokio::time::Instant::now() + idle);
                     }
                     Some(ServerStreamEvent::Fin | ServerStreamEvent::Rst) | None => break,
@@ -1001,6 +1194,7 @@ async fn spawn_server_udp_relay(
             recv_res = sock.recv_from(&mut rbuf) => {
                 match recv_res {
                     Ok((n, peer)) if n > 0 => {
+                        let peer = canonical_socket_addr(peer);
                         let mut out = Vec::with_capacity(24 + n);
                         TargetAddr::Socket(peer).encode(&mut out);
                         out.extend_from_slice(&rbuf[..n]);

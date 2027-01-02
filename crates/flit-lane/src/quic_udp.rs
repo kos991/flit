@@ -840,10 +840,21 @@ pub async fn serve_quic_udp(
     cfg: ServerConfig,
     tokens: Vec<[u8; 32]>,
     replay: Arc<ReplayGuard>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let resolver = cfg.build_cert_resolver()?;
+    serve_quic_udp_with_resolver(cfg, resolver, tokens, replay, shutdown).await
+}
+
+pub async fn serve_quic_udp_with_resolver(
+    cfg: ServerConfig,
+    cert_resolver: Arc<crate::config::ReloadableCertResolver>,
+    tokens: Vec<[u8; 32]>,
+    replay: Arc<ReplayGuard>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let bind_addr = cfg.quic_udp_addr.unwrap_or(cfg.listen_addr);
-    let quic_server_cfg = cfg.build_quic_server_config()?;
+    let quic_server_cfg = cfg.build_quic_server_config_with_resolver(cert_resolver)?;
     let std_udp = bind_dual_stack_udp_socket(bind_addr)
         .with_context(|| format!("bind QUIC UDP socket {bind_addr}"))?;
     let endpoint = Endpoint::new(

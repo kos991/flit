@@ -1,12 +1,15 @@
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig as RustlsServerConfig, SignatureScheme};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
@@ -104,6 +107,12 @@ impl FlitLaneNodeConfig {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| host.trim_matches(['[', ']']).to_string());
+        let udp_quic_enabled = flit.udp_quic.unwrap_or_else(default_udp_quic_enabled);
+        let udp_hop_ports = flit.parse_hop_range().or_else(parse_hop_range_env);
+        let udp_hop_interval_secs = flit
+            .hop_interval
+            .filter(|&v| v > 0)
+            .unwrap_or_else(default_udp_hop_interval_secs);
         Ok(Self {
             id: node.id,
             name: node.name.clone(),
@@ -114,9 +123,9 @@ impl FlitLaneNodeConfig {
             lanes: usize::from(flit.lanes.clamp(1, 8)),
             pin_sha256,
             skip_cert_verify: flit.tls.skip_cert_verify,
-            udp_quic_enabled: default_udp_quic_enabled(),
-            udp_hop_ports: parse_hop_range_env(),
-            udp_hop_interval_secs: default_udp_hop_interval_secs(),
+            udp_quic_enabled,
+            udp_hop_ports,
+            udp_hop_interval_secs,
         })
     }
 
@@ -346,57 +355,196 @@ impl ServerConfig {
         ensure!(!self.tokens_hex.is_empty(), "server requires at least one 64-hex token");
         self.tokens_hex.iter().map(|s| decode_hex_32(s)).collect()
     }
+}
 
-    fn load_cert_and_key(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-        let cert_text = if !self.cert_pem.trim().is_empty() {
-            self.cert_pem.clone()
-        } else if let Some(ref p) = self.cert_file {
-            std::fs::read_to_string(p).with_context(|| format!("read cert_file {p}"))?
+const CERT_RELOAD_DEBOUNCE: Duration = Duration::from_secs(30);
+
+type FileStamp = (SystemTime, u64);
+
+fn read_file_stamp(path: &str) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+fn parse_certified_key_from_pem(
+    cert_text: &str,
+    key_text: &str,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<Arc<CertifiedKey>> {
+    let mut cert_reader = BufReader::new(cert_text.as_bytes());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("parse server certificate PEM")?;
+    ensure!(!certs.is_empty(), "no certificates found in server PEM");
+
+    let mut key_reader = BufReader::new(key_text.as_bytes());
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+        .context("parse server private key PEM")?
+        .ok_or_else(|| anyhow::anyhow!("no private key found in server PEM"))?;
+    let ck = CertifiedKey::from_der(certs, key, provider)
+        .map_err(|e| anyhow::anyhow!("build CertifiedKey: {e}"))?;
+    ck.keys_match()
+        .map_err(|e| anyhow::anyhow!("server certificate and private key mismatch: {e}"))?;
+    Ok(Arc::new(ck))
+}
+
+struct CertCacheState {
+    certified_key: Arc<CertifiedKey>,
+    cert_stamp: Option<FileStamp>,
+    key_stamp: Option<FileStamp>,
+    last_checked: Instant,
+    reload_count: u64,
+}
+
+/// Zero-downtime TLS certificate resolver shared across TCP TLS 1.3 and QUIC/H3 UDP.
+/// Automatically detects renewed `cert_file` / `key_file` (debounced every 30s) and supports
+/// immediate `SIGHUP` reloads via [`Self::reload_now`], retaining the previous valid certificate
+/// if a reload encounters a half-written or invalid PEM file.
+pub struct ReloadableCertResolver {
+    cert_file: Option<String>,
+    key_file: Option<String>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    state: RwLock<CertCacheState>,
+}
+
+impl std::fmt::Debug for ReloadableCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadableCertResolver")
+            .field("cert_file", &self.cert_file)
+            .field("key_file", &self.key_file)
+            .finish()
+    }
+}
+
+impl ReloadableCertResolver {
+    pub fn from_server_config(cfg: &ServerConfig) -> Result<Arc<Self>> {
+        let provider = crate::pqc::server_pqc_ring_provider();
+        let (cert_text, cert_file) = if !cfg.cert_pem.trim().is_empty() {
+            (cfg.cert_pem.clone(), None)
+        } else if let Some(ref p) = cfg.cert_file {
+            (
+                std::fs::read_to_string(p).with_context(|| format!("read cert_file {p}"))?,
+                Some(p.clone()),
+            )
         } else {
             bail!("ServerConfig requires cert_pem or cert_file");
         };
-        let key_text = if !self.key_pem.trim().is_empty() {
-            self.key_pem.clone()
-        } else if let Some(ref p) = self.key_file {
-            std::fs::read_to_string(p).with_context(|| format!("read key_file {p}"))?
+        let (key_text, key_file) = if !cfg.key_pem.trim().is_empty() {
+            (cfg.key_pem.clone(), None)
+        } else if let Some(ref p) = cfg.key_file {
+            (
+                std::fs::read_to_string(p).with_context(|| format!("read key_file {p}"))?,
+                Some(p.clone()),
+            )
         } else {
             bail!("ServerConfig requires key_pem or key_file");
         };
-
-        let mut cert_reader = BufReader::new(cert_text.as_bytes());
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("parse server certificate PEM")?;
-        ensure!(!certs.is_empty(), "no certificates found in server PEM");
-
-        let mut key_reader = BufReader::new(key_text.as_bytes());
-        let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-            .context("parse server private key PEM")?
-            .ok_or_else(|| anyhow::anyhow!("no private key found in server PEM"))?;
-        Ok((certs, key))
+        let ck = parse_certified_key_from_pem(&cert_text, &key_text, &provider)?;
+        let cert_stamp = cert_file.as_deref().and_then(read_file_stamp);
+        let key_stamp = key_file.as_deref().and_then(read_file_stamp);
+        Ok(Arc::new(Self {
+            cert_file,
+            key_file,
+            provider,
+            state: RwLock::new(CertCacheState {
+                certified_key: ck,
+                cert_stamp,
+                key_stamp,
+                last_checked: Instant::now(),
+                reload_count: 0,
+            }),
+        }))
     }
 
-    pub fn build_tls_acceptor(&self) -> Result<TlsAcceptor> {
-        let (certs, key) = self.load_cert_and_key()?;
+    pub fn reload_now(&self) -> Result<bool> {
+        let (Some(cf), Some(kf)) = (self.cert_file.as_deref(), self.key_file.as_deref()) else {
+            return Ok(false);
+        };
+        let cert_text = std::fs::read_to_string(cf).with_context(|| format!("read cert_file {cf}"))?;
+        let key_text = std::fs::read_to_string(kf).with_context(|| format!("read key_file {kf}"))?;
+        let next_ck = parse_certified_key_from_pem(&cert_text, &key_text, &self.provider)?;
+        let next_cert_stamp = read_file_stamp(cf);
+        let next_key_stamp = read_file_stamp(kf);
+        let mut w = self.state.write().unwrap();
+        w.certified_key = next_ck;
+        w.cert_stamp = next_cert_stamp;
+        w.key_stamp = next_key_stamp;
+        w.last_checked = Instant::now();
+        w.reload_count = w.reload_count.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn reload_count(&self) -> u64 {
+        self.state.read().unwrap().reload_count
+    }
+
+    fn maybe_auto_reload(&self) {
+        let (Some(cf), Some(kf)) = (self.cert_file.as_deref(), self.key_file.as_deref()) else {
+            return;
+        };
+        {
+            let r = self.state.read().unwrap();
+            if r.last_checked.elapsed() < CERT_RELOAD_DEBOUNCE {
+                return;
+            }
+        }
+        let next_cert_stamp = read_file_stamp(cf);
+        let next_key_stamp = read_file_stamp(kf);
+        let changed = {
+            let mut w = self.state.write().unwrap();
+            if w.last_checked.elapsed() < CERT_RELOAD_DEBOUNCE {
+                return;
+            }
+            w.last_checked = Instant::now();
+            next_cert_stamp != w.cert_stamp || next_key_stamp != w.key_stamp
+        };
+        if changed && let Err(err) = self.reload_now() {
+            eprintln!("flit-lane-server cert auto-reload failed (keeping previous cert): {err:#}");
+        }
+    }
+}
+
+impl ResolvesServerCert for ReloadableCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.maybe_auto_reload();
+        Some(Arc::clone(&self.state.read().unwrap().certified_key))
+    }
+}
+
+impl ServerConfig {
+    pub fn build_cert_resolver(&self) -> Result<Arc<ReloadableCertResolver>> {
+        ReloadableCertResolver::from_server_config(self)
+    }
+
+    pub fn build_tls_acceptor_with_resolver(
+        &self,
+        resolver: Arc<ReloadableCertResolver>,
+    ) -> Result<TlsAcceptor> {
         let mut tls_cfg =
             RustlsServerConfig::builder_with_provider(crate::pqc::server_pqc_ring_provider())
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
                 .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .context("configure server TLS identity")?;
+                .with_cert_resolver(resolver);
         tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
     }
 
+    pub fn build_tls_acceptor(&self) -> Result<TlsAcceptor> {
+        let resolver = self.build_cert_resolver()?;
+        self.build_tls_acceptor_with_resolver(resolver)
+    }
+
     #[allow(deprecated)]
-    pub fn build_quic_server_config(&self) -> Result<quinn::ServerConfig> {
-        let (certs, key) = self.load_cert_and_key()?;
+    pub fn build_quic_server_config_with_resolver(
+        &self,
+        resolver: Arc<ReloadableCertResolver>,
+    ) -> Result<quinn::ServerConfig> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls_cfg = RustlsServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .context("configure server QUIC TLS identity")?;
+            .with_cert_resolver(resolver);
         tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
         tls_cfg.max_early_data_size = 0;
 
@@ -411,6 +559,11 @@ impl ServerConfig {
         transport.max_idle_timeout(Some(std::time::Duration::from_secs(90).try_into().unwrap()));
         server_cfg.transport_config(Arc::new(transport));
         Ok(server_cfg)
+    }
+
+    pub fn build_quic_server_config(&self) -> Result<quinn::ServerConfig> {
+        let resolver = self.build_cert_resolver()?;
+        self.build_quic_server_config_with_resolver(resolver)
     }
 }
 
@@ -429,6 +582,23 @@ pub struct GeneratedServerBundle {
     pub share_link: String,
     pub token_hex: String,
     pub cert_pin_sha256_hex: String,
+}
+
+impl GeneratedServerBundle {
+    pub fn with_hop(mut self, hop: Option<(u16, u16)>, interval: Option<u64>) -> Self {
+        if let Some((lo, hi)) = hop {
+            let mut extra = format!("&hop={lo}-{hi}");
+            if let Some(secs) = interval.filter(|&v| v > 0) {
+                extra.push_str(&format!("&hop_interval={secs}"));
+            }
+            if let Some(hash_idx) = self.share_link.find('#') {
+                self.share_link.insert_str(hash_idx, &extra);
+            } else {
+                self.share_link.push_str(&extra);
+            }
+        }
+        self
+    }
 }
 
 pub fn generate_server_bundle(opts: &KeygenOptions) -> Result<GeneratedServerBundle> {

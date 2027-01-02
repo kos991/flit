@@ -2538,3 +2538,276 @@ async fn chrome_tls_coalesces_client_finished_and_auth_preserving_modal_record_l
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[test]
+fn flit_lane_node_config_reads_quic_and_hop_params_from_share_link() {
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let link = format!(
+        "flit://{tok}@flit.wwa.im:443?sni=flit.wwa.im&lanes=6&quic=0&hop=20000-29999&hop_interval=45#n"
+    );
+    let cfg = FlitLaneNodeConfig::parse_share_link(&link).expect("parse flit link");
+    assert_eq!(cfg.lanes, 6);
+    assert!(!cfg.udp_quic_enabled, "quic=0 in URI must disable QUIC UDP");
+    assert_eq!(cfg.udp_hop_ports, Some((20000, 29999)));
+    assert_eq!(cfg.udp_hop_interval_secs, 45);
+}
+
+#[tokio::test]
+async fn server_cert_hot_reloads_on_file_update_and_keeps_old_cert_on_corrupt_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+
+    let b1 = generate_server_bundle(&KeygenOptions {
+        host: "127.0.0.1".to_string(),
+        port: 443,
+        sni: "reload.wwa.im".to_string(),
+        node_name: "r1".to_string(),
+        lanes: 2,
+    })
+    .unwrap();
+    std::fs::write(&cert_path, &b1.server_config.cert_pem).unwrap();
+    std::fs::write(&key_path, &b1.server_config.key_pem).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_cfg = ServerConfig {
+        listen_addr: addr,
+        cert_pem: String::new(),
+        key_pem: String::new(),
+        cert_file: Some(cert_path.to_string_lossy().into_owned()),
+        key_file: Some(key_path.to_string_lossy().into_owned()),
+        tokens_hex: vec![b1.token_hex.clone()],
+        fallback_addr: None,
+        max_skew_secs: 120,
+        enable_quic_udp: false,
+        quic_udp_addr: None,
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let srv_task = tokio::spawn(async move {
+        flit_lane::server::serve_with_shutdown_and_reload(listener, srv_cfg, shutdown_rx, reload_rx)
+            .await
+    });
+
+    let mut cfg1 = FlitLaneNodeConfig::parse_share_link(&b1.share_link).unwrap();
+    cfg1.port = addr.port();
+    let pool1 = NodeLanePool::new(cfg1.clone(), LanePoolOptions::default());
+    pool1
+        .probe_ping(Duration::from_secs(3))
+        .await
+        .expect("pin1 must connect initially");
+    pool1.release_warm().await;
+
+    // Corrupt cert_file -> reload must fail safely and keep serving cert1!
+    std::fs::write(&cert_path, "NOT A VALID PEM").unwrap();
+    reload_tx.send_modify(|n| *n += 1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let pool1_after_corrupt = NodeLanePool::new(cfg1.clone(), LanePoolOptions::default());
+    pool1_after_corrupt
+        .probe_ping(Duration::from_secs(3))
+        .await
+        .expect("old cert1 must remain active when reload sees corrupt PEM");
+    pool1_after_corrupt.release_warm().await;
+
+    // Write valid new cert2 + key2 -> reload switches live server to cert2 with zero downtime!
+    let b2 = generate_server_bundle(&KeygenOptions {
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        sni: "reload.wwa.im".to_string(),
+        node_name: "r2".to_string(),
+        lanes: 2,
+    })
+    .unwrap();
+    std::fs::write(&cert_path, &b2.server_config.cert_pem).unwrap();
+    std::fs::write(&key_path, &b2.server_config.key_pem).unwrap();
+    reload_tx.send_modify(|n| *n += 1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Old pin1 must now fail TLS pinning, while new pin2 succeeds using same token!
+    let pool_old = NodeLanePool::new(cfg1.clone(), LanePoolOptions::default());
+    assert!(
+        pool_old.probe_ping(Duration::from_secs(2)).await.is_err(),
+        "stale pin1 must be rejected after hot reload to cert2"
+    );
+    let mut cfg2 = cfg1;
+    cfg2.pin_sha256 = Some(flit_lane::decode_hex_32(&b2.cert_pin_sha256_hex).unwrap());
+    let pool2 = NodeLanePool::new(cfg2, LanePoolOptions::default());
+    pool2
+        .probe_ping(Duration::from_secs(3))
+        .await
+        .expect("new pin2 must succeed immediately after hot reload");
+    pool2.release_warm().await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn server_udp_relay_handles_domain_and_mixed_ipv4_ipv6_full_cone_targets() {
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.udp_quic_enabled = false;
+
+    let u4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo4 = u4.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut b = [0u8; 1024];
+        while let Ok((n, peer)) = u4.recv_from(&mut b).await {
+            let _ = u4.send_to(&b[..n], peer).await;
+        }
+    });
+
+    let Ok(u6) = UdpSocket::bind("[::1]:0").await else {
+        // Skip only if host loopback has no IPv6
+        let _ = shutdown_tx.send(true);
+        let _ = srv_task.await;
+        return;
+    };
+    let echo6 = u6.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut b = [0u8; 1024];
+        while let Ok((n, peer)) = u6.recv_from(&mut b).await {
+            let _ = u6.send_to(&b[..n], peer).await;
+        }
+    });
+
+    // Open session with a Domain initial_target (previously bound IPv4-only 0.0.0.0:0!)
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let sess = pool
+        .dial_udp(echo4, Some("localhost"), Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    // Send to IPv6 target on the domain-opened session -> must succeed and return IPv6 peer!
+    sess.send_packet_to(flit_lane::wire::TargetAddr::Socket(echo6), b"dual-v6")
+        .await
+        .unwrap();
+    let mut rbuf = [0u8; 256];
+    let (n6, p6) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+        .await
+        .expect("dual-stack v6 echo timed out")
+        .unwrap();
+    assert_eq!(&rbuf[..n6], b"dual-v6");
+    assert_eq!(p6, echo6);
+
+    // Send to IPv4 target on the exact same session -> must return canonical IPv4 peer!
+    sess.send_packet_to(flit_lane::wire::TargetAddr::Socket(echo4), b"dual-v4")
+        .await
+        .unwrap();
+    let (n4, p4) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+        .await
+        .expect("dual-stack v4 echo timed out")
+        .unwrap();
+    assert_eq!(&rbuf[..n4], b"dual-v4");
+    assert_eq!(p4, echo4);
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn server_enforces_max_concurrent_streams_and_does_not_deadlock_on_window_exhausted_upload_abort() {
+    assert_eq!(flit_lane::server::MAX_CONCURRENT_STREAMS_PER_LANE, 512);
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+
+    // 1. Window-exhaustion deadlock regression:
+    //    Target floods 18 MiB (saturating server's 16 MiB send_window) then closes its socket (RST/FIN)
+    //    while client holds read idle and triggers upload write error. Server MUST send RST promptly!
+    let flood_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flood_addr = flood_lis.local_addr().unwrap();
+    let (abort_target_tx, abort_target_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = flood_lis.accept().await {
+            let block = vec![0xCCu8; 64 * 1024];
+            let mut written = 0usize;
+            while written < 18 * 1024 * 1024 {
+                match tokio::time::timeout(Duration::from_millis(80), s.write_all(&block)).await {
+                    Ok(Ok(())) => written += block.len(),
+                    _ => break,
+                }
+            }
+            let _ = abort_target_rx.await;
+            // Drop socket abruptly with SO_LINGER=0 to force upload write error (ECONNRESET)
+            let _ = socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO));
+            drop(s);
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg.clone(), LanePoolOptions::default());
+    let mut stalled = pool.dial_tcp(flood_addr, None, Duration::from_secs(3)).await.unwrap();
+    // Wait until server has exhausted the 16 MiB send_window and is blocked inside send_window.acquire()
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Reset target socket, then write bytes from client so server upload task hits write error!
+    let _ = abort_target_tx.send(());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..8 {
+        let _ = stalled.write_all(&[0x42u8; 16384]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Drain inbound buffer -> must see ConnectionReset (RST from server) quickly, NOT hang forever!
+    let mut drain = vec![0u8; 64 * 1024];
+    let got_rst = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match stalled.read(&mut drain).await {
+                Ok(0) => break true,
+                Ok(_) => continue,
+                Err(_) => break true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        got_rst,
+        "server TCP relay deadlocked when upload failed while download blocked on exhausted send_window"
+    );
+    drop(stalled);
+
+    // 2. Max concurrent streams per lane guard (513th stream must get immediate RST)
+    let hold_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_addr = hold_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = hold_lis.accept().await {
+            held.push(s);
+        }
+    });
+    let conn = flit_lane::LaneConnection::connect(
+        &node_cfg,
+        1,
+        1,
+        flit_lane::conn::RollPolicy {
+            max_bytes: u64::MAX,
+            max_age: Duration::from_secs(600),
+            on_threshold: None,
+            on_dirty_retire: None,
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let mut opened = Vec::with_capacity(512);
+    for _ in 0..512 {
+        opened.push(
+            conn.open_tcp_stream(flit_lane::wire::TargetAddr::Socket(hold_addr))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut overflow = conn
+        .open_tcp_stream(flit_lane::wire::TargetAddr::Socket(hold_addr))
+        .await
+        .unwrap();
+    let mut b = [0u8; 8];
+    let res = tokio::time::timeout(Duration::from_secs(3), overflow.read(&mut b))
+        .await
+        .expect("513th stream must receive prompt RST");
+    assert!(res.is_err(), "513th stream exceeding MAX_CONCURRENT_STREAMS_PER_LANE must be RST");
+    drop(opened);
+    conn.mark_closed();
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}

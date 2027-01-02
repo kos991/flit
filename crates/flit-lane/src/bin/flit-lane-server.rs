@@ -7,14 +7,14 @@ use tokio::sync::watch;
 use flit_lane::sockopt::bind_dual_stack_tcp_listener;
 use flit_lane::{
     FlitLaneNodeConfig, KeygenOptions, LanePoolOptions, NodeLanePool, ServerConfig,
-    generate_server_bundle, serve_with_shutdown,
+    generate_server_bundle, serve_with_shutdown_and_reload,
 };
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 fn usage() -> &'static str {
     "Usage:
-  flit-lane-server keygen --host <HOST_OR_IP> [--port 443] [--sni <SNI>] [--name <NODE_NAME>] [--lanes 8] [--fallback 127.0.0.1:8080] [--out-dir /etc/flit-lane]
+  flit-lane-server keygen --host <HOST_OR_IP> [--port 443] [--sni <SNI>] [--name <NODE_NAME>] [--lanes 8] [--hop LO-HI] [--hop-interval 60] [--fallback 127.0.0.1:8080] [--out-dir /etc/flit-lane]
   flit-lane-server run --config /etc/flit-lane/server.json
   flit-lane-server probe-udp --link <flit://...> --target <ip:port> [--mode quic|tcp] [--count 100] [--size 64] [--interval-ms 20] [--hop LO-HI] [--hop-secs 3] [--timeout-ms 1500]
   flit-lane-server probe-stun --link <flit://...> --target <ip:port> [--mode quic|tcp]"
@@ -47,6 +47,8 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
     let mut sni: Option<String> = None;
     let mut name: String = "flit_vps".to_string();
     let mut lanes: u8 = 8;
+    let mut hop: Option<(u16, u16)> = None;
+    let mut hop_interval: Option<u64> = None;
     let mut fallback: Option<SocketAddr> = None;
     let mut out_dir: Option<PathBuf> = None;
 
@@ -65,6 +67,21 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
             "--sni" => sni = Some(val()?.to_string()),
             "--name" => name = val()?.to_string(),
             "--lanes" => lanes = val()?.parse().context("invalid --lanes")?,
+            "--hop" => {
+                let raw = val()?;
+                let (a, b) = raw
+                    .split_once('-')
+                    .ok_or_else(|| anyhow::anyhow!("--hop expects LO-HI"))?;
+                let lo: u16 = a.trim().parse().context("invalid --hop low port")?;
+                let hi: u16 = b.trim().parse().context("invalid --hop high port")?;
+                anyhow::ensure!(lo > 0 && lo <= hi, "invalid --hop range {lo}-{hi}");
+                hop = Some((lo, hi));
+            }
+            "--hop-interval" => {
+                let secs: u64 = val()?.parse().context("invalid --hop-interval")?;
+                anyhow::ensure!((1..=3600).contains(&secs), "--hop-interval must be 1..=3600");
+                hop_interval = Some(secs);
+            }
             "--fallback" => fallback = Some(val()?.parse().context("invalid --fallback addr")?),
             "--out-dir" => out_dir = Some(PathBuf::from(val()?)),
             other => bail!("unknown flag '{other}'\n{}", usage()),
@@ -80,7 +97,8 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
         sni,
         node_name: name,
         lanes,
-    })?;
+    })?
+    .with_hop(hop, hop_interval);
     bundle.server_config.fallback_addr = fallback;
 
     if let Some(dir) = out_dir {
@@ -147,6 +165,19 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    #[cfg(unix)]
+    {
+        let reload_tx_sig = reload_tx.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut sighup) = signal(SignalKind::hangup()) {
+                while sighup.recv().await.is_some() {
+                    reload_tx_sig.send_modify(|n| *n = n.wrapping_add(1));
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -166,7 +197,8 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         }
         let _ = shutdown_tx.send(true);
     });
-    serve_with_shutdown(listener, cfg, shutdown_rx).await
+    let _keep_reload_tx = reload_tx;
+    serve_with_shutdown_and_reload(listener, cfg, shutdown_rx, reload_rx).await
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
