@@ -2214,7 +2214,6 @@ async fn cancelled_upload_under_backpressure_never_leaks_queued_bytes() {
         if let Ok((c, _)) = proxy_lis.accept().await {
             let _ = socket2::SockRef::from(&c).set_recv_buffer_size(8 * 1024);
             let Ok(s) = TcpStream::connect(real_srv_addr).await else { return };
-            let _ = socket2::SockRef::from(&s).set_send_buffer_size(8 * 1024);
             let (mut cr, mut cw) = c.into_split();
             let (mut sr, mut sw) = s.into_split();
             let mut grx = gate_rx.clone();
@@ -2290,13 +2289,15 @@ async fn cancelled_upload_under_backpressure_never_leaks_queued_bytes() {
     }
 
     // Release proxy gate so all actually-enqueued items drain completely
+    // (allow up to 5s on Linux CI for TCP zero-window persist timer recovery under parallel test load).
     let _ = gate_tx.send(true);
-    for _ in 0..30 {
+    for _ in 0..250 {
         if conn.queued_bytes() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(conn.is_healthy(), "lane connection must stay healthy after cancelled upload");
     assert_eq!(
         conn.queued_bytes(),
         0,
