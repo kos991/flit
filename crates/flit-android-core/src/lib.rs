@@ -229,3 +229,17 @@ pub extern "system" fn Java_im_wwa_flit_core_FlitNative_nativeParseLinks(
         serde_json::to_value(parsed).unwrap_or_else(|_| json!([]))
     })
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_im_wwa_flit_core_FlitNative_nativeOnNetworkChange(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    safe_json(&mut env, |_| {
+        let guard = ENGINE.lock().unwrap();
+        if let Some(ref eng) = *guard {
+            RUNTIME.block_on(eng.on_network_change());
+        }
+        json!({"ok": true})
+    })
+}

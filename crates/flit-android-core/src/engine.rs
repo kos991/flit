@@ -23,7 +23,6 @@ use crate::dns::{
     extract_http_host, extract_tls_sni, is_cn_or_local_domain, is_major_cn_ip, is_private_or_lan_ip,
     is_stun_packet, parse_dns_a_answers, parse_dns_qname,
 };
-use crate::sub::extract_hop_ports_from_link;
 
 const CN_DNS_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53);
 const PROXY_DNS_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
@@ -77,7 +76,7 @@ impl Default for AndroidStartConfig {
             node_name: String::new(),
             routing_mode: "rule".to_string(),
             quic_udp_enabled: true,
-            udp_hop_ports: "20000-29999".to_string(),
+            udp_hop_ports: String::new(),
             stun_anti_leak: true,
             bypass_lan: true,
             mtu: 1500,
@@ -192,10 +191,12 @@ impl ActiveOutbound {
 
         let backend = if node.protocol() == NodeProtocol::Flit {
             let mut lcfg = FlitLaneNodeConfig::from_honk_node(&node)?;
-            lcfg.udp_quic_enabled = cfg.quic_udp_enabled;
-            let link_hop = extract_hop_ports_from_link(link);
-            let cfg_hop = parse_hop_range(&cfg.udp_hop_ports);
-            lcfg.udp_hop_ports = link_hop.or(cfg_hop);
+            if node.flit().and_then(|f| f.udp_quic).is_none() {
+                lcfg.udp_quic_enabled = cfg.quic_udp_enabled;
+            }
+            if lcfg.udp_hop_ports.is_none() {
+                lcfg.udp_hop_ports = parse_hop_range(&cfg.udp_hop_ports);
+            }
             let opts = LanePoolOptions {
                 warm_floor_lanes: 2,
                 burst_lane_idle_ttl: Duration::from_secs(60),
@@ -261,6 +262,12 @@ impl ActiveOutbound {
     async fn shutdown(&self) {
         if let OutboundBackend::Flit(pool) = self.backend.as_ref() {
             pool.release_warm().await;
+        }
+    }
+
+    async fn on_network_change(&self) {
+        if let OutboundBackend::Flit(pool) = self.backend.as_ref() {
+            pool.on_network_change().await;
         }
     }
 }
@@ -499,6 +506,11 @@ impl AndroidVpnEngine {
 
     pub fn set_mode(&self, mode: RoutingMode) {
         *self.shared.mode.write().unwrap() = mode;
+    }
+
+    pub async fn on_network_change(&self) {
+        let out = self.shared.outbound.read().unwrap().clone();
+        out.on_network_change().await;
     }
 
     pub fn stats(&self) -> EngineStatsSnapshot {
@@ -984,5 +996,32 @@ mod tests {
 
         engine.stop();
         let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn default_android_config_does_not_force_port_hopping_and_respects_flit_uri_params() {
+        let def = AndroidStartConfig::default();
+        assert!(
+            def.udp_hop_ports.is_empty(),
+            "default udp_hop_ports must be empty so VPS without DNAT does not fail QUIC UDP"
+        );
+
+        let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let link = format!(
+            "flit://{tok}@127.0.0.1:443?sni=flit.wwa.im&lanes=6&quic=0&hop=20000-29999&hop_interval=45#u"
+        );
+        let out = ActiveOutbound::from_config(&AndroidStartConfig {
+            node_link: link,
+            quic_udp_enabled: true,
+            ..AndroidStartConfig::default()
+        })
+        .expect("build outbound from flit URI");
+        let OutboundBackend::Flit(pool) = out.backend.as_ref() else {
+            panic!("expected flit backend");
+        };
+        assert!(!pool.config().udp_quic_enabled, "URI quic=0 must override default");
+        assert_eq!(pool.config().udp_hop_ports, Some((20000, 29999)));
+        assert_eq!(pool.config().udp_hop_interval_secs, 45);
+        out.on_network_change().await;
     }
 }

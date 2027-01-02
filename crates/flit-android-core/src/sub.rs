@@ -54,17 +54,18 @@ fn try_decode_base64_blob(raw: &str) -> Option<String> {
     None
 }
 
-/// Extracts optional `?hop=LO-HI` from a `flit://` share link without mutating `honk-config`.
+/// Extracts optional `?hop=LO-HI` / `?mport=LO-HI` from a `flit://` share link.
 pub fn extract_hop_ports_from_link(link: &str) -> Option<(u16, u16)> {
+    if let Ok(node) = Node::from_share_link(link.trim())
+        && let Some(flit) = node.flit()
+    {
+        return flit.parse_hop_range();
+    }
     let url = Url::parse(link.trim()).ok()?;
     for (k, v) in url.query_pairs() {
         if k.eq_ignore_ascii_case("hop") || k.eq_ignore_ascii_case("mport") {
-            if let Some((a, b)) = v.trim().split_once('-')
-                && let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
-                && lo > 0
-                && lo <= hi
-            {
-                return Some((lo, hi));
+            if let Some(range) = honk_config::node::parse_flit_hop_range(&v) {
+                return Some(range);
             }
         }
     }
@@ -108,7 +109,10 @@ pub fn parse_nodes_text(raw: &str) -> Vec<ParsedNodeSummary> {
             continue;
         }
         if let Ok(node) = Node::from_share_link(link) {
-            let hop_ports = extract_hop_ports_from_link(link).map(|(lo, hi)| format!("{lo}-{hi}"));
+            let hop_ports = node
+                .flit()
+                .and_then(|f| f.hop_ports.clone())
+                .or_else(|| extract_hop_ports_from_link(link).map(|(lo, hi)| format!("{lo}-{hi}")));
             let name = if node.name.trim().is_empty() {
                 format!("{}:{}", node.host(), node.port)
             } else {
