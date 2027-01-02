@@ -10,7 +10,7 @@ Flit 以 Honk 的规则、出站、分组及双栈接管行为为兼容基线。
 | `flit-core/` | 接入 Honk 库的 eBPF 转发路径，提供 Debian 13 兼容构建和 Linux 7.x 实验功能 |
 | `crates/` | Flit 共享 Rust crate（`flit-auth`、`flit-config`） |
 | `honk-core/` | Flit 复用的 Rust 配置、协议、订阅与路由库，目录沿用上游名称 |
-| `honk-panel/` | Vue 3 管理面板源码，构建产物同步至 `flit/webui/dist/` 后嵌入 `flit` |
+| `flit-panel/` | Vue 3 管理面板源码，构建产物同步至 `flit/webui/dist/` 后嵌入 `flit` |
 
 ## 本地验证
 
@@ -21,10 +21,10 @@ cargo test --locked --manifest-path crates/flit-auth/Cargo.toml
 cargo test --locked --manifest-path crates/flit-config/Cargo.toml
 cargo test --locked --manifest-path flit/Cargo.toml
 cargo test --locked --manifest-path flit-core/Cargo.toml --no-default-features
-(cd honk-panel && npm ci && npm test && npm run build)
+(cd flit-panel && npm ci && npm test && npm run build)
 ```
 
-重新构建前端后，将 `honk-panel/dist/` 全量同步覆盖到 `flit/webui/dist/`，使 `flit` 在编译期嵌入最新静态资源。
+重新构建前端后，将 `flit-panel/dist/` 全量同步覆盖到 `flit/webui/dist/`，使 `flit` 在编译期嵌入最新静态资源。
 
 ## 构建与发布
 

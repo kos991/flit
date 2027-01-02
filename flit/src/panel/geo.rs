@@ -4,7 +4,7 @@ use axum::{extract::Query, http::header, response::IntoResponse};
 use serde::Deserialize;
 use serde_json::Value;
 
-const ATLAS: &str = include_str!("../../../honk-panel/src/data/worldAtlasData.js");
+const ATLAS: &str = include_str!("../../../flit-panel/src/data/worldAtlasData.js");
 const CENTER_LATITUDE: f64 = 26.5;
 const CENTER_LONGITUDE: f64 = -176.5;
 const ORIGIN_LAT: f64 = 31.2304;
