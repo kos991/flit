@@ -163,20 +163,19 @@ impl LaneConnection {
         let raw_fd = raw_socket_fd(&tcp);
 
         let t0 = Instant::now();
+        let auth = build_client_auth_record(&cfg.token, lane_role);
         let mut tls = tokio::time::timeout(
             dial_timeout,
-            crate::chrome_tls::connect_chrome_tls(tcp, cfg),
+            crate::chrome_tls::connect_chrome_tls_with_early_app_data(tcp, cfg, &auth.wire),
         )
         .await
         .context("TLS 1.3 handshake timeout")?
         .context("TLS 1.3 handshake failed")?;
 
-        let auth = build_client_auth_record(&cfg.token, lane_role);
-        tokio::time::timeout(dial_timeout, async {
-            tls.write_all(&auth.wire).await?;
-            tls.flush().await?;
-            read_and_verify_server_ack(&mut tls, &cfg.token, &auth.nonce).await
-        })
+        tokio::time::timeout(
+            dial_timeout,
+            read_and_verify_server_ack(&mut tls, &cfg.token, &auth.nonce),
+        )
         .await
         .context("flit-lane auth handshake timeout")??;
 

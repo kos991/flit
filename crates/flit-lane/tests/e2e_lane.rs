@@ -2388,3 +2388,153 @@ async fn native_udp_session_send_packet_to_reaches_multiple_targets() {
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn chrome_tls_handles_hello_retry_request_for_p256_server() {
+    let cert = rcgen::generate_simple_self_signed(vec!["hrr.wwa.im".to_string()]).unwrap();
+    let cert_der = rustls_pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+    let pin: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
+
+    // Server supports ONLY SECP256R1 -> forces RFC 8446 HelloRetryRequest against Chrome ClientHello!
+    #[allow(deprecated)]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
+    let srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+    let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lis.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = lis.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.expect("HRR TLS server accept");
+        let mut buf = [0u8; 12];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"HRR-EARLY-OK");
+        tls.write_all(b"P256-ACK").await.unwrap();
+        tls.flush().await.unwrap();
+    });
+
+    let node_cfg = FlitLaneNodeConfig {
+        id: uuid::Uuid::new_v4(),
+        name: "hrr_p256".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        sni: "hrr.wwa.im".to_string(),
+        token: [0x11; 32],
+        lanes: 2,
+        pin_sha256: Some(pin),
+        skip_cert_verify: false,
+        udp_quic_enabled: false,
+        udp_hop_ports: None,
+        udp_hop_interval_secs: 60,
+    };
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = flit_lane::chrome_tls::connect_chrome_tls_with_early_app_data(
+        tcp,
+        &node_cfg,
+        b"HRR-EARLY-OK",
+    )
+    .await
+    .expect("Chrome TLS 1.3 must survive HelloRetryRequest to SECP256R1");
+
+    let mut reply = [0u8; 8];
+    tls.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"P256-ACK");
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn chrome_tls_coalesces_client_finished_and_auth_preserving_modal_record_len() {
+    let (real_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) =
+        spawn_test_server(None).await;
+
+    let captured_flight2 = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let cap_clone = Arc::clone(&captured_flight2);
+
+    let obs_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let obs_addr = obs_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((c, _)) = obs_lis.accept().await {
+            let Ok(s) = TcpStream::connect(real_srv_addr).await else { return };
+            let (mut cr, mut cw) = c.into_split();
+            let (mut sr, mut sw) = s.into_split();
+            let saw_srv_hello = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_c = Arc::clone(&saw_srv_hello);
+            let up = async move {
+                let mut tmp = [0u8; 8192];
+                let mut captured = false;
+                while let Ok(n) = cr.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if !captured && saw_c.load(std::sync::atomic::Ordering::Acquire) {
+                        *cap_clone.lock().unwrap() = tmp[..n].to_vec();
+                        captured = true;
+                    }
+                    if sw.write_all(&tmp[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let down = async move {
+                let mut tmp = [0u8; 8192];
+                while let Ok(n) = sr.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    saw_srv_hello.store(true, std::sync::atomic::Ordering::Release);
+                    if cw.write_all(&tmp[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(up, down);
+        }
+    });
+
+    node_cfg.host = "127.0.0.1".to_string();
+    node_cfg.port = obs_addr.port();
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let _rtt = pool.probe_ping(Duration::from_secs(3)).await.unwrap();
+
+    let flight2 = captured_flight2.lock().unwrap().clone();
+    // Parse TLS records in client's single coalesced flight #2:
+    // Record 0: ChangeCipherSpec (0x14, len 1)
+    // Record 1: Encrypted Client Finished (0x17)
+    // Record 2: Encrypted ClientAuth (0x17, plaintext 160..=320 step 16)
+    let mut records = Vec::new();
+    let mut off = 0usize;
+    while off + 5 <= flight2.len() {
+        let rtype = flight2[off];
+        let rlen = u16::from_be_bytes([flight2[off + 3], flight2[off + 4]]) as usize;
+        if off + 5 + rlen > flight2.len() {
+            break;
+        }
+        records.push((rtype, rlen));
+        off += 5 + rlen;
+    }
+    assert!(
+        records.len() >= 3,
+        "Client Finished + ClientAuth must be coalesced into flight #2, got records={records:?}"
+    );
+    assert_eq!(records[0], (0x14, 1), "record 0 must be CCS");
+    assert_eq!(records[1].0, 0x17, "record 1 must be encrypted Client Finished");
+    assert_eq!(records[2].0, 0x17, "record 2 must be encrypted ClientAuth");
+    let auth_plain_len = records[2].1 - 17; // minus 1B inner type + 16B AEAD tag
+    assert!(
+        (160..=320).contains(&auth_plain_len) && auth_plain_len % 16 == 0,
+        "ClientAuth modal plaintext len must stay 160..=320 (step 16), got {auth_plain_len}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}

@@ -13,6 +13,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use bytes::{Buf, BytesMut};
 use libcrux_ml_kem::mlkem768::{MlKem768Ciphertext, decapsulate, generate_key_pair};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::agreement::{self, EphemeralPrivateKey};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls_pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
@@ -279,12 +280,14 @@ fn pick_grease(rng: &SystemRandom) -> Result<[u16; 6]> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chrome131_client_hello(
     sni_host: &str,
     client_random: &[u8; 32],
     legacy_sid: &[u8; 32],
-    hybrid_pub: &[u8],
-    x25519_pub: &[u8; 32],
+    key_shares: &[(u16, &[u8])],
+    include_grease_key_share: bool,
+    hrr_cookie: Option<&[u8]>,
     rng: &SystemRandom,
 ) -> Result<Vec<u8>> {
     let g = pick_grease(rng)?;
@@ -295,7 +298,7 @@ fn build_chrome131_client_hello(
     let grease_ks = g[4];
     let grease_ver = g[5];
 
-    let mut interior: Vec<(u16, Vec<u8>)> = Vec::with_capacity(16);
+    let mut interior: Vec<(u16, Vec<u8>)> = Vec::with_capacity(17);
 
     // 1. server_name (0x0000) when SNI is a domain name (not literal IP)
     let clean_sni = sni_host.trim().trim_matches(['[', ']']);
@@ -351,21 +354,27 @@ fn build_chrome131_client_hello(
     // 10. signed_certificate_timestamp (0x0012)
     interior.push((0x0012, Vec::new()));
 
-    // 11. key_share (0x0033): GREASE (1B) + X25519MLKEM768 (1216B) + X25519 (32B)
+    // 11. key_share (0x0033): optional GREASE (1B) + caller-supplied key_shares
     let mut shares = Vec::with_capacity(1264);
-    shares.extend_from_slice(&grease_ks.to_be_bytes());
-    shares.extend_from_slice(&1u16.to_be_bytes());
-    shares.push(0x00);
-    shares.extend_from_slice(&0x11ecu16.to_be_bytes());
-    shares.extend_from_slice(&(hybrid_pub.len() as u16).to_be_bytes());
-    shares.extend_from_slice(hybrid_pub);
-    shares.extend_from_slice(&0x001du16.to_be_bytes());
-    shares.extend_from_slice(&32u16.to_be_bytes());
-    shares.extend_from_slice(x25519_pub);
+    if include_grease_key_share {
+        shares.extend_from_slice(&grease_ks.to_be_bytes());
+        shares.extend_from_slice(&1u16.to_be_bytes());
+        shares.push(0x00);
+    }
+    for &(grp, pub_bytes) in key_shares {
+        shares.extend_from_slice(&grp.to_be_bytes());
+        shares.extend_from_slice(&(pub_bytes.len() as u16).to_be_bytes());
+        shares.extend_from_slice(pub_bytes);
+    }
     let mut ks_body = Vec::with_capacity(2 + shares.len());
     ks_body.extend_from_slice(&(shares.len() as u16).to_be_bytes());
     ks_body.extend_from_slice(&shares);
     interior.push((0x0033, ks_body));
+
+    // Optional cookie (0x002c) echoed from HelloRetryRequest
+    if let Some(cookie) = hrr_cookie {
+        interior.push((0x002c, cookie.to_vec()));
+    }
 
     // 12. psk_key_exchange_modes (0x002d)
     interior.push((0x002d, vec![0x01, 0x01]));
@@ -444,15 +453,25 @@ async fn read_raw_tls_record<S: AsyncRead + Unpin>(stream: &mut S) -> Result<([u
     Ok((hdr, body))
 }
 
-fn parse_server_hello(sh: &[u8]) -> Result<(Suite, u16, Vec<u8>)> {
+enum ServerHelloParsed {
+    ServerHello {
+        suite: Suite,
+        group: u16,
+        server_share: Vec<u8>,
+    },
+    HelloRetryRequest {
+        suite: Suite,
+        selected_group: u16,
+        cookie: Option<Vec<u8>>,
+    },
+}
+
+fn parse_server_hello(sh: &[u8]) -> Result<ServerHelloParsed> {
     ensure!(sh.len() >= 4 + 38, "ServerHello too short");
     ensure!(sh[0] == 0x02, "expected ServerHello (0x02), got {:#x}", sh[0]);
     let sh_len = ((sh[1] as usize) << 16) | ((sh[2] as usize) << 8) | (sh[3] as usize);
     ensure!(sh.len() == 4 + sh_len, "ServerHello length mismatch");
-    ensure!(
-        &sh[6..38] != TLS13_HRR_RANDOM.as_slice(),
-        "server requested unexpected HelloRetryRequest"
-    );
+    let is_hrr = &sh[6..38] == TLS13_HRR_RANDOM.as_slice();
     let sid_len = sh[38] as usize;
     let pos = 39 + sid_len;
     ensure!(sh.len() >= pos + 5, "truncated ServerHello");
@@ -466,6 +485,7 @@ fn parse_server_hello(sh: &[u8]) -> Result<(Suite, u16, Vec<u8>)> {
     let mut is_tls13 = false;
     let mut ks_group = None;
     let mut ks_bytes = Vec::new();
+    let mut cookie = None;
     while cur.len() >= 4 {
         let et = u16::from_be_bytes([cur[0], cur[1]]);
         let el = u16::from_be_bytes([cur[2], cur[3]]) as usize;
@@ -477,20 +497,40 @@ fn parse_server_hello(sh: &[u8]) -> Result<(Suite, u16, Vec<u8>)> {
                 ensure!(eb == [0x03, 0x04], "ServerHello did not select TLS 1.3");
                 is_tls13 = true;
             }
+            0x002c if is_hrr => {
+                cookie = Some(eb.to_vec());
+            }
             0x0033 => {
-                ensure!(eb.len() >= 4, "short key_share in ServerHello");
-                let grp = u16::from_be_bytes([eb[0], eb[1]]);
-                let klen = u16::from_be_bytes([eb[2], eb[3]]) as usize;
-                ensure!(eb.len() == 4 + klen, "key_share length mismatch");
-                ks_group = Some(grp);
-                ks_bytes = eb[4..].to_vec();
+                if is_hrr {
+                    ensure!(eb.len() == 2, "invalid HelloRetryRequest key_share len");
+                    ks_group = Some(u16::from_be_bytes([eb[0], eb[1]]));
+                } else {
+                    ensure!(eb.len() >= 4, "short key_share in ServerHello");
+                    let grp = u16::from_be_bytes([eb[0], eb[1]]);
+                    let klen = u16::from_be_bytes([eb[2], eb[3]]) as usize;
+                    ensure!(eb.len() == 4 + klen, "key_share length mismatch");
+                    ks_group = Some(grp);
+                    ks_bytes = eb[4..].to_vec();
+                }
             }
             _ => {}
         }
     }
     ensure!(is_tls13, "ServerHello missing TLS 1.3 supported_versions");
     let grp = ks_group.ok_or_else(|| anyhow!("ServerHello missing key_share"))?;
-    Ok((suite, grp, ks_bytes))
+    if is_hrr {
+        Ok(ServerHelloParsed::HelloRetryRequest {
+            suite,
+            selected_group: grp,
+            cookie,
+        })
+    } else {
+        Ok(ServerHelloParsed::ServerHello {
+            suite,
+            group: grp,
+            server_share: ks_bytes,
+        })
+    }
 }
 
 fn parse_certificate_chain<'a>(body: &'a [u8]) -> Result<Vec<CertificateDer<'a>>> {
@@ -559,8 +599,22 @@ fn verify_server_cert_chain(
 }
 
 pub async fn connect_chrome_tls<S>(
+    stream: S,
+    cfg: &FlitLaneNodeConfig,
+) -> Result<ChromeTlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    connect_chrome_tls_with_early_app_data(stream, cfg, &[]).await
+}
+
+/// Connects using the Chrome 131+ TLS 1.3 fingerprint, supports RFC 8446 `HelloRetryRequest`
+/// (including `SECP256R1`), and optionally coalesces `early_app_data` as an independent
+/// encrypted ApplicationData record inside the same TCP flight as `Client Finished`.
+pub async fn connect_chrome_tls_with_early_app_data<S>(
     mut stream: S,
     cfg: &FlitLaneNodeConfig,
+    early_app_data: &[u8],
 ) -> Result<ChromeTlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -585,6 +639,7 @@ where
     let mut hybrid_share = Vec::with_capacity(1184 + 32);
     hybrid_share.extend_from_slice(pq_kp.public_key().as_ref());
     hybrid_share.extend_from_slice(x_pub.as_bytes());
+    let mut p256_priv: Option<EphemeralPrivateKey> = None;
 
     let sni_clean = cfg.sni.trim().trim_matches(['[', ']']).to_string();
     let server_name = ServerName::try_from(sni_clean.clone())
@@ -594,8 +649,9 @@ where
         &sni_clean,
         &client_random,
         &legacy_sid,
-        &hybrid_share,
-        x_pub.as_bytes(),
+        &[(0x11ec, &hybrid_share), (0x001d, x_pub.as_bytes())],
+        true,
+        None,
         &rng,
     )?;
 
@@ -609,23 +665,113 @@ where
     let mut transcript = Vec::with_capacity(8192);
     transcript.extend_from_slice(&ch_msg);
 
-    // Read ServerHello (skip middlebox CCS)
-    let sh_body = loop {
-        let (hdr, body) = read_raw_tls_record(&mut stream).await?;
-        if hdr[0] == 0x14 {
-            continue;
+    let read_sh = async |s: &mut S| -> Result<Vec<u8>> {
+        loop {
+            let (hdr, body) = read_raw_tls_record(s).await?;
+            if hdr[0] == 0x14 {
+                continue;
+            }
+            ensure!(
+                hdr[0] == 0x16,
+                "expected TLS Handshake ServerHello, got {:#x}",
+                hdr[0]
+            );
+            return Ok(body);
         }
-        ensure!(
-            hdr[0] == 0x16,
-            "expected TLS Handshake ServerHello, got {:#x}",
-            hdr[0]
-        );
-        break body;
     };
-    let (suite, grp, srv_share) = parse_server_hello(&sh_body)?;
-    transcript.extend_from_slice(&sh_body);
+
+    let sh_body = read_sh(&mut stream).await?;
+    let (suite, grp, srv_share) = match parse_server_hello(&sh_body)? {
+        ServerHelloParsed::ServerHello {
+            suite,
+            group,
+            server_share,
+        } => {
+            transcript.extend_from_slice(&sh_body);
+            (suite, group, server_share)
+        }
+        ServerHelloParsed::HelloRetryRequest {
+            suite: hrr_suite,
+            selected_group,
+            cookie,
+        } => {
+            // RFC 8446 §4.4.1: replace CH1 in transcript with synthetic message_hash(CH1)
+            let ch1_hash = hrr_suite.hash_transcript(&ch_msg);
+            transcript.clear();
+            transcript.push(0xfe);
+            transcript.extend_from_slice(&[0x00, 0x00, ch1_hash.len() as u8]);
+            transcript.extend_from_slice(&ch1_hash);
+            transcript.extend_from_slice(&sh_body);
+
+            let retry_share_bytes: Vec<u8> = match selected_group {
+                0x11ec => hybrid_share.clone(),
+                0x001d => x_pub.as_bytes().to_vec(),
+                0x0017 => {
+                    let priv_k = EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng)
+                        .map_err(|_| anyhow!("P-256 ephemeral keygen failed"))?;
+                    let pub_k = priv_k
+                        .compute_public_key()
+                        .map_err(|_| anyhow!("P-256 public key derivation failed"))?;
+                    let bytes = pub_k.as_ref().to_vec();
+                    p256_priv = Some(priv_k);
+                    bytes
+                }
+                other => bail!("HelloRetryRequest selected unsupported group {other:#06x}"),
+            };
+
+            let ch2_msg = build_chrome131_client_hello(
+                &sni_clean,
+                &client_random,
+                &legacy_sid,
+                &[(selected_group, retry_share_bytes.as_slice())],
+                false,
+                cookie.as_deref(),
+                &rng,
+            )?;
+
+            let mut ch2_flight = Vec::with_capacity(6 + 5 + ch2_msg.len());
+            ch2_flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+            ch2_flight.extend_from_slice(&[0x16, 0x03, 0x03]);
+            ch2_flight.extend_from_slice(&(ch2_msg.len() as u16).to_be_bytes());
+            ch2_flight.extend_from_slice(&ch2_msg);
+            stream.write_all(&ch2_flight).await?;
+            stream.flush().await?;
+            transcript.extend_from_slice(&ch2_msg);
+
+            let sh2_body = read_sh(&mut stream).await?;
+            match parse_server_hello(&sh2_body)? {
+                ServerHelloParsed::ServerHello {
+                    suite: s2,
+                    group: g2,
+                    server_share,
+                } => {
+                    ensure!(
+                        s2.aead_alg() == hrr_suite.aead_alg() && s2.hash_len() == hrr_suite.hash_len(),
+                        "ServerHello2 cipher suite mismatch after HelloRetryRequest"
+                    );
+                    ensure!(
+                        g2 == selected_group,
+                        "ServerHello2 key_share group {g2:#06x} != HRR selected_group {selected_group:#06x}"
+                    );
+                    transcript.extend_from_slice(&sh2_body);
+                    (s2, g2, server_share)
+                }
+                ServerHelloParsed::HelloRetryRequest { .. } => {
+                    bail!("server sent second HelloRetryRequest")
+                }
+            }
+        }
+    };
 
     let ecdhe_secret: Vec<u8> = match grp {
+        0x0017 => {
+            let priv_k = p256_priv
+                .take()
+                .ok_or_else(|| anyhow!("ServerHello selected P-256 without HRR"))?;
+            let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &srv_share);
+            agreement::agree_ephemeral(priv_k, &peer, |k| k.to_vec())
+                .map_err(|_| anyhow!("P-256 ECDHE key agreement failed"))?
+        }
         0x001d => {
             let peer_bytes: [u8; 32] = srv_share
                 .as_slice()
@@ -767,23 +913,29 @@ where
     let c_ap_secret = suite.derive_secret(&master_secret, b"c ap traffic", &transcript);
     let s_ap_secret = suite.derive_secret(&master_secret, b"s ap traffic", &transcript);
 
-    // Send dummy ChangeCipherSpec + encrypted Client Finished
+    let mut tx_cipher = RecordCipher::from_traffic_secret(suite, c_ap_secret)?;
+    let rx_cipher = RecordCipher::from_traffic_secret(suite, s_ap_secret)?;
+
+    // Send dummy ChangeCipherSpec + encrypted Client Finished (+ optional coalesced early app record)
     let c_fin_verify = suite.verify_finished(&c_hs_secret, &transcript);
     let mut c_fin_msg = Vec::with_capacity(4 + c_fin_verify.len());
     c_fin_msg.push(0x14);
     c_fin_msg.extend_from_slice(&(c_fin_verify.len() as u32).to_be_bytes()[1..4]);
     c_fin_msg.extend_from_slice(&c_fin_verify);
 
-    let mut out_flight = BytesMut::with_capacity(128);
+    let mut out_flight = BytesMut::with_capacity(128 + early_app_data.len() + 32);
     out_flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
     c_hs_cipher.seal_record(0x16, &c_fin_msg, &mut out_flight)?;
+    for chunk in early_app_data.chunks(MAX_TLS_PLAINTEXT) {
+        tx_cipher.seal_record(0x17, chunk, &mut out_flight)?;
+    }
     stream.write_all(&out_flight).await?;
     stream.flush().await?;
 
     Ok(ChromeTlsStream {
         inner: stream,
-        tx_cipher: RecordCipher::from_traffic_secret(suite, c_ap_secret)?,
-        rx_cipher: RecordCipher::from_traffic_secret(suite, s_ap_secret)?,
+        tx_cipher,
+        rx_cipher,
         raw_rx: BytesMut::with_capacity(32768),
         plain_rx: BytesMut::with_capacity(32768),
         hs_rx: hs_buf,
@@ -966,7 +1118,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ChromeTlsStream<S> {
         let n = buf.len().min(MAX_TLS_PLAINTEXT);
         this.tx_cipher
             .seal_record(0x17, &buf[..n], &mut this.tx_buf)?;
-        let _ = this.poll_drain_tx(cx);
+        if let Poll::Ready(Err(e)) = this.poll_drain_tx(cx) {
+            return Poll::Ready(Err(e));
+        }
         Poll::Ready(Ok(n))
     }
 
