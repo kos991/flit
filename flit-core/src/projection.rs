@@ -615,16 +615,30 @@ impl ProjectionBridge {
     }
 
     fn snapshot_records_for_persist(&self) -> Vec<SnapshotRecord> {
-        let mut records = self.records.write().unwrap();
         let now = unix_now();
-        records.retain(|_, associations| {
-            associations.retain(|_, record| remaining_ttl(record, now) > 0);
-            !associations.is_empty()
-        });
-        records
-            .values()
-            .flat_map(|associations| associations.values().cloned())
-            .collect()
+        let (snapshot, has_expired) = {
+            let records = self.records.read().unwrap();
+            let mut has_expired = false;
+            let mut out = Vec::new();
+            for associations in records.values() {
+                for record in associations.values() {
+                    if remaining_ttl(record, now) > 0 {
+                        out.push(record.clone());
+                    } else {
+                        has_expired = true;
+                    }
+                }
+            }
+            (out, has_expired)
+        };
+        if has_expired {
+            let mut records = self.records.write().unwrap();
+            records.retain(|_, associations| {
+                associations.retain(|_, record| remaining_ttl(record, now) > 0);
+                !associations.is_empty()
+            });
+        }
+        snapshot
     }
 
     pub fn persist(&self) {
@@ -864,120 +878,160 @@ pub async fn serve_listener(
 }
 
 async fn handle_conn(mut stream: TcpStream, bridge: Arc<ProjectionBridge>) {
+    let _ = stream.set_nodelay(true);
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
-    let mut header_end = None;
-    let mut content_len = 0usize;
+    const MAX_KEEP_ALIVE_REQS: usize = 256;
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    const REQ_TIMEOUT: Duration = Duration::from_secs(2);
 
-    let ok = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
-                break;
+    for req_idx in 0..MAX_KEEP_ALIVE_REQS {
+        if raw.is_empty() {
+            let idle = if req_idx == 0 { REQ_TIMEOUT } else { IDLE_TIMEOUT };
+            match tokio::time::timeout(idle, stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
             }
-            raw.extend_from_slice(&buf[..n]);
-            if raw.len() > 32 * 1024 {
-                return false;
-            }
-            if header_end.is_none()
-                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-            {
-                header_end = Some(pos + 4);
-                if let Ok(hdrs) = std::str::from_utf8(&raw[..pos]) {
-                    for line in hdrs.lines().skip(1) {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_len = v.trim().parse().unwrap_or(0);
+        }
+
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        let mut conn_close = false;
+        let mut conn_keep_alive = false;
+
+        let ok = tokio::time::timeout(REQ_TIMEOUT, async {
+            loop {
+                if raw.len() > 32 * 1024 {
+                    return false;
+                }
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    if let Ok(hdrs) = std::str::from_utf8(&raw[..pos]) {
+                        for line in hdrs.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let k = k.trim();
+                                let v = v.trim();
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.parse().unwrap_or(0);
+                                } else if k.eq_ignore_ascii_case("connection") {
+                                    if v.eq_ignore_ascii_case("close") {
+                                        conn_close = true;
+                                    } else if v.eq_ignore_ascii_case("keep-alive") {
+                                        conn_keep_alive = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    return true;
+                }
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return false;
+                }
+                raw.extend_from_slice(&buf[..n]);
             }
-            if let Some(end) = header_end
-                && raw.len() >= end + content_len
-            {
-                break;
+        })
+        .await
+        .unwrap_or(false);
+
+        if !ok {
+            return;
+        }
+        let Some(end) = header_end else { return };
+        let req_total = end + content_len;
+        let head = std::str::from_utf8(&raw[..end]).unwrap_or("");
+        let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("HTTP/1.1");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+        let (status, body) = match (method, path) {
+            ("GET", "/stats") | ("GET", "/health") => {
+                ("200 OK", bridge.stats_json().to_string())
             }
-        }
-        true
-    })
-    .await
-    .unwrap_or(false);
-
-    if !ok {
-        return;
-    }
-    let Some(end) = header_end else { return };
-    let head = std::str::from_utf8(&raw[..end]).unwrap_or("");
-    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-
-    let (status, body) = match (method, path) {
-        ("GET", "/stats") | ("GET", "/health") => {
-            ("200 OK", bridge.stats_json().to_string())
-        }
-        ("GET", "/lookup") => {
-            let mut dom = None;
-            let mut ip = None;
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    match k {
-                        "domain" if !v.is_empty() => dom = Some(v),
-                        "ip" if !v.is_empty() => ip = v.parse::<IpAddr>().ok(),
-                        _ => {}
+            ("GET", "/lookup") => {
+                let mut dom = None;
+                let mut ip = None;
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "domain" if !v.is_empty() => dom = Some(v),
+                            "ip" if !v.is_empty() => ip = v.parse::<IpAddr>().ok(),
+                            _ => {}
+                        }
+                    }
+                }
+                if dom.is_none() && ip.is_none() {
+                    ("400 Bad Request", r#"{"error":"domain or ip required"}"#.into())
+                } else {
+                    let resp = bridge.lookup(dom, ip);
+                    ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
+                }
+            }
+            ("POST", "/projection") => {
+                let slice = &raw[end..raw.len().min(req_total)];
+                match serde_json::from_slice::<ProjectionPayload>(slice) {
+                    Ok(p) => {
+                        let n = bridge.ingest(&p);
+                        ("200 OK", format!("{{\"injected\":{n}}}"))
+                    }
+                    Err(_) => {
+                        bridge.errors.fetch_add(1, Ordering::Relaxed);
+                        ("400 Bad Request", "{\"error\":\"invalid json\"}".to_string())
                     }
                 }
             }
-            if dom.is_none() && ip.is_none() {
-                ("400 Bad Request", r#"{"error":"domain or ip required"}"#.into())
-            } else {
-                let resp = bridge.lookup(dom, ip);
-                ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
-            }
-        }
-        ("POST", "/projection") => {
-            let slice = &raw[end..raw.len().min(end + content_len)];
-            match serde_json::from_slice::<ProjectionPayload>(slice) {
-                Ok(p) => {
-                    let n = bridge.ingest(&p);
-                    ("200 OK", format!("{{\"injected\":{n}}}"))
-                }
-                Err(_) => {
-                    bridge.errors.fetch_add(1, Ordering::Relaxed);
-                    ("400 Bad Request", "{\"error\":\"invalid json\"}".to_string())
-                }
-            }
-        }
-        ("POST", "/projection/v2") => {
-            let slice = &raw[end..raw.len().min(end + content_len)];
-            match serde_json::from_slice::<ProjectionEventV2>(slice) {
-                Ok(event) => {
-                    let outcome = bridge.apply_event(&event);
-                    (
-                        "200 OK",
-                        serde_json::to_string(&outcome)
-                            .unwrap_or_else(|_| "{\"outcome\":\"applied\"}".to_string()),
-                    )
-                }
-                Err(_) => {
-                    bridge.errors.fetch_add(1, Ordering::Relaxed);
-                    (
-                        "400 Bad Request",
-                        "{\"error\":\"invalid projection event\"}".to_string(),
-                    )
+            ("POST", "/projection/v2") => {
+                let slice = &raw[end..raw.len().min(req_total)];
+                match serde_json::from_slice::<ProjectionEventV2>(slice) {
+                    Ok(event) => {
+                        let outcome = bridge.apply_event(&event);
+                        (
+                            "200 OK",
+                            serde_json::to_string(&outcome)
+                                .unwrap_or_else(|_| "{\"outcome\":\"applied\"}".to_string()),
+                        )
+                    }
+                    Err(_) => {
+                        bridge.errors.fetch_add(1, Ordering::Relaxed);
+                        (
+                            "400 Bad Request",
+                            "{\"error\":\"invalid projection event\"}".to_string(),
+                        )
+                    }
                 }
             }
-        }
-        _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
-    };
+            _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
+        };
 
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(resp.as_bytes()).await;
+        let keep_alive = req_idx + 1 < MAX_KEEP_ALIVE_REQS
+            && ((version.eq_ignore_ascii_case("HTTP/1.1") && !conn_close)
+                || (version.eq_ignore_ascii_case("HTTP/1.0") && conn_keep_alive));
+        let conn_hdr = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=256"
+        } else {
+            "Connection: close"
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{conn_hdr}\r\n\r\n{body}",
+            body.len()
+        );
+        if stream.write_all(resp.as_bytes()).await.is_err() {
+            return;
+        }
+        raw.drain(..raw.len().min(req_total));
+        if !keep_alive {
+            return;
+        }
+    }
 }
 
 pub(crate) fn monotonic_now_ns() -> u64 {
@@ -1565,6 +1619,53 @@ mod tests {
             l1_ip(&view, "www.google.com"),
             Some(Ipv4Addr::new(142, 250, 190, 4))
         );
+        drop(layout);
+    }
+
+    #[tokio::test]
+    async fn http_projection_supports_keep_alive_across_multiple_requests() {
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (layout, view) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = 4;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let bridge = Arc::new(ProjectionBridge::new(
+            Arc::clone(&view),
+            PathBuf::from("/nonexistent/flit-keepalive.snapshot"),
+        ));
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let srv = tokio::spawn(serve_listener(lis, Arc::clone(&bridge)));
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        for (i, ip) in ["1.1.1.1", "8.8.8.8", "9.9.9.9"].into_iter().enumerate() {
+            let body = format!(
+                "{{\"qname\":\"host{i}.example\",\"resp_ip\":\"{ip}\",\"rcode\":\"NOERROR\",\"ttl\":60}}"
+            );
+            let req = format!(
+                "POST /projection HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = vec![0u8; 512];
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut resp))
+                .await
+                .expect("keep-alive response must arrive promptly")
+                .unwrap();
+            let text = std::str::from_utf8(&resp[..n]).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200 OK"), "req {i} failed: {text}");
+            assert!(
+                text.to_ascii_lowercase().contains("connection: keep-alive"),
+                "req {i} must return Connection: keep-alive: {text}"
+            );
+            assert!(text.contains("{\"injected\":1}"), "req {i} body: {text}");
+        }
+        assert_eq!(bridge.requests.load(Ordering::Relaxed), 3);
+        srv.abort();
         drop(layout);
     }
 }

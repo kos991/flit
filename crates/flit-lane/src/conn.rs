@@ -24,6 +24,13 @@ use crate::wire::{
     read_frame,
 };
 
+/// Synthetic local RST reason codes emitted when a lane closes before streams finish.
+pub const RST_CODE_TRANSPORT_EOF: u8 = 0xFF;
+pub const RST_CODE_MBB_DRAIN_TIMEOUT: u8 = 0xFE;
+pub const RST_CODE_PING_TIMEOUT: u8 = 0xFD;
+pub const RST_CODE_WRITE_ERROR: u8 = 0xFC;
+pub const RST_CODE_LOCAL_EVICT: u8 = 0xFB;
+
 pub struct StreamSendWindow {
     avail: AtomicI64,
     closed: AtomicBool,
@@ -366,7 +373,7 @@ impl LaneConnection {
                 }
                 if write_res.is_err() {
                     if let Some(c) = weak_w.upgrade() {
-                        c.mark_closed();
+                        c.mark_closed_with_code(RST_CODE_WRITE_ERROR);
                     }
                     return;
                 }
@@ -378,7 +385,7 @@ impl LaneConnection {
             }
             let _ = wr.shutdown().await;
             if let Some(c) = weak_w.upgrade() {
-                c.mark_closed();
+                c.mark_closed_with_code(RST_CODE_WRITE_ERROR);
             }
         });
 
@@ -480,7 +487,7 @@ impl LaneConnection {
                 }
             }
             if let Some(conn_r) = weak_r.upgrade() {
-                conn_r.mark_closed();
+                conn_r.mark_closed_with_code(RST_CODE_TRANSPORT_EOF);
             }
         });
 
@@ -498,6 +505,7 @@ impl LaneConnection {
     }
 
     fn record_bytes(&self, n: u64) {
+        self.touch_activity();
         let total = self.total_bytes.fetch_add(n, Ordering::Relaxed) + n;
         if !self.roll_triggered.load(Ordering::Relaxed)
             && (total >= self.roll_policy.max_bytes
@@ -517,12 +525,16 @@ impl LaneConnection {
     }
 
     pub fn mark_closed(&self) {
+        self.mark_closed_with_code(RST_CODE_TRANSPORT_EOF);
+    }
+
+    pub fn mark_closed_with_code(&self, code: u8) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             let _ = self.closed_tx.send(true);
             let mut map = self.streams.lock().unwrap();
             for (_, ent) in map.drain() {
                 ent.send_window.close();
-                let _ = ent.tx.send(InboundEvent::Rst(0xFF));
+                let _ = ent.tx.send(InboundEvent::Rst(code));
             }
             let mut pings = self.pings.lock().unwrap();
             pings.clear();
@@ -608,13 +620,17 @@ impl LaneConnection {
         self.last_activity_ms.store(now_ms, Ordering::Release);
     }
 
+    pub fn last_activity_elapsed(&self) -> Duration {
+        let now_ms = self.created_at.elapsed().as_millis() as u64;
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
     pub fn idle_duration(&self) -> Option<Duration> {
         if self.active_streams() > 0 {
             return None;
         }
-        let now_ms = self.created_at.elapsed().as_millis() as u64;
-        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
-        Some(Duration::from_millis(now_ms.saturating_sub(last_ms)))
+        Some(self.last_activity_elapsed())
     }
 
     pub async fn ping(&self, timeout: Duration) -> Result<Duration> {
@@ -626,14 +642,14 @@ impl LaneConnection {
         self.pings.lock().unwrap().insert(ping_id, (Instant::now(), tx));
         if self.ctrl_tx.send(Frame::ping(ping_id)).is_err() {
             self.pings.lock().unwrap().remove(&ping_id);
-            self.mark_closed();
+            self.mark_closed_with_code(RST_CODE_WRITE_ERROR);
             anyhow::bail!("lane control channel closed");
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(rtt_us)) => Ok(Duration::from_micros(rtt_us)),
             _ => {
                 self.pings.lock().unwrap().remove(&ping_id);
-                self.mark_closed();
+                self.mark_closed_with_code(RST_CODE_PING_TIMEOUT);
                 anyhow::bail!("lane ping timeout")
             }
         }

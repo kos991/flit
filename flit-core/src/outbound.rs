@@ -1069,38 +1069,49 @@ impl Core7Outbound {
         }
         let (pref_id, _, _) = self.active_node();
         let gen_reg = self.current_generation();
-        let mut futs = Vec::new();
-        for (id, name, proto, host, port) in snapshots {
-            let reg = Arc::clone(&gen_reg);
-            futs.push(tokio::spawn(async move {
-                if !reg.contains(&id) {
-                    return (false, Duration::ZERO, id, name, proto);
-                }
-                if proto == NodeProtocol::Hysteria2 {
-                    return match reg.probe_ping(id, Duration::from_millis(1800)).await {
-                        Ok(rtt) => (true, rtt, id, name, proto),
-                        Err(_) => (false, Duration::ZERO, id, name, proto),
-                    };
-                }
-                let t0 = Instant::now();
-                let bare = host.trim().trim_matches(['[', ']']);
-                let addr_str = if bare.contains(':') {
-                    format!("[{bare}]:{port}")
-                } else {
-                    format!("{bare}:{port}")
-                };
-                let timeout = Duration::from_millis(1500);
-                let ok = tokio::time::timeout(timeout, TcpStream::connect(&addr_str))
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-                (ok, t0.elapsed(), id, name, proto)
-            }));
-        }
+        let has_domain_candidate = snapshots
+            .iter()
+            .any(|(_, _, _, host, _)| host.trim().trim_matches(['[', ']']).parse::<IpAddr>().is_err());
         let mut alive: Vec<(Duration, Uuid, String, NodeProtocol)> = Vec::new();
-        for f in futs {
-            if let Ok((true, rtt, id, name, proto)) = f.await {
-                alive.push((rtt, id, name, proto));
+        for attempt in 0..2 {
+            let mut futs = Vec::new();
+            for (id, name, proto, host, port) in snapshots.clone() {
+                let reg = Arc::clone(&gen_reg);
+                futs.push(tokio::spawn(async move {
+                    if !reg.contains(&id) {
+                        return (false, Duration::ZERO, id, name, proto);
+                    }
+                    if proto == NodeProtocol::Hysteria2 {
+                        return match reg.probe_ping(id, Duration::from_millis(1800)).await {
+                            Ok(rtt) => (true, rtt, id, name, proto),
+                            Err(_) => (false, Duration::ZERO, id, name, proto),
+                        };
+                    }
+                    let t0 = Instant::now();
+                    let bare = host.trim().trim_matches(['[', ']']);
+                    let addr_str = if bare.contains(':') {
+                        format!("[{bare}]:{port}")
+                    } else {
+                        format!("{bare}:{port}")
+                    };
+                    let timeout = Duration::from_millis(1500);
+                    let ok = tokio::time::timeout(timeout, TcpStream::connect(&addr_str))
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                    (ok, t0.elapsed(), id, name, proto)
+                }));
             }
+            alive.clear();
+            for f in futs {
+                if let Ok((true, rtt, id, name, proto)) = f.await {
+                    alive.push((rtt, id, name, proto));
+                }
+            }
+            if !alive.is_empty() || !has_domain_candidate || attempt > 0 {
+                break;
+            }
+            // Wait briefly for co-started local DNS (OxiDNS) to finish binding :53 on cold boot.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
         }
         alive.sort_by_key(|x| x.0);
         self.set_healthy_order(alive.iter().map(|x| x.1).collect());
@@ -1179,18 +1190,28 @@ impl Core7Outbound {
         }
         let gen_reg = self.current_generation();
         if let Some(pool) = gen_reg.get(&active_id).cloned() {
-            let floor = pool.config().lanes;
+            let max_lanes = pool.config().lanes;
+            let st = pool.stats();
+            if st.live >= st.floor {
+                return st.live;
+            }
             let res = pool.warm_all(Duration::from_secs(10)).await;
             if self.active_node().0 != active_id {
                 pool.release_warm().await;
             }
             return match res {
                 Ok(live_lanes) => {
-                    eprintln!("flit-core warm({active_name}, lanes={live_lanes}/{floor}): ready");
+                    eprintln!(
+                        "flit-core warm({active_name}, lanes={live_lanes}/{max_lanes}, floor={}): ready",
+                        st.floor
+                    );
                     live_lanes
                 }
                 Err(err) => {
-                    eprintln!("flit-core warm({active_name}, floor={floor}) err: {err:#}");
+                    eprintln!(
+                        "flit-core warm({active_name}, floor={}, max={max_lanes}) err: {err:#}",
+                        st.floor
+                    );
                     0
                 }
             };
@@ -1220,7 +1241,7 @@ impl Core7Outbound {
     }
 
     pub async fn warm_carriers_with_retry(&self) {
-        let delays = [0u64, 3, 6, 10];
+        let delays = [0u64, 1, 2, 4, 8];
         for (attempt, delay_s) in delays.into_iter().enumerate() {
             if delay_s > 0 {
                 eprintln!(
@@ -2440,7 +2461,16 @@ async fn relay_direct(
         _ = &mut cancel => {}
         result = relay => {
             if let Err(err) = result {
-                eprintln!("Flit direct TCP relay: {err}");
+                let is_routine_close = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::NotConnected
+                );
+                if !is_routine_close {
+                    eprintln!("Flit direct TCP relay: {err}");
+                }
             }
         }
     }

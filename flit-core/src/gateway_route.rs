@@ -99,9 +99,13 @@ impl GatewayRoute {
             if marker.is_some() || stale_count > 0 {
                 let mut rule = Ok(Vec::new());
                 for _ in 0..stale_count.max(usize::from(marker.is_some())) {
-                    rule = rule.and(ip([family, "rule", "del"].into_iter().chain(RULE)));
+                    rule = rule.and(ignore_missing_route(ip(
+                        [family, "rule", "del"].into_iter().chain(RULE),
+                    )));
                 }
-                let route = ip([family, "route", "del"].into_iter().chain(ROUTE));
+                let route = ignore_missing_route(ip(
+                    [family, "route", "del"].into_iter().chain(ROUTE),
+                ));
                 let remove = match marker {
                     Some(path) => {
                         std::fs::remove_file(path).context("remove Flit gateway route claim")
@@ -139,6 +143,19 @@ impl Drop for GatewayRoute {
 fn service_marker(family: &str) -> Option<PathBuf> {
     std::env::var_os("RUNTIME_DIRECTORY")
         .map(|path| PathBuf::from(path).join(format!("gateway-route{family}")))
+}
+
+fn ignore_missing_route(res: Result<Vec<u8>>) -> Result<Vec<u8>> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(err) if is_missing_route_error(&err) => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_missing_route_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("No such process") || msg.contains("No such file or directory")
 }
 
 fn ip<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
@@ -199,4 +216,16 @@ fn flit_owned_rule_predicate_distinguishes_flit_from_foreign_rules() {
     assert!(!is_flit_owned_rule(&foreign_proto));
     assert!(!is_flit_owned_rule(&foreign_mark));
     assert!(!is_flit_owned_rule(&other_prio));
+}
+
+#[test]
+fn missing_route_error_helper_ignores_rtnetlink_esrch() {
+    let esrch = anyhow::anyhow!(
+        "ip -6 route del local default dev lo table 177 proto 242: RTNETLINK answers: No such process"
+    );
+    let eperm = anyhow::anyhow!("ip -6 route del ...: RTNETLINK answers: Operation not permitted");
+    assert!(is_missing_route_error(&esrch));
+    assert!(!is_missing_route_error(&eperm));
+    assert!(ignore_missing_route(Err(esrch)).is_ok());
+    assert!(ignore_missing_route(Err(eperm)).is_err());
 }

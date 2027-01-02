@@ -197,6 +197,45 @@ fn prune_snapshots(dir: &Path, keep: usize) {
     }
 }
 
+const BOOT_GRACE: Duration = Duration::from_secs(10);
+
+fn should_record_incident(
+    boot_elapsed: Duration,
+    last_snapshot_elapsed: Duration,
+    has_issues: bool,
+) -> bool {
+    has_issues && boot_elapsed >= BOOT_GRACE && last_snapshot_elapsed >= Duration::from_secs(60)
+}
+
+fn prune_legacy_incident_txts(log_dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(log_dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            if !(name.starts_with("incident-") && name.ends_with(".txt")) {
+                return None;
+            }
+            let m = e.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((m.modified().ok()?, p))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let remove = files.len() - keep;
+    for (_, p) in files.into_iter().take(remove) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 pub async fn run_loop(
     stats_url: String,
     log_dir: PathBuf,
@@ -205,6 +244,7 @@ pub async fn run_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _ = std::fs::create_dir_all(&log_dir);
+    prune_legacy_incident_txts(&log_dir, 20);
     let heartbeat_path = log_dir.join("heartbeat.log");
     let snap_dir = log_dir.join("snapshots");
     let _ = std::fs::create_dir_all(&snap_dir);
@@ -219,9 +259,12 @@ pub async fn run_loop(
     let mut ticker = interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    let boot_started = Instant::now();
     let mut last_heartbeat = Instant::now() - Duration::from_secs(60);
     let mut last_snapshot = Instant::now() - Duration::from_secs(60);
-    let mut last_net_probe = Instant::now() - Duration::from_secs(30);
+    // Defer the very first network probe until boot grace elapses so co-started
+    // flit-core / oxidns finish binding before netwatch flags a false restart incident.
+    let mut last_net_probe = Instant::now() - Duration::from_secs(20);
     let mut cached_dns_cn = true;
     let mut cached_dns_gl = true;
     let mut cached_captive = true;
@@ -269,9 +312,11 @@ pub async fn run_loop(
                 update_healthz_from_probe(&healthz, &res);
                 let issues = evaluate_health(&res);
 
-                if last_heartbeat.elapsed() >= Duration::from_secs(60) {
+                if last_heartbeat.elapsed() >= Duration::from_secs(60)
+                    && boot_started.elapsed() >= BOOT_GRACE
+                {
                     last_heartbeat = Instant::now();
-                    rotate_log(&heartbeat_path, 5 * 1024 * 1024, 3);
+                    rotate_log(&heartbeat_path, 1024 * 1024, 2);
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -289,7 +334,11 @@ pub async fn run_loop(
                     append_log(&heartbeat_path, &line);
                 }
 
-                if !issues.is_empty() && last_snapshot.elapsed() >= Duration::from_secs(60) {
+                if should_record_incident(
+                    boot_started.elapsed(),
+                    last_snapshot.elapsed(),
+                    !issues.is_empty(),
+                ) {
                     last_snapshot = Instant::now();
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -394,5 +443,29 @@ mod tests {
         };
         update_healthz_from_probe(&state, &bad_dp);
         assert_eq!(state.snapshot(), (false, true, true));
+    }
+
+    #[test]
+    fn boot_grace_suppresses_startup_false_incidents() {
+        assert!(!should_record_incident(
+            Duration::from_secs(3),
+            Duration::from_secs(120),
+            true
+        ));
+        assert!(should_record_incident(
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+            true
+        ));
+        assert!(!should_record_incident(
+            Duration::from_secs(30),
+            Duration::from_secs(20),
+            true
+        ));
+        assert!(!should_record_incident(
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            false
+        ));
     }
 }

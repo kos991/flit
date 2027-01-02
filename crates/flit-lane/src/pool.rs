@@ -20,6 +20,10 @@ pub struct LanePoolOptions {
     pub roll_age_max: Duration,
     pub warm_floor_lanes: usize,
     pub burst_lane_idle_ttl: Duration,
+    /// Evict a draining old lane only after this much continuous inactivity (zero frames).
+    pub drain_idle_timeout: Duration,
+    /// Hard safety ceiling on a draining lane's extra lifetime even under continuous traffic.
+    pub drain_max_lifetime: Duration,
 }
 
 impl Default for LanePoolOptions {
@@ -31,6 +35,8 @@ impl Default for LanePoolOptions {
             roll_age_max: Duration::from_secs(900),
             warm_floor_lanes: 2,
             burst_lane_idle_ttl: Duration::from_secs(90),
+            drain_idle_timeout: Duration::from_secs(300),
+            drain_max_lifetime: Duration::from_secs(3600),
         }
     }
 }
@@ -126,6 +132,7 @@ struct PoolInner {
     next_overflow_id: AtomicUsize,
     next_gen: AtomicU64,
     release_epoch: AtomicU64,
+    network_epoch: Arc<AtomicU64>,
     rotations: AtomicU64,
     rr_cursor: AtomicUsize,
     burst_cursor: AtomicUsize,
@@ -160,6 +167,7 @@ impl NodeLanePool {
                 next_overflow_id: AtomicUsize::new(lane_count),
                 next_gen: AtomicU64::new(1),
                 release_epoch: AtomicU64::new(1),
+                network_epoch: Arc::new(AtomicU64::new(1)),
                 rotations: AtomicU64::new(0),
                 rr_cursor: AtomicUsize::new(0),
                 burst_cursor: AtomicUsize::new(0),
@@ -198,7 +206,12 @@ impl NodeLanePool {
         drop(active_w);
         *slot.idle_ttl.write().unwrap() = inner.opts.jittered_idle_ttl();
         if let Some(old) = prev {
-            Self::spawn_drain_cleanup(old);
+            Self::spawn_drain_cleanup(
+                old,
+                inner.opts.drain_idle_timeout,
+                inner.opts.drain_max_lifetime,
+                Arc::clone(&inner.network_epoch),
+            );
         }
         Ok(conn)
     }
@@ -280,27 +293,54 @@ impl NodeLanePool {
         };
         inner.rotations.fetch_add(1, Ordering::AcqRel);
         if let Some(old) = old_opt {
-            Self::spawn_drain_cleanup(old);
+            Self::spawn_drain_cleanup(
+                old,
+                inner.opts.drain_idle_timeout,
+                inner.opts.drain_max_lifetime,
+                Arc::clone(&inner.network_epoch),
+            );
         }
         Ok(())
     }
 
-    fn spawn_drain_cleanup(old: Arc<LaneConnection>) {
+    fn spawn_drain_cleanup(
+        old: Arc<LaneConnection>,
+        idle_timeout: Duration,
+        max_lifetime: Duration,
+        network_epoch: Arc<AtomicU64>,
+    ) {
         old.set_draining(true);
         if old.active_streams() == 0 {
-            old.mark_closed();
+            old.mark_closed_with_code(crate::conn::RST_CODE_MBB_DRAIN_TIMEOUT);
             return;
         }
+        let start_net_epoch = network_epoch.load(Ordering::Acquire);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-                while tokio::time::Instant::now() < deadline {
+                let hard_deadline = tokio::time::Instant::now() + max_lifetime;
+                let poll = Duration::from_millis(250)
+                    .min(idle_timeout / 4)
+                    .max(Duration::from_millis(25));
+                let mut evicted_by_net = false;
+                while tokio::time::Instant::now() < hard_deadline {
                     if old.is_closed() || old.active_streams() == 0 {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if network_epoch.load(Ordering::Acquire) != start_net_epoch {
+                        evicted_by_net = true;
+                        break;
+                    }
+                    if old.last_activity_elapsed() >= idle_timeout {
+                        break;
+                    }
+                    tokio::time::sleep(poll).await;
                 }
-                old.mark_closed();
+                let code = if evicted_by_net {
+                    crate::conn::RST_CODE_LOCAL_EVICT
+                } else {
+                    crate::conn::RST_CODE_MBB_DRAIN_TIMEOUT
+                };
+                old.mark_closed_with_code(code);
             });
         }
     }
@@ -336,15 +376,17 @@ impl NodeLanePool {
     /// Gracefully releases warm connections when this node is deselected.
     pub async fn release_warm(&self) {
         self.inner.release_epoch.fetch_add(1, Ordering::AcqRel);
+        let idle_t = self.inner.opts.drain_idle_timeout;
+        let max_t = self.inner.opts.drain_max_lifetime;
         for slot in &self.inner.slots {
             let old = slot.active.write().unwrap().take();
             if let Some(c) = old {
-                Self::spawn_drain_cleanup(c);
+                Self::spawn_drain_cleanup(c, idle_t, max_t, Arc::clone(&self.inner.network_epoch));
             }
         }
         let ov: Vec<_> = self.inner.overflow.write().unwrap().drain(..).collect();
         for (c, _) in ov {
-            Self::spawn_drain_cleanup(c);
+            Self::spawn_drain_cleanup(c, idle_t, max_t, Arc::clone(&self.inner.network_epoch));
         }
         self.inner.quic_udp.close().await;
     }
@@ -354,14 +396,15 @@ impl NodeLanePool {
     /// reconnect cleanly on the new network without waiting for idle/keepalive timeouts.
     pub async fn on_network_change(&self) {
         self.inner.release_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner.network_epoch.fetch_add(1, Ordering::AcqRel);
         for slot in &self.inner.slots {
             if let Some(c) = slot.active.write().unwrap().take() {
-                c.mark_closed();
+                c.mark_closed_with_code(crate::conn::RST_CODE_LOCAL_EVICT);
             }
         }
         let ov: Vec<_> = self.inner.overflow.write().unwrap().drain(..).collect();
         for (c, _) in ov {
-            c.mark_closed();
+            c.mark_closed_with_code(crate::conn::RST_CODE_LOCAL_EVICT);
         }
         self.inner.quic_udp.reset_on_network_change().await;
     }
@@ -469,9 +512,14 @@ impl NodeLanePool {
             }
             for c in expired {
                 if c.active_streams() == 0 {
-                    c.mark_closed();
+                    c.mark_closed_with_code(crate::conn::RST_CODE_MBB_DRAIN_TIMEOUT);
                 } else {
-                    Self::spawn_drain_cleanup(c);
+                    Self::spawn_drain_cleanup(
+                        c,
+                        inner.opts.drain_idle_timeout,
+                        inner.opts.drain_max_lifetime,
+                        Arc::clone(&inner.network_epoch),
+                    );
                 }
             }
         }
@@ -533,7 +581,12 @@ impl NodeLanePool {
                     if strong_conn.total_bytes_exceeded_or_draining() {
                         strong_conn.set_draining(true);
                         Self::prune_overflow(&strong_inner);
-                        Self::spawn_drain_cleanup(strong_conn);
+                        Self::spawn_drain_cleanup(
+                            strong_conn,
+                            strong_inner.opts.drain_idle_timeout,
+                            strong_inner.opts.drain_max_lifetime,
+                            Arc::clone(&strong_inner.network_epoch),
+                        );
                         break;
                     }
                     if strong_conn

@@ -698,7 +698,7 @@ plugins:
       ttl: 7200
     method: POST
     phase: after
-    timeout: 150ms
+    timeout: 500ms
     url: http://127.0.0.1:9526/projection
   tag: push_honk_projection
   type: http_request

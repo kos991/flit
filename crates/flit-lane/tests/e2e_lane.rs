@@ -2812,3 +2812,108 @@ async fn server_enforces_max_concurrent_streams_and_does_not_deadlock_on_window_
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn mbb_drain_preserves_active_long_lived_stream_and_distinguishes_rst_codes() {
+    let (srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    let _ = srv_addr;
+    let echo_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_lis.accept().await {
+            tokio::spawn(async move {
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp).await {
+                    if n == 0 || s.write_all(&tmp[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let opts = LanePoolOptions {
+        roll_bytes_min: 1024 * 1024,
+        roll_bytes_max: 2 * 1024 * 1024,
+        roll_age_min: Duration::from_millis(60),
+        roll_age_max: Duration::from_millis(80),
+        warm_floor_lanes: 1,
+        burst_lane_idle_ttl: Duration::from_secs(30),
+        drain_idle_timeout: Duration::from_millis(250),
+        drain_max_lifetime: Duration::from_secs(3),
+    };
+    let pool = NodeLanePool::new(node_cfg.clone(), opts.clone());
+    pool.warm_all(Duration::from_secs(3)).await.unwrap();
+
+    // 1. Open a long-lived stream, trigger MBB rotation (age > 80ms), then keep heartbeating every 80ms
+    //    for > 500ms (2x drain_idle_timeout). Active traffic must keep the draining lane alive!
+    let mut active_stream = pool
+        .dial_tcp(echo_addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Trigger MBB roll via a byte write on the old lane
+    active_stream.write_all(b"roll-go!").await.unwrap();
+    let mut buf = [0u8; 8];
+    active_stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"roll-go!");
+
+    // Wait for MBB rotation to register
+    let roll_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while pool.stats().rotations == 0 && tokio::time::Instant::now() < roll_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pool.stats().rotations >= 1, "expected MBB rotation to fire");
+
+    // Keep sending heartbeats every 80ms across 480ms (> drain_idle_timeout=250ms)
+    for i in 0..6u8 {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let msg = [b'h', b'b', b'-', b'0' + i];
+        active_stream
+            .write_all(&msg)
+            .await
+            .expect("active long-lived stream must survive past drain_idle_timeout");
+        let mut r = [0u8; 4];
+        active_stream
+            .read_exact(&mut r)
+            .await
+            .expect("echo reply on active long-lived stream must survive MBB drain");
+        assert_eq!(r, msg);
+    }
+
+    // 2. Now let the same drained stream go completely idle past drain_idle_timeout (250ms)
+    //    -> must be cleanly evicted with RST_CODE_MBB_DRAIN_TIMEOUT (254), NOT generic 255!
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let mut r = [0u8; 4];
+    let err = active_stream
+        .read(&mut r)
+        .await
+        .expect_err("truly idle drained stream must be evicted after drain_idle_timeout");
+    let expected_mbb = format!("code={}", flit_lane::conn::RST_CODE_MBB_DRAIN_TIMEOUT);
+    assert!(
+        err.to_string().contains(&expected_mbb),
+        "expected MBB drain timeout code ({expected_mbb}), got: {err}"
+    );
+
+    // 3. Local network-change eviction must emit RST_CODE_LOCAL_EVICT (251), distinct from 255/254.
+    let mut net_stream = pool
+        .dial_tcp(echo_addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    net_stream.write_all(b"ping").await.unwrap();
+    let mut p = [0u8; 4];
+    net_stream.read_exact(&mut p).await.unwrap();
+    pool.on_network_change().await;
+    let err2 = net_stream
+        .read(&mut p)
+        .await
+        .expect_err("network change must evict active stream");
+    let expected_evict = format!("code={}", flit_lane::conn::RST_CODE_LOCAL_EVICT);
+    assert!(
+        err2.to_string().contains(&expected_evict),
+        "expected local eviction code ({expected_evict}), got: {err2}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
