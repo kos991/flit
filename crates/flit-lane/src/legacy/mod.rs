@@ -430,6 +430,8 @@ impl LegacyNodeDialer {
             quic_udp_hop_port: None,
             quic_udp_sessions: 0,
             quic_udp_fallbacks: 0,
+            quic_tcp_streams: 0,
+            quic_tcp_fallbacks: 0,
         }
     }
 

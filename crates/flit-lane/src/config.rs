@@ -56,12 +56,26 @@ fn default_udp_quic_enabled() -> bool {
     )
 }
 
+fn default_tcp_quic_enabled() -> bool {
+    matches!(
+        std::env::var("FLIT_LANE_QUIC_TCP").ok().as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 fn default_udp_hop_interval_secs() -> u64 {
     std::env::var("FLIT_LANE_UDP_HOP_INTERVAL_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(60)
+}
+
+fn default_dscp_ef_enabled() -> bool {
+    matches!(
+        std::env::var("FLIT_LANE_DSCP_EF").ok().as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 fn default_true() -> bool {
@@ -80,8 +94,10 @@ pub struct FlitLaneNodeConfig {
     pub pin_sha256: Option<[u8; 32]>,
     pub skip_cert_verify: bool,
     pub udp_quic_enabled: bool,
+    pub tcp_quic_enabled: bool,
     pub udp_hop_ports: Option<(u16, u16)>,
     pub udp_hop_interval_secs: u64,
+    pub dscp_ef: bool,
 }
 
 impl FlitLaneNodeConfig {
@@ -108,6 +124,7 @@ impl FlitLaneNodeConfig {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| host.trim_matches(['[', ']']).to_string());
         let udp_quic_enabled = flit.udp_quic.unwrap_or_else(default_udp_quic_enabled);
+        let tcp_quic_enabled = flit.tcp_quic.unwrap_or_else(default_tcp_quic_enabled);
         let udp_hop_ports = flit.parse_hop_range().or_else(parse_hop_range_env);
         let udp_hop_interval_secs = flit
             .hop_interval
@@ -124,8 +141,10 @@ impl FlitLaneNodeConfig {
             pin_sha256,
             skip_cert_verify: flit.tls.skip_cert_verify,
             udp_quic_enabled,
+            tcp_quic_enabled,
             udp_hop_ports,
             udp_hop_interval_secs,
+            dscp_ef: default_dscp_ef_enabled(),
         })
     }
 
@@ -340,6 +359,8 @@ pub struct ServerConfig {
     pub enable_quic_udp: bool,
     #[serde(default)]
     pub quic_udp_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub enable_dscp_ef: bool,
 }
 
 impl ServerConfig {
@@ -553,10 +574,14 @@ impl ServerConfig {
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         let mut transport = quinn::TransportConfig::default();
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        transport.max_concurrent_bidi_streams(256u32.into());
+        transport.stream_receive_window((4 * 1024 * 1024u32).into());
+        transport.receive_window((16 * 1024 * 1024u32).into());
+        transport.send_window(16 * 1024 * 1024);
         transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
         transport.datagram_send_buffer_size(4 * 1024 * 1024);
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
-        transport.max_idle_timeout(Some(std::time::Duration::from_secs(90).try_into().unwrap()));
+        transport.max_idle_timeout(Some(std::time::Duration::from_secs(60).try_into().unwrap()));
         server_cfg.transport_config(Arc::new(transport));
         Ok(server_cfg)
     }
@@ -644,6 +669,7 @@ pub fn generate_server_bundle(opts: &KeygenOptions) -> Result<GeneratedServerBun
         max_skew_secs: default_max_skew_secs(),
         enable_quic_udp: true,
         quic_udp_addr: None,
+        enable_dscp_ef: false,
     };
     Ok(GeneratedServerBundle {
         server_config,

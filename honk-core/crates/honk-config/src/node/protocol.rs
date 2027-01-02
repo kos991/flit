@@ -439,6 +439,7 @@ pub struct FlitConfig {
     pub lanes: u8,
     pub tls: TlsOptions,
     pub udp_quic: Option<bool>,
+    pub tcp_quic: Option<bool>,
     pub hop_ports: Option<String>,
     pub hop_interval: Option<u64>,
 }
@@ -459,6 +460,7 @@ impl Default for FlitConfig {
                 ..TlsOptions::default()
             },
             udp_quic: None,
+            tcp_quic: None,
             hop_ports: None,
             hop_interval: None,
         }
@@ -757,6 +759,9 @@ impl OutboundConfig {
             ));
             if let Some(quic) = config.udp_quic {
                 fingerprint.push_str(&format!("|flit-quic:{quic}"));
+            }
+            if let Some(tcp_quic) = config.tcp_quic {
+                fingerprint.push_str(&format!("|flit-tcp-quic:{tcp_quic}"));
             }
             if let Some(ref hop) = config.hop_ports {
                 fingerprint.push_str(&format!("|flit-hop:{hop}"));

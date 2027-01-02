@@ -190,6 +190,8 @@ struct FlatNode {
     #[serde(default)]
     flit_udp_quic: Option<bool>,
     #[serde(default)]
+    flit_tcp_quic: Option<bool>,
+    #[serde(default)]
     flit_hop_ports: Option<String>,
     #[serde(default)]
     flit_hop_interval: Option<u64>,
@@ -504,6 +506,10 @@ impl FlatNode {
             flit_udp_quic
         );
         strip!(
+            self.flit_tcp_quic.is_some() && self.protocol != NodeProtocol::Flit,
+            flit_tcp_quic
+        );
+        strip!(
             self.flit_hop_ports.is_some() && self.protocol != NodeProtocol::Flit,
             flit_hop_ports
         );
@@ -739,6 +745,7 @@ impl FlatNode {
                     lanes: flat.flit_lanes.unwrap_or(DEFAULT_FLIT_LANES),
                     tls,
                     udp_quic: flat.flit_udp_quic,
+                    tcp_quic: flat.flit_tcp_quic,
                     hop_ports: flat
                         .flit_hop_ports
                         .take()
@@ -861,6 +868,8 @@ struct WireOptions<'a> {
     flit_lanes: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flit_udp_quic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flit_tcp_quic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flit_hop_ports: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -999,6 +1008,7 @@ impl<'a> WireOptions<'a> {
                 wire.password = config.token.as_deref();
                 wire.flit_lanes = Some(config.lanes);
                 wire.flit_udp_quic = config.udp_quic;
+                wire.flit_tcp_quic = config.tcp_quic;
                 wire.flit_hop_ports = config.hop_ports.as_deref();
                 wire.flit_hop_interval = config.hop_interval;
                 wire.set_tls(&config.tls);

@@ -3,7 +3,7 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -16,12 +16,12 @@ use crate::config::ServerConfig;
 use crate::conn::StreamSendWindow;
 use crate::sockopt::tune_server_lane_tcp;
 use crate::wire::{
-    ALIGNED_DATA_CHUNK_LEN, AUTH_HEADER_LEN, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES,
-    Frame, INITIAL_STREAM_WINDOW, KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP,
-    KIND_OPEN_UDP, KIND_PING, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM,
-    ReplayGuard, TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_server_ack_record,
-    build_shaped_data_frame, encode_frame_into, extract_data_payload, read_frame,
-    verify_client_auth_header,
+    ALIGNED_DATA_CHUNK_LEN, AUTH_HEADER_LEN, FIRST_BURST_PRIO_BYTES, Frame, INITIAL_STREAM_WINDOW,
+    INTERACTIVE_DATA_CHUNK_LEN, KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP, KIND_OPEN_UDP,
+    KIND_PING, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM,
+    RECORD_IDLE_RESET, ReplayGuard, TargetAddr, WINDOW_REPLENISH_THRESHOLD,
+    build_server_ack_record, build_shaped_data_frame, dynamic_record_target, encode_frame_into,
+    extract_data_payload, read_frame, verify_client_auth_header, write_record_chunks,
 };
 
 struct SharedServerState {
@@ -30,6 +30,7 @@ struct SharedServerState {
     max_skew_secs: u64,
     fallback_addr: Option<SocketAddr>,
     replay: Arc<ReplayGuard>,
+    enable_dscp_ef: bool,
 }
 
 enum ServerStreamEvent {
@@ -239,6 +240,7 @@ pub async fn serve_with_shutdown_and_reload(
         max_skew_secs: cfg.max_skew_secs.max(30),
         fallback_addr: cfg.fallback_addr,
         replay,
+        enable_dscp_ef: cfg.enable_dscp_ef,
     });
 
     loop {
@@ -285,7 +287,7 @@ fn looks_like_http_probe(buf: &[u8]) -> bool {
 }
 
 async fn handle_client_socket(tcp: TcpStream, state: Arc<SharedServerState>) -> Result<()> {
-    tune_server_lane_tcp(&tcp, false);
+    tune_server_lane_tcp(&tcp, false, state.enable_dscp_ef);
     let mut tls = match tokio::time::timeout(Duration::from_secs(10), state.acceptor.accept(tcp)).await {
         Ok(Ok(s)) => s,
         _ => return Ok(()),
@@ -318,7 +320,11 @@ async fn handle_client_socket(tcp: TcpStream, state: Arc<SharedServerState>) -> 
         return handle_transparent_fallback(tls, init_buf, state.fallback_addr).await;
     };
 
-    tune_server_lane_tcp(tls.get_ref().0, verified.lane_role == 0);
+    tune_server_lane_tcp(
+        tls.get_ref().0,
+        verified.lane_role == 0,
+        state.enable_dscp_ef,
+    );
 
     // Read any remaining random padding bytes of the authenticated client auth record
     while init_buf.len() < verified.total_auth_len {
@@ -551,7 +557,7 @@ pub async fn connect_happy_eyeballs(
     .await
 }
 
-async fn resolve_target_candidates(target: &TargetAddr) -> Result<Vec<SocketAddr>> {
+pub(crate) async fn resolve_target_candidates(target: &TargetAddr) -> Result<Vec<SocketAddr>> {
     match target {
         TargetAddr::Socket(sa) => Ok(vec![*sa]),
         TargetAddr::Domain(host, port) => {
@@ -639,6 +645,8 @@ async fn run_authenticated_lane(
         let mut prio_open = true;
         let mut bulk_open = true;
         let mut coalesce_buf = Vec::with_capacity(MAX_FRAME_PAYLOAD + 1024);
+        let mut continuous_bytes: u64 = 0;
+        let mut last_write_at: Option<Instant> = None;
 
         let is_cancelled = |item: &ServerDataItem| -> bool {
             matches!(item.frame.kind, KIND_DATA | KIND_DATA_PAD)
@@ -650,6 +658,7 @@ async fn run_authenticated_lane(
 
         while (ctrl_open || prio_open || bulk_open) && !*lane_closed_rx.borrow() {
             coalesce_buf.clear();
+            let mut has_prio_or_ctrl = false;
 
             tokio::select! {
                 biased;
@@ -657,6 +666,7 @@ async fn run_authenticated_lane(
                 mc = ctrl_rx.recv(), if ctrl_open => {
                     match mc {
                         Some(f) => {
+                            has_prio_or_ctrl = true;
                             if encode_frame_into(&mut coalesce_buf, &f).is_err() {
                                 break;
                             }
@@ -673,6 +683,7 @@ async fn run_authenticated_lane(
                             if is_cancelled(&item) {
                                 continue;
                             }
+                            has_prio_or_ctrl = true;
                             if encode_frame_into(&mut coalesce_buf, &item.frame).is_err() {
                                 break;
                             }
@@ -701,10 +712,25 @@ async fn run_authenticated_lane(
                 }
             }
 
-            while coalesce_buf.len() < COALESCE_RECORD_TARGET && !*lane_closed_rx.borrow() {
+            let idle_elapsed = last_write_at
+                .map(|t| t.elapsed())
+                .unwrap_or(RECORD_IDLE_RESET);
+            if idle_elapsed >= RECORD_IDLE_RESET {
+                continuous_bytes = 0;
+            }
+            let mut record_target =
+                dynamic_record_target(has_prio_or_ctrl, continuous_bytes, idle_elapsed);
+
+            while coalesce_buf.len() < record_target && !*lane_closed_rx.borrow() {
                 if ctrl_open {
                     match ctrl_rx.try_recv() {
                         Ok(f) => {
+                            has_prio_or_ctrl = true;
+                            record_target = dynamic_record_target(
+                                has_prio_or_ctrl,
+                                continuous_bytes,
+                                idle_elapsed,
+                            );
                             let _ = encode_frame_into(&mut coalesce_buf, &f);
                             continue;
                         }
@@ -716,6 +742,12 @@ async fn run_authenticated_lane(
                     match prio_data_rx.try_recv() {
                         Ok(item) => {
                             if !is_cancelled(&item) {
+                                has_prio_or_ctrl = true;
+                                record_target = dynamic_record_target(
+                                    has_prio_or_ctrl,
+                                    continuous_bytes,
+                                    idle_elapsed,
+                                );
                                 let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
                             }
                             continue;
@@ -724,7 +756,7 @@ async fn run_authenticated_lane(
                         Err(mpsc::error::TryRecvError::Disconnected) => prio_open = false,
                     }
                 }
-                if bulk_open && coalesce_buf.len() < 32 * 1024 {
+                if bulk_open && coalesce_buf.len() < record_target {
                     if let Some(item) = bulk_queue_w.try_pop() {
                         if !is_cancelled(&item) {
                             let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
@@ -738,10 +770,15 @@ async fn run_authenticated_lane(
             if coalesce_buf.is_empty() {
                 continue;
             }
-            if wr.write_all(&coalesce_buf).await.is_err() || wr.flush().await.is_err() {
+            if write_record_chunks(&mut wr, &coalesce_buf, record_target)
+                .await
+                .is_err()
+            {
                 close_all_server_streams(&streams_w);
                 return;
             }
+            continuous_bytes = continuous_bytes.saturating_add(coalesce_buf.len() as u64);
+            last_write_at = Some(Instant::now());
         }
         let _ = wr.shutdown().await;
         close_all_server_streams(&streams_w);
@@ -1088,9 +1125,14 @@ async fn spawn_server_tcp_relay(
             };
             let mut offset = 0usize;
             while offset < n {
+                let want = if !used_bulk && sent_bytes < FIRST_BURST_PRIO_BYTES {
+                    (n - offset).min(INTERACTIVE_DATA_CHUNK_LEN)
+                } else {
+                    n - offset
+                };
                 let grant = tokio::select! {
                     _ = abort_down_rx.changed() => return Err(()),
-                    res = send_window.acquire(n - offset) => match res {
+                    res = send_window.acquire(want) => match res {
                         Ok(g) => g,
                         Err(_) => {
                             let _ = abort_down.send(true);

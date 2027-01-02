@@ -921,4 +921,31 @@ fn flit_share_link_rejects_bad_quic_and_hop_options() {
     assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop=notarange#bad")).is_err());
     assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop_interval=0#bad")).is_err());
     assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop_interval=9999#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?quic_tcp=maybe#bad")).is_err());
+}
+
+#[test]
+fn flit_share_link_parses_quic_tcp_option_and_preserves_legacy_fingerprint() {
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let base = Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443#base"))
+        .expect("parse base flit link");
+    assert_eq!(base.flit().expect("flit").tcp_quic, None);
+
+    let on = Node::from_share_link(&format!(
+        "flit://{tok}@bwg.wwa.im:443?quic_tcp=1&hop=20000-29999#qtcp"
+    ))
+    .expect("parse quic_tcp=1");
+    assert_eq!(on.flit().expect("flit").tcp_quic, Some(true));
+    assert_ne!(
+        on.outbound.dial_shape_fingerprint(),
+        base.outbound.dial_shape_fingerprint()
+    );
+
+    let wire = serde_json::to_string(&on).expect("serialize");
+    let round: Node = serde_json::from_str(&wire).expect("deserialize");
+    assert_eq!(round.flit().expect("flit").tcp_quic, Some(true));
+
+    let alias = Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?tcp_quic=false#alias"))
+        .expect("parse tcp_quic=false");
+    assert_eq!(alias.flit().expect("flit").tcp_quic, Some(false));
 }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
@@ -39,6 +39,48 @@ pub const FIRST_BURST_PRIO_BYTES: u64 = 32 * 1024;
 pub const EARLY_SHAPING_MAX_BYTES: u64 = 8 * 1024;
 pub const EARLY_SHAPING_MAX_FRAMES: u32 = 4;
 pub const COALESCE_RECORD_TARGET: usize = 16 * 1024;
+/// Compact outer TLS 1.3 record target (~2 MSS) for interactive/post-idle bursts under loss.
+pub const INTERACTIVE_RECORD_TARGET: usize = 2_760;
+/// Intermediate outer TLS 1.3 record target (~4 MSS) during throughput ramp-up.
+pub const MEDIUM_RECORD_TARGET: usize = 5_520;
+pub const INTERACTIVE_DATA_CHUNK_LEN: usize = INTERACTIVE_RECORD_TARGET - FRAME_HEADER_LEN;
+pub const RECORD_RAMP_LOW_BYTES: u64 = 32 * 1024;
+pub const RECORD_RAMP_HIGH_BYTES: u64 = 128 * 1024;
+pub const RECORD_IDLE_RESET: Duration = Duration::from_secs(2);
+
+/// Computes dynamic outer TLS 1.3 record size (Cloudflare/Nginx style) without changing
+/// wire framing: interactive/control/post-idle flights stay compact (~2 MSS) to prevent
+/// single-packet loss from stalling 16 KiB TLS decryption, expanding to 16 KiB on bulk.
+pub fn dynamic_record_target(
+    has_prio_or_ctrl: bool,
+    continuous_bytes: u64,
+    idle_elapsed: Duration,
+) -> usize {
+    if has_prio_or_ctrl || idle_elapsed >= RECORD_IDLE_RESET || continuous_bytes < RECORD_RAMP_LOW_BYTES {
+        INTERACTIVE_RECORD_TARGET
+    } else if continuous_bytes < RECORD_RAMP_HIGH_BYTES {
+        MEDIUM_RECORD_TARGET
+    } else {
+        COALESCE_RECORD_TARGET
+    }
+}
+
+/// Writes `buf` in chunks capped at `max_record_len` so each write maps cleanly to a bounded
+/// outer TLS 1.3 record, followed by a single flush.
+pub async fn write_record_chunks<W>(
+    writer: &mut W,
+    buf: &[u8],
+    max_record_len: usize,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let step = max_record_len.clamp(512, COALESCE_RECORD_TARGET);
+    for chunk in buf.chunks(step) {
+        writer.write_all(chunk).await?;
+    }
+    writer.flush().await
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -489,4 +531,75 @@ where
         stream_id,
         payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    struct RecordingWriter {
+        chunks: Vec<usize>,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.chunks.push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn dynamic_record_target_ramps_up_and_resets_after_idle_or_priority() {
+        assert_eq!(
+            dynamic_record_target(true, 1024 * 1024, Duration::ZERO),
+            INTERACTIVE_RECORD_TARGET
+        );
+        assert_eq!(
+            dynamic_record_target(false, 0, Duration::ZERO),
+            INTERACTIVE_RECORD_TARGET
+        );
+        assert_eq!(
+            dynamic_record_target(false, 64 * 1024, Duration::from_millis(50)),
+            MEDIUM_RECORD_TARGET
+        );
+        assert_eq!(
+            dynamic_record_target(false, 256 * 1024, Duration::from_millis(50)),
+            COALESCE_RECORD_TARGET
+        );
+        assert_eq!(
+            dynamic_record_target(false, 256 * 1024, Duration::from_secs(3)),
+            INTERACTIVE_RECORD_TARGET
+        );
+    }
+
+    #[tokio::test]
+    async fn write_record_chunks_caps_each_tls_write_to_record_target() {
+        let mut wr = RecordingWriter {
+            chunks: Vec::new(),
+            flushes: 0,
+        };
+        let buf = vec![0xABu8; 10_000];
+        write_record_chunks(&mut wr, &buf, INTERACTIVE_RECORD_TARGET)
+            .await
+            .unwrap();
+        assert_eq!(wr.chunks, vec![2760, 2760, 2760, 1720]);
+        assert_eq!(wr.flushes, 1);
+    }
 }

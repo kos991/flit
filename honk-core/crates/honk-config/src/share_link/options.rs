@@ -581,6 +581,21 @@ pub(super) fn apply_protocol(
                 };
                 config.udp_quic = Some(parsed);
             }
+            if let Some(raw_tcp_quic) = query.get("quic_tcp").or_else(|| query.get("tcp_quic")) {
+                let parsed = match raw_tcp_quic.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(query_error(
+                            source,
+                            &["flit_tcp_quic"],
+                            "invalid-config-value",
+                            "flit quic_tcp/tcp_quic must be a boolean (0/1/true/false)",
+                        ));
+                    }
+                };
+                config.tcp_quic = Some(parsed);
+            }
             if let Some(raw_hop) = query
                 .get("hop")
                 .or_else(|| query.get("mport"))

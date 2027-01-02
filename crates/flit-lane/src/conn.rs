@@ -16,12 +16,13 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::config::FlitLaneNodeConfig;
 use crate::sockopt::{raw_socket_fd, tune_lane_tcp};
 use crate::wire::{
-    ALIGNED_DATA_CHUNK_LEN, BULK_PROMOTION_BYTES, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES,
-    Frame, INITIAL_STREAM_WINDOW, KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP,
-    KIND_OPEN_UDP, KIND_PING, KIND_PONG, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD,
-    MAX_UDP_DATAGRAM, TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_client_auth_record,
-    build_shaped_data_frame, encode_frame_into, extract_data_payload, read_and_verify_server_ack,
-    read_frame,
+    ALIGNED_DATA_CHUNK_LEN, BULK_PROMOTION_BYTES, FIRST_BURST_PRIO_BYTES, Frame,
+    INITIAL_STREAM_WINDOW, INTERACTIVE_DATA_CHUNK_LEN, KIND_DATA, KIND_DATA_PAD, KIND_FIN,
+    KIND_OPEN_TCP, KIND_OPEN_UDP, KIND_PING, KIND_PONG, KIND_RST, KIND_WINDOW_UPDATE,
+    MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM, RECORD_IDLE_RESET, TargetAddr,
+    WINDOW_REPLENISH_THRESHOLD, build_client_auth_record, build_shaped_data_frame,
+    dynamic_record_target, encode_frame_into, extract_data_payload, read_and_verify_server_ack,
+    read_frame, write_record_chunks,
 };
 
 /// Synthetic local RST reason codes emitted when a lane closes before streams finish.
@@ -166,7 +167,7 @@ impl LaneConnection {
         let tcp = crate::server::connect_happy_eyeballs(&candidates, rem_timeout)
             .await
             .with_context(|| format!("connect failed to {}:{}", cfg.host, cfg.port))?;
-        tune_lane_tcp(&tcp, is_express);
+        tune_lane_tcp(&tcp, is_express, cfg.dscp_ef);
         let raw_fd = raw_socket_fd(&tcp);
 
         let t0 = Instant::now();
@@ -231,6 +232,8 @@ impl LaneConnection {
             let mut prio_open = true;
             let mut bulk_open = true;
             let mut coalesce_buf = Vec::with_capacity(MAX_FRAME_PAYLOAD + 1024);
+            let mut continuous_bytes: u64 = 0;
+            let mut last_write_at: Option<Instant> = None;
 
             let is_cancelled = |item: &OutboundDataItem| -> bool {
                 matches!(item.frame.kind, KIND_DATA | KIND_DATA_PAD)
@@ -244,6 +247,7 @@ impl LaneConnection {
                 coalesce_buf.clear();
                 let mut batch_data_bytes: usize = 0;
                 let mut first_was_open_tcp = false;
+                let mut has_prio_or_ctrl = false;
 
                 tokio::select! {
                     biased;
@@ -251,6 +255,7 @@ impl LaneConnection {
                     mc = ctrl_rx.recv(), if ctrl_open => {
                         match mc {
                             Some(frame) => {
+                                has_prio_or_ctrl = true;
                                 first_was_open_tcp = frame.kind == KIND_OPEN_TCP;
                                 if encode_frame_into(&mut coalesce_buf, &frame).is_err() {
                                     break;
@@ -271,6 +276,7 @@ impl LaneConnection {
                                     }
                                     continue;
                                 }
+                                has_prio_or_ctrl = true;
                                 if encode_frame_into(&mut coalesce_buf, &item.frame).is_err() {
                                     break;
                                 }
@@ -310,11 +316,26 @@ impl LaneConnection {
                     tokio::task::yield_now().await;
                 }
 
-                // Coalesce any immediately-ready frames up to COALESCE_RECORD_TARGET (16 KiB = 1 TLS record)
-                while coalesce_buf.len() < COALESCE_RECORD_TARGET && !*closed_rx.borrow() {
+                let idle_elapsed = last_write_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or(RECORD_IDLE_RESET);
+                if idle_elapsed >= RECORD_IDLE_RESET {
+                    continuous_bytes = 0;
+                }
+                let mut record_target =
+                    dynamic_record_target(has_prio_or_ctrl, continuous_bytes, idle_elapsed);
+
+                // Coalesce any immediately-ready frames up to dynamic outer TLS record target
+                while coalesce_buf.len() < record_target && !*closed_rx.borrow() {
                     if ctrl_open {
                         match ctrl_rx.try_recv() {
                             Ok(frame) => {
+                                has_prio_or_ctrl = true;
+                                record_target = dynamic_record_target(
+                                    has_prio_or_ctrl,
+                                    continuous_bytes,
+                                    idle_elapsed,
+                                );
                                 let _ = encode_frame_into(&mut coalesce_buf, &frame);
                                 continue;
                             }
@@ -330,6 +351,12 @@ impl LaneConnection {
                                         c.queued_bytes.fetch_sub(item.queued_len, Ordering::Relaxed);
                                     }
                                 } else {
+                                    has_prio_or_ctrl = true;
+                                    record_target = dynamic_record_target(
+                                        has_prio_or_ctrl,
+                                        continuous_bytes,
+                                        idle_elapsed,
+                                    );
                                     let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
                                     batch_data_bytes += item.queued_len;
                                 }
@@ -339,7 +366,7 @@ impl LaneConnection {
                             Err(mpsc::error::TryRecvError::Disconnected) => prio_open = false,
                         }
                     }
-                    if bulk_open && coalesce_buf.len() < 4096 {
+                    if bulk_open && coalesce_buf.len() < record_target.min(4096) {
                         match bulk_data_rx.try_recv() {
                             Ok(item) => {
                                 if is_cancelled(&item) {
@@ -362,10 +389,9 @@ impl LaneConnection {
                 if coalesce_buf.is_empty() {
                     continue;
                 }
-                let mut write_res = wr.write_all(&coalesce_buf).await;
-                if write_res.is_ok() {
-                    write_res = wr.flush().await;
-                }
+                let write_res = write_record_chunks(&mut wr, &coalesce_buf, record_target).await;
+                continuous_bytes = continuous_bytes.saturating_add(coalesce_buf.len() as u64);
+                last_write_at = Some(Instant::now());
                 if batch_data_bytes > 0
                     && let Some(c) = weak_w.upgrade()
                 {
@@ -827,6 +853,7 @@ type ShutdownFut = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 pub enum LaneStream {
     Native(NativeLaneStream),
+    Quic(crate::quic_udp::QuicLaneTcpStream),
     Legacy(Box<dyn crate::legacy::AsyncStream>),
 }
 
@@ -835,9 +862,18 @@ impl LaneStream {
         Self::Legacy(stream)
     }
 
+    pub fn transport_kind(&self) -> &'static str {
+        match self {
+            Self::Native(_) => "tcp_lane",
+            Self::Quic(_) => "quic_tcp",
+            Self::Legacy(_) => "legacy",
+        }
+    }
+
     pub fn lane_id(&self) -> usize {
         match self {
             Self::Native(s) => s.lane_id(),
+            Self::Quic(_) => 0,
             Self::Legacy(_) => 0,
         }
     }
@@ -845,6 +881,7 @@ impl LaneStream {
     pub fn conn_generation(&self) -> u64 {
         match self {
             Self::Native(s) => s.conn_generation(),
+            Self::Quic(s) => s.conn_generation(),
             Self::Legacy(_) => 1,
         }
     }
@@ -852,6 +889,7 @@ impl LaneStream {
     pub fn carrier_fd(&self) -> Option<i32> {
         match self {
             Self::Native(s) => s.carrier_fd(),
+            Self::Quic(_) => None,
             Self::Legacy(_) => None,
         }
     }
@@ -865,6 +903,7 @@ impl AsyncRead for LaneStream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Native(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Quic(s) => Pin::new(s).poll_read(cx, buf),
             Self::Legacy(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -878,6 +917,7 @@ impl AsyncWrite for LaneStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Native(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Quic(s) => Pin::new(s).poll_write(cx, buf),
             Self::Legacy(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -885,6 +925,7 @@ impl AsyncWrite for LaneStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Native(s) => Pin::new(s).poll_flush(cx),
+            Self::Quic(s) => Pin::new(s).poll_flush(cx),
             Self::Legacy(s) => Pin::new(s).poll_flush(cx),
         }
     }
@@ -892,6 +933,7 @@ impl AsyncWrite for LaneStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Native(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Quic(s) => Pin::new(s).poll_shutdown(cx),
             Self::Legacy(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -1023,7 +1065,14 @@ impl AsyncWrite for NativeLaneStream {
             return Poll::Ready(Ok(0));
         }
         if this.write_fut.is_none() {
-            let take = buf.len().min(ALIGNED_DATA_CHUNK_LEN);
+            let max_chunk = if !this.used_bulk_tx.load(Ordering::Acquire)
+                && this.outbound_bytes.load(Ordering::Relaxed) < FIRST_BURST_PRIO_BYTES
+            {
+                INTERACTIVE_DATA_CHUNK_LEN
+            } else {
+                ALIGNED_DATA_CHUNK_LEN
+            };
+            let take = buf.len().min(max_chunk);
             let data = Bytes::copy_from_slice(&buf[..take]);
             this.write_fut = Some(Box::pin(Arc::clone(&this.conn).send_stream_chunk(
                 this.stream_id,

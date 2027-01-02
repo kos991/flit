@@ -39,24 +39,37 @@ pub fn bind_dual_stack_tcp_listener(addr: std::net::SocketAddr) -> std::io::Resu
     TcpListener::from_std(sock.into())
 }
 
-pub fn tune_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
+pub const fn should_apply_dscp_ef(is_express_lane: bool, dscp_ef_opt_in: bool) -> bool {
+    is_express_lane && dscp_ef_opt_in
+}
+
+pub fn tune_lane_tcp(stream: &TcpStream, is_express_lane: bool, dscp_ef: bool) {
     tune_lane_tcp_with_lowat(
         stream,
         lane_notsent_lowat_bytes(is_express_lane),
-        is_express_lane,
+        should_apply_dscp_ef(is_express_lane, dscp_ef),
     );
 }
 
-pub fn tune_server_lane_tcp(stream: &TcpStream, is_express_lane: bool) {
+pub fn tune_server_lane_tcp(stream: &TcpStream, is_express_lane: bool, dscp_ef: bool) {
     tune_lane_tcp_with_lowat(
         stream,
         server_lane_notsent_lowat_bytes(is_express_lane),
-        is_express_lane,
+        should_apply_dscp_ef(is_express_lane, dscp_ef),
     );
 }
 
-/// Applies DSCP EF (`0xb8` / `184`) to a UDP socket for low-latency express traffic.
-pub fn apply_dscp_ef_udp(sock: &socket2::Socket, is_v6: bool) {
+/// Best-effort UDP socket buffer sizing (clamped by kernel `rmem_max`/`wmem_max`).
+pub fn configure_udp_socket_buffers(sock: &socket2::Socket, bytes: usize) {
+    let _ = sock.set_recv_buffer_size(bytes);
+    let _ = sock.set_send_buffer_size(bytes);
+}
+
+/// Applies DSCP EF (`0xb8` / `184`) to a UDP socket only when explicitly opted in.
+pub fn apply_dscp_ef_udp(sock: &socket2::Socket, is_v6: bool, dscp_ef: bool) {
+    if !dscp_ef {
+        return;
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -83,7 +96,7 @@ pub fn apply_dscp_ef_udp(sock: &socket2::Socket, is_v6: bool) {
     }
 }
 
-fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize, is_express_lane: bool) {
+fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize, apply_dscp_ef: bool) {
     let _ = stream.set_nodelay(true);
     let sock = SockRef::from(stream);
     let ka = socket2::TcpKeepalive::new()
@@ -120,7 +133,7 @@ fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize, is_express_l
                 bbr.as_ptr().cast(),
                 bbr.len() as libc::socklen_t,
             );
-            if is_express_lane {
+            if apply_dscp_ef {
                 let is_v6 = stream
                     .peer_addr()
                     .or_else(|_| stream.local_addr())
@@ -142,7 +155,7 @@ fn tune_lane_tcp_with_lowat(stream: &TcpStream, lowat_bytes: usize, is_express_l
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (lowat_bytes, is_express_lane);
+    let _ = (lowat_bytes, apply_dscp_ef);
 }
 
 pub fn raw_socket_fd(stream: &TcpStream) -> Option<i32> {
@@ -175,5 +188,18 @@ pub fn socket_unsent_bytes(raw_fd: Option<i32>) -> usize {
     {
         let _ = raw_fd;
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dscp_ef_is_disabled_by_default_and_express_only_when_opted_in() {
+        assert!(!should_apply_dscp_ef(true, false));
+        assert!(!should_apply_dscp_ef(false, false));
+        assert!(!should_apply_dscp_ef(false, true));
+        assert!(should_apply_dscp_ef(true, true));
     }
 }

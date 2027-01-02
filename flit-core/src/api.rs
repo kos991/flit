@@ -1371,7 +1371,9 @@ impl ControlPlane {
                     "quic_udp_rtt_ms": s.quic_udp_rtt_ms,
                     "quic_udp_hop_port": s.quic_udp_hop_port,
                     "quic_udp_sessions": s.quic_udp_sessions,
-                    "quic_udp_fallbacks": s.quic_udp_fallbacks
+                    "quic_udp_fallbacks": s.quic_udp_fallbacks,
+                    "quic_tcp_streams": s.quic_tcp_streams,
+                    "quic_tcp_fallbacks": s.quic_tcp_fallbacks
                 }))
             } else {
                 None

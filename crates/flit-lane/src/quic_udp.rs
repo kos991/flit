@@ -4,21 +4,21 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, TransportConfig, UdpPoller};
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -29,9 +29,10 @@ use crate::legacy::hy2::{
 };
 use crate::legacy::resolve_host_happy_eyeballs;
 use crate::server::{
-    bind_outbound_dual_stack_udp, canonical_socket_addr, map_udp_target_for_socket, resolve_target,
+    bind_outbound_dual_stack_udp, canonical_socket_addr, connect_happy_eyeballs,
+    map_udp_target_for_socket, resolve_target, resolve_target_candidates,
 };
-use crate::sockopt::apply_dscp_ef_udp;
+use crate::sockopt::{apply_dscp_ef_udp, configure_udp_socket_buffers};
 use crate::wire::{
     MAX_UDP_DATAGRAM, ReplayGuard, TargetAddr, build_client_auth_record, build_server_ack_record,
     verify_client_auth_header, verify_server_ack_record,
@@ -44,6 +45,9 @@ const H3_FRAME_SETTINGS: u64 = 0x04;
 const H3_SETTINGS_H3_DATAGRAM: u64 = 0x33;
 
 const QUIC_AUTH_ROLE_UDP: u8 = 0xFE;
+const QUIC_TCP_STREAM_MAGIC: [u8; 2] = [0xF1, 0x01];
+const QUIC_CAP_TCP_STREAM: &str = "tcp-stream";
+const MAX_CONCURRENT_QUIC_TCP_STREAMS: usize = 512;
 const DGRAM_HEADER_LEN: usize = 8; // [session_id: u32][packet_id: u16][frag_id: u8][frag_count: u8]
 const MAX_DGRAM_WIRE_SIZE: usize = 1200;
 const MAX_FRAG_COUNT: usize = 32;
@@ -53,6 +57,16 @@ const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CIRCUIT_FAIL_THRESHOLD: u32 = 2;
 const CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(60);
 const QUIC_CONNECT_CAP: Duration = Duration::from_millis(2500);
+
+fn has_tcp_stream_capability(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-flit-caps"))
+        .is_some_and(|(_, v)| {
+            v.split(',')
+                .any(|cap| cap.trim().eq_ignore_ascii_case(QUIC_CAP_TCP_STREAM))
+        })
+}
 
 fn h3_settings_preface() -> Vec<u8> {
     let mut settings = Vec::with_capacity(16);
@@ -375,7 +389,9 @@ impl AsyncUdpSocket for HoppingUdpSocket {
     }
 }
 
-fn bind_client_udp_socket(remote: SocketAddr) -> Result<tokio::net::UdpSocket> {
+const QUIC_UDP_SOCK_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+fn bind_client_udp_socket(remote: SocketAddr, dscp_ef: bool) -> Result<tokio::net::UdpSocket> {
     let bind_addr: SocketAddr = if remote.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -387,13 +403,14 @@ fn bind_client_udp_socket(remote: SocketAddr) -> Result<tokio::net::UdpSocket> {
         socket2::Domain::IPV4
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    apply_dscp_ef_udp(&sock, remote.is_ipv6());
+    configure_udp_socket_buffers(&sock, QUIC_UDP_SOCK_BUF_BYTES);
+    apply_dscp_ef_udp(&sock, remote.is_ipv6(), dscp_ef);
     sock.bind(&bind_addr.into())?;
     sock.set_nonblocking(true)?;
     Ok(tokio::net::UdpSocket::from_std(sock.into())?)
 }
 
-pub fn bind_dual_stack_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+pub fn bind_dual_stack_udp_socket(addr: SocketAddr, dscp_ef: bool) -> io::Result<std::net::UdpSocket> {
     let domain = if addr.is_ipv6() {
         socket2::Domain::IPV6
     } else {
@@ -404,7 +421,8 @@ pub fn bind_dual_stack_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpS
         let _ = sock.set_only_v6(false);
     }
     let _ = sock.set_reuse_address(true);
-    apply_dscp_ef_udp(&sock, addr.is_ipv6());
+    configure_udp_socket_buffers(&sock, QUIC_UDP_SOCK_BUF_BYTES);
+    apply_dscp_ef_udp(&sock, addr.is_ipv6(), dscp_ef);
     sock.bind(&addr.into())?;
     sock.set_nonblocking(true)?;
     Ok(sock.into())
@@ -414,6 +432,8 @@ pub fn bind_dual_stack_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpS
 
 struct QuicUdpActiveConn {
     conn: Connection,
+    generation: u64,
+    tcp_streams_supported: bool,
     _endpoint: Endpoint,
     _ctrl_uni: quinn::SendStream,
     hop_port: Arc<AtomicU16>,
@@ -432,10 +452,13 @@ impl Drop for QuicUdpActiveConn {
 pub struct QuicUdpCarrier {
     cfg: FlitLaneNodeConfig,
     active: tokio::sync::Mutex<Option<Arc<QuicUdpActiveConn>>>,
+    next_gen: AtomicU64,
     fail_streak: AtomicU32,
     circuit_open_until: Mutex<Option<Instant>>,
     sessions_opened: AtomicU64,
     fallback_count: AtomicU64,
+    tcp_streams_opened: AtomicU64,
+    tcp_fallback_count: AtomicU64,
     last_hop_port: Arc<AtomicU16>,
 }
 
@@ -446,6 +469,8 @@ pub struct QuicUdpStats {
     pub hop_port: Option<u16>,
     pub sessions: u64,
     pub fallbacks: u64,
+    pub tcp_streams: u64,
+    pub tcp_fallbacks: u64,
 }
 
 impl QuicUdpCarrier {
@@ -453,16 +478,23 @@ impl QuicUdpCarrier {
         Self {
             cfg,
             active: tokio::sync::Mutex::new(None),
+            next_gen: AtomicU64::new(1),
             fail_streak: AtomicU32::new(0),
             circuit_open_until: Mutex::new(None),
             sessions_opened: AtomicU64::new(0),
             fallback_count: AtomicU64::new(0),
+            tcp_streams_opened: AtomicU64::new(0),
+            tcp_fallback_count: AtomicU64::new(0),
             last_hop_port: Arc::new(AtomicU16::new(0)),
         }
     }
 
     pub fn record_fallback(&self) {
         self.fallback_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tcp_fallback(&self) {
+        self.tcp_fallback_count.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> QuicUdpStats {
@@ -492,6 +524,8 @@ impl QuicUdpCarrier {
             hop_port,
             sessions: self.sessions_opened.load(Ordering::Relaxed),
             fallbacks: self.fallback_count.load(Ordering::Relaxed),
+            tcp_streams: self.tcp_streams_opened.load(Ordering::Relaxed),
+            tcp_fallbacks: self.tcp_fallback_count.load(Ordering::Relaxed),
         }
     }
 
@@ -533,7 +567,10 @@ impl QuicUdpCarrier {
         *self.circuit_open_until.lock().unwrap() = None;
     }
 
-    async fn get_or_connect(&self, timeout: Duration) -> Result<Arc<QuicUdpActiveConn>> {
+    async fn get_or_connect_with_reused(
+        &self,
+        timeout: Duration,
+    ) -> Result<(Arc<QuicUdpActiveConn>, bool)> {
         if self.is_circuit_open() {
             anyhow::bail!("flit-lane QUIC UDP circuit open");
         }
@@ -541,7 +578,7 @@ impl QuicUdpCarrier {
         if let Some(ref cur) = *guard
             && cur.conn.close_reason().is_none()
         {
-            return Ok(Arc::clone(cur));
+            return Ok((Arc::clone(cur), true));
         }
         let cap = timeout.min(QUIC_CONNECT_CAP);
         match tokio::time::timeout(cap, self.connect_once(cap)).await {
@@ -549,7 +586,7 @@ impl QuicUdpCarrier {
                 self.record_success();
                 let arc = Arc::new(conn);
                 *guard = Some(Arc::clone(&arc));
-                Ok(arc)
+                Ok((arc, false))
             }
             Ok(Err(e)) => {
                 self.record_failure();
@@ -560,6 +597,17 @@ impl QuicUdpCarrier {
                 anyhow::bail!("flit-lane QUIC UDP connect timed out after {cap:?}")
             }
         }
+    }
+
+    async fn get_or_connect(&self, timeout: Duration) -> Result<Arc<QuicUdpActiveConn>> {
+        self.get_or_connect_with_reused(timeout)
+            .await
+            .map(|(c, _)| c)
+    }
+
+    pub async fn warm(&self, timeout: Duration) -> Result<()> {
+        let _ = self.get_or_connect(timeout).await?;
+        Ok(())
     }
 
     async fn connect_once(&self, total_budget: Duration) -> Result<QuicUdpActiveConn> {
@@ -598,7 +646,7 @@ impl QuicUdpCarrier {
             self.last_hop_port.store(initial_hop_port, Ordering::Relaxed);
         }
 
-        let raw_udp = bind_client_udp_socket(remote)?;
+        let raw_udp = bind_client_udp_socket(remote, self.cfg.dscp_ef)?;
         let custom_sock = Arc::new(HoppingUdpSocket::new(
             raw_udp,
             remote,
@@ -618,10 +666,14 @@ impl QuicUdpCarrier {
         let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
         let mut transport = TransportConfig::default();
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        transport.max_concurrent_bidi_streams(256u32.into());
+        transport.stream_receive_window((4 * 1024 * 1024u32).into());
+        transport.receive_window((16 * 1024 * 1024u32).into());
+        transport.send_window(16 * 1024 * 1024);
         transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
         transport.datagram_send_buffer_size(4 * 1024 * 1024);
         transport.keep_alive_interval(Some(Duration::from_secs(15)));
-        transport.max_idle_timeout(Some(Duration::from_secs(90).try_into().unwrap()));
+        transport.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
         client_cfg.transport_config(Arc::new(transport));
 
         let sni = self.cfg.sni.trim_matches(['[', ']']);
@@ -687,6 +739,7 @@ impl QuicUdpCarrier {
             .decode(ack_b64.as_bytes())
             .context("invalid x-flit-ack base64")?;
         verify_server_ack_record(&ack_bytes, &self.cfg.token, &auth_rec.nonce)?;
+        let tcp_streams_supported = has_tcp_stream_capability(&resp_headers);
 
         // 3. Background port hopping task (optional)
         let (hop_stop, mut hop_stop_rx) = watch::channel(false);
@@ -757,6 +810,8 @@ impl QuicUdpCarrier {
 
         Ok(QuicUdpActiveConn {
             conn,
+            generation: self.next_gen.fetch_add(1, Ordering::Relaxed),
+            tcp_streams_supported,
             _endpoint: endpoint,
             _ctrl_uni: ctrl_uni,
             hop_port,
@@ -765,6 +820,58 @@ impl QuicUdpCarrier {
             sessions,
             next_session_id: AtomicU32::new(1),
         })
+    }
+
+    pub async fn open_tcp_stream(
+        &self,
+        target: TargetAddr,
+        timeout: Duration,
+    ) -> Result<(QuicLaneTcpStream, bool)> {
+        let (mut active, mut reused) = self.get_or_connect_with_reused(timeout).await?;
+        if !active.tcp_streams_supported {
+            bail!("flit-lane server QUIC endpoint does not advertise tcp-stream capability");
+        }
+        let open_res = tokio::time::timeout(timeout, active.conn.open_bi()).await;
+        let (mut send, recv) = match open_res {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                // Single transparent retry if cached QUIC connection raced with idle/reset close
+                {
+                    let mut guard = self.active.lock().await;
+                    if guard.as_ref().is_some_and(|c| c.generation == active.generation) {
+                        *guard = None;
+                    }
+                }
+                let (fresh, _) = self.get_or_connect_with_reused(timeout).await?;
+                if !fresh.tcp_streams_supported {
+                    bail!("flit-lane server QUIC endpoint does not advertise tcp-stream capability");
+                }
+                active = fresh;
+                reused = false;
+                tokio::time::timeout(timeout, active.conn.open_bi())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("QUIC open_bi timed out"))??
+            }
+        };
+
+        let mut hdr = Vec::with_capacity(28);
+        hdr.extend_from_slice(&QUIC_TCP_STREAM_MAGIC);
+        target.encode(&mut hdr);
+        tokio::time::timeout(timeout, send.write_all(&hdr))
+            .await
+            .map_err(|_| anyhow::anyhow!("QUIC TCP stream header write timed out"))??;
+
+        self.tcp_streams_opened.fetch_add(1, Ordering::Relaxed);
+        Ok((
+            QuicLaneTcpStream {
+                active,
+                send,
+                recv,
+                local_fin_sent: false,
+                remote_fin_seen: false,
+            },
+            reused,
+        ))
     }
 
     pub async fn open_session(
@@ -784,6 +891,74 @@ impl QuicUdpCarrier {
             target,
             rx: tokio::sync::Mutex::new(rx),
         })
+    }
+}
+
+pub struct QuicLaneTcpStream {
+    active: Arc<QuicUdpActiveConn>,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    local_fin_sent: bool,
+    remote_fin_seen: bool,
+}
+
+impl QuicLaneTcpStream {
+    pub fn conn_generation(&self) -> u64 {
+        self.active.generation
+    }
+
+    pub fn current_hop_port(&self) -> Option<u16> {
+        self.active
+            .hop_enabled
+            .then(|| self.active.hop_port.load(Ordering::Relaxed))
+    }
+}
+
+impl AsyncRead for QuicLaneTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.recv).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            self.remote_fin_seen = true;
+        }
+        res
+    }
+}
+
+impl AsyncWrite for QuicLaneTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        <quinn::SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        <quinn::SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = <quinn::SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            self.local_fin_sent = true;
+        }
+        res
+    }
+}
+
+impl Drop for QuicLaneTcpStream {
+    fn drop(&mut self) {
+        if !self.local_fin_sent {
+            let _ = self.send.reset(0u32.into());
+        }
+        if !self.remote_fin_seen {
+            let _ = self.recv.stop(0u32.into());
+        }
     }
 }
 
@@ -879,7 +1054,7 @@ pub async fn serve_quic_udp_with_resolver(
 ) -> Result<()> {
     let bind_addr = cfg.quic_udp_addr.unwrap_or(cfg.listen_addr);
     let quic_server_cfg = cfg.build_quic_server_config_with_resolver(cert_resolver)?;
-    let std_udp = bind_dual_stack_udp_socket(bind_addr)
+    let std_udp = bind_dual_stack_udp_socket(bind_addr, cfg.enable_dscp_ef)
         .with_context(|| format!("bind QUIC UDP socket {bind_addr}"))?;
     let endpoint = Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -946,13 +1121,19 @@ async fn handle_quic_connection(
     // Wait for the client's HTTP/3 request stream to decide auth vs decoy.
     let authenticated = Arc::new(AtomicBool::new(false));
     let unauthed_streams = Arc::new(AtomicU32::new(0));
+    let active_tcp_streams = Arc::new(AtomicUsize::new(0));
     let conn_bi = conn.clone();
     let auth_flag = Arc::clone(&authenticated);
 
     while let Ok((mut send, mut recv)) = conn_bi.accept_bi().await {
-        if !auth_flag.load(Ordering::Acquire)
-            && unauthed_streams.fetch_add(1, Ordering::Relaxed) >= 32
-        {
+        if auth_flag.load(Ordering::Acquire) {
+            let active_cnt = Arc::clone(&active_tcp_streams);
+            tokio::spawn(async move {
+                handle_authenticated_quic_bi_stream(send, recv, active_cnt).await;
+            });
+            continue;
+        }
+        if unauthed_streams.fetch_add(1, Ordering::Relaxed) >= 32 {
             conn_bi.close(0u32.into(), b"too many unauthenticated streams");
             break;
         }
@@ -981,26 +1162,194 @@ async fn handle_quic_connection(
                 });
 
             if let Some(v) = verified {
+                // Flip authenticated BEFORE sending x-flit-ack so immediate client open_bi()
+                // on localhost or low-RTT links is guaranteed to take the authenticated TCP path.
+                let first = !flag.swap(true, Ordering::AcqRel);
+                if first {
+                    tokio::spawn(run_server_datagram_loop(c));
+                }
                 let ack = build_server_ack_record(&v.matched_token, &v.nonce);
                 let ack_b64 = URL_SAFE_NO_PAD.encode(&ack);
                 let pad = random_ascii_pad(64, 256);
                 let resp = qpack_encode_fields(&[
                     (":status", "200"),
                     ("x-flit-ack", &ack_b64),
+                    ("x-flit-caps", QUIC_CAP_TCP_STREAM),
                     ("x-flit-pad", &pad),
                 ]);
                 let _ = send.write_all(&h3_headers_frame(&resp)).await;
                 let _ = send.finish();
-
-                if !flag.swap(true, Ordering::AcqRel) {
-                    tokio::spawn(run_server_datagram_loop(c));
-                }
             } else {
                 let _ = serve_h3_decoy(&mut send, &hdrs, fallback_addr).await;
             }
         });
     }
     Ok(())
+}
+
+struct QuicTcpStreamCountGuard(Arc<AtomicUsize>);
+
+impl Drop for QuicTcpStreamCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn read_target_addr_quic(recv: &mut quinn::RecvStream) -> Result<TargetAddr> {
+    let mut tag = [0u8; 1];
+    recv.read_exact(&mut tag).await?;
+    match tag[0] {
+        0x01 => {
+            let mut b = [0u8; 6];
+            recv.read_exact(&mut b).await?;
+            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            let port = u16::from_be_bytes([b[4], b[5]]);
+            Ok(TargetAddr::Socket(SocketAddr::new(IpAddr::V4(ip), port)))
+        }
+        0x04 => {
+            let mut b = [0u8; 18];
+            recv.read_exact(&mut b).await?;
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&b[..16]);
+            let ip = Ipv6Addr::from(oct);
+            let port = u16::from_be_bytes([b[16], b[17]]);
+            Ok(TargetAddr::Socket(SocketAddr::new(IpAddr::V6(ip), port)))
+        }
+        0x03 => {
+            let mut lb = [0u8; 1];
+            recv.read_exact(&mut lb).await?;
+            let dlen = usize::from(lb[0]);
+            ensure!(dlen > 0, "empty QUIC TCP target domain");
+            let mut buf = vec![0u8; dlen + 2];
+            recv.read_exact(&mut buf).await?;
+            let host = std::str::from_utf8(&buf[..dlen])?.to_string();
+            let port = u16::from_be_bytes([buf[dlen], buf[dlen + 1]]);
+            Ok(TargetAddr::Domain(host, port))
+        }
+        other => bail!("unknown QUIC TCP TargetAddr tag 0x{other:02x}"),
+    }
+}
+
+async fn handle_authenticated_quic_bi_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    active_tcp_streams: Arc<AtomicUsize>,
+) {
+    let prev = active_tcp_streams.fetch_add(1, Ordering::AcqRel);
+    let _guard = QuicTcpStreamCountGuard(active_tcp_streams);
+    if prev >= MAX_CONCURRENT_QUIC_TCP_STREAMS {
+        let _ = send.reset(8u32.into());
+        let _ = recv.stop(8u32.into());
+        return;
+    }
+
+    let target = match tokio::time::timeout(Duration::from_secs(5), async {
+        let mut magic = [0u8; 2];
+        recv.read_exact(&mut magic).await?;
+        ensure!(magic == QUIC_TCP_STREAM_MAGIC, "invalid QUIC TCP stream magic");
+        read_target_addr_quic(&mut recv).await
+    })
+    .await
+    {
+        Ok(Ok(t)) => t,
+        _ => {
+            let _ = send.reset(3u32.into());
+            let _ = recv.stop(3u32.into());
+            return;
+        }
+    };
+
+    let candidates = match tokio::time::timeout(
+        Duration::from_secs(6),
+        resolve_target_candidates(&target),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        _ => {
+            let _ = send.reset(4u32.into());
+            let _ = recv.stop(4u32.into());
+            return;
+        }
+    };
+    let upstream = match connect_happy_eyeballs(&candidates, Duration::from_secs(8)).await {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = send.reset(5u32.into());
+            let _ = recv.stop(5u32.into());
+            return;
+        }
+    };
+    let _ = upstream.set_nodelay(true);
+    let (mut tr, mut tw) = upstream.into_split();
+    let (abort_tx, mut abort_down_rx) = watch::channel(false);
+    let mut abort_up_rx = abort_tx.subscribe();
+    let abort_up = abort_tx.clone();
+    let abort_down = abort_tx;
+
+    let upload = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let rd = tokio::select! {
+                _ = abort_up_rx.changed() => {
+                    let _ = recv.stop(6u32.into());
+                    return;
+                }
+                r = recv.read(&mut buf) => r,
+            };
+            match rd {
+                Ok(Some(0)) => continue,
+                Ok(Some(n)) => {
+                    if tw.write_all(&buf[..n]).await.is_err() {
+                        let _ = recv.stop(6u32.into());
+                        let _ = abort_up.send(true);
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tw.shutdown().await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = abort_up.send(true);
+                    return;
+                }
+            }
+        }
+    };
+
+    let download = async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let rd = tokio::select! {
+                _ = abort_down_rx.changed() => {
+                    let _ = send.reset(6u32.into());
+                    return;
+                }
+                r = tr.read(&mut buf) => r,
+            };
+            match rd {
+                Ok(0) => {
+                    let _ = send.finish();
+                    return;
+                }
+                Ok(n) => {
+                    if send.write_all(&buf[..n]).await.is_err() {
+                        let _ = send.reset(6u32.into());
+                        let _ = abort_down.send(true);
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let _ = send.reset(6u32.into());
+                    let _ = abort_down.send(true);
+                    return;
+                }
+            }
+        }
+    };
+
+    tokio::join!(upload, download);
 }
 
 async fn read_h3_request_headers(recv: &mut quinn::RecvStream) -> Result<Vec<(String, String)>> {
@@ -1683,6 +2032,242 @@ mod tests {
             .unwrap();
         assert_eq!(&rbuf[..n4], b"quic-v4");
         assert_eq!(p4, echo4);
+
+        let _ = tx.send(true);
+    }
+
+    #[test]
+    fn quic_caps_parser_detects_tcp_stream_capability() {
+        let old_hdrs = vec![
+            (":status".to_string(), "200".to_string()),
+            ("x-flit-ack".to_string(), "abc".to_string()),
+        ];
+        assert!(!has_tcp_stream_capability(&old_hdrs));
+
+        let new_hdrs = vec![
+            (":status".to_string(), "200".to_string()),
+            ("x-flit-ack".to_string(), "abc".to_string()),
+            ("x-flit-caps".to_string(), "dgram,tcp-stream".to_string()),
+        ];
+        assert!(has_tcp_stream_capability(&new_hdrs));
+    }
+
+    #[tokio::test]
+    async fn quic_tcp_concurrent_streams_half_close_server_speaks_first_and_dirty_cancel() {
+        // 1. Echo TCP server
+        let echo_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_lis.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Server-speaks-first banner server (like SSH/SMTP)
+        let banner_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let banner_addr = banner_lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = banner_lis.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"SSH-2.0-FlitBanner\r\n").await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        // 3. Half-close large response server (waits for client FIN, then streams 256 KiB)
+        let hc_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hc_addr = hc_lis.local_addr().unwrap();
+        let hc_payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let hc_payload_srv = hc_payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = hc_lis.accept().await {
+                let data = hc_payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let _ = s.read_to_end(&mut req).await;
+                    if req == b"GET /big" {
+                        let _ = s.write_all(&data).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        // 4. Firehose server for dirty-cancel isolation test
+        let hose_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hose_addr = hose_lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = hose_lis.accept().await {
+                tokio::spawn(async move {
+                    let block = vec![0xCCu8; 32 * 1024];
+                    for _ in 0..200 {
+                        if s.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let bundle = generate_server_bundle(&KeygenOptions {
+            host: "127.0.0.1".to_string(),
+            port: 443,
+            sni: "localhost".to_string(),
+            node_name: "test_qtcp".to_string(),
+            lanes: 2,
+        })
+        .unwrap();
+        let tcp_listener = bind_dual_stack_tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let probe_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = probe_udp.local_addr().unwrap();
+        drop(probe_udp);
+
+        let mut scfg = bundle.server_config.clone();
+        scfg.listen_addr = tcp_listener.local_addr().unwrap();
+        scfg.quic_udp_addr = Some(udp_addr);
+        scfg.enable_quic_udp = true;
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = serve_with_shutdown(tcp_listener, scfg, rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut ccfg = FlitLaneNodeConfig::parse_share_link(&bundle.share_link).unwrap();
+        ccfg.port = udp_addr.port();
+        ccfg.udp_quic_enabled = true;
+        ccfg.tcp_quic_enabled = true;
+        let pool = NodeLanePool::new(ccfg, LanePoolOptions::default());
+
+        // A. Server-speaks-first without client sending any payload first
+        let mut bs = pool
+            .dial_tcp(banner_addr, None, Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!(bs.transport_kind(), "quic_tcp");
+        let mut banner = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), bs.read_to_end(&mut banner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(banner, b"SSH-2.0-FlitBanner\r\n");
+
+        // B. Half-close: client writes + shutdown(FIN), server streams 256 KiB cleanly
+        let mut hs = pool
+            .dial_tcp(hc_addr, None, Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!(hs.transport_kind(), "quic_tcp");
+        hs.write_all(b"GET /big").await.unwrap();
+        hs.shutdown().await.unwrap();
+        let mut got_big = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), hs.read_to_end(&mut got_big))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_big.len(), hc_payload.len());
+        assert_eq!(got_big, hc_payload);
+
+        // C. Dirty cancel of firehose stream MUST NOT disrupt concurrent echo streams
+        let mut hose = pool
+            .dial_tcp(hose_addr, None, Duration::from_secs(4))
+            .await
+            .unwrap();
+        let mut sample = [0u8; 4096];
+        hose.read_exact(&mut sample).await.unwrap();
+        drop(hose);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..6u8 {
+            let p = pool.clone();
+            tasks.spawn(async move {
+                let mut s = p
+                    .dial_tcp(echo_addr, None, Duration::from_secs(4))
+                    .await
+                    .unwrap();
+                assert_eq!(s.transport_kind(), "quic_tcp");
+                let msg = vec![0x40 + i; 16 * 1024];
+                s.write_all(&msg).await.unwrap();
+                let mut out = vec![0u8; msg.len()];
+                s.read_exact(&mut out).await.unwrap();
+                assert_eq!(out, msg);
+                s.shutdown().await.unwrap();
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+
+        let st = pool.stats();
+        assert!(st.quic_udp_alive);
+        assert!(st.quic_tcp_streams >= 9, "expected >=9 quic_tcp_streams, got {}", st.quic_tcp_streams);
+        assert_eq!(st.quic_tcp_fallbacks, 0);
+
+        let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn pool_dial_tcp_falls_back_to_tcp_lane_when_quic_udp_closed() {
+        let echo_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_lis.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let bundle = generate_server_bundle(&KeygenOptions {
+            host: "127.0.0.1".to_string(),
+            port: 443,
+            sni: "localhost".to_string(),
+            node_name: "test_qtcp_fb".to_string(),
+            lanes: 2,
+        })
+        .unwrap();
+        let tcp_listener = bind_dual_stack_tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let mut scfg = bundle.server_config.clone();
+        scfg.enable_quic_udp = false;
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = serve_with_shutdown(tcp_listener, scfg, rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut ccfg = FlitLaneNodeConfig::parse_share_link(&bundle.share_link).unwrap();
+        ccfg.port = tcp_port;
+        ccfg.tcp_quic_enabled = true;
+        let pool = NodeLanePool::new(ccfg, LanePoolOptions::default());
+
+        let mut s = pool
+            .dial_tcp(echo_addr, None, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(s.transport_kind(), "tcp_lane");
+        s.write_all(b"tcp-fallback-ok").await.unwrap();
+        let mut r = [0u8; 15];
+        s.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"tcp-fallback-ok");
+        assert!(pool.stats().quic_tcp_fallbacks >= 1);
 
         let _ = tx.send(true);
     }

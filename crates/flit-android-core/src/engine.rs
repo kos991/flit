@@ -116,6 +116,8 @@ pub struct FlitLaneSnapshot {
     pub quic_udp_hop_port: Option<u16>,
     pub quic_udp_sessions: u64,
     pub quic_udp_fallbacks: u64,
+    pub quic_tcp_streams: u64,
+    pub quic_tcp_fallbacks: u64,
 }
 
 impl From<LanePoolStats> for FlitLaneSnapshot {
@@ -131,6 +133,8 @@ impl From<LanePoolStats> for FlitLaneSnapshot {
             quic_udp_hop_port: s.quic_udp_hop_port,
             quic_udp_sessions: s.quic_udp_sessions,
             quic_udp_fallbacks: s.quic_udp_fallbacks,
+            quic_tcp_streams: s.quic_tcp_streams,
+            quic_tcp_fallbacks: s.quic_tcp_fallbacks,
         }
     }
 }

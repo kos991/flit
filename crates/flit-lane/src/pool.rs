@@ -92,6 +92,8 @@ pub struct LanePoolStats {
     pub quic_udp_hop_port: Option<u16>,
     pub quic_udp_sessions: u64,
     pub quic_udp_fallbacks: u64,
+    pub quic_tcp_streams: u64,
+    pub quic_tcp_fallbacks: u64,
 }
 
 struct LaneSlot {
@@ -359,6 +361,12 @@ impl NodeLanePool {
                 let _permit = sem_c.acquire_owned().await.ok()?;
                 let conn = Self::ensure_slot_connected(&inner, idx, timeout).await.ok()?;
                 Some(conn)
+            });
+        }
+        if self.inner.cfg.tcp_quic_enabled {
+            let q = Arc::clone(&self.inner.quic_udp);
+            tokio::spawn(async move {
+                let _ = q.warm(timeout).await;
             });
         }
         let mut ok_count = 0usize;
@@ -649,6 +657,8 @@ impl NodeLanePool {
             quic_udp_hop_port: qstats.hop_port,
             quic_udp_sessions: qstats.sessions,
             quic_udp_fallbacks: qstats.fallbacks,
+            quic_tcp_streams: qstats.tcp_streams,
+            quic_tcp_fallbacks: qstats.tcp_fallbacks,
         }
     }
 
@@ -932,6 +942,19 @@ impl NodeLanePool {
         timeout: Duration,
     ) -> Result<(LaneStream, bool)> {
         let target = TargetAddr::from_addr_and_domain(target_addr, target_domain);
+        if self.inner.cfg.tcp_quic_enabled {
+            match self
+                .inner
+                .quic_udp
+                .open_tcp_stream(target.clone(), timeout)
+                .await
+            {
+                Ok((qs, reused)) => return Ok((LaneStream::Quic(qs), reused)),
+                Err(_) => {
+                    self.inner.quic_udp.record_tcp_fallback();
+                }
+            }
+        }
         let (conn, from_pool) = self.pick_tcp_connection(timeout).await?;
         match conn.open_tcp_stream(target.clone()).await {
             Ok(s) => Ok((s, from_pool)),

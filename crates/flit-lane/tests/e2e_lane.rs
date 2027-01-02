@@ -2434,8 +2434,10 @@ async fn chrome_tls_handles_hello_retry_request_for_p256_server() {
         pin_sha256: Some(pin),
         skip_cert_verify: false,
         udp_quic_enabled: false,
+        tcp_quic_enabled: false,
         udp_hop_ports: None,
         udp_hop_interval_secs: 60,
+        dscp_ef: false,
     };
 
     let tcp = TcpStream::connect(addr).await.unwrap();
@@ -2583,6 +2585,7 @@ async fn server_cert_hot_reloads_on_file_update_and_keeps_old_cert_on_corrupt_fi
         max_skew_secs: 120,
         enable_quic_udp: false,
         quic_udp_addr: None,
+        enable_dscp_ef: false,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

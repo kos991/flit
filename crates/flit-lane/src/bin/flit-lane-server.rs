@@ -125,6 +125,7 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
             max_skew_secs: bundle.server_config.max_skew_secs,
             enable_quic_udp: bundle.server_config.enable_quic_udp,
             quic_udp_addr: bundle.server_config.quic_udp_addr,
+            enable_dscp_ef: bundle.server_config.enable_dscp_ef,
         };
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg)? + "\n")?;
         #[cfg(unix)]
