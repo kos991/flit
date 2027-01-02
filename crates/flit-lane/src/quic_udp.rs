@@ -500,6 +500,12 @@ impl QuicUdpCarrier {
         }
     }
 
+    /// Drops the active QUIC connection and clears the circuit breaker after a network switch.
+    pub async fn reset_on_network_change(&self) {
+        self.close().await;
+        self.record_success();
+    }
+
     fn is_circuit_open(&self) -> bool {
         let mut guard = self.circuit_open_until.lock().unwrap();
         if let Some(until) = *guard {
@@ -777,13 +783,17 @@ impl QuicLaneUdpSession {
     }
 
     pub async fn send_packet(&self, payload: &[u8]) -> io::Result<()> {
+        self.send_packet_to(&self.target, payload).await
+    }
+
+    pub async fn send_packet_to(&self, target: &TargetAddr, payload: &[u8]) -> io::Result<()> {
         let pid = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
         let max_dgram = self
             .active
             .conn
             .max_datagram_size()
             .unwrap_or(MAX_DGRAM_WIRE_SIZE);
-        let frames = encode_udp_datagrams(self.session_id, pid, &self.target, payload, max_dgram)?;
+        let frames = encode_udp_datagrams(self.session_id, pid, target, payload, max_dgram)?;
         for frame in frames {
             self.active
                 .conn

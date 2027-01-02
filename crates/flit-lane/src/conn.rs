@@ -11,17 +11,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::config::FlitLaneNodeConfig;
 use crate::sockopt::{raw_socket_fd, tune_lane_tcp};
 use crate::wire::{
-    BULK_PROMOTION_BYTES, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES, Frame,
-    INITIAL_STREAM_WINDOW, KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP, KIND_OPEN_UDP,
-    KIND_PING, KIND_PONG, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM,
-    TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_client_auth_record, build_shaped_data_frame,
-    encode_frame_into, extract_data_payload, read_and_verify_server_ack, read_frame,
+    ALIGNED_DATA_CHUNK_LEN, BULK_PROMOTION_BYTES, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES,
+    Frame, INITIAL_STREAM_WINDOW, KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP,
+    KIND_OPEN_UDP, KIND_PING, KIND_PONG, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD,
+    MAX_UDP_DATAGRAM, TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_client_auth_record,
+    build_shaped_data_frame, encode_frame_into, extract_data_payload, read_and_verify_server_ack,
+    read_frame,
 };
 
 pub struct StreamSendWindow {
@@ -135,15 +135,6 @@ pub struct LaneConnection {
     pings: Mutex<HashMap<u64, (Instant, oneshot::Sender<u64>)>>,
 }
 
-fn format_host_port(host: &str, port: u16) -> String {
-    let bare = host.trim().trim_matches(['[', ']']);
-    if bare.contains(':') {
-        format!("[{bare}]:{port}")
-    } else {
-        format!("{bare}:{port}")
-    }
-}
-
 impl LaneConnection {
     pub async fn connect(
         cfg: &FlitLaneNodeConfig,
@@ -154,12 +145,20 @@ impl LaneConnection {
     ) -> Result<Arc<Self>> {
         let is_express = cfg.lanes > 1 && lane_id == 0;
         let lane_role = if is_express { 0 } else { 1 };
-        let endpoint = format_host_port(&cfg.host, cfg.port);
+        let dial_start = Instant::now();
 
-        let tcp = tokio::time::timeout(dial_timeout, TcpStream::connect(&endpoint))
+        let candidates = tokio::time::timeout(
+            dial_timeout,
+            crate::legacy::resolve_host_happy_eyeballs(&cfg.host, cfg.port),
+        )
+        .await
+        .with_context(|| format!("DNS lookup timeout for {}:{}", cfg.host, cfg.port))??;
+        let rem_timeout = dial_timeout
+            .saturating_sub(dial_start.elapsed())
+            .max(Duration::from_millis(100));
+        let tcp = crate::server::connect_happy_eyeballs(&candidates, rem_timeout)
             .await
-            .with_context(|| format!("connect timeout to {endpoint}"))?
-            .with_context(|| format!("connect failed to {endpoint}"))?;
+            .with_context(|| format!("connect failed to {}:{}", cfg.host, cfg.port))?;
         tune_lane_tcp(&tcp, is_express);
         let raw_fd = raw_socket_fd(&tcp);
 
@@ -771,20 +770,16 @@ impl LaneConnection {
             &self.bulk_data_tx
         };
 
-        self.queued_bytes.fetch_add(allowed, Ordering::Relaxed);
-        if target_tx
-            .send(OutboundDataItem {
-                frame,
-                queued_len: allowed,
-                cancelled: Some(cancelled),
-            })
-            .await
-            .is_err()
-        {
-            self.queued_bytes.fetch_sub(allowed, Ordering::Relaxed);
+        let permit = target_tx.reserve().await.map_err(|_| {
             self.mark_closed();
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed"));
-        }
+            io::Error::new(io::ErrorKind::BrokenPipe, "lane writer closed")
+        })?;
+        self.queued_bytes.fetch_add(allowed, Ordering::Relaxed);
+        permit.send(OutboundDataItem {
+            frame,
+            queued_len: allowed,
+            cancelled: Some(cancelled),
+        });
         let tot = transferred.fetch_add(allowed as u64, Ordering::Relaxed) + allowed as u64;
         if tot >= BULK_PROMOTION_BYTES
             && promoted_bulk
@@ -1013,7 +1008,7 @@ impl AsyncWrite for NativeLaneStream {
             return Poll::Ready(Ok(0));
         }
         if this.write_fut.is_none() {
-            let take = buf.len().min(MAX_FRAME_PAYLOAD);
+            let take = buf.len().min(ALIGNED_DATA_CHUNK_LEN);
             let data = Bytes::copy_from_slice(&buf[..take]);
             this.write_fut = Some(Box::pin(Arc::clone(&this.conn).send_stream_chunk(
                 this.stream_id,
@@ -1159,6 +1154,15 @@ impl LaneUdpSession {
         }
     }
 
+    /// Sends a UDP datagram to an explicit destination on this session (Full-Cone NAT semantics).
+    pub async fn send_packet_to(&self, target: TargetAddr, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Native(u) => u.send_packet_to(&target, payload).await,
+            Self::Quic(u) => u.send_packet_to(&target, payload).await,
+            Self::Legacy(u) => u.send_packet(payload).await,
+        }
+    }
+
     pub async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Native(u) => u.recv_packet(buf).await,
@@ -1183,6 +1187,10 @@ impl NativeLaneUdpSession {
     }
 
     pub async fn send_packet(&self, payload: &[u8]) -> io::Result<()> {
+        self.send_packet_to(&self.default_target, payload).await
+    }
+
+    pub async fn send_packet_to(&self, target: &TargetAddr, payload: &[u8]) -> io::Result<()> {
         if payload.len() > MAX_UDP_DATAGRAM {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1190,7 +1198,7 @@ impl NativeLaneUdpSession {
             ));
         }
         let mut wire = Vec::with_capacity(24 + payload.len());
-        self.default_target.encode(&mut wire);
+        target.encode(&mut wire);
         wire.extend_from_slice(payload);
         let frame = Frame::new(KIND_DATA, self.stream_id, Bytes::from(wire));
         // Route small Express UDP (<= 512B, e.g. DNS) via priority ctrl_tx; larger UDP via data_tx
@@ -1200,22 +1208,16 @@ impl NativeLaneUdpSession {
                 .send(frame)
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lane ctrl closed"))?;
         } else {
+            let permit = self.conn.bulk_data_tx.reserve().await.map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "lane data closed")
+            })?;
             let len = payload.len();
             self.conn.queued_bytes.fetch_add(len, Ordering::Relaxed);
-            if self
-                .conn
-                .bulk_data_tx
-                .send(OutboundDataItem {
-                    queued_len: len,
-                    frame,
-                    cancelled: None,
-                })
-                .await
-                .is_err()
-            {
-                self.conn.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "lane data closed"));
-            }
+            permit.send(OutboundDataItem {
+                queued_len: len,
+                frame,
+                cancelled: None,
+            });
         }
         Ok(())
     }

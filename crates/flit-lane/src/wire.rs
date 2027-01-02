@@ -12,6 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const FRAME_HEADER_LEN: usize = 7;
 pub const MAX_FRAME_PAYLOAD: usize = 32 * 1024;
+/// Payload chunk size aligned so `FRAME_HEADER_LEN + ALIGNED_DATA_CHUNK_LEN == 32 KiB`
+/// (exact 2x16 KiB TLS 1.3 records), eliminating 7-byte trailing TLS stub records while
+/// staying 100% wire-compatible with `MAX_FRAME_PAYLOAD` decoders.
+pub const ALIGNED_DATA_CHUNK_LEN: usize = MAX_FRAME_PAYLOAD - FRAME_HEADER_LEN;
 pub const MAX_UDP_DATAGRAM: usize = 16 * 1024;
 pub const INITIAL_STREAM_WINDOW: i64 = 16 * 1024 * 1024;
 pub const WINDOW_REPLENISH_THRESHOLD: usize = 4 * 1024 * 1024;

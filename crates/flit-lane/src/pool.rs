@@ -349,6 +349,23 @@ impl NodeLanePool {
         self.inner.quic_udp.close().await;
     }
 
+    /// Immediately evicts all sockets bound to a stale network interface (e.g. WiFi <-> 5G
+    /// handover or WAN redial) and resets the QUIC UDP circuit breaker so subsequent dials
+    /// reconnect cleanly on the new network without waiting for idle/keepalive timeouts.
+    pub async fn on_network_change(&self) {
+        self.inner.release_epoch.fetch_add(1, Ordering::AcqRel);
+        for slot in &self.inner.slots {
+            if let Some(c) = slot.active.write().unwrap().take() {
+                c.mark_closed();
+            }
+        }
+        let ov: Vec<_> = self.inner.overflow.write().unwrap().drain(..).collect();
+        for (c, _) in ov {
+            c.mark_closed();
+        }
+        self.inner.quic_udp.reset_on_network_change().await;
+    }
+
     /// Non-blocking hint to replenish any cold floor lane slots (`0..warm_target`) in the background.
     pub fn hint_replenish(&self) {
         let target = self.inner.warm_target();
@@ -1074,6 +1091,12 @@ impl LanePoolRegistry {
     pub async fn retire_all(&self) {
         for pool in self.pools.values() {
             pool.release_warm().await;
+        }
+    }
+
+    pub async fn on_network_change(&self) {
+        for pool in self.pools.values() {
+            pool.on_network_change().await;
         }
     }
 

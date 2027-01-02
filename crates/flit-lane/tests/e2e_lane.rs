@@ -2103,3 +2103,288 @@ async fn fair_bulk_queue_prevents_32kib_starvation_on_shared_lane() {
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn aligned_bulk_frame_fits_exact_tls13_records_without_7b_tail() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        flit_lane::wire::ALIGNED_DATA_CHUNK_LEN + flit_lane::wire::FRAME_HEADER_LEN,
+        32 * 1024,
+        "aligned bulk frame (header + payload) must equal exact 2x16KiB TLS 1.3 records"
+    );
+
+    let (real_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) =
+        spawn_test_server(None).await;
+
+    // Transparent TCP observer counting 24-byte TLS 1.3 ApplicationData records (7B plaintext + 1B type + 16B tag)
+    let obs_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let obs_addr = obs_lis.local_addr().unwrap();
+    let c2s_7b_tails = Arc::new(AtomicUsize::new(0));
+    let s2c_7b_tails = Arc::new(AtomicUsize::new(0));
+    let c2s_cnt = Arc::clone(&c2s_7b_tails);
+    let s2c_cnt = Arc::clone(&s2c_7b_tails);
+    tokio::spawn(async move {
+        while let Ok((c, _)) = obs_lis.accept().await {
+            let c2s_c = Arc::clone(&c2s_cnt);
+            let s2c_c = Arc::clone(&s2c_cnt);
+            tokio::spawn(async move {
+                let Ok(s) = TcpStream::connect(real_srv_addr).await else { return };
+                let (cr, cw) = c.into_split();
+                let (sr, sw) = s.into_split();
+                let relay = |mut r: tokio::net::tcp::OwnedReadHalf,
+                             mut w: tokio::net::tcp::OwnedWriteHalf,
+                             cnt: Arc<AtomicUsize>| async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 32768];
+                    while let Ok(n) = r.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        while buf.len() >= 5 {
+                            let rtype = buf[0];
+                            let rlen = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                            if buf.len() < 5 + rlen {
+                                break;
+                            }
+                            if rtype == 0x17 && rlen == 7 + 1 + 16 {
+                                cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                            buf.drain(..5 + rlen);
+                        }
+                        if w.write_all(&tmp[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::join!(relay(cr, sw, c2s_c), relay(sr, cw, s2c_c));
+            });
+        }
+    });
+
+    let total_len = 16 * flit_lane::wire::ALIGNED_DATA_CHUNK_LEN;
+    let target_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = target_lis.accept().await {
+            let mut got = vec![0u8; total_len];
+            s.read_exact(&mut got).await.unwrap();
+            s.write_all(&got).await.unwrap();
+            // Keep target open until client finishes reading so no standalone 7B FIN frame arrives
+            let _ = s.read(&mut [0u8; 1]).await;
+        }
+    });
+
+    node_cfg.host = "127.0.0.1".to_string();
+    node_cfg.port = obs_addr.port();
+    node_cfg.lanes = 2;
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let mut stream = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+
+    let payload = vec![0x7Cu8; total_len];
+    stream.write_all(&payload).await.unwrap();
+    let mut back = vec![0u8; total_len];
+    stream.read_exact(&mut back).await.unwrap();
+    assert_eq!(back, payload);
+    assert_eq!(
+        c2s_7b_tails.load(Ordering::Relaxed),
+        0,
+        "client bulk frames must not emit 7-byte tail TLS records"
+    );
+    assert_eq!(
+        s2c_7b_tails.load(Ordering::Relaxed),
+        0,
+        "server bulk frames must not emit 7-byte tail TLS records"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn cancelled_upload_under_backpressure_never_leaks_queued_bytes() {
+    let (real_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) =
+        spawn_test_server(None).await;
+
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let proxy_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((c, _)) = proxy_lis.accept().await {
+            let _ = socket2::SockRef::from(&c).set_recv_buffer_size(8 * 1024);
+            let Ok(s) = TcpStream::connect(real_srv_addr).await else { return };
+            let _ = socket2::SockRef::from(&s).set_send_buffer_size(8 * 1024);
+            let (mut cr, mut cw) = c.into_split();
+            let (mut sr, mut sw) = s.into_split();
+            let mut grx = gate_rx.clone();
+            let up = async move {
+                let mut total = 0usize;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = cr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    // Let TLS handshake + auth pass, then pause uplink until gate opens
+                    if total > 4096 && !*grx.borrow() {
+                        let _ = grx.changed().await;
+                    }
+                    if sw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let down = async move {
+                let _ = tokio::io::copy(&mut sr, &mut cw).await;
+            };
+            tokio::join!(up, down);
+        }
+    });
+
+    let target_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = target_lis.accept().await {
+            let mut sink = [0u8; 16384];
+            while let Ok(n) = s.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+
+    node_cfg.host = "127.0.0.1".to_string();
+    node_cfg.port = proxy_addr.port();
+    let conn = flit_lane::LaneConnection::connect(
+        &node_cfg,
+        1,
+        1,
+        flit_lane::conn::RollPolicy {
+            max_bytes: u64::MAX,
+            max_age: Duration::from_secs(600),
+            on_threshold: None,
+            on_dirty_retire: None,
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+
+    // Write until blocked on bulk_data_tx (cap 8) + paused socket, then cancel & drop stream
+    {
+        let mut s = conn
+            .open_tcp_stream(flit_lane::wire::TargetAddr::Socket(target_addr))
+            .await
+            .unwrap();
+        let chunk = vec![0x55u8; 32 * 1024];
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            for _ in 0..128 {
+                if s.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    // Release proxy gate so all actually-enqueued items drain completely
+    let _ = gate_tx.send(true);
+    for _ in 0..30 {
+        if conn.queued_bytes() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        conn.queued_bytes(),
+        0,
+        "cancelling blocked upload must never leak conn.queued_bytes"
+    );
+
+    conn.mark_closed();
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn network_change_evicts_warm_lanes_and_allows_immediate_reconnect() {
+    let (_srv_addr, node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    let target_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_lis.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = target_lis.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    assert!(pool.warm_all(Duration::from_secs(3)).await.unwrap() >= 2);
+    let s1 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    let gen1 = s1.conn_generation();
+    drop(s1);
+
+    pool.on_network_change().await;
+    assert_eq!(pool.stats().live, 0, "on_network_change must evict all stale lanes immediately");
+
+    let mut s2 = pool.dial_tcp(target_addr, None, Duration::from_secs(3)).await.unwrap();
+    assert!(s2.conn_generation() > gen1, "post-network-change dial must use fresh generation");
+    s2.write_all(b"NETOK").await.unwrap();
+    let mut r = [0u8; 5];
+    s2.read_exact(&mut r).await.unwrap();
+    assert_eq!(&r, b"NETOK");
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn native_udp_session_send_packet_to_reaches_multiple_targets() {
+    let (_srv_addr, mut node_cfg, _srv_cfg, shutdown_tx, srv_task) = spawn_test_server(None).await;
+    node_cfg.udp_quic_enabled = false;
+
+    let spawn_echo = || async {
+        let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = u.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            while let Ok((n, peer)) = u.recv_from(&mut b).await {
+                let _ = u.send_to(&b[..n], peer).await;
+            }
+        });
+        addr
+    };
+    let echo1 = spawn_echo().await;
+    let echo2 = spawn_echo().await;
+
+    let pool = NodeLanePool::new(node_cfg, LanePoolOptions::default());
+    let sess = pool.dial_udp(echo1, None, Duration::from_secs(3)).await.unwrap();
+
+    sess.send_packet(b"to-one").await.unwrap();
+    let mut rbuf = [0u8; 128];
+    let (n1, p1) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&rbuf[..n1], b"to-one");
+    assert_eq!(p1, echo1);
+
+    sess.send_packet_to(flit_lane::wire::TargetAddr::Socket(echo2), b"to-two")
+        .await
+        .unwrap();
+    let (n2, p2) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&rbuf[..n2], b"to-two");
+    assert_eq!(p2, echo2);
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_task.await;
+}

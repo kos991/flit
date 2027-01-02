@@ -15,11 +15,12 @@ use crate::config::ServerConfig;
 use crate::conn::StreamSendWindow;
 use crate::sockopt::tune_server_lane_tcp;
 use crate::wire::{
-    AUTH_HEADER_LEN, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES, Frame, INITIAL_STREAM_WINDOW,
-    KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP, KIND_OPEN_UDP, KIND_PING, KIND_RST,
-    KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM, ReplayGuard, TargetAddr,
-    WINDOW_REPLENISH_THRESHOLD, build_server_ack_record, build_shaped_data_frame,
-    encode_frame_into, extract_data_payload, read_frame, verify_client_auth_header,
+    ALIGNED_DATA_CHUNK_LEN, AUTH_HEADER_LEN, COALESCE_RECORD_TARGET, FIRST_BURST_PRIO_BYTES,
+    Frame, INITIAL_STREAM_WINDOW, KIND_DATA, KIND_DATA_PAD, KIND_FIN, KIND_OPEN_TCP,
+    KIND_OPEN_UDP, KIND_PING, KIND_RST, KIND_WINDOW_UPDATE, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM,
+    ReplayGuard, TargetAddr, WINDOW_REPLENISH_THRESHOLD, build_server_ack_record,
+    build_shaped_data_frame, encode_frame_into, extract_data_payload, read_frame,
+    verify_client_auth_header,
 };
 
 struct SharedServerState {
@@ -877,7 +878,7 @@ async fn spawn_server_tcp_relay(
     let abort_down = abort_tx.clone();
     let cancel_down = Arc::clone(&cancelled);
     let download = async move {
-        let mut buf = vec![0u8; MAX_FRAME_PAYLOAD];
+        let mut buf = vec![0u8; ALIGNED_DATA_CHUNK_LEN];
         let mut sent_bytes: u64 = 0;
         let mut frame_idx: u32 = 0;
         let mut used_bulk = false;
