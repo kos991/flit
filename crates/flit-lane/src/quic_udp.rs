@@ -28,7 +28,9 @@ use crate::legacy::hy2::{
     write_varint,
 };
 use crate::legacy::resolve_host_happy_eyeballs;
-use crate::server::resolve_target;
+use crate::server::{
+    bind_outbound_dual_stack_udp, canonical_socket_addr, map_udp_target_for_socket, resolve_target,
+};
 use crate::sockopt::apply_dscp_ef_udp;
 use crate::wire::{
     MAX_UDP_DATAGRAM, ReplayGuard, TargetAddr, build_client_auth_record, build_server_ack_record,
@@ -434,7 +436,7 @@ pub struct QuicUdpCarrier {
     circuit_open_until: Mutex<Option<Instant>>,
     sessions_opened: AtomicU64,
     fallback_count: AtomicU64,
-    last_hop_port: AtomicU16,
+    last_hop_port: Arc<AtomicU16>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -455,7 +457,7 @@ impl QuicUdpCarrier {
             circuit_open_until: Mutex::new(None),
             sessions_opened: AtomicU64::new(0),
             fallback_count: AtomicU64::new(0),
-            last_hop_port: AtomicU16::new(0),
+            last_hop_port: Arc::new(AtomicU16::new(0)),
         }
     }
 
@@ -542,7 +544,7 @@ impl QuicUdpCarrier {
             return Ok(Arc::clone(cur));
         }
         let cap = timeout.min(QUIC_CONNECT_CAP);
-        match tokio::time::timeout(cap, self.connect_once()).await {
+        match tokio::time::timeout(cap, self.connect_once(cap)).await {
             Ok(Ok(conn)) => {
                 self.record_success();
                 let arc = Arc::new(conn);
@@ -560,12 +562,32 @@ impl QuicUdpCarrier {
         }
     }
 
-    async fn connect_once(&self) -> Result<QuicUdpActiveConn> {
+    async fn connect_once(&self, total_budget: Duration) -> Result<QuicUdpActiveConn> {
         let candidates = resolve_host_happy_eyeballs(&self.cfg.host, self.cfg.port).await?;
-        let remote = *candidates
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("no resolved address for {}", self.cfg.host))?;
+        let attempt_list: Vec<SocketAddr> = candidates.into_iter().take(4).collect();
+        ensure!(!attempt_list.is_empty(), "no resolved address for {}", self.cfg.host);
 
+        let per_attempt = if attempt_list.len() > 1 {
+            (total_budget / 2).max(Duration::from_millis(800))
+        } else {
+            total_budget
+        };
+        let mut last_err = None;
+        for remote in attempt_list {
+            match tokio::time::timeout(per_attempt, self.connect_to_addr(remote)).await {
+                Ok(Ok(active)) => return Ok(active),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {
+                    last_err = Some(anyhow::anyhow!(
+                        "flit-lane QUIC UDP handshake to {remote} timed out"
+                    ))
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all QUIC UDP candidates failed")))
+    }
+
+    async fn connect_to_addr(&self, remote: SocketAddr) -> Result<QuicUdpActiveConn> {
         let hop_range = self.cfg.udp_hop_ports.filter(|(lo, hi)| lo < hi);
         let initial_hop_port = match hop_range {
             Some((lo, hi)) => pick_random_port(lo, hi),
@@ -670,6 +692,7 @@ impl QuicUdpCarrier {
         let (hop_stop, mut hop_stop_rx) = watch::channel(false);
         if let Some((lo, hi)) = hop_range {
             let hop_port_bg = Arc::clone(&hop_port);
+            let last_hop_bg = Arc::clone(&self.last_hop_port);
             let conn_bg = conn.clone();
             let base_secs = self.cfg.udp_hop_interval_secs.max(1);
             tokio::spawn(async move {
@@ -700,6 +723,7 @@ impl QuicUdpCarrier {
                                 next = if cur < hi { cur + 1 } else { lo };
                             }
                             hop_port_bg.store(next, Ordering::Relaxed);
+                            last_hop_bg.store(next, Ordering::Relaxed);
                         }
                     }
                 }
@@ -919,12 +943,19 @@ async fn handle_quic_connection(
         }
     });
 
-    // Wait for the client's first HTTP/3 request stream to decide auth vs decoy.
+    // Wait for the client's HTTP/3 request stream to decide auth vs decoy.
     let authenticated = Arc::new(AtomicBool::new(false));
+    let unauthed_streams = Arc::new(AtomicU32::new(0));
     let conn_bi = conn.clone();
     let auth_flag = Arc::clone(&authenticated);
 
     while let Ok((mut send, mut recv)) = conn_bi.accept_bi().await {
+        if !auth_flag.load(Ordering::Acquire)
+            && unauthed_streams.fetch_add(1, Ordering::Relaxed) >= 32
+        {
+            conn_bi.close(0u32.into(), b"too many unauthenticated streams");
+            break;
+        }
         let toks = Arc::clone(&tokens);
         let rep = Arc::clone(&replay);
         let flag = Arc::clone(&auth_flag);
@@ -936,11 +967,18 @@ async fn handle_quic_connection(
             };
             let auth_hdr = hdrs
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("x-flit-auth"))
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("x-flit-auth")
+                        || k.eq_ignore_ascii_case("x-session-token")
+                })
                 .map(|(_, v)| v.as_str());
             let verified = auth_hdr
                 .and_then(|b64| URL_SAFE_NO_PAD.decode(b64.as_bytes()).ok())
-                .and_then(|raw| verify_client_auth_header(&raw, &toks, max_skew_secs, &rep));
+                .and_then(|raw| {
+                    let v = verify_client_auth_header(&raw, &toks, max_skew_secs, &rep)?;
+                    (raw.len() == v.total_auth_len && v.lane_role == QUIC_AUTH_ROLE_UDP)
+                        .then_some(v)
+                });
 
             if let Some(v) = verified {
                 let ack = build_server_ack_record(&v.matched_token, &v.nonce);
@@ -1016,6 +1054,19 @@ async fn serve_h3_decoy(
     Ok(())
 }
 
+fn sanitize_http_token_or_path(raw: &str, require_leading_slash: bool, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .take_while(|&c| c.is_ascii() && c > ' ' && c != '\x7f')
+        .take(512)
+        .collect();
+    if cleaned.is_empty() || (require_leading_slash && !cleaned.starts_with('/')) {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
 async fn fetch_decoy_response(
     fallback_addr: Option<SocketAddr>,
     method: &str,
@@ -1031,9 +1082,11 @@ async fn fetch_decoy_response(
         } else {
             "GET"
         };
-        let safe_path = if path.starts_with('/') { path } else { "/" };
+        let safe_path = sanitize_http_token_or_path(path, true, "/");
+        let safe_authority = sanitize_http_token_or_path(authority, false, "localhost");
+        // Use HTTP/1.0 so local Nginx never emits Transfer-Encoding: chunked into H3 DATA frames
         let req = format!(
-            "{safe_method} {safe_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            "{safe_method} {safe_path} HTTP/1.0\r\nHost: {safe_authority}\r\nConnection: close\r\n\r\n"
         );
         if tcp.write_all(req.as_bytes()).await.is_ok() {
             let mut raw = Vec::with_capacity(4096);
@@ -1135,18 +1188,13 @@ fn spawn_server_quic_udp_session(
         },
     );
 
-    let prefer_v6 = matches!(initial_target, TargetAddr::Socket(SocketAddr::V6(_)));
+    let _ = initial_target;
     let conn_bg = conn.clone();
     let sessions_bg = Arc::clone(sessions);
     let closed_bg = Arc::clone(&closed);
 
     tokio::spawn(async move {
-        let sock = if prefer_v6 {
-            UdpSocket::bind("[::]:0").await
-        } else {
-            UdpSocket::bind("0.0.0.0:0").await
-        };
-        let Ok(sock) = sock else {
+        let Ok((sock, socket_is_v6)) = bind_outbound_dual_stack_udp() else {
             closed_bg.store(true, Ordering::Release);
             sessions_bg.lock().unwrap().remove(&sid);
             return;
@@ -1166,13 +1214,15 @@ fn spawn_server_quic_udp_session(
                 maybe_out = rx.recv() => {
                     let Some((dst, payload)) = maybe_out else { break; };
                     if let Ok(dst_sa) = resolve_target(&dst).await {
-                        let _ = sock.send_to(&payload, dst_sa).await;
+                        let send_sa = map_udp_target_for_socket(dst_sa, socket_is_v6);
+                        let _ = sock.send_to(&payload, send_sa).await;
                     }
                     sleep.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE_TIMEOUT);
                 }
                 recv_res = sock.recv_from(&mut rbuf) => {
                     match recv_res {
                         Ok((n, peer)) if n > 0 => {
+                            let peer = canonical_socket_addr(peer);
                             let max_dgram = conn_bg.max_datagram_size().unwrap_or(MAX_DGRAM_WIRE_SIZE);
                             let from = TargetAddr::Socket(peer);
                             let pid = next_pid;
@@ -1415,6 +1465,223 @@ mod tests {
         assert_eq!(&rbuf[..n], payload);
         assert_eq!(peer, echo_addr);
         assert!(pool.stats().quic_udp_fallbacks >= 1);
+
+        let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn quic_udp_decoy_sanitizes_crlf_and_uses_http10() {
+        let fb_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_lis.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_c = Arc::clone(&captured);
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = fb_lis.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                *cap_c.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = s
+                    .write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nCLEAN_DECOY")
+                    .await;
+            }
+        });
+
+        let (status, _ct, body) = fetch_decoy_response(
+            Some(fb_addr),
+            "GET",
+            "/ok\r\nX-Injected: evil",
+            "flit.wwa.im\r\nX-Evil: 1",
+        )
+        .await;
+        assert_eq!(status, "200");
+        assert_eq!(body, b"CLEAN_DECOY");
+        let raw_req = captured.lock().unwrap().clone();
+        assert!(
+            raw_req.contains(" HTTP/1.0\r\n"),
+            "decoy backend request must use HTTP/1.0 to avoid chunked encoding, got: {raw_req:?}"
+        );
+        assert!(
+            !raw_req.contains("X-Injected") && !raw_req.contains("X-Evil"),
+            "decoy backend request must sanitize CRLF header injection, got: {raw_req:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_udp_auth_rejects_wrong_role_and_truncated_padding_and_accepts_alt_header() {
+        let bundle = generate_server_bundle(&KeygenOptions {
+            host: "127.0.0.1".to_string(),
+            port: 443,
+            sni: "localhost".to_string(),
+            node_name: "test_qauth".to_string(),
+            lanes: 2,
+        })
+        .unwrap();
+        let tcp_listener = bind_dual_stack_tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let probe_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = probe_udp.local_addr().unwrap();
+        drop(probe_udp);
+
+        let mut scfg = bundle.server_config.clone();
+        scfg.listen_addr = tcp_listener.local_addr().unwrap();
+        scfg.quic_udp_addr = Some(udp_addr);
+        scfg.enable_quic_udp = true;
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = serve_with_shutdown(tcp_listener, scfg, rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut ccfg = FlitLaneNodeConfig::parse_share_link(&bundle.share_link).unwrap();
+        ccfg.port = udp_addr.port();
+
+        let ep = {
+            let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut rcfg = ccfg.build_quic_client_config().unwrap();
+            rcfg.alpn_protocols = vec![b"h3".to_vec()];
+            let qc = quinn::crypto::rustls::QuicClientConfig::try_from(rcfg).unwrap();
+            ep.set_default_client_config(ClientConfig::new(Arc::new(qc)));
+            ep
+        };
+        let conn = ep.connect(udp_addr, "localhost").unwrap().await.unwrap();
+
+        let send_auth = |hdr_name: &str, wire: &[u8]| {
+            let c = conn.clone();
+            let hname = hdr_name.to_string();
+            let b64 = URL_SAFE_NO_PAD.encode(wire);
+            async move {
+                let (mut s, mut r) = c.open_bi().await.unwrap();
+                let f = qpack_encode_fields(&[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", "localhost"),
+                    (":path", "/"),
+                    (&hname, &b64),
+                    ("content-length", "0"),
+                ]);
+                s.write_all(&h3_headers_frame(&f)).await.unwrap();
+                s.finish().unwrap();
+                loop {
+                    let ft = read_varint_quic(&mut r).await.unwrap();
+                    let fl = read_varint_quic(&mut r).await.unwrap() as usize;
+                    let mut body = vec![0u8; fl];
+                    r.read_exact(&mut body).await.unwrap();
+                    if ft == H3_FRAME_HEADERS {
+                        return qpack_decode(&body).unwrap();
+                    }
+                }
+            }
+        };
+
+        // 1. Wrong lane_role (0 instead of 0xFE) must NOT authenticate
+        let wrong_role = build_client_auth_record(&ccfg.token, 0);
+        let h1 = send_auth("x-flit-auth", &wrong_role.wire).await;
+        assert!(
+            !h1.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-flit-ack")),
+            "QUIC auth must reject non-UDP lane_role=0"
+        );
+
+        // 2. Truncated padding (raw.len() != total_auth_len) must NOT authenticate
+        let trunc = build_client_auth_record(&ccfg.token, QUIC_AUTH_ROLE_UDP);
+        let h2 = send_auth("x-flit-auth", &trunc.wire[..trunc.wire.len() - 4]).await;
+        assert!(
+            !h2.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-flit-ack")),
+            "QUIC auth must reject truncated padding record"
+        );
+
+        // 3. Valid record sent via alternative generic header `x-session-token` must authenticate
+        let ok_rec = build_client_auth_record(&ccfg.token, QUIC_AUTH_ROLE_UDP);
+        let h3 = send_auth("x-session-token", &ok_rec.wire).await;
+        let ack_b64 = h3
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-flit-ack"))
+            .map(|(_, v)| v.as_str())
+            .expect("x-session-token header must be accepted by server");
+        let ack_bytes = URL_SAFE_NO_PAD.decode(ack_b64.as_bytes()).unwrap();
+        verify_server_ack_record(&ack_bytes, &ccfg.token, &ok_rec.nonce).unwrap();
+
+        let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn quic_udp_session_supports_full_cone_dual_stack_and_circuit_reset_on_network_change() {
+        let echo4 = spawn_udp_echo().await;
+        let echo6_opt = match UdpSocket::bind("[::1]:0").await {
+            Ok(s) => {
+                let a = s.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let mut b = vec![0u8; MAX_UDP_DATAGRAM];
+                    while let Ok((n, peer)) = s.recv_from(&mut b).await {
+                        let _ = s.send_to(&b[..n], peer).await;
+                    }
+                });
+                Some(a)
+            }
+            Err(_) => None,
+        };
+
+        let bundle = generate_server_bundle(&KeygenOptions {
+            host: "127.0.0.1".to_string(),
+            port: 443,
+            sni: "localhost".to_string(),
+            node_name: "test_qcone".to_string(),
+            lanes: 2,
+        })
+        .unwrap();
+        let tcp_listener = bind_dual_stack_tcp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let probe_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = probe_udp.local_addr().unwrap();
+        drop(probe_udp);
+
+        let mut scfg = bundle.server_config.clone();
+        scfg.listen_addr = tcp_listener.local_addr().unwrap();
+        scfg.quic_udp_addr = Some(udp_addr);
+        scfg.enable_quic_udp = true;
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = serve_with_shutdown(tcp_listener, scfg, rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut ccfg = FlitLaneNodeConfig::parse_share_link(&bundle.share_link).unwrap();
+        ccfg.port = udp_addr.port();
+        let carrier = QuicUdpCarrier::new(ccfg);
+
+        // Trip circuit breaker, then verify reset_on_network_change clears it immediately
+        carrier.record_failure();
+        carrier.record_failure();
+        assert!(carrier.is_circuit_open(), "2 failures must open QUIC circuit");
+        carrier.reset_on_network_change().await;
+        assert!(!carrier.is_circuit_open(), "reset_on_network_change must clear circuit breaker");
+
+        // Open session with Domain initial_target and send to BOTH v6 (if available) and v4!
+        let sess = carrier
+            .open_session(
+                TargetAddr::Domain("localhost".to_string(), echo4.port()),
+                Duration::from_secs(4),
+            )
+            .await
+            .unwrap();
+        let mut rbuf = vec![0u8; 1024];
+        if let Some(echo6) = echo6_opt {
+            sess.send_packet_to(&TargetAddr::Socket(echo6), b"quic-v6")
+                .await
+                .unwrap();
+            let (n6, p6) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+                .await
+                .expect("QUIC dual-stack v6 echo timed out")
+                .unwrap();
+            assert_eq!(&rbuf[..n6], b"quic-v6");
+            assert_eq!(p6, echo6);
+        }
+        sess.send_packet_to(&TargetAddr::Socket(echo4), b"quic-v4")
+            .await
+            .unwrap();
+        let (n4, p4) = tokio::time::timeout(Duration::from_secs(3), sess.recv_packet(&mut rbuf))
+            .await
+            .expect("QUIC dual-stack v4 echo timed out")
+            .unwrap();
+        assert_eq!(&rbuf[..n4], b"quic-v4");
+        assert_eq!(p4, echo4);
 
         let _ = tx.send(true);
     }
