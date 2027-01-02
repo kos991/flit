@@ -1178,7 +1178,7 @@ async fn closed_upload_with_residual_outbound_backlog_is_skipped_for_clean_idle_
         let acc = tokio::spawn(async move { lis.accept().await.unwrap().0 });
         let cli = TcpStream::connect(addr).await.unwrap();
         let _srv_hold = acc.await.unwrap();
-        flit_lane::sockopt::tune_lane_tcp(&cli, false);
+        flit_lane::sockopt::tune_lane_tcp(&cli, false, false);
         let mut val: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         let rc = unsafe {
@@ -1192,6 +1192,21 @@ async fn closed_upload_with_residual_outbound_backlog_is_skipped_for_clean_idle_
         };
         assert_eq!(rc, 0);
         assert_eq!(val, 128 * 1024);
+        // Verify default Express Lane tuning does NOT stamp public DSCP EF (184) unless opted in
+        flit_lane::sockopt::tune_lane_tcp(&cli, true, false);
+        let mut tos: libc::c_int = -1;
+        let mut tlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc_tos = unsafe {
+            libc::getsockopt(
+                cli.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                (&mut tos as *mut libc::c_int).cast(),
+                &mut tlen,
+            )
+        };
+        assert_eq!(rc_tos, 0);
+        assert_eq!(tos, 0, "default express lane must not set public DSCP EF");
     }
 
     // Put a controllable TCP relay in front of flit-lane-server so we can freeze ONLY Data Lane 1's

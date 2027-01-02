@@ -756,13 +756,14 @@ async fn run_authenticated_lane(
                         Err(mpsc::error::TryRecvError::Disconnected) => prio_open = false,
                     }
                 }
-                if bulk_open && coalesce_buf.len() < record_target {
-                    if let Some(item) = bulk_queue_w.try_pop() {
-                        if !is_cancelled(&item) {
-                            let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
-                        }
-                        continue;
+                if bulk_open
+                    && coalesce_buf.len() < record_target
+                    && let Some(item) = bulk_queue_w.try_pop()
+                {
+                    if !is_cancelled(&item) {
+                        let _ = encode_frame_into(&mut coalesce_buf, &item.frame);
                     }
+                    continue;
                 }
                 break;
             }
