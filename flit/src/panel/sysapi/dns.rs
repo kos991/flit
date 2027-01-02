@@ -89,7 +89,7 @@ impl Default for DnsPrefs {
     fn default() -> Self {
         Self {
             adblock_enabled: true,
-            ip_selector_enabled: true,
+            ip_selector_enabled: false,
         }
     }
 }
@@ -111,17 +111,12 @@ pub(super) fn save_prefs(prefs: &DnsPrefs) {
 }
 
 fn default_adblock_subs(base_url: Option<&str>) -> Vec<AdblockSub> {
-    let (awavenue_url, hagezi_url) = if let Some(base) = base_url {
+    let awavenue_url = if let Some(base) = base_url {
         let base = base.trim_end_matches('/');
-        (
-            format!("{base}/rules/awavenue_ads.txt"),
-            format!("{base}/rules/hagezi_multi_normal.txt"),
-        )
+        format!("{base}/rules/awavenue_ads.txt")
     } else {
-        (
-            "https://gcore.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/AWAvenue-Ads-Rule.txt".to_owned(),
-            "https://gcore.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt".to_owned(),
-        )
+        "https://gcore.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/AWAvenue-Ads-Rule.txt"
+            .to_owned()
     };
     vec![
         AdblockSub {
@@ -134,9 +129,20 @@ fn default_adblock_subs(base_url: Option<&str>) -> Vec<AdblockSub> {
             last_error: String::new(),
         },
         AdblockSub {
-            id: "hagezi_multi_normal".to_owned(),
-            name: "HaGeZi Multi Normal".to_owned(),
-            url: hagezi_url,
+            id: "hagezi_multi_pro".to_owned(),
+            name: "HaGeZi Multi Pro".to_owned(),
+            url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt"
+                .to_owned(),
+            enabled: true,
+            rule_count: 0,
+            updated_at: String::new(),
+            last_error: String::new(),
+        },
+        AdblockSub {
+            id: "anti_ad_pcdn".to_owned(),
+            name: "anti-AD PCDN 专项规则".to_owned(),
+            url: "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/discretion/pcdn.txt"
+                .to_owned(),
             enabled: true,
             rule_count: 0,
             updated_at: String::new(),
@@ -844,6 +850,22 @@ fn normalize_sub_url(raw: &str) -> Result<String, String> {
     Ok(parsed.to_string())
 }
 
+fn is_bare_domain_rule(line: &str) -> bool {
+    if line.is_empty() || line.len() > 253 || !line.contains('.') {
+        return false;
+    }
+    if line.parse::<Ipv4Addr>().is_ok() {
+        return false;
+    }
+    line.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 pub(super) fn sanitize_adblock_rules(body: &str) -> String {
     let mut out = String::new();
     for line in body.lines() {
@@ -852,8 +874,14 @@ pub(super) fn sanitize_adblock_rules(body: &str) -> String {
             continue;
         }
         if t.len() <= 512 && !t.chars().any(char::is_control) {
-            out.push_str(t);
-            out.push('\n');
+            if is_bare_domain_rule(t) {
+                out.push_str("||");
+                out.push_str(t);
+                out.push_str("^\n");
+            } else {
+                out.push_str(t);
+                out.push('\n');
+            }
         }
     }
     out
@@ -1300,9 +1328,13 @@ mod tests {
         assert!(pkt.len() > 16);
         assert!(build_dns_a_query(1, "").is_none());
 
-        let cleaned =
-            sanitize_adblock_rules("! comment\n||ads.example.com^\n# hash\n@@||ok.example.com^\n");
-        assert_eq!(cleaned, "||ads.example.com^\n@@||ok.example.com^\n");
+        let cleaned = sanitize_adblock_rules(
+            "! comment\n||ads.example.com^\n# hash\n@@||ok.example.com^\nbsccdn.net\n127.0.0.1\n",
+        );
+        assert_eq!(
+            cleaned,
+            "||ads.example.com^\n@@||ok.example.com^\n||bsccdn.net^\n127.0.0.1\n"
+        );
     }
 
     #[test]
@@ -1323,15 +1355,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("adblock-subs.json");
         let defaults = load_adblock_subs_from(&path, Some("https://resh.jinfei.org:9998"));
-        assert_eq!(defaults.len(), 2);
+        assert_eq!(defaults.len(), 3);
         assert_eq!(
             defaults[0].url,
             "https://resh.jinfei.org:9998/rules/awavenue_ads.txt"
         );
+        assert_eq!(defaults[1].id, "hagezi_multi_pro");
         assert_eq!(
             defaults[1].url,
-            "https://resh.jinfei.org:9998/rules/hagezi_multi_normal.txt"
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt"
         );
+        assert_eq!(defaults[2].id, "anti_ad_pcdn");
+        assert_eq!(
+            defaults[2].url,
+            "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/discretion/pcdn.txt"
+        );
+        assert!(!DnsPrefs::default().ip_selector_enabled);
         std::fs::write(&path, "[]").unwrap();
         assert!(load_adblock_subs_from(&path, Some("https://resh.jinfei.org:9998")).is_empty());
     }
@@ -1345,7 +1384,7 @@ mod tests {
         );
         let seeded: Vec<AdblockSub> =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(seeded.len(), 2);
+        assert_eq!(seeded.len(), 3);
         assert_eq!(
             seeded[0].url,
             "https://resh.jinfei.org:9998/rules/awavenue_ads.txt"

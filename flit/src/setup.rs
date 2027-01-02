@@ -617,13 +617,14 @@ subscription {{
         r#"# managed: routing
 routing {{
     pname(oxidns) && dport(53) -> direct(must)
-    pname(oxidns) && dip(223.5.5.5, 223.6.6.6, 101.198.198.198, 101.226.4.6) -> direct(must)
+    pname(oxidns) && dip(223.5.5.5, 223.6.6.6, 119.29.29.29, 101.198.198.198, 101.226.4.6) -> direct(must)
     pname(nexttrace) -> direct(must)
     dip({gw_ip}) -> direct(must)
     sip({subnet_cidr}) && !sip({gw_ip}) && dport(53) -> direct(must)
     dip(geoip:private) -> direct(must)
     l4proto(udp) && dport(443) -> direct(must)
     dip(224.0.0.0/3, 'ff00::/8') -> direct(must)
+    domain(geosite:apple-cn, geosite:tencent) -> direct
     dip(geoip:cn) -> direct
     fallback: Proxy
 }}
@@ -665,9 +666,19 @@ plugins:
     file: /var/lib/flit/geosite.dat
     selectors:
     - cn
-    - apple-cn
-    - tencent
   tag: geosite_cn
+  type: geosite
+- args:
+    file: /var/lib/flit/geosite.dat
+    selectors:
+    - apple-cn
+  tag: geosite_apple_cn
+  type: geosite
+- args:
+    file: /var/lib/flit/geosite.dat
+    selectors:
+    - tencent
+  tag: geosite_tencent
   type: geosite
 - args:
     file: /var/lib/flit/geosite.dat
@@ -706,10 +717,10 @@ plugins:
     concurrent: 2
     response_selection: balanced
     upstreams:
+    - addr: udp://223.5.5.5:53
+    - addr: udp://119.29.29.29:53
+    - addr: udp://223.6.6.6:53
     - addr: https://223.5.5.5/dns-query
-    - addr: https://223.6.6.6/dns-query
-    - addr: https://101.198.198.198/dns-query
-    - addr: https://101.226.4.6/dns-query
   tag: forward_cn
   type: forward
 - args:
@@ -745,6 +756,14 @@ plugins:
   - exec: $main_cache
   - exec: accept
     matches: has_resp
+  - exec: $forward_cn
+    matches: qname $geosite_apple_cn
+  - exec: accept
+    matches: has_resp
+  - exec: $forward_cn
+    matches: qname $geosite_tencent
+  - exec: accept
+    matches: has_resp
   - exec: $fallback_cn
     matches: qname $learned_cn
   - exec: accept
@@ -775,7 +794,10 @@ plugins:
   - exec: accept
     matches: rcode 3
   - exec: $cn_ip_selector
-    matches: resp_ip $cn_ip
+    matches:
+    - qtype A
+    - '!qtype A'
+    - resp_ip $cn_ip
   - exec: accept
     matches: resp_ip $cn_ip
   - exec: drop_resp
@@ -785,14 +807,17 @@ plugins:
     always_standby: false
     primary: seq_cn_verified
     secondary: forward_remote
-    threshold: 150
+    threshold: 500
   tag: fallback_cn
   type: fallback
 - args:
   - exec: $learn_cn
   - exec: $forward_cn
   - exec: $cn_ip_selector
-    matches: resp_ip $cn_ip
+    matches:
+    - qtype A
+    - '!qtype A'
+    - resp_ip $cn_ip
   - exec: accept
   tag: seq_promote_cn
   type: sequence
@@ -1088,16 +1113,16 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.config.global.lan_interface, vec!["eth0"]);
         let routing = std::fs::read_to_string(dir.path().join("config.d/30-routing.dae")).unwrap();
+        assert!(routing.contains("domain(geosite:apple-cn, geosite:tencent) -> direct"));
         assert!(routing.contains("dip(geoip:cn) -> direct"));
         assert!(routing.contains(
-            "pname(oxidns) && dip(223.5.5.5, 223.6.6.6, 101.198.198.198, 101.226.4.6) -> direct(must)"
+            "pname(oxidns) && dip(223.5.5.5, 223.6.6.6, 119.29.29.29, 101.198.198.198, 101.226.4.6) -> direct(must)"
         ));
         let nat = std::fs::read_to_string(dir.path().join("single-arm-nat.nft")).unwrap();
         assert!(nat.contains("192.168.1.0/24") && nat.contains("192.168.1.2"));
 
-        let oxidns: serde_yaml::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(dir.path().join("oxidns.yaml")).unwrap())
-                .unwrap();
+        let oxidns_raw = std::fs::read_to_string(dir.path().join("oxidns.yaml")).unwrap();
+        let oxidns: serde_yaml::Value = serde_yaml::from_str(&oxidns_raw).unwrap();
         let plugins = oxidns["plugins"].as_sequence().unwrap();
         let seq = plugins
             .iter()
@@ -1105,8 +1130,18 @@ mod tests {
             .unwrap()["args"]
             .as_sequence()
             .unwrap();
+        let pos_apple = seq
+            .iter()
+            .position(|r| r["matches"] == "qname $geosite_apple_cn")
+            .unwrap();
+        let pos_tencent = seq
+            .iter()
+            .position(|r| r["matches"] == "qname $geosite_tencent")
+            .unwrap();
         let pos_cn = seq.iter().position(|r| r["matches"] == "qname $geosite_cn").unwrap();
         let pos_gl = seq.iter().position(|r| r["matches"] == "qname $geosite_global").unwrap();
+        assert!(pos_apple < pos_tencent);
+        assert!(pos_tencent < pos_cn);
         assert!(pos_cn < pos_gl);
         let cache = plugins.iter().find(|p| p["tag"] == "main_cache").unwrap();
         assert_eq!(cache["args"]["size"], 32768);
@@ -1116,10 +1151,33 @@ mod tests {
         assert_eq!(forward_cn["args"]["concurrent"], 2);
         let upstreams = forward_cn["args"]["upstreams"].as_sequence().unwrap();
         assert_eq!(upstreams.len(), 4);
-        assert!(upstreams.iter().all(|u| {
-            let addr = u["addr"].as_str().unwrap();
-            addr.starts_with("https://") && !addr.ends_with(":53")
-        }));
+        assert_eq!(upstreams[0]["addr"], "udp://223.5.5.5:53");
+        assert_eq!(upstreams[1]["addr"], "udp://119.29.29.29:53");
+        assert_eq!(upstreams[2]["addr"], "udp://223.6.6.6:53");
+        assert_eq!(upstreams[3]["addr"], "https://223.5.5.5/dns-query");
+        let fallback_cn = plugins.iter().find(|p| p["tag"] == "fallback_cn").unwrap();
+        assert_eq!(fallback_cn["args"]["threshold"], 500);
+        for seq_tag in ["seq_cn_verified", "seq_promote_cn"] {
+            let steps = plugins
+                .iter()
+                .find(|p| p["tag"] == seq_tag)
+                .unwrap()["args"]
+                .as_sequence()
+                .unwrap();
+            let sel = steps
+                .iter()
+                .find(|s| s["exec"] == "$cn_ip_selector")
+                .unwrap();
+            assert_eq!(
+                sel["matches"].as_sequence().unwrap(),
+                &[
+                    serde_yaml::Value::String("qtype A".to_string()),
+                    serde_yaml::Value::String("!qtype A".to_string()),
+                    serde_yaml::Value::String("resp_ip $cn_ip".to_string()),
+                ],
+                "{seq_tag} must disable $cn_ip_selector reversibly by default"
+            );
+        }
     }
 
     #[test]

@@ -114,9 +114,11 @@ fn normalize_seq_main_order(seq: &mut Vec<Value>) {
     {
         return;
     }
+    let apple_cn = take_cn_rule_pair(seq, "qname $geosite_apple_cn");
+    let tencent = take_cn_rule_pair(seq, "qname $geosite_tencent");
     let learned = take_cn_rule_pair(seq, "qname $learned_cn");
     let geosite_cn = take_cn_rule_pair(seq, "qname $geosite_cn");
-    if learned.is_empty() && geosite_cn.is_empty() {
+    if apple_cn.is_empty() && tencent.is_empty() && learned.is_empty() && geosite_cn.is_empty() {
         return;
     }
     let Some(global_idx) = seq
@@ -125,7 +127,10 @@ fn normalize_seq_main_order(seq: &mut Vec<Value>) {
     else {
         return;
     };
-    let mut ordered = Vec::with_capacity(learned.len() + geosite_cn.len());
+    let mut ordered =
+        Vec::with_capacity(apple_cn.len() + tencent.len() + learned.len() + geosite_cn.len());
+    ordered.extend(apple_cn);
+    ordered.extend(tencent);
     ordered.extend(learned);
     ordered.extend(geosite_cn);
     seq.splice(global_idx..global_idx, ordered);
@@ -188,7 +193,7 @@ pub(super) fn ensure(plugins: &mut Vec<Value>, body: &Value) -> Option<bool> {
             plugins,
             "fallback_cn",
             "fallback",
-            json!({"primary":"seq_cn_verified","secondary":"forward_remote","threshold":150,"always_standby":false}),
+            json!({"primary":"seq_cn_verified","secondary":"forward_remote","threshold":500,"always_standby":false}),
         );
         add(
             plugins,
@@ -404,6 +409,10 @@ mod tests {
                     {"matches": "has_resp", "exec": "accept"},
                     {"matches": "qname $geosite_global", "exec": "$forward_remote"},
                     {"matches": "has_resp", "exec": "accept"},
+                    {"matches": "qname $geosite_apple_cn", "exec": "$forward_cn"},
+                    {"matches": "has_resp", "exec": "accept"},
+                    {"matches": "qname $geosite_tencent", "exec": "$forward_cn"},
+                    {"matches": "has_resp", "exec": "accept"},
                     {"matches": "qname $learned_cn", "exec": "$fallback_cn"},
                     {"matches": "has_resp", "exec": "accept"},
                     {"matches": "qname $geosite_cn", "exec": "$fallback_cn"},
@@ -421,9 +430,13 @@ mod tests {
             .as_array()
             .unwrap();
         let pos = |matcher: &str| seq.iter().position(|s| s["matches"] == matcher).unwrap();
-        assert!(pos("qname $bypass_cn_guard") < pos("qname $learned_cn"));
+        assert!(pos("qname $bypass_cn_guard") < pos("qname $geosite_apple_cn"));
+        assert!(pos("qname $geosite_apple_cn") < pos("qname $geosite_tencent"));
+        assert!(pos("qname $geosite_tencent") < pos("qname $learned_cn"));
         assert!(pos("qname $learned_cn") < pos("qname $geosite_cn"));
         assert!(pos("qname $geosite_cn") < pos("qname $geosite_global"));
+        assert_eq!(seq[pos("qname $geosite_apple_cn") + 1]["exec"], "accept");
+        assert_eq!(seq[pos("qname $geosite_tencent") + 1]["exec"], "accept");
         assert_eq!(seq[pos("qname $learned_cn") + 1]["exec"], "accept");
         assert_eq!(seq[pos("qname $geosite_cn") + 1]["exec"], "accept");
         assert_eq!(seq[pos("qname $geosite_global") + 1]["exec"], "accept");
@@ -520,5 +533,10 @@ mod tests {
             .position(|s| s["exec"] == "accept" && s["matches"] == "rcode 3")
             .expect("seq_cn_verified must fast-accept rcode 3");
         assert_eq!(pos_nxd, pos_fwd + 1);
+        let fb = plugins
+            .iter()
+            .find(|p| p["tag"] == "fallback_cn")
+            .unwrap();
+        assert_eq!(fb["args"]["threshold"], 500);
     }
 }

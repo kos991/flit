@@ -85,6 +85,10 @@ struct LookupResponse {
 
 type DnsAssociations = HashMap<(String, String), SnapshotRecord>;
 
+/// Upper bound for in-kernel eBPF L1 DNS A-record cache TTL so backgrounded
+/// mobile apps stay warm beyond 60s without pinning stale CDN records for hours.
+const L1_DNS_MAX_TTL_SECS: u32 = 300;
+
 /// Conversion from a measured duration to integer microseconds.
 ///
 /// `Instant` granularity on the platforms Flit targets can round a sub-microsecond
@@ -313,7 +317,7 @@ impl ProjectionBridge {
         )?;
         // Keep the existing CDN-safe L1 ceiling while the registry observes the
         // full requested TTL (so a long override is not silently shortened).
-        let l1_ttl = entry.ttl_secs.min(60);
+        let l1_ttl = entry.ttl_secs.min(L1_DNS_MAX_TTL_SECS);
         if let Some(IpAddr::V4(ip4)) = entry.ips.iter().find(|ip| ip.is_ipv4()) {
             let expires = monotonic_now_ns().saturating_add(u64::from(l1_ttl) * 1_000_000_000);
             self.arena.upsert_dns_l1(&entry.domain, *ip4, l1_ttl, expires);
@@ -525,7 +529,7 @@ impl ProjectionBridge {
             && applied.scope_id == "global"
             && let Some(IpAddr::V4(ip4)) = applied.rrset.iter().find(|ip| ip.is_ipv4())
         {
-            let l1_ttl = ttl_secs.min(60);
+            let l1_ttl = ttl_secs.min(L1_DNS_MAX_TTL_SECS);
             let expires = monotonic_now_ns().saturating_add(u64::from(l1_ttl) * 1_000_000_000);
             self.arena.upsert_dns_l1(&applied.qname, *ip4, l1_ttl, expires);
         }
@@ -592,7 +596,7 @@ impl ProjectionBridge {
         let live = || associations.values().filter(|rec| remaining_ttl(rec, now) > 0);
         let ttl = live().map(|rec| remaining_ttl(rec, now)).min().unwrap_or(0);
         let domain = unique_domain(live(), now);
-        let direct = domain.is_some()
+        let direct = live().next().is_some()
             && live().all(|rec| rec.scope == "global" && rec.outbound_id == CORE7_OUT_DIRECT);
         let action = if direct { CORE7_OUT_DIRECT } else { CORE7_OUT_PROXY_BASE };
         let expires = monotonic_now_ns().saturating_add(ttl * 1_000_000_000);
@@ -703,9 +707,9 @@ impl ProjectionBridge {
 
         let now_unix = unix_now();
 
-        // Keep L1 cache bounded to short CDN-safe TTL (<=60s) with monotonic expiry
+        // Keep L1 cache bounded to short CDN-safe TTL (<=300s) with monotonic expiry
         // rather than 7200s / never-expiring single-IP pinning.
-        let l1_ttl = ttl_secs.min(60);
+        let l1_ttl = ttl_secs.min(L1_DNS_MAX_TTL_SECS);
         let l1_expires_ns = monotonic_now_ns().saturating_add(u64::from(l1_ttl) * 1_000_000_000);
         if scope == "global"
             && let Some(IpAddr::V4(ip)) = ips.iter().find(|ip| ip.is_ipv4())
@@ -1618,6 +1622,103 @@ mod tests {
         assert_eq!(
             l1_ip(&view, "www.google.com"),
             Some(Ipv4Addr::new(142, 250, 190, 4))
+        );
+        drop(layout);
+    }
+
+    #[test]
+    fn l1_dns_ttl_caps_at_300_seconds() {
+        let test = super::test_support::TestBridge::new();
+        assert_eq!(
+            test.bridge.ingest(&ProjectionPayload {
+                qname: Some("ttl180.example.cn".to_string()),
+                resp_ip: Some("203.0.113.180".to_string()),
+                ips: Vec::new(),
+                rcode: Some("NOERROR".to_string()),
+                ttl: Some(180),
+                scope: Some("global".to_string()),
+            }),
+            1
+        );
+        let now_ns = monotonic_now_ns();
+        let e180 = test.view.live_dns_l1("ttl180.example.cn", now_ns).unwrap();
+        let rem180 = e180.expires_ns.saturating_sub(now_ns) / 1_000_000_000;
+        assert!((170..=180).contains(&rem180), "rem180={rem180}");
+
+        assert_eq!(
+            test.bridge.ingest(&ProjectionPayload {
+                qname: Some("ttl7200.example.cn".to_string()),
+                resp_ip: Some("203.0.113.200".to_string()),
+                ips: Vec::new(),
+                rcode: Some("NOERROR".to_string()),
+                ttl: Some(7200),
+                scope: Some("global".to_string()),
+            }),
+            1
+        );
+        let now_ns = monotonic_now_ns();
+        let e7200 = test.view.live_dns_l1("ttl7200.example.cn", now_ns).unwrap();
+        let rem7200 = e7200.expires_ns.saturating_sub(now_ns) / 1_000_000_000;
+        assert!((290..=300).contains(&rem7200), "rem7200={rem7200}");
+    }
+
+    #[test]
+    fn publish_keeps_direct_when_multiple_cn_domains_share_ip_and_proxies_on_mixed() {
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (layout, view) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = 4;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let mut matcher = CnDomainMatcher::default();
+        matcher.add_exact("a.example.cn");
+        matcher.add_exact("b.example.cn");
+        let bridge = ProjectionBridge::new(
+            Arc::clone(&view),
+            PathBuf::from("/nonexistent/flit-multi-direct.snapshot"),
+        )
+        .with_cn_domains(Arc::new(matcher));
+
+        let shared_ip = Ipv4Addr::new(180, 163, 10, 20);
+        for dom in ["a.example.cn", "b.example.cn"] {
+            assert_eq!(
+                bridge.ingest(&ProjectionPayload {
+                    qname: Some(dom.to_string()),
+                    resp_ip: Some(shared_ip.to_string()),
+                    ips: Vec::new(),
+                    rcode: Some("NOERROR".to_string()),
+                    ttl: Some(120),
+                    scope: Some("global".to_string()),
+                }),
+                1
+            );
+        }
+        assert_eq!(
+            view.live_projection(shared_ip, monotonic_now_ns())
+                .unwrap()
+                .outbound_id,
+            CORE7_OUT_DIRECT
+        );
+
+        assert_eq!(
+            bridge.ingest(&ProjectionPayload {
+                qname: Some("overseas.example.com".to_string()),
+                resp_ip: Some(shared_ip.to_string()),
+                ips: Vec::new(),
+                rcode: Some("NOERROR".to_string()),
+                ttl: Some(120),
+                scope: Some("global".to_string()),
+            }),
+            1
+        );
+        assert_eq!(
+            view.live_projection(shared_ip, monotonic_now_ns())
+                .unwrap()
+                .outbound_id,
+            CORE7_OUT_PROXY_BASE
         );
         drop(layout);
     }

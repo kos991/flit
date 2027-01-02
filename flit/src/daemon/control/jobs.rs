@@ -2162,6 +2162,22 @@ async fn download_bytes(
     Ok(out)
 }
 
+fn is_bare_domain_rule(line: &str) -> bool {
+    if line.is_empty() || line.len() > 253 || !line.contains('.') {
+        return false;
+    }
+    if line.parse::<Ipv4Addr>().is_ok() {
+        return false;
+    }
+    line.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 fn sanitize_adblock_rules(body: &str) -> String {
     let mut out = String::new();
     for line in body.lines() {
@@ -2170,8 +2186,14 @@ fn sanitize_adblock_rules(body: &str) -> String {
             continue;
         }
         if t.len() <= 512 && !t.chars().any(char::is_control) {
-            out.push_str(t);
-            out.push('\n');
+            if is_bare_domain_rule(t) {
+                out.push_str("||");
+                out.push_str(t);
+                out.push_str("^\n");
+            } else {
+                out.push_str(t);
+                out.push('\n');
+            }
         }
     }
     out
@@ -3104,6 +3126,15 @@ mod tests {
         // Second invocation is idempotent.
         let again = maybe_bind_adblock_yaml(&yaml_path, &subs_path).unwrap();
         assert!(again.is_none());
+    }
+
+    #[test]
+    fn sanitize_adblock_rules_normalizes_bare_domains() {
+        let raw = "# PCDN domains\nbsccdn.net\nonethingpcs.com\n||ads.example.com^\n@@||allow.example.com^\n";
+        assert_eq!(
+            sanitize_adblock_rules(raw),
+            "||bsccdn.net^\n||onethingpcs.com^\n||ads.example.com^\n@@||allow.example.com^\n"
+        );
     }
 
     #[test]
