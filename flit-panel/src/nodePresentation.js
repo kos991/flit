@@ -420,6 +420,8 @@ function makeParsedNode(fields) {
     congestionControl: '',
     lanes: null,
     pin: '',
+    udpQuic: null,
+    hopInterval: null,
     insecure: false,
     name: '',
     ...fields,
@@ -451,14 +453,14 @@ export function parseNodeLink(link) {
   if (!schemeMatch) return null
   const scheme = schemeMatch[1].toLowerCase()
 
-  // 0. Flit Lane (flit://<64-hex-token>@host:port?sni=...&lanes=5&pin=<64-hex>&insecure=0#name)
+  // 0. Flit Lane (flit://<64-hex-token>@host:port?sni=...&lanes=8&quic=1&hop=20000-29999&hop_interval=60&pin=<64-hex>&insecure=0#name)
   if (scheme === 'flit') {
     try {
       const u = new URL(raw)
       const token = safeDecodeURIComponent(u.username || '').trim()
       if (!u.hostname || !/^[0-9a-fA-F]{64}$/.test(token)) return null
       const q = u.searchParams
-      let lanes = 5
+      let lanes = 8
       if (q.has('lanes') && q.get('lanes') !== '') {
         const parsedLanes = parseIntOrNull(q.get('lanes'))
         if (parsedLanes === null || parsedLanes < 1 || parsedLanes > 8) return null
@@ -466,10 +468,36 @@ export function parseNodeLink(link) {
       }
       const rawPin = (q.get('pin') || q.get('pinSHA256') || '').trim()
       if (rawPin && !/^[0-9a-fA-F]{64}$/.test(rawPin)) return null
+      let udpQuic = null
+      const rawQuic = q.get('quic') ?? q.get('udp_quic')
+      if (rawQuic !== null && rawQuic.trim() !== '') {
+        const qv = rawQuic.trim().toLowerCase()
+        if (['1', 'true', 'yes', 'on'].includes(qv)) udpQuic = true
+        else if (['0', 'false', 'no', 'off'].includes(qv)) udpQuic = false
+        else return null
+      }
+      let hopPorts = ''
+      const rawHop = (q.get('hop') || q.get('mport') || '').trim()
+      if (rawHop) {
+        const hm = rawHop.match(/^(\d+)-(\d+)$/)
+        if (!hm) return null
+        const lo = Number(hm[1])
+        const hi = Number(hm[2])
+        if (!(lo >= 1 && lo <= hi && hi <= 65535)) return null
+        hopPorts = `${lo}-${hi}`
+      }
+      let hopInterval = null
+      const rawHopInterval = q.get('hop_interval') ?? q.get('hopInterval')
+      if (rawHopInterval !== null && rawHopInterval.trim() !== '') {
+        const parsedHi = parseIntOrNull(rawHopInterval)
+        if (parsedHi === null || parsedHi < 1 || parsedHi > 3600) return null
+        hopInterval = parsedHi
+      }
       return makeParsedNode({
         proto: 'flit',
         host: u.hostname,
         port: Number(u.port) || 443,
+        hopPorts,
         sni: q.get('sni') || q.get('peer') || u.hostname || '',
         path: '',
         type: 'tcp',
@@ -478,6 +506,8 @@ export function parseNodeLink(link) {
         security: 'tls',
         lanes,
         pin: rawPin.toLowerCase(),
+        udpQuic,
+        hopInterval,
         alpn: q.get('alpn') || '',
         insecure:
           q.get('insecure') === '1' ||
@@ -944,8 +974,9 @@ export function describeNodeProtocol(node, cfg = null, opts = null) {
 
   const featureBadges = []
   if (proto === 'flit') {
-    const lanes = Number.isInteger(parsed?.lanes) && parsed.lanes > 0 ? parsed.lanes : 5
+    const lanes = Number.isInteger(parsed?.lanes) && parsed.lanes > 0 ? parsed.lanes : 8
     featureBadges.push(`Lane×${lanes}`)
+    if (parsed?.udpQuic !== false) featureBadges.push('QUIC/H3')
     if (parsed?.pin) featureBadges.push('Pin')
   }
   if (isVision) featureBadges.push('Vision')

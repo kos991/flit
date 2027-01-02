@@ -1105,16 +1105,22 @@ impl Core7Outbound {
         alive.sort_by_key(|x| x.0);
         self.set_healthy_order(alive.iter().map(|x| x.1).collect());
 
-        if self.is_manual_pinned()
-            && let Some((rtt, id, name, proto)) = alive.iter().find(|x| x.1 == pref_id)
-        {
-            eprintln!(
-                "flit-core verified pinned node alive: {} ({:?}, tcp_rtt={:.1} ms)",
-                name,
-                proto,
-                rtt.as_secs_f64() * 1000.0
-            );
-            *self.active.write().unwrap() = (*id, name.clone(), *proto);
+        if self.is_manual_pinned() {
+            if let Some((rtt, id, name, proto)) = alive.iter().find(|x| x.1 == pref_id) {
+                eprintln!(
+                    "flit-core verified pinned node alive: {} ({:?}, tcp_rtt={:.1} ms)",
+                    name,
+                    proto,
+                    rtt.as_secs_f64() * 1000.0
+                );
+                *self.active.write().unwrap() = (*id, name.clone(), *proto);
+            } else {
+                let (_, pinned_name, pinned_proto) = self.active_node();
+                eprintln!(
+                    "flit-core keeping manually pinned node despite boot probe miss: {} ({:?})",
+                    pinned_name, pinned_proto
+                );
+            }
             return;
         }
         if let Some((rtt, id, name, proto)) = alive.into_iter().next() {
@@ -1705,7 +1711,7 @@ async fn handle_gateway_tcp(
             }
             (ps, from_pool, node_name)
         }
-        Err(first_err) if use_active => {
+        Err(first_err) if use_active && !outbound.is_manual_pinned() => {
             let streak = outbound.record_active_dial_failure();
             let fallbacks = outbound.fallback_candidates_after(node_id);
             let mut recovered = None;
@@ -2948,7 +2954,7 @@ async fn run_lan_udp_proxy_session(
         .await
     {
         Ok(t) => (t, node_name),
-        Err(first_err) if allow_fallback => {
+        Err(first_err) if allow_fallback && !outbound.is_manual_pinned() => {
             if let Some((fb_id, fb_name)) = outbound
                 .fallback_candidates_after(node_id)
                 .into_iter()

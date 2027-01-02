@@ -2,7 +2,7 @@ import { computed, ref } from 'vue'
 
 export const THEME_STORAGE_KEY = 'honk.theme'
 export const CONSOLE_TITLE_STORAGE_KEY = 'honk.consoleTitle'
-export const DEFAULT_CONSOLE_TITLE = 'honk 控制台'
+export const DEFAULT_CONSOLE_TITLE = 'Flit 控制台'
 
 const THEME_META_COLOR = {
   dark: '#0e1113',
@@ -38,7 +38,7 @@ function readStoredConsoleTitle() {
 export const theme = ref(readStoredTheme())
 export const consoleTitle = ref(readStoredConsoleTitle())
 export const consoleShortName = computed(() =>
-  consoleTitle.value === DEFAULT_CONSOLE_TITLE ? 'honk' : consoleTitle.value
+  consoleTitle.value === DEFAULT_CONSOLE_TITLE ? 'Flit' : consoleTitle.value
 )
 
 function syncDocumentTheme(val) {

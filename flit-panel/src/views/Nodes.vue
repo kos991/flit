@@ -1354,11 +1354,10 @@ onBeforeUnmount(() => {
 
         <div class="gd-segment gd-selection">
           <span
-            v-if="!groupSelectionInfo.isSelector"
             class="gd-mode-pill"
-            :class="groupSelectionInfo.isManual ? 'manual' : 'auto'"
+            :class="(groupSelectionInfo.isSelector || groupSelectionInfo.isManual) ? 'manual' : 'auto'"
           >
-            {{ groupSelectionInfo.isManual ? '手动锁定' : '自动调度' }}
+            {{ (groupSelectionInfo.isSelector || groupSelectionInfo.isManual) ? '手动锁定' : '自动调度' }}
           </span>
           <span class="gd-sel-text mono" :title="`TCP: ${groupSelectionInfo.tcpName} / UDP: ${groupSelectionInfo.udpName}`">
             <template v-if="groupSelectionInfo.tcpName === groupSelectionInfo.udpName">
@@ -1428,6 +1427,13 @@ onBeforeUnmount(() => {
               <NodeFlag :code="metaOf(node)?.flag" />
               <span class="host">{{ formatNodeDisplayName(node.name) }}</span>
               <span v-if="node.id === activeId" class="active-pill">主出口</span>
+              <span
+                v-if="node.id === activeId && data.runtime?.flit_lane"
+                class="lane-pill mono"
+                :title="`热车道 ${data.runtime.flit_lane.live}/${data.runtime.flit_lane.floor} · QUIC UDP ${data.runtime.flit_lane.quic_udp_alive ? '在线' : '待命'} · 回退 ${data.runtime.flit_lane.quic_udp_fallbacks ?? 0}`"
+              >
+                Lane {{ data.runtime.flit_lane.live }}/{{ data.runtime.flit_lane.floor }}<template v-if="data.runtime.flit_lane.quic_udp_alive"> · QUIC<template v-if="data.runtime.flit_lane.quic_udp_hop_port">:{{ data.runtime.flit_lane.quic_udp_hop_port }}</template></template>
+              </span>
               <span v-if="metaOf(node)?.gold" class="home-pill">家宽</span>
               <span
                 v-if="routeOf(node)"
@@ -2586,6 +2592,16 @@ html[data-theme='light'] .active-sheen::after {
   background: color-mix(in srgb, var(--ok) 15%, transparent);
   border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent);
   color: var(--ok);
+}
+
+.lane-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent, #38bdf8) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #38bdf8) 38%, transparent);
+  color: var(--accent, #38bdf8);
 }
 
 .home-pill {

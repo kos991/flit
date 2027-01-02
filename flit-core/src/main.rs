@@ -1079,11 +1079,12 @@ async fn async_main(workers: usize, cpus: usize, mem_mb: Option<u64>) -> Result<
             let cn_domains = Arc::new(geodata::CnDomainMatcher::default());
             let geo_ms = t_geo.elapsed().as_secs_f64() * 1000.0;
 
-            // 3. Load outbound config, bypass all literal proxy server IPs in kernel, verify alive node
+            // 3. Load outbound config, bypass all literal proxy server IPs in kernel, apply persisted selection
             let mut ob_raw = outbound::Core7Outbound::load_gateway_config(&cfg_path, preferred_node).await?;
             for ip in ob_raw.proxy_server_ips_snapshot() {
                 let _ = bpf.add_bypass_ip4(ip);
             }
+            api::apply_persisted_proxy_selection(&ob_raw);
             ob_raw.auto_select_alive().await;
             let ob = Arc::new(ob_raw);
             bpf.arena.set_userspace_policy(ob.userspace_policy());

@@ -198,19 +198,19 @@ jobs:
           # Same LTS line as the existing release workflow.
           node-version: "22"
           cache: npm
-          cache-dependency-path: honk-panel/package-lock.json
+          cache-dependency-path: flit-panel/package-lock.json
 
       - name: Install locked dependencies
-        working-directory: honk-panel
+        working-directory: flit-panel
         run: npm ci
 
       # Only the node:test unit suite runs here. tests/ui-e2e.mjs,
       # settings-ui.mjs, settings-live.mjs and trace-ui.mjs drive a real
       # browser (puppeteer-core) and a live gateway, so they are excluded.
       - name: Unit tests
-        working-directory: honk-panel
+        working-directory: flit-panel
         run: npm test
 
       - name: Build panel
-        working-directory: honk-panel
+        working-directory: flit-panel
         run: npm run build

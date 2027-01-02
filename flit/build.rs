@@ -10,8 +10,7 @@ fn main() {
     let end = start + html[start..].find("</script>").expect("find end of theme initialization");
     let theme_js = html[start..end].to_owned();
     html.replace_range(script..end + "</script>".len(), r#"<script src="/assets/theme-init.js"></script>"#);
-    html = html.replace("<title>honk 控制台</title>", "<title>FeiOrg</title>")
-        .replace("<head>", "<head>\n    <meta name=\"flit-same-origin\" />");
+    html = html.replace("<head>", "<head>\n    <meta name=\"flit-same-origin\" />");
     let mut generated = format!("const THEME_INIT_JS: &str = {theme_js:?};\n");
     let mut assets = String::new();
     for (extension, mime, alias) in [

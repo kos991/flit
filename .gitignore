@@ -6,9 +6,9 @@ Thumbs.db
 *.db-shm
 
 # Frontend dependencies & build output
-honk-panel/node_modules/
-honk-panel/dist/
-honk-panel/tests/screenshots/
+flit-panel/node_modules/
+flit-panel/dist/
+flit-panel/tests/screenshots/
 
 # Release bundle staging output
 release-dist/

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use flit_config::{Backup, ConfigFiles, EditError};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -335,6 +335,7 @@ impl AutoSelector {
         self.record_node_failure(failed_pref_id, now);
     }
 
+    #[allow(dead_code)]
     fn pinned_recover_cooldown(&self) -> Duration {
         match self.pinned_failover_count {
             0 | 1 => Self::PINNED_RECOVER_BASE_COOLDOWN,
@@ -343,6 +344,7 @@ impl AutoSelector {
         }
     }
 
+    #[allow(dead_code)]
     fn can_attempt_pinned_recovery(&self, now: Instant) -> bool {
         let cooldown = self.pinned_recover_cooldown();
         if self
@@ -402,6 +404,7 @@ impl AutoSelector {
     }
 }
 
+#[allow(dead_code)]
 const PINNED_RECOVER_STREAK_REQUIRED: u32 = 2;
 
 fn ordered_failover_candidates(
@@ -424,6 +427,7 @@ fn ordered_failover_candidates(
     ordered
 }
 
+#[allow(dead_code)]
 fn next_pinned_recover_streak(current: u32, pref_alive: bool) -> (u32, bool) {
     if !pref_alive {
         return (0, false);
@@ -458,11 +462,14 @@ pub struct ControlPlane {
     pub operations: RwLock<HashMap<String, Value>>,
     pub history: RwLock<VecDeque<TrafficSample>>,
     pub runtime_mode: RwLock<String>,
+    pub proxy_policy: RwLock<String>,
     pub manual_selected: RwLock<bool>,
     pub suspended: RwLock<bool>,
     pub active_fail_streak: RwLock<u32>,
     pub preferred_node_id: RwLock<Option<Uuid>>,
+    pub preferred_node_name: RwLock<Option<String>>,
     pub preferred_recover_streak: RwLock<u32>,
+    selection_state_path: std::path::PathBuf,
     last_active_traffic_bytes: std::sync::atomic::AtomicU64,
     last_active_probe_at: std::sync::Mutex<Option<Instant>>,
     last_backup_probe_at: std::sync::Mutex<Option<Instant>>,
@@ -522,6 +529,28 @@ impl ControlPlane {
         diagnostics: Arc<crate::diagnostics::SharedDiagnosticsEngine>,
         initial_policy: crate::contracts::ProtectionPolicy,
     ) -> Arc<Self> {
+        Self::new_with_selection_path(
+            outbound,
+            bpf,
+            arena,
+            config_files,
+            projection,
+            diagnostics,
+            initial_policy,
+            proxy_selection_path(),
+        )
+    }
+
+    fn new_with_selection_path(
+        outbound: Arc<Core7Outbound>,
+        bpf: Option<Arc<Core7Bpf>>,
+        arena: Arc<ArenaView>,
+        config_files: Arc<ConfigFiles>,
+        projection: Arc<crate::projection::ProjectionBridge>,
+        diagnostics: Arc<crate::diagnostics::SharedDiagnosticsEngine>,
+        initial_policy: crate::contracts::ProtectionPolicy,
+        selection_state_path: std::path::PathBuf,
+    ) -> Arc<Self> {
         let mut tokens = HashSet::new();
         if let Ok(raw) = std::fs::read_to_string("/var/lib/flit/state/guardian.token") {
             let token = raw.trim();
@@ -536,8 +565,10 @@ impl ControlPlane {
             tokens.insert(tok);
         }
 
+        let (initial_policy_str, initial_manual) =
+            apply_persisted_proxy_selection_at(&outbound, &selection_state_path);
+        let (active_id, active_name, _) = outbound.active_node();
         let mut health = HashMap::new();
-        let active_id = outbound.active_node().0;
         for (id, _, _, _, _) in outbound.candidate_nodes_snapshot() {
             health.insert(id, NodeHealth::pending(id == active_id));
         }
@@ -558,11 +589,14 @@ impl ControlPlane {
             operations: RwLock::new(HashMap::new()),
             history: RwLock::new(VecDeque::with_capacity(300)),
             runtime_mode: RwLock::new("rule".to_string()),
-            manual_selected: RwLock::new(false),
+            proxy_policy: RwLock::new(initial_policy_str),
+            manual_selected: RwLock::new(initial_manual),
             suspended: RwLock::new(false),
             active_fail_streak: RwLock::new(0),
             preferred_node_id: RwLock::new(Some(active_id)),
+            preferred_node_name: RwLock::new((!active_name.is_empty()).then_some(active_name)),
             preferred_recover_streak: RwLock::new(0),
+            selection_state_path,
             last_active_traffic_bytes: std::sync::atomic::AtomicU64::new(0),
             last_active_probe_at: std::sync::Mutex::new(None),
             last_backup_probe_at: std::sync::Mutex::new(None),
@@ -578,6 +612,31 @@ impl ControlPlane {
             }
         });
         cp
+    }
+
+    fn persist_proxy_selection(&self) {
+        let manual = *self.manual_selected.read().unwrap();
+        let policy = self.proxy_policy.read().unwrap().clone();
+        let (active_id, active_name, _) = self.outbound.active_node();
+        let member_id = (*self.preferred_node_id.read().unwrap())
+            .filter(|id| !id.is_nil())
+            .or_else(|| (!active_id.is_nil()).then_some(active_id))
+            .map(|id| id.to_string());
+        let member_name = self
+            .preferred_node_name
+            .read()
+            .unwrap()
+            .clone()
+            .or_else(|| (!active_name.is_empty()).then_some(active_name));
+        let state = ProxySelectionState {
+            policy,
+            manual,
+            member_id,
+            member_name,
+        };
+        if let Err(err) = save_persisted_proxy_selection_at(&self.selection_state_path, &state) {
+            eprintln!("core7 proxy selection persist warning: {err:#}");
+        }
     }
 
     pub(crate) fn on_dataplane_failover(&self, old_id: Uuid, new_id: Uuid) {
@@ -777,77 +836,34 @@ impl ControlPlane {
             .iter()
             .find(|(id, _)| *id == active_id)
             .is_some_and(|(_, nh)| nh.alive);
+        if manual {
+            // Manual / selector lock: NEVER auto-switch away from the user-pinned node
+            // (no load balancing, no latency jump, no background failover). Keep updating
+            // node_health above purely for live panel visibility.
+            if active_alive {
+                *self.active_fail_streak.write().unwrap() = 0;
+            } else {
+                let mut s = self.active_fail_streak.write().unwrap();
+                *s = s.saturating_add(1);
+            }
+            *self.preferred_recover_streak.write().unwrap() = 0;
+            return;
+        }
+
         if active_alive {
             *self.active_fail_streak.write().unwrap() = 0;
-            if !manual {
-                *self.preferred_recover_streak.write().unwrap() = 0;
-                let active_l7_ms = results
-                    .iter()
-                    .find(|(id, _)| *id == active_id)
-                    .and_then(|(_, nh)| nh.latency_ms);
-                // Avoid comparing a healthy UDP-only node's full HTTPS L7 latency against
-                // TCP nodes' bare L4 SYN-ACK RTT; still switch if the active L7 latency degrades.
-                let skip_cross_layer_quality_switch = is_udp_only_protocol(active_proto)
-                    && active_l7_ms.is_some_and(|ms| ms < AutoSelector::DEGRADED_L7_MS);
-                if !skip_cross_layer_quality_switch {
-                    self.try_quality_switch(active_id, &active_name, active_l7_ms, false)
-                        .await;
-                }
-            } else {
-                let pref_id = *self.preferred_node_id.read().unwrap();
-                if let Some(pref_id) = pref_id
-                    && pref_id != active_id
-                    && candidates.iter().any(|(id, ..)| *id == pref_id)
-                {
-                    let cooldown_ok = self
-                        .auto_selector
-                        .lock()
-                        .unwrap()
-                        .can_attempt_pinned_recovery(Instant::now());
-                    if !cooldown_ok {
-                        *self.preferred_recover_streak.write().unwrap() = 0;
-                    } else {
-                        let pref_alive = results
-                            .iter()
-                            .find(|(id, _)| *id == pref_id)
-                            .is_some_and(|(_, nh)| nh.alive);
-                        let ready = {
-                            let mut streak = self.preferred_recover_streak.write().unwrap();
-                            let (next, ready) = next_pinned_recover_streak(*streak, pref_alive);
-                            *streak = next;
-                            ready
-                        };
-                        if ready {
-                            let l7 = probe_http_target(
-                                self.outbound.current_generation(),
-                                pref_id,
-                            )
-                            .await;
-                            let l7_alive = l7.alive;
-                            let l7_ms = l7.latency_ms.unwrap_or(0);
-                            self.node_health.write().unwrap().insert(pref_id, l7);
-                            if l7_alive {
-                                let reason = format!("pinned_recovery l7={l7_ms}ms");
-                                self.apply_auto_switch(
-                                    active_id,
-                                    &active_name,
-                                    pref_id,
-                                    &reason,
-                                    false,
-                                    false,
-                                );
-                            } else {
-                                *self.preferred_recover_streak.write().unwrap() = 0;
-                                self.auto_selector
-                                    .lock()
-                                    .unwrap()
-                                    .record_pinned_failover(pref_id, Instant::now());
-                            }
-                        }
-                    }
-                } else {
-                    *self.preferred_recover_streak.write().unwrap() = 0;
-                }
+            *self.preferred_recover_streak.write().unwrap() = 0;
+            let active_l7_ms = results
+                .iter()
+                .find(|(id, _)| *id == active_id)
+                .and_then(|(_, nh)| nh.latency_ms);
+            // Avoid comparing a healthy UDP-only node's full HTTPS L7 latency against
+            // TCP nodes' bare L4 SYN-ACK RTT; still switch if the active L7 latency degrades.
+            let skip_cross_layer_quality_switch = is_udp_only_protocol(active_proto)
+                && active_l7_ms.is_some_and(|ms| ms < AutoSelector::DEGRADED_L7_MS);
+            if !skip_cross_layer_quality_switch {
+                self.try_quality_switch(active_id, &active_name, active_l7_ms, false)
+                    .await;
             }
         } else {
             let streak = {
@@ -855,21 +871,14 @@ impl ControlPlane {
                 *s = s.saturating_add(1);
                 *s
             };
-            let switched_early = if !manual && streak == 1 {
+            let switched_early = if streak == 1 {
                 self.try_quality_switch(active_id, &active_name, None, true)
                     .await
             } else {
                 false
             };
-            let required_failover_streak = if manual { 2 } else { 1 };
-            if !switched_early && streak >= required_failover_streak {
-                let pref_if_manual = if manual {
-                    *self.preferred_node_id.read().unwrap()
-                } else {
-                    None
-                };
-                for cand_id in ordered_failover_candidates(healthy_ids, active_id, pref_if_manual)
-                {
+            if !switched_early && streak >= 1 {
+                for cand_id in ordered_failover_candidates(healthy_ids, active_id, None) {
                     if !candidates.iter().any(|(id, ..)| *id == cand_id) {
                         continue;
                     }
@@ -884,30 +893,22 @@ impl ControlPlane {
                     }
                     let l7_ms = l7.latency_ms.unwrap_or(0);
                     self.node_health.write().unwrap().insert(cand_id, l7);
-                    let reason = if manual {
-                        format!("pinned_failover streak={streak} l7={l7_ms}ms")
-                    } else {
-                        format!("failover streak={streak} l7={l7_ms}ms")
-                    };
+                    let reason = format!("failover streak={streak} l7={l7_ms}ms");
                     if self.apply_auto_switch(
                         active_id,
                         &active_name,
                         cand_id,
                         &reason,
-                        !manual,
+                        true,
                         true,
                     ) {
                         let now = Instant::now();
                         let mut sel = self.auto_selector.lock().unwrap();
-                        if manual && pref_if_manual == Some(active_id) {
-                            sel.record_pinned_failover(active_id, now);
-                        } else {
-                            let quarantine = sel.record_node_failure(active_id, now);
-                            eprintln!(
-                                "core7 auto-select: quarantined failed node {active_name} for {}s",
-                                quarantine.as_secs()
-                            );
-                        }
+                        let quarantine = sel.record_node_failure(active_id, now);
+                        eprintln!(
+                            "core7 auto-select: quarantined failed node {active_name} for {}s",
+                            quarantine.as_secs()
+                        );
                         break;
                     }
                 }
@@ -1104,6 +1105,7 @@ impl ControlPlane {
     fn build_groups_json(&self) -> Value {
         let (active_id, active_name, _) = self.outbound.active_node();
         let manual = *self.manual_selected.read().unwrap();
+        let policy = self.proxy_policy.read().unwrap().clone();
         let mode_str = if manual { "manual" } else { "auto" };
         let candidates = self.outbound.candidate_nodes_snapshot();
 
@@ -1121,7 +1123,7 @@ impl ControlPlane {
         let mut groups = vec![json!({
             "id": "Proxy",
             "name": "Proxy",
-            "policy": "min_moving_avg",
+            "policy": policy,
             "members": all_members,
             "selection": {
                 "mode": mode_str,
@@ -1357,19 +1359,23 @@ impl ControlPlane {
             },
             "udp_datapath": crate::datapath::udp_snapshot(),
             "qos_datapath": crate::datapath::qos_snapshot(),
-            "flit_lane": self.outbound.current_generation().node_stats(&active_id).map(|s| json!({
-                "floor": s.floor,
-                "live": s.live,
-                "idle": s.idle,
-                "busy": s.busy,
-                "rotations": s.rotations,
-                "ewma_rtt_ms": s.ewma_rtt_ms,
-                "quic_udp_alive": s.quic_udp_alive,
-                "quic_udp_rtt_ms": s.quic_udp_rtt_ms,
-                "quic_udp_hop_port": s.quic_udp_hop_port,
-                "quic_udp_sessions": s.quic_udp_sessions,
-                "quic_udp_fallbacks": s.quic_udp_fallbacks
-            })),
+            "flit_lane": if active_proto == NodeProtocol::Flit {
+                self.outbound.current_generation().node_stats(&active_id).map(|s| json!({
+                    "floor": s.floor,
+                    "live": s.live,
+                    "idle": s.idle,
+                    "busy": s.busy,
+                    "rotations": s.rotations,
+                    "ewma_rtt_ms": s.ewma_rtt_ms,
+                    "quic_udp_alive": s.quic_udp_alive,
+                    "quic_udp_rtt_ms": s.quic_udp_rtt_ms,
+                    "quic_udp_hop_port": s.quic_udp_hop_port,
+                    "quic_udp_sessions": s.quic_udp_sessions,
+                    "quic_udp_fallbacks": s.quic_udp_fallbacks
+                }))
+            } else {
+                None
+            },
             "quadrant_health": self.quadrant_health.snapshot(&active_id.to_string()),
             "protection": self.protection_status_snapshot()
         })
@@ -1483,7 +1489,20 @@ impl ControlPlane {
             eprintln!("fast path disabled: {err}");
             self.arena.set_userspace_policy(true);
         }
-        let active_id = self.outbound.active_node().0;
+        let manual = *self.manual_selected.read().unwrap();
+        if manual {
+            let pref_id = *self.preferred_node_id.read().unwrap();
+            let pref_name = self.preferred_node_name.read().unwrap().clone();
+            let mut switched = false;
+            if let Some(pid) = pref_id {
+                switched = self.outbound.switch_active_node(&pid.to_string());
+            }
+            if !switched && let Some(ref pname) = pref_name {
+                let _ = self.outbound.switch_active_node(pname);
+            }
+            self.outbound.set_manual_pinned(true);
+        }
+        let (active_id, active_name, _) = self.outbound.active_node();
         let candidates = self.outbound.candidate_nodes_snapshot();
         self.auto_selector
             .lock()
@@ -1491,10 +1510,15 @@ impl ControlPlane {
             .prune_candidates(&candidates);
         {
             let mut pref = self.preferred_node_id.write().unwrap();
-            if pref.is_none_or(|pid| !candidates.iter().any(|(id, ..)| *id == pid)) {
+            let mut pref_name = self.preferred_node_name.write().unwrap();
+            if manual || pref.is_none_or(|pid| !candidates.iter().any(|(id, ..)| *id == pid)) {
                 *pref = Some(active_id);
+                *pref_name = (!active_name.is_empty()).then_some(active_name);
                 *self.preferred_recover_streak.write().unwrap() = 0;
             }
+        }
+        if manual {
+            self.persist_proxy_selection();
         }
         let mut health = self.node_health.write().unwrap();
         for (id, _, _, _, _) in candidates {
@@ -2283,7 +2307,52 @@ impl ControlPlane {
                 }
             }
             ("PATCH", p) if p.starts_with("/api/v1/groups/") && p.ends_with("/config") => {
-                (200, json!({ "ok": true, "status": "succeeded" }))
+                let group_id = percent_decode(
+                    p.trim_start_matches("/api/v1/groups/")
+                        .trim_end_matches("/config"),
+                );
+                if !group_id.eq_ignore_ascii_case("Proxy") {
+                    return api_error(
+                        400,
+                        "fixed_group",
+                        format!("group '{group_id}' uses a fixed single-node policy"),
+                    );
+                }
+                let Some(raw_policy) = parse_group_policy_patch(body) else {
+                    return api_error(
+                        400,
+                        "invalid_group_patch",
+                        "expected policy patch for group config".into(),
+                    );
+                };
+                let Some(norm_policy) = normalize_proxy_policy(&raw_policy) else {
+                    return api_error(
+                        400,
+                        "unsupported_policy",
+                        format!("unsupported group policy '{raw_policy}'"),
+                    );
+                };
+                let manual = is_manual_lock_policy(norm_policy);
+                *self.proxy_policy.write().unwrap() = norm_policy.to_string();
+                *self.manual_selected.write().unwrap() = manual;
+                self.outbound.set_manual_pinned(manual);
+                let (id, name, _) = self.outbound.active_node();
+                *self.preferred_node_id.write().unwrap() = Some(id);
+                *self.preferred_node_name.write().unwrap() = (!name.is_empty()).then_some(name.clone());
+                *self.preferred_recover_streak.write().unwrap() = 0;
+                self.auto_selector.lock().unwrap().reset_transient();
+                self.persist_proxy_selection();
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "status": "succeeded",
+                        "policy": norm_policy,
+                        "manual": manual,
+                        "member_id": id.to_string(),
+                        "member_name": name
+                    }),
+                )
             }
             ("GET", "/api/v1/runtime/settings") => {
                 let mode = self.runtime_mode.read().unwrap().clone();
@@ -2621,11 +2690,14 @@ impl ControlPlane {
                 let old_id = self.outbound.active_node().0;
                 if self.outbound.switch_active_node(member) {
                     *self.manual_selected.write().unwrap() = true;
+                    *self.proxy_policy.write().unwrap() = "selector".to_string();
                     self.outbound.set_manual_pinned(true);
                     let (id, name, _) = self.outbound.active_node();
                     *self.preferred_node_id.write().unwrap() = Some(id);
+                    *self.preferred_node_name.write().unwrap() = (!name.is_empty()).then_some(name.clone());
                     *self.preferred_recover_streak.write().unwrap() = 0;
                     self.auto_selector.lock().unwrap().reset_transient();
+                    self.persist_proxy_selection();
                     if id != old_id {
                         if !self.outbound.is_node_used_by_non_proxy_group(old_id)
                             && let Some(ref bpf) = self.bpf
@@ -2638,7 +2710,7 @@ impl ControlPlane {
                     tokio::spawn(async move {
                         ob.warm_carriers_with_retry().await;
                     });
-                    (200, json!({ "ok": true, "member_id": id.to_string(), "member_name": name }))
+                    (200, json!({ "ok": true, "policy": "selector", "manual": true, "member_id": id.to_string(), "member_name": name }))
                 } else {
                     (404, json!({ "error": { "code": "not_found", "message": "member not found" } }))
                 }
@@ -2659,12 +2731,21 @@ impl ControlPlane {
                     );
                 }
                 *self.manual_selected.write().unwrap() = false;
+                {
+                    let mut pol = self.proxy_policy.write().unwrap();
+                    if is_manual_lock_policy(&pol) {
+                        *pol = "urltest".to_string();
+                    }
+                }
                 self.outbound.set_manual_pinned(false);
                 let (id, name, _) = self.outbound.active_node();
                 *self.preferred_node_id.write().unwrap() = Some(id);
+                *self.preferred_node_name.write().unwrap() = (!name.is_empty()).then_some(name.clone());
                 *self.preferred_recover_streak.write().unwrap() = 0;
                 self.auto_selector.lock().unwrap().reset_transient();
-                (200, json!({ "ok": true, "mode": "auto", "member_id": id.to_string(), "member_name": name }))
+                self.persist_proxy_selection();
+                let pol = self.proxy_policy.read().unwrap().clone();
+                (200, json!({ "ok": true, "mode": "auto", "policy": pol, "manual": false, "member_id": id.to_string(), "member_name": name }))
             }
             ("GET", "/api/v1/protection") => {
                 let policy = self.protection_policy.read().unwrap().clone();
@@ -3539,6 +3620,124 @@ struct EvaluateEgressRequest {
     local_isp_asns: Vec<String>,
 }
 
+const PROXY_SELECTION_DEFAULT_PATH: &str = "/var/lib/flit/state/proxy-selection.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ProxySelectionState {
+    #[serde(default = "default_proxy_policy")]
+    policy: String,
+    #[serde(default = "default_manual_true")]
+    manual: bool,
+    #[serde(default)]
+    member_id: Option<String>,
+    #[serde(default)]
+    member_name: Option<String>,
+}
+
+fn default_proxy_policy() -> String {
+    "selector".to_string()
+}
+
+fn default_manual_true() -> bool {
+    true
+}
+
+fn is_manual_lock_policy(policy: &str) -> bool {
+    matches!(
+        policy.trim().to_ascii_lowercase().as_str(),
+        "selector" | "fixed" | "manual"
+    )
+}
+
+fn normalize_proxy_policy(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "selector" | "fixed" | "manual" => Some("selector"),
+        "urltest" | "min_moving_avg" | "min_avg10" | "min" => Some("urltest"),
+        "score" => Some("score"),
+        "fallback" => Some("fallback"),
+        "loadbalance" => Some("loadbalance"),
+        _ => None,
+    }
+}
+
+fn parse_group_policy_patch(body: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    if let Some(arr) = val.as_array() {
+        for op in arr {
+            let path = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(path, "/policy" | "policy" | "/strategy" | "strategy")
+                && let Some(p) = op.get("value").and_then(|v| v.as_str())
+                && !p.trim().is_empty()
+            {
+                return Some(p.trim().to_string());
+            }
+        }
+        return None;
+    }
+    val.get("policy")
+        .or_else(|| val.get("strategy"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn proxy_selection_path() -> std::path::PathBuf {
+    std::env::var_os("FLIT_SELECTION_STATE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(PROXY_SELECTION_DEFAULT_PATH))
+}
+
+fn load_persisted_proxy_selection_at(path: &Path) -> Option<ProxySelectionState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_persisted_proxy_selection_at(path: &Path, state: &ProxySelectionState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn apply_persisted_proxy_selection_at(outbound: &Core7Outbound, path: &Path) -> (String, bool) {
+    if let Some(st) = load_persisted_proxy_selection_at(path) {
+        let manual = st.manual || is_manual_lock_policy(&st.policy);
+        let policy = normalize_proxy_policy(&st.policy)
+            .unwrap_or(if manual { "selector" } else { "urltest" })
+            .to_string();
+        if manual {
+            let mut switched = false;
+            if let Some(ref id) = st.member_id
+                && !id.trim().is_empty()
+            {
+                switched = outbound.switch_active_node(id);
+            }
+            if !switched
+                && let Some(ref name) = st.member_name
+                && !name.trim().is_empty()
+            {
+                let _ = outbound.switch_active_node(name);
+            }
+            outbound.set_manual_pinned(true);
+            return ("selector".to_string(), true);
+        }
+        outbound.set_manual_pinned(false);
+        return (policy, false);
+    }
+    // Default to manual selector lock on fresh boot: never silently jump or load-balance nodes.
+    outbound.set_manual_pinned(true);
+    ("selector".to_string(), true)
+}
+
+pub fn apply_persisted_proxy_selection(outbound: &Core7Outbound) {
+    let _ = apply_persisted_proxy_selection_at(outbound, &proxy_selection_path());
+}
+
 pub fn protection_policy_path() -> std::path::PathBuf {
     std::env::var_os("FLIT_PROTECTION_POLICY_PATH")
         .filter(|v| !v.is_empty())
@@ -4087,11 +4286,14 @@ mod auto_selector_tests {
             operations: RwLock::new(HashMap::new()),
             history: RwLock::new(VecDeque::with_capacity(16)),
             runtime_mode: RwLock::new("rule".to_string()),
+            proxy_policy: RwLock::new("urltest".to_string()),
             manual_selected: RwLock::new(false),
             suspended: RwLock::new(false),
             active_fail_streak: RwLock::new(2),
             preferred_node_id: RwLock::new(Some(Uuid::from_u128(10))),
+            preferred_node_name: RwLock::new(None),
             preferred_recover_streak: RwLock::new(1),
+            selection_state_path: dir.path().join("proxy-selection.json"),
             last_active_traffic_bytes: std::sync::atomic::AtomicU64::new(0),
             last_active_probe_at: std::sync::Mutex::new(None),
             last_backup_probe_at: std::sync::Mutex::new(None),
@@ -4179,11 +4381,14 @@ mod auto_selector_tests {
             operations: RwLock::new(HashMap::new()),
             history: RwLock::new(VecDeque::with_capacity(16)),
             runtime_mode: RwLock::new("rule".to_string()),
+            proxy_policy: RwLock::new("urltest".to_string()),
             manual_selected: RwLock::new(false),
             suspended: RwLock::new(false),
             active_fail_streak: RwLock::new(0),
             preferred_node_id: RwLock::new(None),
+            preferred_node_name: RwLock::new(None),
             preferred_recover_streak: RwLock::new(0),
+            selection_state_path: dir.path().join("proxy-selection.json"),
             last_active_traffic_bytes: std::sync::atomic::AtomicU64::new(0),
             last_active_probe_at: std::sync::Mutex::new(None),
             last_backup_probe_at: std::sync::Mutex::new(None),
@@ -4293,11 +4498,14 @@ mod auto_selector_tests {
             operations: RwLock::new(HashMap::new()),
             history: RwLock::new(VecDeque::with_capacity(16)),
             runtime_mode: RwLock::new("rule".to_string()),
+            proxy_policy: RwLock::new("urltest".to_string()),
             manual_selected: RwLock::new(false),
             suspended: RwLock::new(false),
             active_fail_streak: RwLock::new(0),
             preferred_node_id: RwLock::new(None),
+            preferred_node_name: RwLock::new(None),
             preferred_recover_streak: RwLock::new(0),
+            selection_state_path: dir.path().join("proxy-selection.json"),
             last_active_traffic_bytes: std::sync::atomic::AtomicU64::new(0),
             last_active_probe_at: std::sync::Mutex::new(None),
             last_backup_probe_at: std::sync::Mutex::new(None),
@@ -4382,11 +4590,14 @@ mod auto_selector_tests {
             operations: RwLock::new(HashMap::new()),
             history: RwLock::new(VecDeque::with_capacity(16)),
             runtime_mode: RwLock::new("rule".to_string()),
+            proxy_policy: RwLock::new("urltest".to_string()),
             manual_selected: RwLock::new(false),
             suspended: RwLock::new(false),
             active_fail_streak: RwLock::new(0),
             preferred_node_id: RwLock::new(None),
+            preferred_node_name: RwLock::new(None),
             preferred_recover_streak: RwLock::new(0),
+            selection_state_path: dir.path().join("proxy-selection.json"),
             last_active_traffic_bytes: std::sync::atomic::AtomicU64::new(0),
             last_active_probe_at: std::sync::Mutex::new(None),
             last_backup_probe_at: std::sync::Mutex::new(None),
@@ -4581,5 +4792,206 @@ mod auto_selector_tests {
             ProxyTcpProfile::LossTolerant,
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn manual_selection_persists_across_restart_and_group_policy_patch_updates_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        let sel_path = dir.path().join("proxy-selection.json");
+        std::fs::write(
+            &cfg,
+            "node {\n node_a: 'socks5://127.0.0.1:1081'\n node_b: 'socks5://127.0.0.1:1082'\n}\ngroup {\n Proxy {}\n}\nrouting {\n fallback: Proxy\n}\n",
+        )
+        .unwrap();
+
+        let make_cp = |cfg_p: &Path, sel_p: &Path| {
+            let outbound = Arc::new(Core7Outbound::load_from_dae(cfg_p, None).unwrap());
+            let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+            let (layout_box, arena) = unsafe {
+                layout.as_mut_ptr().write_bytes(0, 1);
+                let mut layout = layout.assume_init();
+                layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+                layout.hdr.version = crate::arena::CORE7_ARENA_VERSION;
+                let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+                (layout, view)
+            };
+            let projection = Arc::new(crate::projection::ProjectionBridge::new(
+                Arc::clone(&arena),
+                dir.path().join("proj.snap"),
+            ));
+            let cp = ControlPlane::new_with_selection_path(
+                outbound,
+                None,
+                arena,
+                Arc::new(ConfigFiles::open(cfg_p).unwrap()),
+                projection,
+                Arc::new(crate::diagnostics::SharedDiagnosticsEngine::new()),
+                crate::contracts::ProtectionPolicy::default(),
+                sel_p.to_path_buf(),
+            );
+            (layout_box, cp)
+        };
+
+        let (_l1, cp1) = make_cp(&cfg, &sel_path);
+        assert_eq!(*cp1.proxy_policy.read().unwrap(), "selector");
+        assert!(*cp1.manual_selected.read().unwrap());
+        assert!(cp1.outbound.is_manual_pinned());
+
+        let tok = cp1.guardian_tokens.iter().next().cloned().unwrap();
+        let auth_hdr = format!("Bearer {tok}");
+        let auth = Some(auth_hdr.as_str());
+
+        let (code, body) = cp1
+            .handle_request("PUT", "/api/v1/groups/Proxy/selection", auth, None, r#"{"member_id":"node_b"}"#)
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(body["member_name"], "node_b");
+        assert_eq!(body["policy"], "selector");
+
+        // Fresh restart must restore node_b and keep manual lock armed.
+        let (_l2, cp2) = make_cp(&cfg, &sel_path);
+        assert_eq!(cp2.outbound.active_node().1, "node_b");
+        assert!(cp2.outbound.is_manual_pinned());
+        assert_eq!(*cp2.proxy_policy.read().unwrap(), "selector");
+
+        let tok2 = cp2.guardian_tokens.iter().next().cloned().unwrap();
+        let auth_hdr2 = format!("Bearer {tok2}");
+        let auth2 = Some(auth_hdr2.as_str());
+
+        let (code, groups) = cp2.handle_request("GET", "/api/v1/groups", auth2, None, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(groups["groups"][0]["policy"], "selector");
+        assert_eq!(groups["groups"][0]["selection"]["manual"], true);
+        assert_eq!(groups["groups"][0]["selection"]["member_name"], "node_b");
+
+        // Non-Flit node must report flit_lane: null in runtime status.
+        let (code, st) = cp2.handle_request("GET", "/api/v1/status", auth2, None, "").await;
+        assert_eq!(code, 200);
+        assert!(st["flit_lane"].is_null());
+
+        // Switching group policy via JSON-Patch array (flit-panel wire format) updates lock and persists.
+        let (code, patch_res) = cp2
+            .handle_request(
+                "PATCH",
+                "/api/v1/groups/Proxy/config",
+                auth2,
+                None,
+                r#"[{"op":"replace","path":"/policy","value":"urltest"}]"#,
+            )
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(patch_res["policy"], "urltest");
+        assert_eq!(patch_res["manual"], false);
+        assert!(!cp2.outbound.is_manual_pinned());
+
+        let (_l3, cp3) = make_cp(&cfg, &sel_path);
+        assert!(!cp3.outbound.is_manual_pinned());
+        assert_eq!(*cp3.proxy_policy.read().unwrap(), "urltest");
+
+        let tok3 = cp3.guardian_tokens.iter().next().cloned().unwrap();
+        let auth_hdr3 = format!("Bearer {tok3}");
+        let auth3 = Some(auth_hdr3.as_str());
+
+        // Switching back to selector re-locks manually.
+        let (code, patch_lock) = cp3
+            .handle_request(
+                "PATCH",
+                "/api/v1/groups/Proxy/config",
+                auth3,
+                None,
+                r#"[{"op":"replace","path":"/policy","value":"selector"}]"#,
+            )
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(patch_lock["policy"], "selector");
+        assert_eq!(patch_lock["manual"], true);
+        assert!(cp3.outbound.is_manual_pinned());
+    }
+
+    #[tokio::test]
+    async fn manual_pinned_node_never_switches_on_probe_failure_and_survives_hot_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.dae");
+        let sel_path = dir.path().join("proxy-selection.json");
+
+        // Local TCP listener for alive_backup; unreachable closed port for dead_pin.
+        let alive_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive_port = alive_listener.local_addr().unwrap().port();
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let flit_tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        std::fs::write(
+            &cfg,
+            format!(
+                "node {{\n alive_backup: 'socks5://127.0.0.1:{alive_port}'\n flit_pin: 'flit://{flit_tok}@127.0.0.1:{dead_port}?sni=localhost&lanes=2'\n}}\ngroup {{\n Proxy {{}}\n}}\nrouting {{\n fallback: Proxy\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        let outbound = Arc::new(Core7Outbound::load_from_dae(&cfg, None).unwrap());
+        let mut layout = Box::<crate::arena::Core7ArenaLayout>::new_uninit();
+        let (_layout, arena) = unsafe {
+            layout.as_mut_ptr().write_bytes(0, 1);
+            let mut layout = layout.assume_init();
+            layout.hdr.magic = crate::arena::CORE7_ARENA_MAGIC;
+            layout.hdr.version = crate::arena::CORE7_ARENA_VERSION;
+            let view = Arc::new(ArenaView::from_raw(&mut *layout).unwrap());
+            (layout, view)
+        };
+        let projection = Arc::new(crate::projection::ProjectionBridge::new(
+            Arc::clone(&arena),
+            dir.path().join("proj.snap"),
+        ));
+        let cp = ControlPlane::new_with_selection_path(
+            outbound,
+            None,
+            arena,
+            Arc::new(ConfigFiles::open(&cfg).unwrap()),
+            projection,
+            Arc::new(crate::diagnostics::SharedDiagnosticsEngine::new()),
+            crate::contracts::ProtectionPolicy::default(),
+            sel_path,
+        );
+        let tok = cp.guardian_tokens.iter().next().cloned().unwrap();
+        let auth_hdr = format!("Bearer {tok}");
+        let auth = Some(auth_hdr.as_str());
+
+        let (code, _) = cp
+            .handle_request("PUT", "/api/v1/groups/Proxy/selection", auth, None, r#"{"member_id":"flit_pin"}"#)
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(cp.outbound.active_node().1, "flit_pin");
+
+        // Flit node must expose flit_lane telemetry in runtime status.
+        let (code, st) = cp.handle_request("GET", "/api/v1/status", auth, None, "").await;
+        assert_eq!(code, 200);
+        assert!(st["flit_lane"].is_object());
+
+        // Even after 3 failing probes, manually pinned flit_pin MUST NEVER switch to alive_backup.
+        for _ in 0..3 {
+            *cp.last_active_probe_at.lock().unwrap() = None;
+            cp.probe_all_nodes().await;
+            assert_eq!(cp.outbound.active_node().1, "flit_pin");
+        }
+
+        // Hot-reload changing flit_pin query params (changing its derived UUID) still keeps flit_pin locked by name.
+        std::fs::write(
+            &cfg,
+            format!(
+                "node {{\n alive_backup: 'socks5://127.0.0.1:{alive_port}'\n flit_pin: 'flit://{flit_tok}@127.0.0.1:{dead_port}?sni=localhost&lanes=2&hop=20000-29999'\n}}\ngroup {{\n Proxy {{}}\n}}\nrouting {{\n fallback: Proxy\n}}\n"
+            ),
+        )
+        .unwrap();
+        let (code, _) = cp
+            .handle_request("POST", "/api/v1/operations/reload", auth, None, "")
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(cp.outbound.active_node().1, "flit_pin");
+        assert!(cp.outbound.is_manual_pinned());
+        drop(alive_listener);
     }
 }

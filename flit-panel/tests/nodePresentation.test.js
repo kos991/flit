@@ -648,5 +648,27 @@ test('parseNodeLink, describeNodeProtocol, extractNodesFromConfig and removeNode
   assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?pin=not64hex#bad`), null)
   const colonPin = pin.match(/.{2}/g).join(':')
   assert.equal(parseNodeLink(`flit://${token}@bwg.wwa.im:8443?pin=${colonPin}#bad`), null)
+
+  // flit:// QUIC/H3 UDP + port-hopping parameters
+  const hopLink = `flit://${token}@flit.wwa.im:443?sni=flit.wwa.im&lanes=8&quic=1&hop=20000-29999&hop_interval=45#flit_wwa`
+  const hopParsed = parseNodeLink(hopLink)
+  assert.ok(hopParsed)
+  assert.equal(hopParsed.udpQuic, true)
+  assert.equal(hopParsed.hopPorts, '20000-29999')
+  assert.equal(hopParsed.hopInterval, 45)
+  const hopSpec = describeNodeProtocol(null, hopParsed)
+  assert.ok(hopSpec.featureBadges.includes('Lane×8'))
+  assert.ok(hopSpec.featureBadges.includes('QUIC/H3'))
+  assert.ok(hopSpec.featureBadges.includes('跳端口'))
+
+  const quicOff = parseNodeLink(`flit://${token}@flit.wwa.im:443?quic=0#tcp_only`)
+  assert.ok(quicOff)
+  assert.equal(quicOff.udpQuic, false)
+  const quicOffSpec = describeNodeProtocol(null, quicOff)
+  assert.ok(!quicOffSpec.featureBadges.includes('QUIC/H3'))
+
+  assert.equal(parseNodeLink(`flit://${token}@flit.wwa.im:443?hop=30000-20000#bad`), null)
+  assert.equal(parseNodeLink(`flit://${token}@flit.wwa.im:443?hop_interval=0#bad`), null)
+  assert.equal(parseNodeLink(`flit://${token}@flit.wwa.im:443?quic=maybe#bad`), null)
 })
 

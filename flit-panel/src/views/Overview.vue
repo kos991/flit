@@ -195,16 +195,43 @@ const dualCoreHealth = computed(() => {
 
 const warmPoolTelemetry = computed(() => {
   const wp = data.runtime?.warm_pool || null
+  const fl = data.runtime?.flit_lane || null
   const arena = data.runtime?.core7_arena || null
   const c7 = sysComponents.value?.core7 || null
-  if (!wp && !arena && !c7) return null
-  const floor = Number(wp?.floor ?? 0)
-  const live = Number(wp?.live ?? 0)
-  const idle = Number(wp?.idle ?? 0)
-  const busy = Number(wp?.busy ?? 0)
-  const mode = String(wp?.mode || 'direct')
-  const modeLabel = mode === 'mux1' ? 'Mux×1 隔离' : mode === 'mux' ? 'Mux' : '直连'
-  const shortMode = mode === 'mux1' ? 'Mux×1' : mode === 'mux' ? 'Mux' : '直连'
+  if (!wp && !fl && !arena && !c7) return null
+  const floor = Number(wp?.floor ?? fl?.floor ?? 0)
+  const live = Number(wp?.live ?? fl?.live ?? 0)
+  const idle = Number(wp?.idle ?? fl?.idle ?? 0)
+  const busy = Number(wp?.busy ?? fl?.busy ?? 0)
+  const mode = String(wp?.mode || (fl ? 'flit-lane' : 'direct'))
+  const modeLabel =
+    mode === 'flit-lane'
+      ? 'Flit Lane'
+      : mode === 'mux1'
+        ? 'Mux×1 隔离'
+        : mode === 'mux'
+          ? 'Mux'
+          : '直连'
+  const shortMode =
+    mode === 'flit-lane'
+      ? 'Lane'
+      : mode === 'mux1'
+        ? 'Mux×1'
+        : mode === 'mux'
+          ? 'Mux'
+          : '直连'
+  const flitLane = fl
+    ? {
+        live: Number(fl.live ?? 0),
+        floor: Number(fl.floor ?? 0),
+        ewmaRttMs: fl.ewma_rtt_ms != null ? Number(fl.ewma_rtt_ms) : null,
+        quicAlive: Boolean(fl.quic_udp_alive),
+        quicRttMs: fl.quic_udp_rtt_ms != null ? Number(fl.quic_udp_rtt_ms) : null,
+        quicHopPort: fl.quic_udp_hop_port != null ? Number(fl.quic_udp_hop_port) : null,
+        quicSessions: Number(fl.quic_udp_sessions ?? 0),
+        quicFallbacks: Number(fl.quic_udp_fallbacks ?? 0),
+      }
+    : null
   const quicRejects = Number(c7?.quic_icmp_rejects ?? 0) + Number(c7?.nf_quic_drops ?? 0)
   const qosHiPkts = Number(c7?.egress_qos_hi_pkts ?? 0)
   const uringSends = Number(c7?.uring_regular_sends ?? 0) + Number(c7?.uring_zc_sends ?? 0)
@@ -216,6 +243,7 @@ const warmPoolTelemetry = computed(() => {
     mode,
     modeLabel,
     shortMode,
+    flitLane,
     hitsCN: Number(arena?.cn_lpm_hits ?? c7?.cn_lpm_hits ?? 0),
     hitsProj: Number(arena?.proj_hits ?? c7?.proj_hits ?? 0),
     hitsL1: Number(arena?.dns_l1_hits ?? c7?.dns_l1_hits ?? 0),
@@ -1382,6 +1410,17 @@ onUnmounted(() => {
                 待命 {{ warmPoolTelemetry.idle }}/{{ warmPoolTelemetry.floor }} · 在用 {{ warmPoolTelemetry.busy }}
               </template>
               <template v-else>待机 ({{ warmPoolTelemetry.live }})</template>
+            </span>
+          </div>
+          <div v-if="warmPoolTelemetry.flitLane" class="hc-kv wide">
+            <span class="k">Flit Lane · QUIC/H3 UDP</span>
+            <span class="v mono">
+              <template v-if="warmPoolTelemetry.flitLane.quicAlive">
+                在线<template v-if="warmPoolTelemetry.flitLane.quicHopPort"> :{{ warmPoolTelemetry.flitLane.quicHopPort }}</template><template v-if="warmPoolTelemetry.flitLane.quicRttMs != null"> · {{ warmPoolTelemetry.flitLane.quicRttMs }}ms</template> · 会话 {{ warmPoolTelemetry.flitLane.quicSessions }}
+              </template>
+              <template v-else>
+                待命 · 车道 {{ warmPoolTelemetry.flitLane.live }}/{{ warmPoolTelemetry.flitLane.floor }}<template v-if="warmPoolTelemetry.flitLane.quicFallbacks > 0"> · 回退 {{ warmPoolTelemetry.flitLane.quicFallbacks }}</template>
+              </template>
             </span>
           </div>
           <div v-if="warmPoolTelemetry.hasArena" class="hc-kv wide">
