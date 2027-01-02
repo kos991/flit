@@ -276,6 +276,22 @@ impl Node {
                     "flit certificate pin must be a 64-character SHA-256 hex digest",
                 ));
             }
+            if let Some(hop) = config.hop_ports.as_deref()
+                && super::protocol::parse_flit_hop_range(hop).is_none()
+            {
+                return Err(ValidationFailure::new(
+                    Some("flit_hop_ports"),
+                    "flit hop_ports must be a valid LO-HI port range (1 <= LO <= HI)",
+                ));
+            }
+            if let Some(interval) = config.hop_interval
+                && !(1..=3600).contains(&interval)
+            {
+                return Err(ValidationFailure::new(
+                    Some("flit_hop_interval"),
+                    "flit hop_interval must be between 1 and 3600 seconds",
+                ));
+            }
         }
         let Some(tls) = self.tls() else { return Ok(()) };
         tls.validate_alpn()?;

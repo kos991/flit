@@ -869,3 +869,56 @@ fn flit_share_link_rejects_bad_token_lanes_and_pin() {
     assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?pin=nothex#bad")).is_err());
     assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?tls=0#bad")).is_err());
 }
+
+#[test]
+fn flit_share_link_parses_quic_and_hop_options_and_roundtrips_wire() {
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let base = Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443#base"))
+        .expect("parse base flit link");
+    let base_flit = base.flit().expect("base flit");
+    assert_eq!(base_flit.udp_quic, None);
+    assert_eq!(base_flit.hop_ports, None);
+    assert_eq!(base_flit.hop_interval, None);
+    assert_eq!(base_flit.parse_hop_range(), None);
+
+    let link = format!(
+        "flit://{tok}@bwg.wwa.im:443?sni=flit.wwa.im&lanes=8&quic=0&hop=20000-29999&hop_interval=45#opts"
+    );
+    let node = Node::from_share_link(&link).expect("parse flit with quic/hop");
+    let flit = node.flit().expect("flit config");
+    assert_eq!(flit.udp_quic, Some(false));
+    assert_eq!(flit.hop_ports.as_deref(), Some("20000-29999"));
+    assert_eq!(flit.hop_interval, Some(45));
+    assert_eq!(flit.parse_hop_range(), Some((20000, 29999)));
+
+    let wire = serde_json::to_string(&node).expect("serialize flit node with hop");
+    let round: Node = serde_json::from_str(&wire).expect("deserialize flit node with hop");
+    let rflit = round.flit().expect("roundtrip flit");
+    assert_eq!(rflit.udp_quic, Some(false));
+    assert_eq!(rflit.hop_ports.as_deref(), Some("20000-29999"));
+    assert_eq!(rflit.hop_interval, Some(45));
+    assert_ne!(
+        node.outbound.dial_shape_fingerprint(),
+        base.outbound.dial_shape_fingerprint()
+    );
+
+    // Aliases: udp_quic=true, mport=30000-31000
+    let alias_link = format!(
+        "flit://{tok}@bwg.wwa.im:443?udp_quic=true&mport=30000-31000#alias"
+    );
+    let alias_node = Node::from_share_link(&alias_link).expect("parse flit alias params");
+    let aflit = alias_node.flit().expect("alias flit");
+    assert_eq!(aflit.udp_quic, Some(true));
+    assert_eq!(aflit.parse_hop_range(), Some((30000, 31000)));
+}
+
+#[test]
+fn flit_share_link_rejects_bad_quic_and_hop_options() {
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?quic=maybe#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop=30000-20000#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop=0-100#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop=notarange#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop_interval=0#bad")).is_err());
+    assert!(Node::from_share_link(&format!("flit://{tok}@bwg.wwa.im:443?hop_interval=9999#bad")).is_err());
+}

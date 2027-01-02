@@ -188,6 +188,12 @@ struct FlatNode {
     #[serde(default)]
     flit_lanes: Option<u8>,
     #[serde(default)]
+    flit_udp_quic: Option<bool>,
+    #[serde(default)]
+    flit_hop_ports: Option<String>,
+    #[serde(default)]
+    flit_hop_interval: Option<u64>,
+    #[serde(default)]
     hops: Vec<String>,
     #[serde(default)]
     mark: Option<u32>,
@@ -493,6 +499,18 @@ impl FlatNode {
             self.flit_lanes.is_some() && self.protocol != NodeProtocol::Flit,
             flit_lanes
         );
+        strip!(
+            self.flit_udp_quic.is_some() && self.protocol != NodeProtocol::Flit,
+            flit_udp_quic
+        );
+        strip!(
+            self.flit_hop_ports.is_some() && self.protocol != NodeProtocol::Flit,
+            flit_hop_ports
+        );
+        strip!(
+            self.flit_hop_interval.is_some() && self.protocol != NodeProtocol::Flit,
+            flit_hop_interval
+        );
 
         if !dropped.is_empty() {
             diagnostics.push(DetailedDiagnostic::warning(
@@ -720,6 +738,13 @@ impl FlatNode {
                     token: flat.password.take(),
                     lanes: flat.flit_lanes.unwrap_or(DEFAULT_FLIT_LANES),
                     tls,
+                    udp_quic: flat.flit_udp_quic,
+                    hop_ports: flat
+                        .flit_hop_ports
+                        .take()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    hop_interval: flat.flit_hop_interval,
                 })
             }
             NodeProtocol::Direct => OutboundConfig::Direct,
@@ -834,6 +859,12 @@ struct WireOptions<'a> {
     anytls_idle_session_timeout: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flit_lanes: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flit_udp_quic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flit_hop_ports: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flit_hop_interval: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hops: Option<&'a [String]>,
     mark: Option<u32>,
@@ -967,6 +998,9 @@ impl<'a> WireOptions<'a> {
                 wire.username = config.token.as_deref();
                 wire.password = config.token.as_deref();
                 wire.flit_lanes = Some(config.lanes);
+                wire.flit_udp_quic = config.udp_quic;
+                wire.flit_hop_ports = config.hop_ports.as_deref();
+                wire.flit_hop_interval = config.hop_interval;
                 wire.set_tls(&config.tls);
             }
             OutboundConfig::Chain(config) => wire.hops = Some(&config.hops),

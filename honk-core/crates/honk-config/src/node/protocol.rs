@@ -426,11 +426,27 @@ pub struct AnyTlsConfig {
 
 pub const DEFAULT_FLIT_LANES: u8 = 8;
 
+pub fn parse_flit_hop_range(raw: &str) -> Option<(u16, u16)> {
+    let (a, b) = raw.trim().split_once('-')?;
+    let lo: u16 = a.trim().parse().ok()?;
+    let hi: u16 = b.trim().parse().ok()?;
+    (lo > 0 && lo <= hi).then_some((lo, hi))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlitConfig {
     pub token: Option<String>,
     pub lanes: u8,
     pub tls: TlsOptions,
+    pub udp_quic: Option<bool>,
+    pub hop_ports: Option<String>,
+    pub hop_interval: Option<u64>,
+}
+
+impl FlitConfig {
+    pub fn parse_hop_range(&self) -> Option<(u16, u16)> {
+        self.hop_ports.as_deref().and_then(parse_flit_hop_range)
+    }
 }
 
 impl Default for FlitConfig {
@@ -442,6 +458,9 @@ impl Default for FlitConfig {
                 enabled: true,
                 ..TlsOptions::default()
             },
+            udp_quic: None,
+            hop_ports: None,
+            hop_interval: None,
         }
     }
 }
@@ -736,6 +755,15 @@ impl OutboundConfig {
                 config.lanes,
                 config.tls.pin_sha256.as_deref().unwrap_or("")
             ));
+            if let Some(quic) = config.udp_quic {
+                fingerprint.push_str(&format!("|flit-quic:{quic}"));
+            }
+            if let Some(ref hop) = config.hop_ports {
+                fingerprint.push_str(&format!("|flit-hop:{hop}"));
+            }
+            if let Some(interval) = config.hop_interval {
+                fingerprint.push_str(&format!("|flit-hop-int:{interval}"));
+            }
         }
         fingerprint
     }

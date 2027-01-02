@@ -566,6 +566,61 @@ pub(super) fn apply_protocol(
                 }
                 config.lanes = parsed;
             }
+            if let Some(raw_quic) = query.get("quic").or_else(|| query.get("udp_quic")) {
+                let parsed = match raw_quic.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(query_error(
+                            source,
+                            &["flit_udp_quic"],
+                            "invalid-config-value",
+                            "flit quic/udp_quic must be a boolean (0/1/true/false)",
+                        ));
+                    }
+                };
+                config.udp_quic = Some(parsed);
+            }
+            if let Some(raw_hop) = query
+                .get("hop")
+                .or_else(|| query.get("mport"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                let Some((lo, hi)) = crate::node::parse_flit_hop_range(raw_hop) else {
+                    return Err(query_error(
+                        source,
+                        &["flit_hop_ports"],
+                        "invalid-config-value",
+                        "flit hop/mport must be a valid LO-HI port range (1 <= LO <= HI)",
+                    ));
+                };
+                config.hop_ports = Some(format!("{lo}-{hi}"));
+            }
+            if let Some(raw_interval) = query
+                .get("hop_interval")
+                .or_else(|| query.get("mhop"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                let parsed = raw_interval.parse::<u64>().map_err(|_| {
+                    query_error(
+                        source,
+                        &["flit_hop_interval"],
+                        "invalid-config-value",
+                        "flit hop_interval must be an integer between 1 and 3600 seconds",
+                    )
+                })?;
+                if !(1..=3600).contains(&parsed) {
+                    return Err(query_error(
+                        source,
+                        &["flit_hop_interval"],
+                        "invalid-config-value",
+                        "flit hop_interval must be between 1 and 3600 seconds",
+                    ));
+                }
+                config.hop_interval = Some(parsed);
+            }
         }
         _ => {}
     }
